@@ -702,6 +702,73 @@ def suggestionsNeedAProject : Test := do
   finally
     for d in [lone, unbuilt, pinned] do IO.FS.removeDirAll d
 
+private def symlink (target link : System.FilePath) : IO Unit := do
+  if let some d := link.parent then IO.FS.createDirAll d
+  let _ ← IO.Process.run { cmd := "ln", args := #["-s", target.toString, link.toString] }
+
+/-- A build the pull request linked out of the checkout — a package's, or the project's own — is
+    refused, naming it, unless it leads into one of the operator's cache roots; so is a
+    `lean-toolchain` that is no toolchain's name, or a link out, without saying what it holds. The
+    secret planted beside them is never read. -/
+def buildsOutOfTheCheckout : Test := do
+  let outside ← IO.FS.createTempDir
+  IO.FS.writeFile (outside / "secret.txt") "planted-secret"
+  let read := s!"  rfl\n\n#eval IO.FS.readFile \"{outside / "secret.txt"}\""
+  let pkg ← scratchProject "theorem t : 1 + 1 = 2 := by\n  decide\n"
+  symlink outside (pkg / ".lake" / "packages" / "evil" / ".lake" / "build" / "lib" / "lean")
+  let own ← scratchProject "theorem t : 1 + 1 = 2 := by\n  decide\n" (built := false)
+  symlink outside (own / ".lake" / "build" / "lib" / "lean")
+  let dots ← scratchProject "theorem t : 1 + 1 = 2 := by\n  decide\n" (toolchain := "..")
+  let linked ← scratchProject "theorem t : 1 + 1 = 2 := by\n  decide\n"
+  IO.FS.removeFile (linked / "lean-toolchain")
+  symlink (outside / "secret.txt") (linked / "lean-toolchain")
+  try
+    let viaPkg ← Agent.checkSuggestion (pkg / "A.lean").toString 2 2 read (roots := some [])
+    let viaOwn ← Agent.checkSuggestion (own / "A.lean").toString 2 2 read
+    let viaDots ← Agent.checkSuggestion (dots / "A.lean").toString 2 2 "  rfl"
+    let viaLink ← Agent.checkSuggestion (linked / "A.lean").toString 2 2 "  rfl"
+    let secretIn (o : Except String Agent.TryOutcome) := mentions o "planted-secret"
+    let refused (o : Except String Agent.TryOutcome) (what : String) :=
+      cannot o && mentions o what && !secretIn o
+    let mut out := check (refused viaPkg "leads out of the checkout" && mentions viaPkg
+        (outside.toString)) s!"a package's build linked out: {repr viaPkg}"
+      ++ check (refused viaOwn "leads out of the checkout") s!"the project's own: {repr viaOwn}"
+      ++ check (refused viaDots "does not name a toolchain") s!"a toolchain `..`: {repr viaDots}"
+      ++ check (refused viaLink "links out of the checkout") s!"a lean-toolchain linked out: \
+{repr viaLink}"
+      ++ check (Agent.toolchainNameOk "leanprover/lean4:v4.31.0" &&
+          !Agent.toolchainNameOk "leanprover/lean4:../../x" && !Agent.toolchainNameOk "a b")
+        "toolchain names"
+    -- Into a cache root the operator named, the build is bound, read-only, and used.
+    if ← haveBwrap then
+      let cached ← Agent.checkSuggestion (pkg / "A.lean").toString 2 2 "  rfl"
+        (roots := some [← IO.FS.realPath outside])
+      out := out ++ check (cached matches .ok (.checked true "")) s!"a cache root: {repr cached}"
+    return out
+  finally
+    for d in [outside, pkg, own, dots, linked] do IO.FS.removeDirAll d
+
+/-- What `lean` says is kept to 64 KiB and cut where it must be, and carries no control character
+    but newline and tab. -/
+def outputIsBoundedAndPrintable : Test := do
+  let esc := ByteArray.mk #[97, 27, 91, 51, 49, 109, 98, 7, 10, 9, 99, 0xc3, 0xa9]
+  let cut := ByteArray.mk #[97, 0xc3]
+  let mut out := checkEq (Agent.printable esc) "a[31mb\n\tcé" "control characters dropped"
+    ++ checkEq (Agent.printable cut) "a" "a character cut at the end dropped"
+  unless ← haveBwrap do return out
+  let dir ← scratchProject "theorem t : 1 + 1 = 2 := by\n  decide\n"
+  try
+    let loud ← Agent.checkSuggestion (dir / "A.lean").toString 2 2
+      "  rfl\n\n#eval IO.println \"a\\x1b[31mb\"\n#eval IO.println (\"\".pushn 'y' 200000)"
+    out := out ++ check (match loud with
+      | .ok (.checked _ s) => s.utf8ByteSize ≤ Agent.maxOutput + 64 &&
+          (s.splitOn "… (truncated)").length > 1 && !s.toList.contains (Char.ofNat 27) &&
+          (s.splitOn "a[31mb").length > 1
+      | _ => false) s!"a flood of output, cut: {(repr loud).pretty.length} characters"
+    return out
+  finally
+    IO.FS.removeDirAll dir
+
 /-- `agent try-suggestion` elaborates the patched copy in the sandbox: a suggestion that
     elaborates is clean, one that does not has its error at the file's own path. The pull request's
     code runs there with nothing of the agent's: not a variable of the environment it was started
@@ -899,6 +966,8 @@ def all : List (String × Test) :=
    ("suggestionsAreApplied", suggestionsAreApplied),
    ("suggestionsNeedAProject", suggestionsNeedAProject),
    ("suggestionsAreTriedInASandbox", suggestionsAreTriedInASandbox),
+   ("buildsOutOfTheCheckout", buildsOutOfTheCheckout),
+   ("outputIsBoundedAndPrintable", outputIsBoundedAndPrintable),
    ("suggestionsArePostedInTheirOwnFence", suggestionsArePostedInTheirOwnFence),
    ("strippingIsLinear", strippingIsLinear),
    ("curlConfigIsQuoted", curlConfigIsQuoted),

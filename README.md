@@ -193,7 +193,17 @@ and the file is the pull request author's, so `lean` runs only in a bubblewrap (
   `HOME` (a tmpfs), `ELAN_HOME` and `LANG`, none of the agent's tokens;
 - the system's libraries, the toolchain, the checkout and its build read-only, the scratch
   directory the only writable path, nothing else of the machine (no `$HOME`);
-- killed after `--timeout` seconds (300), and with the command (`--die-with-parent`).
+- a build entry (`.lake/build/lib/lean`, a package's) is a link the pull request may have
+  committed: one whose real path leaves the checkout is bound only inside a Lean cache root the
+  operator names in `DIFF_REVIEWER_LEAN_CACHE_ROOTS` (`:`-separated absolute paths; `/lean-cache`,
+  orchestra's shared cache, when unset), and any other is refused, naming it. A `lean-toolchain`
+  that links out of the checkout or is no toolchain's name is refused too;
+- killed after `--timeout` seconds (300), and with the command (`--die-with-parent`);
+- what it says kept to 64 KiB per stream, read as it comes and the rest discarded (`… (truncated)`),
+  with no control character but newline and tab.
+
+The scratch directory is removed on every path, a timeout's included; only the command itself
+killed leaves one behind in the system's temporary directory.
 
 Where `bwrap` is missing or cannot make its namespaces — an unprivileged container often cannot —
 nothing is run. The toolchain must be installed already: there is no network inside to fetch one,
@@ -1112,8 +1122,9 @@ a refused compare reviewed in full, GitHub not answering waited on once, and the
 suggestions: applied as GitHub applies them; tried in the sandbox, where the pull request's code
 reads no variable of the agent's environment, no network, no process of the agent's through
 `/proc` and nothing of its `$HOME`, writes nothing of the checkout and is stopped in time (skipped
-without `bwrap`); checking them a setting, off by default; and a short one shown on the job, not to
-the agent — and that
+without `bwrap`), builds and toolchains linked out of the checkout refused, the output cut;
+checking them a setting, off by default; and a short one shown on the job, not to the agent — and
+that
 `docs/openapi.json`
 documents exactly the routes the server answers. Nothing in it reaches the network.
 

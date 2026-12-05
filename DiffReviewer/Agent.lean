@@ -196,7 +196,10 @@ author's, so `lean` runs only in a bubblewrap sandbox, never outside one:
 - started from an empty environment (`env -i`, then `--clearenv`), with only `PATH`, `LEAN_PATH`,
   `HOME` (a tmpfs), `ELAN_HOME` and `LANG` set: none of the agent's tokens;
 - the system's libraries, the toolchain, the checkout and its build bound read-only, and the
-  scratch directory the only writable path; nothing else of the machine — no `$HOME`;
+  scratch directory the only writable path; nothing else of the machine — no `$HOME`. A build
+  entry is a link the pull request may have committed: one leading out of the checkout is bound
+  only inside the operator's cache roots (`cacheRoots`), and any other is refused;
+- its output kept to 64 KiB, without control characters;
 - killed after a bound (`--timeout`, 300 s by default), and with the command
   (`--die-with-parent`).
 
@@ -249,11 +252,25 @@ def toolchainDirName (name : String) : String :=
   let full := if name.contains '/' then name else s!"leanprover/lean4:{name}"
   "---".intercalate ((full.splitOn ":").map fun part => "--".intercalate (part.splitOn "/"))
 
-/-- The installed toolchain the project at `root` pins, or why there is none to run. -/
+/-- Whether `name`, a `lean-toolchain` line the pull request wrote, names a toolchain and nothing
+    else: letters, digits and `.-_+:/`, no part `.` or `..`, so that its directory is one of elan's
+    toolchains, never elan's home or a path out of it. -/
+def toolchainNameOk (name : String) : Bool :=
+  !name.isEmpty && name.length ≤ 200 &&
+  name.toList.all (fun c => c.isAlphanum || ".-_+:/".toList.contains c) &&
+  !(toolchainDirName name).startsWith "." &&
+  (name.splitOn "/" |>.all fun p => (p.splitOn ":").all (fun q => q != "." && q != ".."))
+
+/-- The installed toolchain the project at `root` pins, or why there is none to run. Its
+    `lean-toolchain` is the pull request's: read only where it lies in the checkout, and named back
+    only when it is a toolchain's name. -/
 def pinnedToolchain (root : System.FilePath) : IO (Except String System.FilePath) := do
   let file := root / "lean-toolchain"
   unless ← file.pathExists do return .error s!"{root} has no lean-toolchain"
+  unless (← IO.FS.realPath file).toString.startsWith (root.toString ++ "/") do
+    return .error s!"{file} links out of the checkout"
   let name := (← IO.FS.readFile file).trimAscii.toString
+  unless toolchainNameOk name do return .error s!"{file} does not name a toolchain"
   let elanHome : System.FilePath ← match ← IO.getEnv "ELAN_HOME" with
     | some h => pure (System.FilePath.mk h)
     | none => pure (System.FilePath.mk ((← IO.getEnv "HOME").getD "/") / ".elan")
@@ -262,6 +279,42 @@ def pinnedToolchain (root : System.FilePath) : IO (Except String System.FilePath
     return .error s!"the toolchain {name} is not installed ({dir}), and there is no network in \
 the sandbox to fetch it"
   return .ok (← IO.FS.realPath dir)
+
+/-- Where a build may lie outside the checkout, as the operator says: the directories of
+    `DIFF_REVIEWER_LEAN_CACHE_ROOTS` (`:`-separated), or else `/lean-cache`, orchestra's shared
+    Lean cache. Never anything the pull request controls. -/
+def cacheRoots : IO (List System.FilePath) := do
+  let roots := match ← IO.getEnv "DIFF_REVIEWER_LEAN_CACHE_ROOTS" with
+    | some v => (v.splitOn ":").filter fun (r : String) => !r.isEmpty
+    | none => ["/lean-cache"]
+  let mut out := []
+  for r in roots do
+    let p : System.FilePath := r
+    -- Absolute only, and as it really is: a relative root would be the checkout's.
+    if p.isAbsolute && (← p.pathExists) then out := out ++ [← IO.FS.realPath p]
+  return out
+
+/-- Whether `p` is `dir` or lies under it. -/
+def isUnder (p dir : System.FilePath) : Bool :=
+  p == dir || p.toString.startsWith ((dir.toString.dropEndWhile (· == '/')).toString ++ "/")
+
+/-- The build entries of `leanPath` as they really are, and those of them outside `root` to bind:
+    an entry is a link the pull request may have committed, so one that leads out of the checkout
+    is taken only into one of `roots`, the operator's caches; any other is refused, naming it. -/
+def resolveBuild (root : System.FilePath) (leanPath roots : List System.FilePath) :
+    IO (Except String (List System.FilePath × List System.FilePath)) := do
+  let mut real := []
+  let mut outside := []
+  for p in leanPath do
+    let r ← IO.FS.realPath p
+    real := real ++ [r]
+    unless isUnder r root do
+      unless roots.any (isUnder r ·) do
+        return .error s!"cannot check safely here: {p} leads out of the checkout to {r}, which \
+is in no Lean cache root ({", ".intercalate (roots.map (·.toString))}; \
+DIFF_REVIEWER_LEAN_CACHE_ROOTS)"
+      outside := outside ++ [r]
+  return .ok (real, outside)
 
 /-- `text` with every occurrence of `old` replaced by `new`. -/
 private def replaceAll (text old new : String) : String :=
@@ -298,16 +351,44 @@ def findBwrap : IO (Option System.FilePath) := do
       if ← p.pathExists then return some p
   return none
 
+/-- The most of `lean`'s output kept and printed, in bytes. -/
+def maxOutput : Nat := 65536
+
+/-- Read `h` to its end, keeping its first `cap` bytes and discarding the rest as it comes; with
+    whether anything was discarded. -/
+partial def readCapped (h : IO.FS.Handle) (cap : Nat) (acc : ByteArray := .empty)
+    (over : Bool := false) : IO (ByteArray × Bool) := do
+  let chunk ← h.read 65536
+  if chunk.isEmpty then return (acc, over)
+  let room := cap - acc.size
+  if room == 0 then return ← readCapped h cap acc true
+  readCapped h cap (acc ++ chunk.extract 0 (min room chunk.size)) (over || chunk.size > room)
+
+/-- `bytes` as text, for a person or an agent to read: invalid UTF-8 (a character cut by the cap
+    above all) as `?`, and no control character but newline and tab. -/
+def printable (bytes : ByteArray) : String :=
+  let text := match String.fromUTF8? bytes with
+    | some t => t
+    | none =>
+      -- Cut at the cap: drop the bytes of the last character, and failing that, keep ASCII.
+      let tries := (List.range 4).filterMap fun k =>
+        String.fromUTF8? (bytes.extract 0 (bytes.size - (k + 1)))
+      tries.head?.getD (String.ofList (bytes.toList.map fun (b : UInt8) =>
+        if b.toNat < 128 then Char.ofNat b.toNat else '?'))
+  String.ofList (text.toList.filter fun c =>
+    c == '\n' || c == '\t' || !(c.toNat < 32 || (127 ≤ c.toNat && c.toNat < 160)))
+
 /-- Run `bwrap` with `args` from an empty environment (`env -i`) — the outer one only adds
     `outerEnv`, which the sandbox never sees — for at most `limitMs`: its output, or `none` once
-    killed for the time. -/
+    killed for the time. Each stream is kept to `maxOutput` bytes (`readCapped`), and the output
+    says `… (truncated)` where it was cut. -/
 def runBounded (bwrap : System.FilePath) (args : Array String) (limitMs : Nat)
     (outerEnv : Array (String × Option String) := #[]) : IO (Option IO.Process.Output) := do
   let child ← IO.Process.spawn { cmd := "env", args := #["-i", bwrap.toString] ++ args
                                  env := outerEnv
                                  stdin := .null, stdout := .piped, stderr := .piped }
-  let out ← IO.asTask child.stdout.readToEnd .dedicated
-  let err ← IO.asTask child.stderr.readToEnd .dedicated
+  let out ← IO.asTask (readCapped child.stdout maxOutput) .dedicated
+  let err ← IO.asTask (readCapped child.stderr maxOutput) .dedicated
   let deadline := (← IO.monoMsNow) + limitMs
   let mut code : Option UInt32 := none
   repeat
@@ -321,20 +402,19 @@ def runBounded (bwrap : System.FilePath) (args : Array String) (limitMs : Nat)
     child.kill
     let _ ← child.wait
     return none
-  return some { exitCode, stdout := ← IO.ofExcept out.get, stderr := ← IO.ofExcept err.get }
+  let text (r : ByteArray × Bool) : String :=
+    printable r.1 ++ (if r.2 then "\n… (truncated)\n" else "")
+  return some { exitCode, stdout := text (← IO.ofExcept out.get)
+                stderr := text (← IO.ofExcept err.get) }
 
 /-- `lean` on `patched`, written into the scratch directory `dir` under `file`'s name, in the
-    sandbox, at the project `root` with `leanPath`; what it said names the copy as `file`. -/
-private def runLean (dir root toolchain : System.FilePath) (leanPath : List System.FilePath)
-    (file patched : String) (limitMs : Nat) (outerEnv : Array (String × Option String)) :
-    IO TryOutcome := do
+    sandbox, at the project `root` with `leanPath` (real paths) and `readable` (those of them in a
+    cache root) bound; what it said names the copy as `file`. -/
+private def runLean (dir root toolchain : System.FilePath)
+    (leanPath readable : List System.FilePath) (file patched : String) (limitMs : Nat)
+    (outerEnv : Array (String × Option String)) : IO TryOutcome := do
   let copy := dir / ((file : System.FilePath).fileName.getD "Suggestion.lean")
   IO.FS.writeFile copy patched
-  -- The build where it really is: a package may be a link out of the checkout.
-  let mut readable : List System.FilePath := []
-  for p in leanPath do
-    let r ← IO.FS.realPath p
-    unless r.toString.startsWith (root.toString ++ "/") do readable := readable ++ [r]
   let lean := (toolchain / "bin" / "lean").toString
   let env := [("PATH", s!"{toolchain / "bin"}:/usr/bin:/bin"),
     ("LEAN_PATH", System.SearchPath.toString leanPath), ("HOME", "/home/sandbox"),
@@ -353,15 +433,19 @@ private def runLean (dir root toolchain : System.FilePath) (leanPath : List Syst
   | none => return .cannot "cannot check safely here: the sandbox did not start in time"
   let some out ← runBounded bwrap (args #[lean, copy.toString]) limitMs outerEnv
     | return .cannot s!"`lean` ran out of time ({limitMs / 1000} s)"
-  return .checked (out.exitCode == 0) (replaceAll (out.stdout ++ out.stderr) copy.toString file)
+  let said := replaceAll (out.stdout ++ out.stderr) copy.toString file
+  let said := if said.utf8ByteSize ≤ maxOutput then said
+    else (String.ofList (said.toList.take maxOutput)) ++ "\n… (truncated)\n"
+  return .checked (out.exitCode == 0) said
 
 /-- Check `suggestion` for lines `start`..`stop` of `file`: elaborate the patched copy in the
     sandbox, for at most `limitMs`, and answer what the checker said, with the copy's path written
     as `file`'s. An error is a mistake of the input: no such file, or no such lines. `outerEnv` is
-    added to the environment the sandbox is started from, which it never sees: for the tests. -/
+    added to the environment the sandbox is started from, which it never sees, and `roots` stands
+    for the operator's cache roots (`cacheRoots`): for the tests. -/
 def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
-    (limitMs : Nat := 300000) (outerEnv : Array (String × Option String) := #[]) :
-    IO (Except String TryOutcome) := do
+    (limitMs : Nat := 300000) (outerEnv : Array (String × Option String) := #[])
+    (roots : Option (List System.FilePath) := none) : IO (Except String TryOutcome) := do
   let path : System.FilePath := file
   unless ← path.pathExists do return .error s!"{file} does not exist"
   let patched ← match applySuggestion (← IO.FS.readFile path) start stop suggestion with
@@ -373,11 +457,15 @@ def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
   let leanPath ← leanPathOf root
   if leanPath.isEmpty then
     return .ok (.cannot s!"{root} has no build (.lake/build/lib/lean, nor a package's)")
+  let (leanPath, readable) ← match ← resolveBuild root leanPath (← roots.getDM cacheRoots) with
+    | .ok r => pure r
+    | .error why => return .ok (.cannot why)
   let toolchain ← match ← pinnedToolchain root with
     | .ok t => pure t
     | .error why => return .ok (.cannot why)
+  -- Removed on every path, a timeout's too; only the command killed itself leaves it behind.
   let dir ← IO.FS.createTempDir
-  try .ok <$> runLean dir root toolchain leanPath file patched limitMs outerEnv
+  try .ok <$> runLean dir root toolchain leanPath readable file patched limitMs outerEnv
   finally IO.FS.removeDirAll dir
 
 /-- `agent try-suggestion`: check the suggestion in `suggestionPath` (`-` for standard input) and
