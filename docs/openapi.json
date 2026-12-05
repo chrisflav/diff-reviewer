@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "diff-reviewer platform API",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "description": "The review platform: the repositories whose pull requests it reviews, and one review job per review. A job moves `pending → queued → running → draft → approved → posted`; `rejected` is a discarded draft, `stale` a draft whose pull request has moved on, and `failed` a run that ended without a review.\n\nThree credentials, none standing in for another. The password (`$DIFF_REVIEWER_PASSWORD`) is accepted only by `POST /api/login`, which sets the session cookie; failed password logins are rate-limited (an immediate `429` with `Retry-After`), and the API token signs in there too, unlimited. Every route under `/api/v1/` needs the session cookie or the API token (`$DIFF_REVIEWER_API_TOKEN_FILE`) as `Authorization: Bearer <token>`. Every route under `/api/agent/v1/` needs the agent token (`$DIFF_REVIEWER_AGENT_TOKEN_FILE`) as a bearer, and nothing else reaches it; an agent's requests go through kleis, which supplies it.\n\nEvery write must be `application/json` (`415` otherwise). Every write to a job under `/api/v1/` names the job's `version` as last read, and is a `409` if the job has changed since. A request the server fails on is a `500` whose reason goes to the server log; a method a route does not answer is a `405`. Collections answer `{\"items\": [...]}`. Instants are RFC 3339 in UTC; an absent value is `null`.\n\nRubrics live in one GitHub repository, the rubrics repository (`$DIFF_REVIEWER_RUBRICS_REPO`, `owner/name`, on the branch `$DIFF_REVIEWER_RUBRICS_BRANCH`, `main` by default), one directory per reviewed repository: `<owner>/<name>/rubric.md` (YAML front matter `fanout` and, optionally, `types`, the order of the types; its body is the default rubric), `<owner>/<name>/types/<type>.md` (front matter `description`, `fanout` and `categories`, an ordered map of category name to description; its body is the type's rubric) and `<owner>/<name>/style.md` (the style notes). Git is the source of truth: the platform only reads it, and people change rubrics by commits and pull requests on GitHub. A head that does not parse leaves the last good commit in use, and says why (`error`). The rubric as read, its history and the diff between two commits are under `/api/v1/repos/{owner}/{name}/rubrics`; every job records the commit it was reviewed against (`rubricSha`). Every write of a job's review, by the agent, a person or (once posted) GitHub, is kept as a revision (`/api/v1/jobs/{id}/revisions`).\n\nCalibration (`/api/v1/repos/{owner}/{name}/calibration/…`) compares the agent's reviews with the reviews the repository's `trustedReviewers` wrote on its closed pull requests: an import stores each such review as a sample, a run makes one `calibration` job per sample at the sample's commit, and each job's draft is scored against its sample. A `calibration` job is queued and run like any other, but is never approved, claimed or posted.\n\nLearned review style: the agent's `examples` are inline comments the repository's trusted reviewers wrote, picked from its calibration samples — never of the pull request under review — and its instructions end with the repository's style notes, `<owner>/<name>/style.md` in the rubrics repository. A rubric proposal (`/api/v1/repos/{owner}/{name}/proposals`) is a `proposal` job of the repository, of no pull request: an agent reads the rubric and the style notes at the commit the job is pinned to, calibration's results and people's edits of the agent's drafts (`/api/agent/v1/repos/{owner}/{name}/proposals/{jobId}`), and proposes a rubric, which the platform opens as a pull request on the rubrics repository. Its status follows the pull request: merged is `accepted`, closed unmerged is `rejected`. A `proposal` job is never approved, claimed or posted.\n\nFan-out: a pull request type, or the rubric (`rubric.md`) for every review, may set `fanout`: a review under it is run as sub-runs side by side, one per category and one by the default rubric, each an orchestra task of its own that submits a partial review through the agent API naming itself `X-Diff-Reviewer-Job: <job>.<key>`; the platform merges them into the job's draft. The type must be known before anything is queued, so it is the repository's fixed `prType`. A job is `running` until merged, and shows its sub-runs (`subRuns`).\n\nIncremental re-review: a review job of a pull request whose review was posted, at a new head descending from the posted one, reviews the changes since. The job records what it follows (`previousJob`, `incrementalSince`, `incrementalCommits`); its agent is given the posted review and reads the diff since (`…/diff?since=<sha>`), every comment must be on that diff, and the draft ends with a line linking the earlier review, which a person reads and approves with it. A force-push falls back to a full review, with why in `fullReviewReason`. Per repository, `incremental` (on by default)."
   },
   "security": [
@@ -2878,7 +2878,8 @@
           "incrementalSince",
           "incrementalCommits",
           "fullReviewReason",
-          "isolated"
+          "isolated",
+          "labels"
         ],
         "properties": {
           "id": {
@@ -3091,6 +3092,17 @@
             ],
             "description": "For a `calibration` job: `true` when its task is checked out isolated at its commit, `false` when its pull request's head no longer reaches the commit (a force-push) and it runs on the default branch from the diff, `null` until decided when it is first queued, and for a job run before checkouts or of another kind."
           },
+          "labels": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "maxItems": 30,
+            "items": {
+              "$ref": "#/components/schemas/Label"
+            },
+            "description": "The pull request's labels on GitHub, as the platform last read them: when it makes or queues the job, checks it against the pull request, or posts it, and once for a job made before labels were kept. Null until read. Shown, never acted on (API 1.3.0)."
+          },
           "subRuns": {
             "type": "array",
             "items": {
@@ -3142,6 +3154,38 @@
             "description": "Why a review that would have been incremental is a full one: the head the last posted review was of is not an ancestor of this one (a force-push), GitHub refused to compare them, or the diff since is too large."
           }
         }
+      },
+      "Label": {
+        "type": "object",
+        "required": [
+          "name",
+          "color",
+          "description"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100,
+            "description": "The label's name, as text: anyone with triage rights on the repository chose it."
+          },
+          "color": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{6}$",
+            "description": "Its colour, six lower-case hexadecimal digits without `#`; null when GitHub gave anything else."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200,
+            "description": "Its description, as text; null for none."
+          }
+        },
+        "description": "A label on a pull request, cut down as read: at most 30 a pull request, names and descriptions capped."
       },
       "Review": {
         "type": "object",

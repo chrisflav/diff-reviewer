@@ -2,6 +2,7 @@ import Lean.Data.Json
 import DiffReviewer.Types
 import DiffReviewer.Rubric
 import DiffReviewer.Store
+import DiffReviewer.GitHub
 
 open Lean (Json)
 
@@ -353,6 +354,10 @@ structure Job where
       agent reads never moves under it. `none` for a job reviewed before rubrics lived in git —
       `rubricVersion` names its rubric — or with no rubrics repository to read. -/
   rubricSha : Option String := none
+  /-- The pull request's labels as stored, a JSON array of `GitHub.Label.toJson`: what GitHub
+      gave when the platform last read the pull request, `none` until it has. Shown, never acted
+      on, and so written without a new version (`setLabels`). -/
+  labelsRaw : Option String := none
 
 def Job.status? (j : Job) : Option JobStatus := JobStatus.ofString? j.statusRaw
 
@@ -404,6 +409,11 @@ def Job.toJson (j : Job) : Json :=
      ("incrementalCommits",
        (j.incrementalCommitsRaw.bind (Json.parse · |>.toOption)).getD .null),
      ("fullReviewReason", optStr j.fullReviewReason)]
+  -- Cut down again as read: a row written by hand, or by a build with other limits, is shown only
+  -- as the platform would have kept it.
+  let labels : Json := match j.labelsRaw.bind (Json.parse · |>.toOption) with
+    | some l => .arr ((GitHub.labelsOfJson l).map (·.toJson))
+    | none   => .null
   let known : List (String × Json) := [
     ("id", j.id), ("owner", j.owner), ("name", j.name), ("prNumber", j.prNumber),
     ("headSha", optStr j.headSha), ("status", j.statusRaw),
@@ -422,7 +432,7 @@ def Job.toJson (j : Job) : Json :=
     ("notesVersion", (j.notesVersion.map fun v => (v : Json)).getD .null),
     ("isolated", (j.isolated.map fun b => (b : Json)).getD .null),
     ("rubricSha", optStr j.rubricSha)]
-  .mkObj (known ++ incremental)
+  .mkObj (known ++ incremental ++ [("labels", labels)])
 
 def Job.ofRow (row : Store.JobRow) : Job :=
   { id := row.id, owner := row.owner, name := row.name, prNumber := row.pr_number.toNat
@@ -440,7 +450,7 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , previousJob := row.previous_job, incrementalSince := row.incremental_since
   , incrementalCommitsRaw := row.incremental_commits, fullReviewReason := row.full_review_reason
   , incrementalHead := row.incremental_head, isolated := row.isolated
-  , rubricSha := row.rubric_sha }
+  , rubricSha := row.rubric_sha, labelsRaw := row.labels }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -458,7 +468,7 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , previous_job := j.previousJob, incremental_since := j.incrementalSince
   , incremental_commits := j.incrementalCommitsRaw, full_review_reason := j.fullReviewReason
   , incremental_head := j.incrementalHead, isolated := j.isolated
-  , rubric_sha := j.rubricSha }
+  , rubric_sha := j.rubricSha, labels := j.labelsRaw }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -731,6 +741,27 @@ def fetchJob (id : String) : Sqlite.M (Option Job) := do
 def findJob (id : String) : IO (Option Job) :=
   Store.run (fetchJob id)
 
+/-- Labels as a job stores them. -/
+def labelsString (labels : Array GitHub.Label) : String :=
+  (Json.arr (labels.map (·.toJson))).compress
+
+/-- Record `labels` as job `id`'s pull request's, when they differ from what it has. Not a write
+    a person or the agent acts on — they are shown, never acted on — so the job keeps its version
+    and its `updatedAt`, and a person editing a draft is not told it changed under them. Answers
+    whether anything was written. -/
+def setLabels (id : String) (labels : Array GitHub.Label) : IO Bool := do
+  let raw := labelsString labels
+  Store.transact do
+    let some job ← fetchJob id | return false
+    if job.labelsRaw == some raw then return false
+    HasModel.save { job with labelsRaw := some raw }.toRow
+    return true
+
+/-- The review jobs that have never had their pull request's labels read, newest first: a job made
+    before the platform kept them. -/
+def jobsWithoutLabels : IO (Array Job) :=
+  return (← listJobs).filter fun j => j.labelsRaw.isNone && j.isReview
+
 /-- A new job for pull request `prNumber` of a registered repository. -/
 def createJob (repo : Repo) (prNumber : Nat) (headSha : Option String) : IO Job := do
   let now ← nowIso
@@ -762,12 +793,13 @@ def jobsWithStatus (statuses : List JobStatus) : IO (Array Job) := do
     write are one transaction, so discovery running twice over the same head makes one job.
     Answers the job made, if one was. -/
 def createJobForHead (repo : Repo) (prNumber : Nat) (headSha : String)
-    (baseSha title body : Option String) : IO (Option Job) := do
+    (baseSha title body : Option String) (labels : Option (Array GitHub.Label) := none) :
+    IO (Option Job) := do
   let now ← nowIso
   let job : Job :=
     { id := ← randomHex 8, owner := repo.owner, name := repo.name, prNumber
     , headSha := some headSha, baseSha, title, prBody := body
-    , createdAt := now, updatedAt := now }
+    , labelsRaw := labels.map labelsString, createdAt := now, updatedAt := now }
   Store.transact do
     let rows ← HasModel.fetch <| query% do
       let j ← from Store.JobRow

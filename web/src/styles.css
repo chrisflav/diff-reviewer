@@ -818,6 +818,69 @@ label.side .value {
   overflow-wrap: anywhere;
 }
 
+/* The pull request on GitHub: a link that leaves the platform says so. */
+h1 .pull-ref {
+  color: inherit;
+  text-decoration-color: var(--rule);
+  text-underline-offset: 4px;
+}
+
+h1 .pull-ref:hover {
+  color: var(--accent);
+  text-decoration-color: currentColor;
+}
+
+.pull-ref .external,
+.external-mark {
+  font-size: 0.7em;
+  color: var(--mute);
+  vertical-align: super;
+  margin-left: 2px;
+}
+
+.external-mark {
+  text-decoration: none;
+}
+
+.external-mark:hover {
+  color: var(--accent);
+}
+
+/*
+ * A pull request's labels, in GitHub's colours: the one place colour is not the platform's own.
+ * A label without a valid colour is drawn as a plain tag.
+ */
+.pr-labels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+}
+
+.pr-label {
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.6;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgb(0 0 0 / 0.12);
+  color: var(--mute);
+  max-width: 24em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+td .pr-labels {
+  margin: 4px 0 0;
+}
+
+td .pr-label {
+  font-size: 0.72rem;
+}
+
 details.pr-body {
   margin: 0 0 12px;
 }

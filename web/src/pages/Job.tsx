@@ -18,6 +18,7 @@ import {
   type RubricView,
 } from "../api";
 import { CommentList } from "../components/CommentList";
+import { LabelChips, PullRef } from "../components/PullRef";
 import {
   CategoryContext,
   CommentCard,
@@ -483,10 +484,15 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
         )}
       </p>
       <h1>
-        {job.owner}/{job.name}#{job.prNumber}{" "}
+        {job.kind === "proposal" ? (
+          `${job.owner}/${job.name}#${job.prNumber}`
+        ) : (
+          <PullRef job={job} />
+        )}{" "}
         <span className={`status s-${job.status}`}>{job.status}</span>
       </h1>
       {job.title !== null && <p className="pr-title">{job.title}</p>}
+      <LabelChips labels={job.labels} />
       {job.prBody !== null && job.prBody.trim() !== "" && (
         <details className="pr-body">
           <summary>The pull request's description</summary>

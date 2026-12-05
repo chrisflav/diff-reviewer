@@ -207,6 +207,44 @@ def discoveryFindsNewHeads : Test := withTempDb do
     ++ checkEq old.statusRaw "stale" "the review of the old head"
     ++ check (jobs'.any (·.headSha == some headB)) "a job for the new head"
 
+/-- A job's labels are its pull request's: recorded when discovery makes it, followed when the
+    pull request is read again, filled in for a job made without them, and answered by the API. -/
+def labelsFollowThePullRequest : Test := withTempDb do
+  let wip : GitHub.Label := { name := "WIP", color := some "ededed", description := some "Not yet" }
+  let ready : GitHub.Label := { name := "ready-to-merge", color := some "0e8a16" }
+  let gh ← FakeGitHub.new #[{ pull7 with labels := #[wip] }]
+  let logs ← IO.mkRef #[]
+  let svc ← services gh none logs
+  let st ← State.new cfg svc
+  putRepo st "{\"mode\": \"staged\", \"autoReview\": true}"
+  Workers.discover svc
+  let some first ← onlyJob | return #["no job was made"]
+  gh.pulls.set #[{ pull7 with labels := #[wip, ready] }]
+  Workers.discover svc
+  let some moved ← Platform.findJob first.id | return #["the job is gone"]
+  let read ← route st (req .get s!"/api/v1/jobs/{first.id}")
+  let listed ← route st (req .get "/api/v1/jobs")
+  let names (j : Json) : List String :=
+    ((j.getArr?.toOption.getD #[]).filterMap (·.getObjValAs? String "name" |>.toOption)).toList
+  let listedJob := ((bodyJson listed).getObjValD "items").getArrVal? 0 |>.toOption
+  -- A job made without them, by hand: filled in by the next pass, once.
+  let made ← route st (req .post "/api/v1/jobs"
+    "{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7}")
+  let id := (field made "id").getD ""
+  let some unfilled ← Platform.findJob id | return #["the new job is gone"]
+  Workers.fillLabels svc
+  let some filled ← Platform.findJob id | return #["the new job is gone"]
+  return checkEq ((Json.parse (first.labelsRaw.getD "")).toOption.map names) (some ["WIP"])
+        "labels on a discovered job"
+    ++ checkEq (names ((bodyJson read).getObjValD "labels")) ["WIP", "ready-to-merge"]
+        "the labels the API answers, after the pull request changed"
+    ++ checkEq moved.version first.version "the version, after the labels changed"
+    ++ checkEq (listedJob.map fun j => names (j.getObjValD "labels"))
+        (some ["WIP", "ready-to-merge"]) "the labels in the job list"
+    ++ checkEq unfilled.labelsRaw none "a job made by hand has no labels yet"
+    ++ checkEq ((Json.parse (filled.labelsRaw.getD "")).toOption.map names)
+        (some ["WIP", "ready-to-merge"]) "the labels filled in"
+
 /-- Without orchestra, jobs stay pending and that is said once. -/
 def withoutOrchestraJobsWait : Test := withTempDb do
   let logs ← IO.mkRef #[]
@@ -1026,6 +1064,7 @@ def theAgentCliTalksToTheServer : Test := withTempDb do
 
 def all : List (String × Test) :=
   [("discoveryFindsNewHeads", discoveryFindsNewHeads),
+   ("labelsFollowThePullRequest", labelsFollowThePullRequest),
    ("withoutOrchestraJobsWait", withoutOrchestraJobsWait),
    ("anAgentReviewsAndItIsPosted", anAgentReviewsAndItIsPosted),
    ("aFailedPostStaysApproved", aFailedPostStaysApproved),

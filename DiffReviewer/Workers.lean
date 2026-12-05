@@ -154,6 +154,10 @@ structure Services where
   posting   : IO.Ref (List String)
   /-- The keys of the messages `logOnce` has already written. -/
   logged    : IO.Ref (List String)
+  /-- The jobs `fillLabels` has read the pull request of in this process, whether or not GitHub
+      answered: each is asked once a process, so that one GitHub refuses does not hold up the
+      rest on every pass. -/
+  labelsTried : IO.Ref (List String)
 
 def Services.new (github : Option GitHub.Client := none)
     (orchestra : Option Orchestra.Client := none)
@@ -161,7 +165,7 @@ def Services.new (github : Option GitHub.Client := none)
     (limits : Limits := {}) (proposer : Option Orchestra.Client := none)
     (rubrics : Option Rubrics.Source := none) : IO Services := do
   return { github, orchestra, proposer, log, limits, rubrics, posting := ← IO.mkRef []
-         , logged := ← IO.mkRef [] }
+         , logged := ← IO.mkRef [], labelsTried := ← IO.mkRef [] }
 
 /-- GitHub and the rubrics repository, when both are configured: what reading a rubric needs. -/
 def Services.rubricsAt (s : Services) : Option (GitHub.Client × Rubrics.Source) := do
@@ -670,6 +674,12 @@ private def setPull (job : Job) (p : GitHub.Pull) : Job :=
   { job with headSha := job.headSha <|> some p.headSha, baseSha := job.baseSha <|> some p.baseSha
              title := job.title <|> some p.title, prBody := job.prBody <|> some p.body }
 
+/-- Record `p`'s labels on `job`, as they are now: whenever the platform reads a pull request, its
+    jobs' labels follow it. Never a GitHub request of its own. -/
+private def refreshLabels (s : Services) (job : Job) (p : GitHub.Pull) : IO Unit := do
+  try discard <| Platform.setLabels job.id p.labels
+  catch e => s.log s!"recording the labels of job {job.id}: {e}"
+
 /-- Whether `job` already knows its head, base and title. -/
 private def hasPull (job : Job) : Bool :=
   job.headSha.isSome && job.baseSha.isSome && job.title.isSome
@@ -908,7 +918,11 @@ try again in a few minutes")
         return ← failed s!"an earlier attempt to post may have succeeded, and GitHub's reviews \
 could not be read to tell ({e.message})" true
     let author ← if s.limits.githubLogin.isNone || direct then pure none else
-      pure ((← gh.getPull job.owner job.name job.prNumber).toOption.map (·.author))
+      match ← gh.getPull job.owner job.name job.prNumber with
+      | .ok p =>
+        refreshLabels s job p
+        pure (some p.author)
+      | .error _ => pure none
     let (event, note) := postedEvent direct review.decision author s.limits.githubLogin
     -- The claim, taken last, so that the post is the only thing done under it: in one
     -- transaction with the checks that the job is still approved, at the version read, and its
@@ -1096,10 +1110,11 @@ repositories with autoReview are not searched for pull requests"
 {s.limits.maxJobsPerDay} new jobs in 24 hours, the most allowed (--max-jobs-per-day); its new \
 heads wait"
           else if let some job ← Platform.createJobForHead repo p.number p.headSha
-              (some p.baseSha) (some p.title) (some p.body) then
+              (some p.baseSha) (some p.title) (some p.body) (some p.labels) then
             made := made + 1
             s.log s!"new job {job.id} for {repo.slug}#{p.number} at {p.headSha}"
         for old in jobs do
+          refreshLabels s old p
           let some sha := old.headSha | continue
           if sha == p.headSha then continue
           unless old.status?.any (supersedable.contains ·) do continue
@@ -1301,6 +1316,7 @@ and GitHub is not configured to read them"
             if p.state != "open" then
               retire s job .stale s!"the pull request is {p.state}"
               continue
+            refreshLabels s job p
             if job.headSha.any (· != p.headSha) then
               retire s job .stale s!"the pull request moved on to {p.headSha}"
               continue
@@ -1577,6 +1593,7 @@ the platform tries on its own; post it (POST /api/v1/jobs/{j.id}/post) to try ag
 posting job {j.id} again: {e.message}"
       continue
     | .ok p =>
+      refreshLabels s j p
       if p.state != "open" then
         retire s j .stale s!"the pull request is {p.state}; its review is not posted again"
         continue
@@ -1591,6 +1608,27 @@ again"
       s.log s!"posting job {j.id} again ({p.directPosts} of {most}): {why}"
     | .error (.conflict why) => s.log s!"posting job {j.id} again: {why}"
     | .error .notFound | .error .unavailable => pure ()
+
+/-- The most review jobs `fillLabels` reads the pull request of in one pass. -/
+def maxLabelFillsPerPass : Nat := 5
+
+/-- The labels of review jobs made before the platform kept them: each such job's pull request is
+    read once — the request queueing and posting make anyway — and its labels recorded, newest jobs
+    first and at most `maxLabelFillsPerPass` a pass. A job GitHub does not answer for is asked
+    again only by the next process. A job whose labels are known is kept up to date by the steps
+    that read its pull request anyway: discovery, queueing and posting. -/
+def fillLabels (s : Services) : IO Unit := do
+  let some gh := s.github | return
+  let tried ← s.labelsTried.get
+  let todo := ((← Platform.jobsWithoutLabels).filter (!tried.contains ·.id)).extract 0
+    maxLabelFillsPerPass
+  for job in todo do
+    s.labelsTried.modify (job.id :: ·)
+    match ← gh.getPull job.owner job.name job.prNumber with
+    | .ok p => refreshLabels s job p
+    | .error e =>
+      s.log s!"reading the labels of {job.owner}/{job.name}#{job.prNumber} (job {job.id}): \
+{e.message}"
 
 /-- One pass of the loop. A step that throws is logged, and the next step still runs. -/
 def tick (s : Services) : IO Unit := do
@@ -1612,7 +1650,7 @@ def tick (s : Services) : IO Unit := do
                        ("queueing sub-runs", queueRetries s), ("following", follow s),
                        ("following sub-runs", followSubRuns s), ("settling claims", settleClaims s),
                        ("calibration", calibrate), ("rubric proposals", proposals),
-                       ("pruning diffs", prune)] do
+                       ("labels", fillLabels s), ("pruning diffs", prune)] do
     try step catch e => s.log s!"{what}: {e}"
 
 /-- Run `tick` every `interval` seconds, on a thread of its own, for as long as the process. A pass

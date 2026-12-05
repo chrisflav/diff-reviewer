@@ -269,6 +269,14 @@ export interface SuggestionWarning {
   message: string;
 }
 
+/** A label on a pull request, as the platform keeps it (API 1.3.0). */
+export interface PullLabel {
+  name: string;
+  /** Six hexadecimal digits without `#`, or null when GitHub gave anything else. */
+  color: string | null;
+  description: string | null;
+}
+
 export interface Job {
   id: string;
   owner: string;
@@ -333,6 +341,12 @@ export interface Job {
   runId?: string | null;
   /** Legacy: the style notes version the agent was given, before the rubrics repository. */
   notesVersion?: number | null;
+  /**
+   * The pull request's labels on GitHub, as the platform last read them; null until it has, and
+   * absent from a server older than API 1.3.0. Anyone with triage rights wrote them: shown as
+   * text, never as markup.
+   */
+  labels?: PullLabel[] | null;
   /**
    * The sub-runs of a fan-out review, default first; empty when not fanned out. Only in the
    * answers of `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` (API 0.7.0).
