@@ -210,6 +210,15 @@ nothing is run. The toolchain must be installed already: there is no network ins
 and elan is not run. It exits 0 with no error, 1 with one, and 2 when it cannot check: no Lake
 project, no build, no toolchain, no sandbox, out of time.
 
+The patched file's errors are blamed on the suggestion only where the file has none without it.
+Where the patched file has errors, the file as it is is elaborated too, in the same sandbox and
+for the same time; where it has errors as well, the command exits 2 and prints the first few. A
+checkout whose build is the base branch's cache, without the modules the pull request adds or
+changes, is the common case: it names the modules whose object files are missing (`object file …
+of module M does not exist`, `unknown module prefix 'M'`) and says the build lacks them, or that
+the build is out of date for an object file it cannot read. A clean suggestion costs one run of
+`lean`, one with errors two.
+
 Head commits are always whole commit ids (40 or 64 hex digits); `POST /api/v1/jobs` refuses an
 abbreviation.
 

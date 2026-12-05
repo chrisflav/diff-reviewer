@@ -208,7 +208,14 @@ nothing is run: the suggestion cannot be checked here, and says so. With no netw
 toolchain is the one the project pins and must be installed already; `lean` is run directly, not
 through elan, which would fetch one. For a Lake project `LEAN_PATH` is the checkout's build, as
 `lake env` sets it — but not through `lake env`, which elaborates a `lakefile.lean` into `.lake/`
-and may fetch missing packages. A checkout with no build is reported, not built. -/
+and may fetch missing packages. A checkout with no build is reported, not built.
+
+The patched file's errors are the suggestion's only where the file has none without it. So where
+the patched file has errors, the file as it is is elaborated too, in the same sandbox and for the
+same time: errors there mean the checkout's build lacks or has stale object files for what the file
+imports — a cache of the base branch, without the modules the pull request adds or changes — or
+that the file is broken already, and either way nothing is said of the suggestion. A clean
+suggestion costs one run, one with errors two. -/
 
 /-- `contents` with lines `start`..`stop` (from 1, both included) replaced by `suggestion`, as
     GitHub applies a suggestion: an empty one deletes them. -/
@@ -326,6 +333,10 @@ inductive TryOutcome where
   | cannot (why : String)
   /-- The checker ran: whether it found no error, and what it said. -/
   | checked (ok : Bool) (said : String)
+  /-- The file has errors without the suggestion too — the build lacks what it imports, or it was
+      broken already — so the patched file's cannot be told the suggestion's: why, and the first
+      of the file's own errors. -/
+  | unchecked (why : String) (errors : String)
   deriving Repr, BEq
 
 /-- The `bwrap` arguments that run `cmd` in the sandbox: `root` (the project) and `readable` (its
@@ -407,14 +418,52 @@ def runBounded (bwrap : System.FilePath) (args : Array String) (limitMs : Nat)
   return some { exitCode, stdout := text (← IO.ofExcept out.get)
                 stderr := text (← IO.ofExcept err.get) }
 
-/-- `lean` on `patched`, written into the scratch directory `dir` under `file`'s name, in the
-    sandbox, at the project `root` with `leanPath` (real paths) and `readable` (those of them in a
-    cache root) bound; what it said names the copy as `file`. -/
+/-- The modules `lean`'s output `said` names as missing from the build, each once: the `M` of an
+    `object file '…' of module M does not exist`, and of an `unknown module prefix 'M'`. -/
+def missingModules (said : String) : List String :=
+  let between (opening closing : String) : List String :=
+    (said.splitOn opening).drop 1 |>.filterMap fun rest =>
+      let name := (rest.splitOn closing).head!
+      -- A module's name, not the rest of the output: the marker closed it on the same line.
+      if (rest.splitOn closing).length > 1 && !name.isEmpty &&
+          name.toList.all (fun c => !c.isWhitespace && c != '\'') then some name else none
+  (between " of module " " does not exist" ++ between "unknown module prefix '" "'").foldl
+    (fun acc m => if acc.contains m then acc else acc ++ [m]) []
+
+/-- Whether `lean`'s output `said` is of a build that cannot serve the file's imports: an object
+    file missing, unreadable or of another build. -/
+def buildIsStale (said : String) : Bool :=
+  !(missingModules said).isEmpty ||
+  ["failed to read file", "invalid header", "incompatible header", ".olean"].any
+    fun m => (said.splitOn m).length > 1
+
+/-- The first `n` errors of `lean`'s output `said` on `file`, each with the lines that continue it,
+    kept to 2000 characters: what the file says of itself, without the warnings. -/
+def firstErrors (said file : String) (n : Nat := 3) : String := Id.run do
+  let mut messages : Array (List String) := #[]
+  for line in said.splitOn "\n" do
+    if line.startsWith s!"{file}:" then messages := messages.push [line]
+    else if let some last := messages.back? then
+      messages := messages.pop.push (last ++ [line])
+  let errors := messages.filter fun m => (m.head!.splitOn ": error:").length > 1
+  let text := if errors.isEmpty then said.trimAscii.toString
+    else "\n".intercalate ((errors.toList.take n).map fun m =>
+      ("\n".intercalate m).trimAsciiEnd.toString)
+  let more := if errors.size > n then s!"\n… ({errors.size - n} more errors)" else ""
+  return if text.length ≤ 2000 then text ++ more
+    else String.ofList (text.toList.take 2000) ++ "\n… (truncated)"
+
+/-- `lean` on `file`'s contents with the suggestion applied (`patched`) and, when that has errors,
+    as they are (`original`), each written into the scratch directory `dir` under `file`'s name, in
+    the sandbox, at the project `root` with `leanPath` (real paths) and `readable` (those of them in
+    a cache root) bound, for at most `limitMs` each; what it said names the copy as `file`. The
+    patched file's errors are the suggestion's only where the original has none: where it has some,
+    the build lacks what the file imports, or the file was broken already, and that is said
+    instead. -/
 private def runLean (dir root toolchain : System.FilePath)
-    (leanPath readable : List System.FilePath) (file patched : String) (limitMs : Nat)
+    (leanPath readable : List System.FilePath) (file original patched : String) (limitMs : Nat)
     (outerEnv : Array (String × Option String)) : IO TryOutcome := do
   let copy := dir / ((file : System.FilePath).fileName.getD "Suggestion.lean")
-  IO.FS.writeFile copy patched
   let lean := (toolchain / "bin" / "lean").toString
   let env := [("PATH", s!"{toolchain / "bin"}:/usr/bin:/bin"),
     ("LEAN_PATH", System.SearchPath.toString leanPath), ("HOME", "/home/sandbox"),
@@ -431,24 +480,45 @@ private def runLean (dir root toolchain : System.FilePath)
       return .cannot s!"cannot check safely here: the sandbox did not start: \
 {(o.stderr ++ o.stdout).trimAscii}"
   | none => return .cannot "cannot check safely here: the sandbox did not start in time"
-  let some out ← runBounded bwrap (args #[lean, copy.toString]) limitMs outerEnv
+  let elaborate (contents : String) : IO (Option (Bool × String)) := do
+    IO.FS.writeFile copy contents
+    let some out ← runBounded bwrap (args #[lean, copy.toString]) limitMs outerEnv
+      | return none
+    let said := replaceAll (out.stdout ++ out.stderr) copy.toString file
+    let said := if said.utf8ByteSize ≤ maxOutput then said
+      else (String.ofList (said.toList.take maxOutput)) ++ "\n… (truncated)\n"
+    return some (out.exitCode == 0, said)
+  let some (ok, said) ← elaborate patched
     | return .cannot s!"`lean` ran out of time ({limitMs / 1000} s)"
-  let said := replaceAll (out.stdout ++ out.stderr) copy.toString file
-  let said := if said.utf8ByteSize ≤ maxOutput then said
-    else (String.ofList (said.toList.take maxOutput)) ++ "\n… (truncated)\n"
-  return .checked (out.exitCode == 0) said
+  if ok then return .checked true said
+  -- Errors: the suggestion's, if the file has none without it. A second run, only here.
+  let some (originalOk, originalSaid) ← elaborate original
+    | return .cannot s!"`lean` ran out of time ({limitMs / 1000} s) on {file} without the \
+suggestion, so its errors cannot be told the suggestion's"
+  if originalOk then return .checked false said
+  let missing := missingModules originalSaid
+  let why := if !missing.isEmpty then
+      s!"the checkout's build lacks {", ".intercalate missing}, which {file} imports: it has no \
+object file of them (a cache of the base branch has none of the modules the pull request adds or \
+changes)"
+    else if buildIsStale originalSaid then
+      s!"the checkout's build is missing or out of date for what {file} imports"
+    else s!"{file} has errors without the suggestion too, which would be blamed on it"
+  return .unchecked why (firstErrors originalSaid file)
 
 /-- Check `suggestion` for lines `start`..`stop` of `file`: elaborate the patched copy in the
-    sandbox, for at most `limitMs`, and answer what the checker said, with the copy's path written
-    as `file`'s. An error is a mistake of the input: no such file, or no such lines. `outerEnv` is
-    added to the environment the sandbox is started from, which it never sees, and `roots` stands
-    for the operator's cache roots (`cacheRoots`): for the tests. -/
+    sandbox, and where it has errors the file as it is too, for at most `limitMs` each, and answer
+    what the checker said, with the copy's path written as `file`'s. An error is a mistake of the
+    input: no such file, or no such lines. `outerEnv` is added to the environment the sandbox is
+    started from, which it never sees, and `roots` stands for the operator's cache roots
+    (`cacheRoots`): for the tests. -/
 def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
     (limitMs : Nat := 300000) (outerEnv : Array (String × Option String) := #[])
     (roots : Option (List System.FilePath) := none) : IO (Except String TryOutcome) := do
   let path : System.FilePath := file
   unless ← path.pathExists do return .error s!"{file} does not exist"
-  let patched ← match applySuggestion (← IO.FS.readFile path) start stop suggestion with
+  let original ← IO.FS.readFile path
+  let patched ← match applySuggestion original start stop suggestion with
     | .ok p => pure p
     | .error e => return .error s!"{file}: {e}"
   let abs ← IO.FS.realPath path
@@ -465,13 +535,14 @@ def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
     | .error why => return .ok (.cannot why)
   -- Removed on every path, a timeout's too; only the command killed itself leaves it behind.
   let dir ← IO.FS.createTempDir
-  try .ok <$> runLean dir root toolchain leanPath readable file patched limitMs outerEnv
+  try .ok <$> runLean dir root toolchain leanPath readable file original patched limitMs outerEnv
   finally IO.FS.removeDirAll dir
 
 /-- `agent try-suggestion`: check the suggestion in `suggestionPath` (`-` for standard input) and
     print what the checker said. Exits 0 when it found no error, 1 when it did (or when the input
-    is wrong), and 2 when it cannot check: no Lake project, no build, no toolchain, no sandbox, or
-    out of time. -/
+    is wrong), and 2 when it cannot check: no Lake project, no build, no toolchain, no sandbox, out
+    of time, or a file with errors without the suggestion too (a build that lacks what it imports,
+    above all). -/
 def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
     (timeoutSecs : Nat := 300) : IO UInt32 := do
   let suggestion ← if suggestionPath == "-" then (← IO.getStdin).readToEnd
@@ -483,6 +554,10 @@ def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
   | .ok (.cannot why) =>
     let why := if why.startsWith "cannot check" then why else s!"cannot check: {why}"
     IO.eprintln s!"{why}; submit the suggestion marked \"Untested.\""
+    return 2
+  | .ok (.unchecked why errors) =>
+    IO.eprintln s!"cannot check: {why}. Without the suggestion, `lean` says:\n{errors}\n\
+submit the suggestion marked \"Untested.\""
     return 2
   | .ok (.checked ok said) =>
     IO.print said
@@ -496,6 +571,12 @@ its line {(stop + 1 : Int) + shift}"
       IO.eprintln s!"{file}: no errors with the suggestion for lines {start}-{stop}"
       return 0
     return 1
+
+/-- What `agent try-suggestion` prints when its arguments are wrong: its own usage, not the whole
+    CLI's. -/
+def trySuggestionUsage : String :=
+  "usage: diff-reviewer agent try-suggestion <file> --start <n> --end <m> \
+--suggestion <file | -> [--timeout <s>]"
 
 /-- `agent try-suggestion`'s flags: `--start <n> --end <m> --suggestion <file>`, then
     `--timeout <seconds>` (300 when left out, at least 1). -/

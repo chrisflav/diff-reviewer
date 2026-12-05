@@ -525,8 +525,10 @@ def checkingInstructions (check : Bool) : String :=
   `diff-reviewer agent try-suggestion <file> --start <n> --end <m> --suggestion <file>`
   elaborates the file with lines `n`..`m` replaced by the suggestion, in a sandbox, against the
   checkout's build, and prints the errors. Do not download a cache or build anything for it: when
-  it exits 2 (no build, no sandbox, out of time), it could not check, and the suggestion's `body`
-  says \"Untested.\". A suggestion that fails, you fix or drop.
+  it exits 2 (no build, no sandbox, out of time, or the file has errors without the suggestion
+  too, as when the build lacks a module the pull request adds or changes), it could not check,
+  and the suggestion's `body` says \"Untested.\". A suggestion that fails (exit 1), you fix or
+  drop.
 "
   else
 "- When you cannot be confident that a code suggestion compiles — a proof you have not run, above
