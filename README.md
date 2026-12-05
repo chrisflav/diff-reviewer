@@ -626,7 +626,8 @@ reviewed, without being shown that review, and the two are compared.
      as read too. A login GitHub's search refuses (`422`: one it does not know, or one renamed)
      ends that reviewer's search alone, counted as `unsearchable` and named in the import's
      `error` once it is done; a page GitHub says is incomplete (`incomplete_results`) and short
-     is asked for again on the next pass. GitHub gives at most 1000
+     is asked for again on the next pass, up to three such pages running, the third taken for the
+     end of that reviewer's search and noted in the import's `error`. GitHub gives at most 1000
      results a query, however it is paged; so each request is the first page of what was updated
      when the last page ended or before (`updated:<=`), never a page far into one query, and a
      reviewer's whole history is reachable. The search has a rate limit of its own, 30 requests a

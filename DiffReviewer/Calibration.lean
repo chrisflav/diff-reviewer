@@ -329,13 +329,20 @@ structure Walk where
   /-- Why GitHub refused to search for the reviewer (`422`: a login it does not know, or one
       renamed): their search ended with nothing more, and the others go on. -/
   refused : Option String := none
+  /-- How many short pages running GitHub said were incomplete: the same request is made again,
+      up to `maxIncompleteRetries`. -/
+  incompletes : Nat := 0
+  /-- The search was ended by a short page GitHub kept saying was incomplete: what it found may
+      not be all. -/
+  cutShort : Bool := false
   deriving Repr, BEq, Inhabited
 
 def Walk.toJson (w : Walk) : Json :=
   .mkObj [("login", w.login), ("before", (w.before.map Json.str).getD .null), ("page", w.page),
           ("done", w.done), ("hits", .arr (w.hits.map PullRef.toJson)),
           ("skipped", .arr (w.skipped.map fun (n : Nat) => (n : Json))),
-          ("refused", (w.refused.map Json.str).getD .null)]
+          ("refused", (w.refused.map Json.str).getD .null), ("incompletes", w.incompletes),
+          ("cutShort", w.cutShort)]
 
 def Walk.ofJson (j : Json) : Except String Walk := do
   return { login := ← j.getObjValAs? String "login"
@@ -343,7 +350,9 @@ def Walk.ofJson (j : Json) : Except String Walk := do
          , page := ← j.getObjValAs? Nat "page", done := ← j.getObjValAs? Bool "done"
          , hits := ← (← (← j.getObjVal? "hits").getArr?).mapM PullRef.ofJson
          , skipped := ← (← (← j.getObjVal? "skipped").getArr?).mapM (·.getNat?)
-         , refused := (j.getObjValAs? String "refused").toOption }
+         , refused := (j.getObjValAs? String "refused").toOption
+         , incompletes := (j.getObjValAs? Nat "incompletes").toOption.getD 0
+         , cutShort := (j.getObjValAs? Bool "cutShort").toOption.getD false }
 
 /-- The results GitHub's search gives a page. -/
 def searchPageSize : Nat := 100
@@ -351,10 +360,16 @@ def searchPageSize : Nat := 100
 /-- The most pages of one query a walk asks for: GitHub gives no more (`GitHub.searchResultCap`). -/
 def maxSearchPages : Nat := GitHub.searchResultCap / searchPageSize
 
+/-- How many short pages running GitHub may say are incomplete before the last of them is taken
+    for the end of the search: else a search that keeps timing out would keep its import running,
+    and every later import of the repository waiting. -/
+def maxIncompleteRetries : Nat := 3
+
 /-- `w` on, with `found`, what its next request found. A pull request an earlier import that
     trusted the reviewer read (`readAt`: when the last such import was asked for) and that was not
     updated since is passed over; one found already is not kept twice. A short page ends the
-    search, unless GitHub says it is incomplete: then the same request is made again. -/
+    search, unless GitHub says it is incomplete: then the same request is made again, until the
+    `maxIncompleteRetries`th such page running, which ends it (`cutShort`). -/
 def Walk.advance (w : Walk) (found : GitHub.SearchPage)
     (readAt : Nat → Option String) : Walk := Id.run do
   let mut w := w
@@ -369,7 +384,11 @@ def Walk.advance (w : Walk) (found : GitHub.SearchPage)
       w := { w with hits := w.hits.push { number := h.number, title := h.title, body := h.body
                                          , baseSha := "", updatedAt := h.updatedAt } }
   if page.size < searchPageSize then
-    return if found.incomplete then w else { w with done := true }
+    if !found.incomplete then return { w with done := true, incompletes := 0 }
+    if w.incompletes + 1 ≥ maxIncompleteRetries then
+      return { w with done := true, cutShort := true, incompletes := w.incompletes + 1 }
+    return { w with incompletes := w.incompletes + 1 }
+  w := { w with incompletes := 0 }
   let last := (page.back?.map (·.updatedAt)).getD ""
   if w.before == some last then
     if w.page ≥ maxSearchPages then return { w with done := true }
@@ -844,9 +863,11 @@ the trusted reviewers reviewed, {skipped} read before and passed over"
       return .error (.next budget)
     match ← gh.searchReviewedPulls repo.owner repo.name login w.before w.page with
     | .ok found =>
-      walks := walks.set! k (w.advance found (readAt · login))
-      -- Short and incomplete: GitHub ran out of time; the same request is made on the next pass.
-      let incomplete := found.incomplete && found.items.size < searchPageSize
+      let w' := w.advance found (readAt · login)
+      walks := walks.set! k w'
+      -- Short and incomplete: GitHub ran out of time; the same request is made on the next pass,
+      -- unless it was the last try.
+      let incomplete := found.incomplete && found.items.size < searchPageSize && !w'.done
       let error := if incomplete then some s!"GitHub's search of the pull requests {login} \
 reviewed was incomplete; it is asked again on the next pass" else none
       let some i' ← saveImport { i with walks := some walks, status := "running", resetAt := none,
@@ -957,9 +978,18 @@ read again on the next pass" }
     -- What the searches GitHub refused were, said once the import is done.
     let refused := ((i.walks.getD #[]).filterMap fun w =>
       w.refused.map fun why => s!"{w.login} ({why})").toList
-    let note := if refused.isEmpty then none
-      else some s!"GitHub refused to search for {", ".intercalate refused}: a login it does not \
-know, or one renamed; the other trusted reviewers' pull requests were read"
+    let refusedNote := if refused.isEmpty then [] else
+      [s!"GitHub refused to search for {", ".intercalate refused}: a login it does not know, or \
+one renamed; the other trusted reviewers' pull requests were read"]
+    -- And those ended by a page GitHub kept saying was incomplete.
+    let cut := ((i.walks.getD #[]).filter (·.cutShort)).toList.map (·.login)
+    let cutNote := if cut.isEmpty then [] else
+      [s!"GitHub's search of the pull requests {", ".intercalate cut} reviewed was incomplete \
+{maxIncompleteRetries} times running; it was taken as the end, and an older pull request may \
+have been missed"]
+    let note := match refusedNote ++ cutNote with
+      | [] => none
+      | ns => some ("; ".intercalate ns)
     if let some _ ← saveImport { i with status := "done", error := i.error <|> note } then
       log s!"calibration import {i.id} of {repo.slug} is done: {i.stat "imported"} new \
 sample(s)"

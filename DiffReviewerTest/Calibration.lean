@@ -1198,6 +1198,43 @@ def anIncompleteSearchIsAskedAgain : Test := withTempDb do
     ++ checkEq (num done ["stats", "pulls"]) (some 3) "which finds them all"
     ++ checkEq (num done ["stats", "imported"]) (some 3) "read once each"
 
+/-- A search GitHub keeps saying is incomplete is not asked forever: the third short page running
+    that it says so of is taken for the end, the import is done and says what may be missing, and
+    a later import may start. A complete page in between starts the count again. -/
+def anIncompleteSearchEnds : Test := withTempDb do
+  let f ← FakeHistory.new
+  f.searchIncomplete.set 5
+  let svc ← services f
+  let st ← State.new cfg svc
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\"]}"
+  let id ← importId st
+  Calibration.importStep f.client svc.log 100
+  Calibration.importStep f.client svc.log 100
+  let twice ← importNamed st id
+  Calibration.importStep f.client svc.log 100
+  let done ← importNamed st id
+  let calls := (← f.searchCalls.get).size
+  let next ← import_ st
+  let hit : GitHub.SearchHit :=
+    { number := 1, title := "", body := "", updatedAt := "2026-10-01T00:00:00Z" }
+  let short : GitHub.SearchPage := { items := #[hit], incomplete := true }
+  let full : GitHub.SearchPage := { items := (Array.range 100).map fun k =>
+    { hit with number := k + 2, updatedAt := s!"2026-09-{10 + k % 10}T00:00:00Z" } }
+  let w : Calibration.Walk := { login := "alice" }
+  let w2 := (w.advance short fun _ => none).advance short fun _ => none
+  let reset := w2.advance full fun _ => none
+  let again := reset.advance short fun _ => none
+  return checkEq (str twice ["status"]) (some "running") "two incomplete pages: asked again"
+    ++ checkEq calls 3 "three requests in all"
+    ++ checkEq (str done ["status"]) (some "done") "the third is taken for the end"
+    ++ checkEq (num done ["stats", "pulls"]) (some 1) "with what the pages found"
+    ++ check ((str done ["error"]).any fun e =>
+        (e.splitOn "incomplete 3 times running").length > 1) "and the import says so"
+    ++ checkStatus next 202 "a later import is not held up"
+    ++ checkEq (w2.incompletes, w2.done) (2, false) "two running: not the end"
+    ++ checkEq reset.incompletes 0 "a complete page starts the count again"
+    ++ check (!again.done) "so one more incomplete page does not end it"
+
 def all : List (String × Test) :=
   [("trustedReviewersAreASetting", trustedReviewersAreASetting),
    ("commentsAreMatchedByPlace", commentsAreMatchedByPlace),
@@ -1219,6 +1256,7 @@ def all : List (String × Test) :=
    ("aReviewerTrustedLaterIsImported", aReviewerTrustedLaterIsImported),
    ("aRefusedLoginEndsOnlyItsSearch", aRefusedLoginEndsOnlyItsSearch),
    ("aSecondaryLimitIsWaitedOut", aSecondaryLimitIsWaitedOut),
-   ("anIncompleteSearchIsAskedAgain", anIncompleteSearchIsAskedAgain)]
+   ("anIncompleteSearchIsAskedAgain", anIncompleteSearchIsAskedAgain),
+   ("anIncompleteSearchEnds", anIncompleteSearchEnds)]
 
 end DiffReviewerTest.Calibration
