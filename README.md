@@ -162,10 +162,53 @@ job keeps the description as GitHub gave it (`prBody`).
 standard error: whether the review was accepted as a draft, for a person to read, edit and approve
 before it is posted, or — in a `direct` repository — posted. The answer carries the `jobId`, the
 job's `version` and `status`, `postedUrl` (the review on GitHub, once posted), that line as
-`message`, and `warnings`, each also printed on standard error as `warning: …`: what was accepted
-but looks like a mistake, a suggestion with fewer lines than the range it replaces, which deletes
-the lines it leaves out. The platform does not know the address its pages are read at, so the
+and that line as `message`. The platform does not know the address its pages are read at, so the
 answer names the job rather than linking its page.
+
+What looks like a mistake but may be meant is not the agent's to hear: once accepted, its review
+cannot be submitted again. A suggestion with fewer lines than the range it replaces deletes the
+lines it leaves out, which is right for a tactic proof made a term proof and wrong for a line
+forgotten. Every job the API answers carries them as `suggestionWarnings`, computed from the
+review as it stands and never stored — `{"comment": 2, "id": "…", "file": "A.lean", "startLine":
+56, "endLine": 59, "lines": 2, "message": "replaces lines 56–59 with 2 lines"}` — and the draft's
+page shows the `message` beside the comment, for the person approving it.
+
+**Checking suggestions** is a repository's setting, `checkSuggestions`, off by default
+(`PUT /api/v1/repos/{owner}/{name}` with `"checkSuggestions": true`, or the settings page). Off,
+the agent's instructions only ask it to mark "Untested." a suggestion it cannot be confident
+compiles. On, they ask it to check each code suggestion with `agent try-suggestion`, to download
+no cache and build nothing for it, and to mark "Untested." one the command could not check.
+
+`agent try-suggestion <file> --start <n> --end <m> --suggestion <file | -> [--timeout <s>]`
+writes `<file>` with lines `n`..`m` replaced by the suggestion to a scratch directory and
+elaborates it with the `lean` of the toolchain the Lake project holding `<file>` pins, with
+`LEAN_PATH` that project's build (`.lake/build/lib/lean` and each package's, as `lake env` would
+set it, without elaborating a `lakefile.lean` into `.lake/`). It prints what `lean` says, the
+scratch copy named as `<file>`. Elaborating runs the file's code — `#eval`, `run_cmd`, any `IO` —
+and the file is the pull request author's, so `lean` runs only in a bubblewrap (`bwrap`) sandbox:
+
+- its own namespaces (`--unshare-all`): no network, and its own pid namespace, whose `/proc`
+  shows only the sandbox's processes;
+- started from an empty environment (`env -i`, then `--clearenv`): only `PATH`, `LEAN_PATH`,
+  `HOME` (a tmpfs), `ELAN_HOME` and `LANG`, none of the agent's tokens;
+- the system's libraries, the toolchain, the checkout and its build read-only, the scratch
+  directory the only writable path, nothing else of the machine (no `$HOME`);
+- a build entry (`.lake/build/lib/lean`, a package's) is a link the pull request may have
+  committed: one whose real path leaves the checkout is bound only inside a Lean cache root the
+  operator names in `DIFF_REVIEWER_LEAN_CACHE_ROOTS` (`:`-separated absolute paths; `/lean-cache`,
+  orchestra's shared cache, when unset), and any other is refused, naming it. A `lean-toolchain`
+  that links out of the checkout or is no toolchain's name is refused too;
+- killed after `--timeout` seconds (300), and with the command (`--die-with-parent`);
+- what it says kept to 64 KiB per stream, read as it comes and the rest discarded (`… (truncated)`),
+  with no control character but newline and tab.
+
+The scratch directory is removed on every path, a timeout's included; only the command itself
+killed leaves one behind in the system's temporary directory.
+
+Where `bwrap` is missing or cannot make its namespaces — an unprivileged container often cannot —
+nothing is run. The toolchain must be installed already: there is no network inside to fetch one,
+and elan is not run. It exits 0 with no error, 1 with one, and 2 when it cannot check: no Lake
+project, no build, no toolchain, no sandbox, out of time.
 
 Head commits are always whole commit ids (40 or 64 hex digits); `POST /api/v1/jobs` refuses an
 abbreviation.
@@ -1075,8 +1118,14 @@ agent API, merged by the rules above, one failing and all failing, run again, `m
 day's cap, and calibration scored on the merged draft — incremental re-review: the context of the
 posted review and the commits since, the diff since bound to the job, comments only on it, the
 follow-up line in the draft, posting refused unchecked, the decision made once, a force-push and
-a refused compare reviewed in full, GitHub not answering waited on once, and the setting — and
-that `docs/openapi.json`
+a refused compare reviewed in full, GitHub not answering waited on once, and the setting —
+suggestions: applied as GitHub applies them; tried in the sandbox, where the pull request's code
+reads no variable of the agent's environment, no network, no process of the agent's through
+`/proc` and nothing of its `$HOME`, writes nothing of the checkout and is stopped in time (skipped
+without `bwrap`), builds and toolchains linked out of the checkout refused, the output cut;
+checking them a setting, off by default; and a short one shown on the job, not to the agent — and
+that
+`docs/openapi.json`
 documents exactly the routes the server answers. Nothing in it reaches the network.
 
 `docs/openapi.json` is embedded in the binary with `include_str`, and Lake rebuilds a module when

@@ -22,6 +22,7 @@ import {
   CategoryContext,
   CommentCard,
   FormsContext,
+  SuggestionWarningsContext,
   type CategoryRules,
   type CommentActions,
 } from "../components/Comments";
@@ -726,20 +727,22 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
 
       {job.reviewError === null && !proposalJob && (
         <CategoryContext.Provider value={rules}>
-          <DiffSection
-            job={job}
-            diff={diff}
-            diffError={diffError}
-            files={files}
-            placement={placement}
-            comments={current.comments}
-            editable={editable}
-            canAdd={editable && !atCap}
-            selection={selection}
-            setSelection={setSelection}
-            actions={actions}
-            reveal={reveal}
-          />
+          <SuggestionWarningsContext.Provider value={job.suggestionWarnings ?? []}>
+            <DiffSection
+              job={job}
+              diff={diff}
+              diffError={diffError}
+              files={files}
+              placement={placement}
+              comments={current.comments}
+              editable={editable}
+              canAdd={editable && !atCap}
+              selection={selection}
+              setSelection={setSelection}
+              actions={actions}
+              reveal={reveal}
+            />
+          </SuggestionWarningsContext.Provider>
         </CategoryContext.Provider>
       )}
 

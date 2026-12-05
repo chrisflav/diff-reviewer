@@ -4,7 +4,14 @@
  * Pure functions only, so that what the page shows can be checked without a browser.
  */
 
-import { severities, type Decision, type InlineComment, type Review, type Severity } from "./api";
+import {
+  severities,
+  type Decision,
+  type InlineComment,
+  type Review,
+  type Severity,
+  type SuggestionWarning,
+} from "./api";
 import { displayPath, type DiffFile } from "./diff";
 import { blankAscii, charLength } from "./text";
 
@@ -608,6 +615,29 @@ export function commentsIn(p: Placement, f: DiffFile): number {
 
 export function rangeLabel(c: { start_line: number; end_line: number }): string {
   return c.start_line === c.end_line ? `line ${c.end_line}` : `lines ${c.start_line}–${c.end_line}`;
+}
+
+/**
+ * The job's warning about comment `c`'s suggestion, in words, while `c` is still the comment it
+ * was computed for: the same id (when both have one), file, range and number of lines. An edit not
+ * yet saved that changes any of these leaves the warning out, until the server, reading the saved
+ * review, says again.
+ */
+export function suggestionWarningFor(
+  warnings: SuggestionWarning[] | undefined,
+  c: InlineComment,
+): string | null {
+  if (warnings === undefined || c.suggestion === undefined) return null;
+  const lines = c.suggestion.split("\n").length;
+  const w = warnings.find(
+    (w) =>
+      (w.id === null || c.id === undefined || w.id === c.id) &&
+      w.file === c.file &&
+      w.startLine === c.start_line &&
+      w.endLine === c.end_line &&
+      w.lines === lines,
+  );
+  return w?.message ?? null;
 }
 
 /** A severity's rank, from 0 (`nit`) to 3 (`blocker`); -1 for a comment without one. */

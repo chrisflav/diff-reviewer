@@ -7,8 +7,14 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import { severities, type InlineComment, type Severity } from "../api";
-import { commentProblem, KEY, rangeLabel, type LocalComment } from "../review";
+import { severities, type InlineComment, type Severity, type SuggestionWarning } from "../api";
+import {
+  commentProblem,
+  KEY,
+  rangeLabel,
+  suggestionWarningFor,
+  type LocalComment,
+} from "../review";
 import { commentCategoryProblem } from "../rubric";
 import { CategoryTag, SeverityBadge, severityHelp } from "./Severity";
 
@@ -38,6 +44,12 @@ export const CategoryContext = createContext<CategoryRules>({
   note: null,
   stored: new Map(),
 });
+
+/**
+ * The job's suggestion warnings (`Job.suggestionWarnings`): each comment shows its own, for the
+ * person approving the draft.
+ */
+export const SuggestionWarningsContext = createContext<SuggestionWarning[]>([]);
 
 /**
  * Where focus goes when `el`, a comment, leaves: the comment next to it, else the line it was
@@ -85,6 +97,7 @@ export function CommentCard({
   suggestionSeed?: (file: string, start: number, end: number) => string | null;
 }) {
   const [editing, setEditing] = useState(false);
+  const warning = suggestionWarningFor(useContext(SuggestionWarningsContext), comment);
   const card = useRef<HTMLElement>(null);
   const edit = useRef<HTMLButtonElement>(null);
   // Set when the form closes, so that focus returns to the Edit button it was opened from.
@@ -168,7 +181,10 @@ export function CommentCard({
       {comment.body !== "" && <p className="body">{comment.body}</p>}
       {comment.suggestion !== undefined && (
         <figure className="suggestion">
-          <figcaption className="mute small-text">Suggested change</figcaption>
+          <figcaption className="mute small-text">
+            Suggested change
+            {warning !== null && <span className="warn">: {warning}</span>}
+          </figcaption>
           <pre>{comment.suggestion}</pre>
         </figure>
       )}

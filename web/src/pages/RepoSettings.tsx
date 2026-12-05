@@ -64,10 +64,11 @@ const fieldLabel: Record<RepoConflict["field"], string> = {
   mode: "Posting mode",
   autoReview: "Automatic reviews",
   evalShare: "Share held out",
+  checkSuggestions: "Check suggestions",
 };
 
 function show(c: RepoConflict, v: RepoConflict["mine"]): string {
-  if (c.field === "autoReview") return v ? "on" : "off";
+  if (c.field === "autoReview" || c.field === "checkSuggestions") return v ? "on" : "off";
   if (c.field === "evalShare") return `${String(v)}%`;
   return String(v);
 }
@@ -396,6 +397,20 @@ function RepoSettingsView({
         />
         Review open pull requests on its own
       </label>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={form.checkSuggestions}
+          disabled={!editable || !("checkSuggestions" in repo)}
+          onChange={(e) => change((f) => ({ ...f, checkSuggestions: e.target.checked }))}
+        />
+        Have the agent check its code suggestions
+      </label>
+      <p className="mute small-text">
+        The agent elaborates each suggestion in a bubblewrap sandbox against the checkout's build,
+        and marks one it could not check "Untested.". Turn it on only where the agent's image has
+        bubblewrap, its pods may make user namespaces, and its checkout comes with a build.
+      </p>
 
       <h2 id="trusted-h">Trusted reviewers</h2>
       <p className="mute small-text">

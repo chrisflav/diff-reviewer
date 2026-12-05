@@ -1,8 +1,9 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { parseDiff } from "../diff";
+import type { InlineComment, SuggestionWarning } from "../api";
 import { placeComments, toLocal } from "../review";
-import type { CommentActions } from "./Comments";
+import { SuggestionWarningsContext, type CommentActions } from "./Comments";
 import { DiffView, FOLD_LINES, type Selection } from "./DiffView";
 
 const actions: CommentActions = {
@@ -23,29 +24,34 @@ const diff = `diff --git a/a.ts b/a.ts
 
 function render(
   text: string,
-  bodies: string[],
+  bodies: (string | InlineComment)[],
   editable: boolean,
   selection: Selection | null = null,
   canAdd: boolean = editable,
+  warnings: SuggestionWarning[] = [],
 ) {
   const files = parseDiff(text);
   const review = toLocal({
     decision: "comment",
     body: "",
-    comments: bodies.map((body) => ({ file: "a.ts", start_line: 1, end_line: 2, body })),
+    comments: bodies.map((body) =>
+      typeof body === "string" ? { file: "a.ts", start_line: 1, end_line: 2, body } : body,
+    ),
   });
   return renderToStaticMarkup(
-    <DiffView
-      files={files}
-      placement={placeComments(files, review.comments)}
-      editable={editable}
-      canAdd={canAdd}
-      selection={selection}
-      onSelect={() => {}}
-      onRangeChange={() => {}}
-      actions={actions}
-      suggestionSeed={() => null}
-    />,
+    <SuggestionWarningsContext.Provider value={warnings}>
+      <DiffView
+        files={files}
+        placement={placeComments(files, review.comments)}
+        editable={editable}
+        canAdd={canAdd}
+        selection={selection}
+        onSelect={() => {}}
+        onRangeChange={() => {}}
+        actions={actions}
+        suggestionSeed={() => null}
+      />
+    </SuggestionWarningsContext.Provider>,
   );
 }
 
@@ -100,6 +106,34 @@ ${Array.from({ length: n }, (_, i) => `+line ${i}`).join("\n")}
     );
     expect(html).toContain("Unreadable hunk header: @@ -x @@");
     expect(html).toContain("digits-6");
+  });
+
+  it("shows the job's suggestion warning beside its comment's suggestion", () => {
+    const short: InlineComment = {
+      file: "a.ts",
+      start_line: 1,
+      end_line: 2,
+      body: "",
+      suggestion: "const x = 2;",
+      id: "k",
+    };
+    const warning: SuggestionWarning = {
+      comment: 1,
+      id: "k",
+      file: "a.ts",
+      startLine: 1,
+      endLine: 2,
+      lines: 1,
+      message: "replaces lines 1–2 with 1 line",
+    };
+    const html = render(diff, [short], true, null, true, [warning]);
+    expect(html).toMatch(/Suggested change<span class="warn">: replaces lines 1–2 with 1 line/);
+    expect(html.indexOf("replaces lines")).toBeLessThan(html.indexOf("const x = 2;"));
+    expect(render(diff, [short], true)).not.toContain("replaces lines");
+    // The comment no longer has the range the warning was computed for: an unsaved edit.
+    expect(render(diff, [{ ...short, start_line: 2 }], true, null, true, [warning])).not.toContain(
+      "replaces lines",
+    );
   });
 
   it("offers no line to comment on past the cap, and keeps the comments editable", () => {

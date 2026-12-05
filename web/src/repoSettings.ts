@@ -25,6 +25,8 @@ export interface RepoForm {
   trustedReviewers: string[];
   /** Percent of new pull requests held out as `eval`, 0 to 100. */
   evalShare: number;
+  /** Whether the agent checks its code suggestions in a sandbox; off when the server says none. */
+  checkSuggestions: boolean;
 }
 
 /** The fields of a repository that are about the record, not settings a write sends. */
@@ -36,6 +38,7 @@ export function formOf(r: Repo): RepoForm {
     autoReview: r.autoReview,
     trustedReviewers: normalLogins(r.trustedReviewers ?? []),
     evalShare: typeof r.evalShare === "number" ? r.evalShare : DEFAULT_EVAL_SHARE,
+    checkSuggestions: r.checkSuggestions === true,
   };
 }
 
@@ -49,8 +52,9 @@ const retiredFields = ["styleNotes", "styleNotesVersion", "fromProposal"];
  * The body of a write of `form` over `read`, the settings at the version last read: every field
  * read that is not about the record, a newer build's settings among them, so that a write from
  * this page leaves them as they were; the form on top; and the version, so that a write over a
- * newer one is a 409. The share held out is sent only when the server has it (API 0.6.0), so that
- * an older one is not sent a field it does not know.
+ * newer one is a 409. The share held out is sent only when the server has it (API 0.6.0), and
+ * `checkSuggestions` only when it has that (API 1.2.0), so that an older one is not sent a field
+ * it does not know.
  */
 export function putBody(read: Repo, form: RepoForm): RepoSettings {
   const out: Record<string, unknown> = { ...read };
@@ -61,6 +65,7 @@ export function putBody(read: Repo, form: RepoForm): RepoSettings {
     autoReview: form.autoReview,
     trustedReviewers: form.trustedReviewers,
     ...("evalShare" in read ? { evalShare: form.evalShare } : {}),
+    ...("checkSuggestions" in read ? { checkSuggestions: form.checkSuggestions } : {}),
     version: read.version,
   };
 }
@@ -155,6 +160,7 @@ export function sameForm(a: RepoForm, b: RepoForm): boolean {
     a.mode === b.mode &&
     a.autoReview === b.autoReview &&
     a.evalShare === b.evalShare &&
+    a.checkSuggestions === b.checkSuggestions &&
     a.trustedReviewers.length === b.trustedReviewers.length &&
     a.trustedReviewers.every((l, i) => b.trustedReviewers[i] === l)
   );
@@ -164,7 +170,8 @@ export function sameForm(a: RepoForm, b: RepoForm): boolean {
 export type RepoConflict =
   | { field: "mode"; mine: PostingMode; theirs: PostingMode }
   | { field: "autoReview"; mine: boolean; theirs: boolean }
-  | { field: "evalShare"; mine: number; theirs: number };
+  | { field: "evalShare"; mine: number; theirs: number }
+  | { field: "checkSuggestions"; mine: boolean; theirs: boolean };
 
 export interface RepoMerged {
   /** The merge, with the other write's value wherever there is a conflict. */
@@ -194,6 +201,7 @@ export function mergeRepoSettings(base: RepoForm, mine: RepoForm, theirs: RepoFo
   const mode = scalar("mode");
   const autoReview = scalar("autoReview");
   const evalShare = scalar("evalShare");
+  const checkSuggestions = scalar("checkSuggestions");
   const b = new Set(normalLogins(base.trustedReviewers));
   const m = normalLogins(mine.trustedReviewers);
   const mSet = new Set(m);
@@ -203,7 +211,7 @@ export function mergeRepoSettings(base: RepoForm, mine: RepoForm, theirs: RepoFo
     ...normalLogins(theirs.trustedReviewers).filter((l) => !removed.has(l)),
     ...added,
   ]);
-  return { form: { mode, autoReview, trustedReviewers, evalShare }, conflicts };
+  return { form: { mode, autoReview, trustedReviewers, evalShare, checkSuggestions }, conflicts };
 }
 
 /** `form` with conflict `c` settled for `pick`. */
