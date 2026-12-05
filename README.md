@@ -352,8 +352,10 @@ The platform holds no real credential of GitHub, and agents hold none of the pla
   An import by reviewer (the default) also asks GitHub's search,
   `GET /search/issues?q=repo:{owner}/{name} is:pr is:closed reviewed-by:{login}[ updated:<={time}]&sort=updated&order=desc&per_page=100&page={n}`,
   which names its repository in the query rather than the path: a grant that allows only
-  `/repos/{owner}/{name}/…` refuses it, and the import fails saying so. Until the grant allows
-  that query for the repositories it lists, import with `{"mode": "recent"}`.
+  `/repos/{owner}/{name}/…` refuses it, and the import fails saying so. **Upgrading:** an import
+  by reviewer needs kleis's `diff-reviewer-poster` grant at or after the change that allows this
+  query for the repositories it lists (the query's `repo:` one of them, and the query of exactly
+  this shape); with an older grant, import with `{"mode": "recent"}`, which needs nothing more.
 - **The rubrics repository.** The same token reads it, and opens rubric proposals' pull requests
   on it. A private one (`chrisflav/review-rubrics` is) needs the fine-grained PAT behind kleis to
   include it, with **Contents: read** — and, for proposals only, **Contents: write** and **Pull
@@ -613,14 +615,24 @@ reviewed, without being shown that review, and the two are compared.
    - `byReviewer` (the default) — those the trusted reviewers reviewed. Each reviewer's are found
      by a GitHub search (`reviewed-by:{login}`), most recently updated first, and taken by turns —
      the first of each reviewer's, then the second, … — so that one prolific reviewer does not
-     crowd out the others; a pull request two of them reviewed is read once. A pull request an
-     earlier import read and that was not updated since (before that import was asked for) is
-     passed over, counted as `skipped`, and the search goes on past it: importing again reaches
-     further back, while one reviewed again since is read again. GitHub gives at most 1000
+     crowd out the others; a pull request two of them reviewed is read once. For each reviewer, a
+     pull request an earlier import trusting that reviewer read, and that was not updated since
+     (before that import was asked for), is passed over, counted as `skipped`, and the search goes
+     on past it: importing again reaches further back, while one reviewed again since is read
+     again — and a reviewer trusted later has their reviews of the pull requests read before
+     imported, the reviews read before counted as `known`. An import reads the reviews of the
+     trusted reviewers it was asked with, and records them (`trustedReviewers`); one from before
+     this records nobody, and passes nothing over. A pull request skipped as `unreadable` counts
+     as read too. A login GitHub's search refuses (`422`: one it does not know, or one renamed)
+     ends that reviewer's search alone, counted as `unsearchable` and named in the import's
+     `error` once it is done; a page GitHub says is incomplete (`incomplete_results`) and short
+     is asked for again on the next pass. GitHub gives at most 1000
      results a query, however it is paged; so each request is the first page of what was updated
      when the last page ended or before (`updated:<=`), never a page far into one query, and a
      reviewer's whole history is reachable. The search has a rate limit of its own, 30 requests a
-     minute: the import pauses when it is used up, and goes on with its search where it stopped.
+     minute: the import pauses when it is used up, and goes on with its search where it stopped;
+     refused for a secondary limit, it waits until the answer's `Retry-After`, or a minute at
+     least without one.
      Listing a reviewer's 1000 pull requests passed over costs 10 searches.
    - `recent` — the most recently updated closed pull requests, whoever reviewed them, every one
      read again. On a busy repository, 200 of them are a day or two.

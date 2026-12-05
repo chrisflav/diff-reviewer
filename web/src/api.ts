@@ -404,6 +404,11 @@ export interface CalibrationImport {
   limit: number;
   /** Absent before API 1.1.0, when every import was of the recent ones. */
   mode?: CalibrationImportMode | string;
+  /**
+   * The trusted reviewers it was asked with, whose reviews it reads; null for one asked before
+   * API 1.1.0. Absent before API 1.1.0.
+   */
+  trustedReviewers?: string[] | null;
   status: CalibrationImportStatus | string;
   /** The closed pull requests found, once listed. */
   pullsListed: number | null;
@@ -411,8 +416,8 @@ export interface CalibrationImport {
   /** How many times reading the next pull request has failed; at 3 it is skipped. */
   failures: number;
   /**
-   * `pulls`, `skipped`, `reviews`, `imported`, `merged`, `known`, `deleted`, `empty`,
-   * `unreachable`, `unreadable`, `droppedLeft`, `droppedOutdated`, `droppedReplies`.
+   * `pulls`, `skipped`, `unsearchable`, `reviews`, `imported`, `merged`, `known`, `deleted`,
+   * `empty`, `unreachable`, `unreadable`, `droppedLeft`, `droppedOutdated`, `droppedReplies`.
    */
   stats: Record<string, number>;
   /**

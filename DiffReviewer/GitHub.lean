@@ -1,5 +1,6 @@
 import DiffReviewer.Types
 import DiffReviewer.Http
+import Std.Time
 import Lean.Data.Json
 
 open Lean (Json)
@@ -321,6 +322,16 @@ def RateLimit.ofResponse? (r : Http.Response) : Option RateLimit := do
   let resetAt ← (← r.header? "x-ratelimit-reset").toNat?
   return { remaining, resetAt := resetAt }
 
+/-- The time an answer refused for a rate limit says to wait until (`Retry-After`, in seconds from
+    `now`, as GitHub's secondary limits send it), if it says. -/
+def retryAfterOf? (r : Http.Response) (now : Int) : Option Int := do
+  let secs ← (← r.header? "retry-after").trimAscii.toString.toNat?
+  return now + secs
+
+/-- When the last answer refused for a rate limit said to try again (`retryAfterOf?`), if it said:
+    one per process, as the rate limits are. -/
+initialize lastRetryAfter : IO.Ref (Option Int) ← IO.mkRef none
+
 /-- Whether `r`'s rate limit is the search's, a budget of its own. -/
 def RateLimit.ofSearch (r : Http.Response) : Bool :=
   r.header? "x-ratelimit-resource" == some "search"
@@ -348,6 +359,17 @@ def SearchHit.ofJson (j : Json) : Except String SearchHit := do
   return { number := ← j.getObjValAs? Nat "number", title := ← j.getObjValAs? String "title"
          , body := (j.getObjValAs? String "body").toOption.getD ""
          , updatedAt := ← j.getObjValAs? String "updated_at" }
+
+/-- A page of a search: what it found, and whether GitHub says the search ran out of time before
+    it had looked everywhere (`incomplete_results`) — then a short page is not the end. -/
+structure SearchPage where
+  items      : Array SearchHit
+  incomplete : Bool := false
+  deriving Repr, BEq
+
+def SearchPage.ofJson (j : Json) : Except String SearchPage := do
+  return { items := ← (← (← j.getObjVal? "items").getArr?).mapM SearchHit.ofJson
+         , incomplete := (j.getObjValAs? Bool "incomplete_results").toOption.getD false }
 
 /-- The most results GitHub's search gives one query, however it is paged. -/
 def searchResultCap : Nat := 1000
@@ -400,10 +422,13 @@ structure Client where
       most recently updated first, updated at `before` or earlier when it says
       (`searchReviewedPath`). -/
   searchReviewedPulls : (owner name login : String) → (before : Option String) → (page : Nat) →
-      IO (Except Error (Array SearchHit)) :=
+      IO (Except Error SearchPage) :=
     fun _ _ _ _ _ => return .error (.definite "searching pull requests is not supported")
   /-- What GitHub last said of the search's rate limit, if it has said anything. -/
   searchRateLimit : IO (Option RateLimit) := pure none
+  /-- When the last answer refused for a rate limit said to try again (`Retry-After`, epoch
+      seconds), if it said. -/
+  retryAfter : IO (Option Int) := pure none
   /-- The inline review comments on a pull request, every page of them. -/
   listReviewComments : (owner name : String) → (number : Nat) →
       IO (Except Error (Array ReviewComment)) :=
@@ -508,7 +533,10 @@ def Client.curl (token : String) (api : String) (maxDiffBytes : Nat := defaultMa
         if RateLimit.ofSearch r then lastSearchRateLimit.set (some l)
         else lastRateLimit.set (some l)
       if 200 ≤ r.status && r.status < 300 then return .ok r
-      else if rateLimited r then return .error (.rateLimited (errorOf r))
+      else if rateLimited r then
+        let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+        lastRetryAfter.set (retryAfterOf? r now)
+        return .error (.rateLimited (errorOf r))
       else if r.status < 500 then return .error (.definite (errorOf r))
       else return .error (.indefinite (errorOf r))
   let parse {α : Type} (f : Json → Except String α) (r : Http.Response) : Except Error α :=
@@ -553,8 +581,9 @@ def Client.curl (token : String) (api : String) (maxDiffBytes : Nat := defaultMa
       return .ok (all.extract 0 limit)
     searchReviewedPulls := fun owner name login before page => do
       return (← call "GET" (searchReviewedPath owner name login before page)).bind
-        (parse fun j => do (← (← j.getObjVal? "items").getArr?).mapM SearchHit.ofJson)
+        (parse SearchPage.ofJson)
     searchRateLimit := lastSearchRateLimit.get
+    retryAfter := lastRetryAfter.get
     listReviewComments := fun owner name number =>
       pages s!"/repos/{owner}/{name}/pulls/{number}/comments?" ReviewComment.ofJson
     mergeBase := fun owner name base head => do

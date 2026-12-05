@@ -50,6 +50,14 @@ structure FakeHistory where
   /-- The search's rate limit: each search uses one; at none, until it resets, a search is
       refused. -/
   searchLimit : IO.Ref (Option GitHub.RateLimit)
+  /-- Logins the search refuses, as GitHub does one it does not know (`422`). -/
+  searchRefused : IO.Ref (List String)
+  /-- How many of the next searches GitHub answers incomplete: their first result only. -/
+  searchIncomplete : IO.Ref Nat
+  /-- The next searches refused for a secondary limit, each with its `Retry-After` if any. -/
+  secondary   : IO.Ref (List (Option Nat))
+  /-- When the last refusal for a rate limit said to try again. -/
+  retryAfter  : IO.Ref (Option Int)
 
 def mergeBase : String := "dddddddd44444444dddddddd44444444dddddddd"
 
@@ -100,7 +108,9 @@ def FakeHistory.new : IO FakeHistory := do
          , reviewCalls := ← IO.mkRef #[], compareStatus := ← IO.mkRef "ahead"
          , updated := ← IO.mkRef #[], reviewCounts := ← IO.mkRef #[]
          , searchCalls := ← IO.mkRef #[], searchCap := ← IO.mkRef 1000
-         , searchLimit := ← IO.mkRef none }
+         , searchLimit := ← IO.mkRef none, searchRefused := ← IO.mkRef []
+         , searchIncomplete := ← IO.mkRef 0, secondary := ← IO.mkRef []
+         , retryAfter := ← IO.mkRef none }
 
 /-- 2026-10-01T00:00:00Z: when the first of the closed pull requests was updated. -/
 def historyEpoch : Int := 1790812800
@@ -152,14 +162,28 @@ def FakeHistory.client (f : FakeHistory) : GitHub.Client :=
         if l.remaining == 0 && now < l.resetAt then
           return .error (.rateLimited "GitHub answered 403: API rate limit exceeded")
         f.searchLimit.set (some { l with remaining := l.remaining - 1 })
+      if let r :: rest ← f.secondary.get then
+        f.secondary.set rest
+        f.retryAfter.set (r.map (now + ·))
+        return .error (.rateLimited "GitHub answered 403: You have exceeded a secondary rate \
+limit.")
+      if (← f.searchRefused.get).contains login then
+        return .error (.definite "GitHub answered 422: Validation Failed")
       let reviews ← f.reviews.get
       let found := (← f.searched).filter fun (p, at_) =>
         reviews.any (fun (n, r) => n == p.number && r.author.toLower == login.toLower &&
           r.state != "PENDING") && before.all (at_ ≤ ·)
       let found := found.extract 0 (← f.searchCap.get)
-      return .ok ((found.extract ((page - 1) * 100) (page * 100)).map fun (p, at_) =>
-        { number := p.number, title := p.title, body := p.body, updatedAt := at_ })
-    searchRateLimit := f.searchLimit.get }
+      let items := (found.extract ((page - 1) * 100) (page * 100)).map fun (p, at_) =>
+        ({ number := p.number, title := p.title, body := p.body, updatedAt := at_ }
+          : GitHub.SearchHit)
+      let incomplete ← f.searchIncomplete.get
+      if incomplete > 0 then
+        f.searchIncomplete.set (incomplete - 1)
+        return .ok { items := items.extract 0 1, incomplete := true }
+      return .ok { items }
+    searchRateLimit := f.searchLimit.get
+    retryAfter := f.retryAfter.get }
 
 def services (f : FakeHistory) (orch : Option FakeOrchestra := none) (limits : Workers.Limits := {})
     : IO Workers.Services :=
@@ -952,8 +976,9 @@ def reviewersTakeTurns : Test := withTempDb do
 def walksStepBack : Test := do
   let hit (n : Nat) (at_ : String) : GitHub.SearchHit :=
     { number := n, title := s!"Pull {n}", body := "", updatedAt := at_ }
-  let full (at_ : String) : Array GitHub.SearchHit :=
-    (Array.range 100).map fun k => hit (k + 1) (if k == 99 then at_ else "2026-10-09T00:00:00Z")
+  let full (at_ : String) : GitHub.SearchPage :=
+    { items := (Array.range 100).map fun k =>
+        hit (k + 1) (if k == 99 then at_ else "2026-10-09T00:00:00Z") }
   let w : Calibration.Walk := { login := "alice" }
   let stepped := w.advance (full "2026-10-02T00:00:00Z") fun _ => none
   let tied := { w with before := some "2026-10-02T00:00:00Z" }.advance
@@ -961,13 +986,20 @@ def walksStepBack : Test := do
   let readAt (n : Nat) : Option String :=
     if n == 1 then some "2026-10-05T00:00:00Z" else if n == 2 then some "2026-10-04T00:00:00Z"
     else none
-  let short := w.advance #[hit 1 "2026-10-04T00:00:00Z", hit 2 "2026-10-04T00:00:00Z",
-    hit 3 "2026-10-03T00:00:00Z"] readAt
+  let short := w.advance { items := #[hit 1 "2026-10-04T00:00:00Z", hit 2 "2026-10-04T00:00:00Z",
+    hit 3 "2026-10-03T00:00:00Z"] } readAt
+  let incomplete := w.advance { items := #[hit 1 "2026-10-04T00:00:00Z"], incomplete := true }
+    fun _ => none
   let answer := "{\"total_count\": 1077, \"incomplete_results\": false, \"items\": [{\"number\": \
 7, \"title\": \"Fix\", \"body\": null, \"updated_at\": \"2026-10-01T00:00:00Z\", \
 \"pull_request\": {}}]}"
-  let parsed := (Json.parse answer).bind fun j => do
-    (← (← j.getObjVal? "items").getArr?).mapM GitHub.SearchHit.ofJson
+  let parsed := (Json.parse answer).bind GitHub.SearchPage.ofJson
+  let hit7 : GitHub.SearchHit :=
+    { number := 7, title := "Fix", body := "", updatedAt := "2026-10-01T00:00:00Z" }
+  let partial_ := (Json.parse "{\"incomplete_results\": true, \"items\": []}").bind
+    GitHub.SearchPage.ofJson
+  let retry (v : String) : Http.Response :=
+    { status := 403, body := "", headers := [("retry-after", v)] }
   let headers (resource : String) : Http.Response :=
     { status := 200, body := "", headers := [("x-ratelimit-resource", resource)] }
   return checkEq (stepped.before, stepped.page, stepped.done)
@@ -984,8 +1016,12 @@ def walksStepBack : Test := do
       "the search's path, its time with an offset"
     ++ checkEq (GitHub.reviewedQuery "acme" "widgets" "alice")
       "repo:acme/widgets is:pr is:closed reviewed-by:alice" "the first window, of everything"
-    ++ checkEq parsed.toOption (some #[{ number := 7, title := "Fix", body := "", updatedAt :=
-      "2026-10-01T00:00:00Z" }]) "a search's answer, its body null"
+    ++ checkEq parsed.toOption (some { items := #[hit7] }) "a search's answer, its body null"
+    ++ checkEq (partial_.toOption.map (·.incomplete)) (some true) "and one GitHub says is partial"
+    ++ check (!incomplete.done && incomplete.before.isNone && incomplete.page == 1)
+      "a short page GitHub says is incomplete ends nothing: the same request again"
+    ++ checkEq (GitHub.retryAfterOf? (retry "30") 1000) (some 1030) "Retry-After, from now"
+    ++ checkEq (GitHub.retryAfterOf? { status := 403, body := "" } 1000) none "or none"
     ++ check (GitHub.RateLimit.ofSearch (headers "search")) "the search's rate limit"
     ++ check (!GitHub.RateLimit.ofSearch (headers "core")) "and not the rest's"
 
@@ -1028,7 +1064,7 @@ def theSearchKeepsToItsLimit : Test := withTempDb do
   let st ← State.new cfg svc
   let _ ← putRepo st "{\"trustedReviewers\": [\"alice\"]}"
   let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
-  f.searchLimit.set (some { remaining := 1, resetAt := now + 60 })
+  f.searchLimit.set (some { remaining := 1, resetAt := now + 2 })
   let id ← importId st "{\"limit\": 110}"
   Calibration.importStep f.client svc.log 1000
   let paused ← importNamed st id
@@ -1037,6 +1073,7 @@ def theSearchKeepsToItsLimit : Test := withTempDb do
   let pausedAgain ← importNamed st id
   let callsAgain := (← f.searchCalls.get).size
   -- The limit resets.
+  IO.sleep 3000
   f.searchLimit.set (some { remaining := 30, resetAt := now + 120 })
   Calibration.importStep f.client svc.log 1000
   let resumed ← importNamed st id
@@ -1044,7 +1081,7 @@ def theSearchKeepsToItsLimit : Test := withTempDb do
   return checkEq (str paused ["status"]) (some "running") "paused while listing"
     ++ checkEq (paused.getObjVal? "pullsListed" |>.toOption) (some .null) "nothing listed yet"
     ++ check ((str paused ["error"]).any (·.startsWith "paused until")) "and says why"
-    ++ checkEq (str paused ["resetAt"]) (some (isoOfEpoch (now + 60))) "and until when"
+    ++ checkEq (str paused ["resetAt"]) (some (isoOfEpoch (now + 2))) "and until when"
     ++ checkEq callsThen 1 "the one search the limit allowed"
     ++ checkEq callsAgain 1 "nothing asked while it is used up"
     ++ checkEq (str pausedAgain ["updatedAt"]) (str paused ["updatedAt"]) "and nothing written"
@@ -1053,6 +1090,113 @@ def theSearchKeepsToItsLimit : Test := withTempDb do
     ++ checkEq (searches.map (·.2.1.isSome)) #[false, true]
       "from where the search stopped, not from the start"
     ++ checkEq (resumed.getObjVal? "error" |>.toOption) (some .null) "and no error"
+
+/-- A reviewer trusted later has their reviews of the pull requests read before imported: an
+    import passes over a pull request for a reviewer only when one that trusted them read it. The
+    reviews read before are known, not counted again; and once read for the new reviewer too, the
+    pull request is passed over for both. -/
+def aReviewerTrustedLaterIsImported : Test := withTempDb do
+  let f ← FakeHistory.new
+  let svc ← services f
+  let st ← State.new cfg svc
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\"]}"
+  let firstId ← importId st
+  Calibration.importStep f.client svc.log 100
+  let first ← importNamed st firstId
+  let before ← samples st
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\", \"bob\"]}"
+  f.reviewCalls.set #[]
+  let secondId ← importId st
+  Calibration.importStep f.client svc.log 100
+  let second ← importNamed st secondId
+  let secondReads ← f.reviewCalls.get
+  let bobs ← sampleOf st 203
+  f.reviewCalls.set #[]
+  let thirdId ← importId st
+  Calibration.importStep f.client svc.log 100
+  let third ← importNamed st thirdId
+  return checkEq (num first ["stats", "imported"]) (some 3) "alice's samples"
+    ++ checkEq before.length 3 "and no one else's"
+    ++ checkEq secondReads #[12] "bob trusted: #12, which he reviewed, is read again"
+    ++ checkEq (num second ["stats", "skipped"]) (some 3)
+      "alice's pull requests, read for her, are passed over for her"
+    ++ checkEq (num second ["stats", "imported"]) (some 1) "bob's old review becomes a sample"
+    ++ checkEq (str bobs ["reviewer"]) (some "bob") "his"
+    ++ checkEq (num second ["stats", "known"]) (some 1) "alice's review of #12, known"
+    ++ checkEq (num second ["stats", "reviews"]) (some 1) "and not counted again"
+    ++ checkEq (← f.reviewCalls.get).size 0 "once read for both, passed over for both"
+    ++ checkEq (num third ["stats", "skipped"]) (some 3) "every pull request"
+
+/-- A login GitHub's search refuses (`422`: unknown, or renamed) ends only that reviewer's search:
+    the others' pull requests are read, and the import says whose search was refused. -/
+def aRefusedLoginEndsOnlyItsSearch : Test := withTempDb do
+  let f ← FakeHistory.new
+  f.searchRefused.set ["ghost"]
+  let svc ← services f
+  let st ← State.new cfg svc
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\", \"ghost\"]}"
+  let id ← importId st
+  Calibration.importStep f.client svc.log 100
+  let done ← importNamed st id
+  return checkEq (str done ["status"]) (some "done") "the import goes on, and is done"
+    ++ checkEq (num done ["stats", "pulls"]) (some 3) "with alice's pull requests"
+    ++ checkEq (num done ["stats", "imported"]) (some 3) "and her samples"
+    ++ checkEq (num done ["stats", "unsearchable"]) (some 1) "one search refused"
+    ++ check ((str done ["error"]).any fun e => e.startsWith "GitHub refused to search for ghost")
+      "and whose"
+
+/-- A secondary rate limit of the search is waited out: until the time its `Retry-After` gives,
+    or a minute at least without one; nothing is asked meanwhile, and then the search goes on. -/
+def aSecondaryLimitIsWaitedOut : Test := withTempDb do
+  let f ← FakeHistory.new
+  let svc ← services f
+  let st ← State.new cfg svc
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\"]}"
+  let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+  f.secondary.set [some 2]
+  let id ← importId st
+  Calibration.importStep f.client svc.log 100
+  let waiting ← importNamed st id
+  Calibration.importStep f.client svc.log 100
+  let callsWaiting := (← f.searchCalls.get).size
+  IO.sleep 3000
+  Calibration.importStep f.client svc.log 100
+  let done ← importNamed st id
+  -- Without Retry-After: a minute.
+  f.secondary.set [none]
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\", \"bob\"]}"
+  let otherId ← importId st
+  Calibration.importStep f.client svc.log 100
+  let other ← importNamed st otherId
+  let at_ := (str waiting ["resetAt"]).getD ""
+  return check (isoOfEpoch (now + 2) ≤ at_ && at_ ≤ isoOfEpoch (now + 3))
+      s!"waiting until Retry-After says: {at_}"
+    ++ check ((str waiting ["error"]).any (·.startsWith "GitHub's rate limit")) "and why"
+    ++ checkEq callsWaiting 1 "nothing asked meanwhile"
+    ++ checkEq (str done ["status"]) (some "done") "then it goes on"
+    ++ check ((str other ["resetAt"]).any (isoOfEpoch (now + 60) ≤ ·))
+      "without Retry-After, a minute at least"
+
+/-- A short page GitHub says is incomplete does not end the search: the import says so, and the
+    same request is made on the next pass. -/
+def anIncompleteSearchIsAskedAgain : Test := withTempDb do
+  let f ← FakeHistory.new
+  f.searchIncomplete.set 1
+  let svc ← services f
+  let st ← State.new cfg svc
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\"]}"
+  let id ← importId st
+  Calibration.importStep f.client svc.log 100
+  let partial_ ← importNamed st id
+  Calibration.importStep f.client svc.log 100
+  let done ← importNamed st id
+  let calls ← f.searchCalls.get
+  return checkEq (partial_.getObjVal? "pullsListed" |>.toOption) (some .null) "nothing listed yet"
+    ++ check ((str partial_ ["error"]).any fun e => (e.splitOn "incomplete").length > 1)
+      "and why"
+    ++ checkEq (calls.map (·.2)) #[(none, 1), (none, 1)] "the same request on the next pass"
+    ++ checkEq (num done ["stats", "pulls"]) (some 3) "which finds them all"
+    ++ checkEq (num done ["stats", "imported"]) (some 3) "read once each"
 
 def all : List (String × Test) :=
   [("trustedReviewersAreASetting", trustedReviewersAreASetting),
@@ -1071,6 +1215,10 @@ def all : List (String × Test) :=
    ("reviewersTakeTurns", reviewersTakeTurns),
    ("walksStepBack", walksStepBack),
    ("aLaterImportGoesFurtherBack", aLaterImportGoesFurtherBack),
-   ("theSearchKeepsToItsLimit", theSearchKeepsToItsLimit)]
+   ("theSearchKeepsToItsLimit", theSearchKeepsToItsLimit),
+   ("aReviewerTrustedLaterIsImported", aReviewerTrustedLaterIsImported),
+   ("aRefusedLoginEndsOnlyItsSearch", aRefusedLoginEndsOnlyItsSearch),
+   ("aSecondaryLimitIsWaitedOut", aSecondaryLimitIsWaitedOut),
+   ("anIncompleteSearchIsAskedAgain", anIncompleteSearchIsAskedAgain)]
 
 end DiffReviewerTest.Calibration

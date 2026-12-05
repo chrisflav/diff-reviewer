@@ -282,8 +282,11 @@ structure ImportRow where
       is `recent`. -/
   mode : Option String
   /-- While a `byReviewer` import lists its pull requests, each trusted reviewer's search so far,
-      as a JSON array (`0010`); none once listed. -/
+      as a JSON array (`0010`); once listed, only whose ended and why. -/
   walks : Option String
+  /-- The trusted reviewers it was asked with, as a JSON array (`0010`): whose reviews it reads,
+      and so whose an import by reviewer may pass over later. None, written before, is unknown. -/
+  trusted : Option String
   deriving Repr
 
 /-- A set of calibration jobs asked for together (`0004`). -/
@@ -911,12 +914,14 @@ pr_error = 'superseded by rubrics in git; ask again' \
 WHERE status = 'pending' AND base_sha IS NULL"]
 
 /-- `0010_import_by_reviewer`: how an import finds its pull requests — the recent closed ones,
-    or a search of each trusted reviewer's — and, while it lists them by reviewer, each search so
-    far. The columns are nullable: an import written before is of the recent ones. -/
+    or a search of each trusted reviewer's — each search so far, and the trusted reviewers it was
+    asked with. The columns are nullable: an import written before is of the recent ones, and
+    whom it trusted is not known. -/
 def migration0010 : Db.Migration.Migration where
   name := "0010_import_by_reviewer"
   steps := [.addColumn "calibration_import" "mode" { type := .text, nullable := true },
-            .addColumn "calibration_import" "walks" { type := .text, nullable := true }]
+            .addColumn "calibration_import" "walks" { type := .text, nullable := true },
+            .addColumn "calibration_import" "trusted" { type := .text, nullable := true }]
 
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=

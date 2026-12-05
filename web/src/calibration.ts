@@ -235,7 +235,13 @@ export const importStats: { key: string; label: string; means: string }[] = [
     key: "skipped",
     label: "passed over",
     means:
-      "Pull requests a search found that an earlier import read, not updated since: not read again.",
+      "Pull requests a search found that an earlier import trusting that reviewer read, not updated since: not read again.",
+  },
+  {
+    key: "unsearchable",
+    label: "searches refused",
+    means:
+      "Trusted reviewers GitHub refused to search for: a login it does not know, or one renamed. The others' pull requests are read.",
   },
   {
     key: "reviews",
