@@ -90,9 +90,17 @@ def request (cfg : Config) (method slug pr suffix : String) (body : Option Strin
   let url := s!"{cfg.url}/api/agent/v1/repos/{owner}/{name}/pulls/{pr}{suffix}"
   return (← Http.send { method, url, headers, body }).mapError (·.message)
 
-/-- Make one request and print its answer; answers the exit code. -/
+/-- What `submit` says on standard error of an accepted review, beside the JSON on standard
+    output: the answer's `message`, the one line a person reads, then each of its `warnings`. -/
+def submittedLines (answer : Json) : List String :=
+  let message := (answer.getObjValAs? String "message").toOption.toList
+  let warnings := ((answer.getObjValAs? (Array String) "warnings").toOption.getD #[]).toList
+  message ++ warnings.map (s!"warning: " ++ ·)
+
+/-- Make one request and print its answer; answers the exit code. With `summary`, an accepted
+    answer is also said in a line on standard error (`submittedLines`). -/
 private def call (method slug pr suffix : String) (body : Option String) (pretty : Bool)
-    (job : Option String) : IO UInt32 := do
+    (job : Option String) (summary := false) : IO UInt32 := do
   let cfg ← match ← loadConfig with
     | .ok c => pure c
     | .error e => return ← fail e
@@ -104,6 +112,9 @@ private def call (method slug pr suffix : String) (body : Option String) (pretty
     if 200 ≤ r.status && r.status < 300 then
       -- A diff ends in its own newline; JSON does not.
       if pretty then IO.println shown else IO.print shown
+      if summary then
+        if let .ok j := Json.parse r.body then
+          for line in submittedLines j do IO.eprintln line
       return 0
     fail s!"the platform answered {r.status}: {shown}"
 
@@ -126,7 +137,7 @@ def submit (slug pr path : String) (job : Option String := none) : IO UInt32 := 
   let contents ← if path == "-" then (← IO.getStdin).readToEnd else IO.FS.readFile path
   match parseSubmission contents with
   | .error e => fail e
-  | .ok j => call "POST" slug pr "/review" (some j.compress) true job
+  | .ok j => call "POST" slug pr "/review" (some j.compress) true job (summary := true)
 
 /-- One request to the agent API about rubric proposal job `job` of `slug`. -/
 def proposalRequest (cfg : Config) (method slug job : String) (body : Option String := none) :

@@ -223,7 +223,7 @@ def withoutOrchestraJobsWait : Test := withTempDb do
 /-- A review's life over the agent API: queued, read (now running), its diff, a submission of the
     wrong head refused, the right one a draft; then approved and posted, pinned to the head. -/
 def anAgentReviewsAndItIsPosted : Test := withTempDb do
-  let gh ← FakeGitHub.new #[pull7]
+  let gh ← FakeGitHub.new #[{ pull7 with body := "Widgets.\n<!-- the template -->" }]
   let orch ← FakeOrchestra.new
   let logs ← IO.mkRef #[]
   let svc ← DiffReviewerTest.FakeGit.withGit (← services gh orch logs)
@@ -285,6 +285,15 @@ def anAgentReviewsAndItIsPosted : Test := withTempDb do
     ++ checkStatus invalid 400 "a review GitHub would refuse"
     ++ checkStatus submitted 200 "the submission"
     ++ checkEq (field submitted "status") (some "draft") "the job after the submission"
+    ++ checkEq (field submitted "message") (some s!"Accepted as a draft (job {id}, version \
+{versionOf submitted}): a person reads it, may edit it, and approves it before it is posted to \
+GitHub.") "the answer says it waits for a person"
+    ++ checkEq (versionOf submitted) (versionOf job) "the job's version, in the answer"
+    ++ check (((bodyJson submitted).getObjValAs? (Array String) "warnings").toOption == some #[])
+      "no warnings"
+    ++ checkEq (field shown "body") (some "Widgets.") "the description, without its comments"
+    ++ checkEq (field job "prBody") (some "Widgets.\n<!-- the template -->")
+      "the job keeps it as GitHub gave it"
     ++ checkStatus again 404 "a second submission, with no review running"
     ++ checkStatus afterSubmit 404 "the agent API once the review is a draft"
     ++ checkEq (field job "prType") (some "feature") "the pull request type"
@@ -341,6 +350,10 @@ def aDirectReviewIsPostedOnSubmission : Test := withTempDb do
   let submitted ← routeAgent st (agentReq .post "/review" (submission headA))
   return checkEq (field submitted "status") (some "posted") "the job after the submission"
     ++ checkEq (← gh.posted.get).size 1 "reviews on GitHub"
+    ++ check (field submitted "message" |>.any (·.startsWith "Accepted and posted to GitHub"))
+      "the answer says it was posted"
+    ++ check (field submitted "postedUrl" |>.any (·.startsWith "https://github.example/review/"))
+      "and where"
 
 /-- Following the queue entry: running when it runs, through `continuedBy`, and failed when the run
     ends without a submission; a person's retry queues a new attempt under a new external id. -/
@@ -496,6 +509,120 @@ def theAgentCliChecksItsInput : Test := do
     ++ checkEq (Agent.splitSlug "acme/widgets") (some ("acme", "widgets")) "a slug"
     ++ checkEq (Agent.splitSlug "acme") none "half a slug"
 
+/-- The description as the agent reads it: the HTML comments of a pull request template gone and
+    the blank lines they leave collapsed; one in code, escaped or unclosed kept. -/
+def theAgentReadsTheDescriptionWithoutComments : Test := do
+  let mathlib := "Adds `Foo.bar` and its simp lemmas.\r\n\r\n---\r\n<!-- The text above the \
+`---` will become the commit message when your\r\nPR is merged. Please leave a blank newline \
+before the `---`, otherwise\r\nGitHub will format the text above it as a title.\r\n\r\n\
+If this PR depends on other PRs, please list them below this comment,\r\nusing the following \
+format:\r\n- [ ] depends on: #abc [optional extra text]\r\n\r\n-->\r\n\r\n\
+- [ ] depends on: #123\r\n\r\n<!-- ```\r\nnot a fence -->\r\n"
+  let fenced := "Before <!-- gone -->\n\n```html\n<!-- kept -->\n\n\n```\n<!-- gone -->\n\n\
+~~~~\n<!-- kept\n~~~\n-->\n~~~~\nAfter"
+  let strip := Workers.stripHtmlComments
+  return checkEq (strip mathlib)
+      "Adds `Foo.bar` and its simp lemmas.\n\n---\n\n- [ ] depends on: #123"
+      "mathlib's template, unfilled"
+    ++ checkEq (strip fenced)
+      "Before\n\n```html\n<!-- kept -->\n\n\n```\n\n~~~~\n<!-- kept\n~~~\n-->\n~~~~\nAfter"
+      "comments in fenced code blocks"
+    ++ checkEq (strip "Use `<!-- x -->` or ``a ` <!-- y --> b``, not \\<!-- z -->.")
+      "Use `<!-- x -->` or ``a ` <!-- y --> b``, not \\<!-- z -->." "inline code, and an escape"
+    ++ checkEq (strip "Fixes #1.\n\n<!-- left open\n\nmore") "Fixes #1.\n\n<!-- left open\n\nmore"
+      "an unclosed comment"
+    ++ checkEq (strip "a <!-- b --> c <!-- d") "a  c <!-- d"
+      "a closed comment, then an unclosed one"
+    ++ checkEq (strip "<!-- all\r\nof it -->\r\n") "" "a description that is all comment"
+    ++ checkEq (strip "<!---->x<!-->y") "xy" "empty comments"
+    ++ checkEq (strip "Two\n\n\nblank lines.") "Two\n\n\nblank lines." "nothing to strip"
+
+/-- A suggestion with fewer lines than its range is warned of, and accepted. -/
+def shortSuggestionsAreWarnedOf : Test := do
+  let c (s e : Nat) (sg : Option String) : InlineComment :=
+    { file := "A.lean", range := { startLine := s, endLine := e }, body := "x", suggestion := sg }
+  let r : Review := { decision := .comment, body := "b"
+                    , comments := [c 3 5 (some "a\nb\nc"), c 3 5 (some "a"), c 3 5 (some ""),
+                                   c 4 4 (some "a\nb"), c 4 4 none, c 1 3 (some "a\nb")] }
+  let ws := r.suggestionWarnings
+  return checkEq ws.length 2 "the warnings"
+    ++ check (ws.head?.any (·.startsWith "comment 2 (A.lean:3-5): the suggestion has 1 line and \
+replaces all 3 lines 3-5, so applying it deletes 2 of them")) "the first, saying what it deletes"
+    ++ check (ws[1]?.any (·.startsWith "comment 6 (A.lean:1-3)")) "the second"
+    ++ check r.validate.isOk "accepted all the same"
+    ++ checkEq (Agent.submittedLines (Json.mkObj [("message", "Accepted."),
+        ("warnings", Json.arr #["w"])])) ["Accepted.", "warning: w"] "what submit says on stderr"
+
+/-- A comment with a suggestion may have an empty body, or none: it is accepted, and posted as the
+    suggestion block alone. -/
+def aSuggestionNeedsNoBody : Test := do
+  let comment (fields : String) : String :=
+    s!"\{\"decision\": \"comment\", \"body\": \"b\", \"comments\": [\{\"file\": \"A.lean\", \
+\"start_line\": 3, \"end_line\": 3{fields}}]}"
+  let posted (fields : String) : Option String := do
+    let r ← (Review.ofJsonString (comment fields)).toOption
+    let j := GitHub.reviewRequestBody r none none
+    let c ← ((j.getObjValAs? (Array Json) "comments").toOption.bind (·[0]?))
+    (c.getObjValAs? String "body").toOption
+  return check (Agent.parseSubmission (submission headA (comment ", \"suggestion\": \"x\""))
+      matches .ok _) "a suggestion without a body"
+    ++ check (Agent.parseSubmission (submission headA
+      (comment ", \"body\": \"\", \"suggestion\": \"x\"")) matches .ok _)
+      "a suggestion with an empty body"
+    ++ check (Agent.parseSubmission (submission headA (comment "")) matches .error _)
+      "neither a body nor a suggestion"
+    ++ checkEq (posted ", \"suggestion\": \"x\"") (some "```suggestion\nx\n```")
+      "posted as the suggestion alone"
+    ++ checkEq (posted ", \"body\": \"Why.\", \"suggestion\": \"x\"")
+      (some "Why.\n\n```suggestion\nx\n```") "posted after its body"
+
+/-- How a suggestion is posted: an empty one as the block with no line, which deletes the range;
+    one holding a fence in a longer fence. -/
+def suggestionsArePostedInTheirOwnFence : Test := do
+  let r (sg : String) : Review :=
+    { decision := .comment, body := "b"
+    , comments := [{ file := "A.lean", range := { startLine := 3, endLine := 4 }, body := ""
+                   , suggestion := some sg }] }
+  let posted (sg : String) : Option String := do
+    let j := GitHub.reviewRequestBody (r sg) none none
+    let c ← ((j.getObjValAs? (Array Json) "comments").toOption.bind (·[0]?))
+    (c.getObjValAs? String "body").toOption
+  let doc := "/-- An example:\n```lean\nexample : True := trivial\n```\n-/"
+  return checkEq (posted "") (some "```suggestion\n```") "an empty suggestion deletes"
+    ++ checkEq (posted doc) (some s!"````suggestion\n{doc}\n````") "a fence in the suggestion"
+    ++ checkEq (GitHub.suggestionBlock "a `b` ``c``") "```suggestion\na `b` ``c``\n```"
+      "inline code in it"
+    ++ checkEq ((r "").suggestionWarnings) [] "an empty suggestion is not warned of"
+
+/-- The description is stripped in time linear in its length, at GitHub's limit of 65536
+    characters, on the inputs that made it quadratic: newlines, lines of backticks, runs of
+    backticks no run closes, and comments, closed and not. -/
+def strippingIsLinear : Test := do
+  -- Built from the clock, so that no input is a constant computed before the clock is read.
+  let n := 65536 + (← IO.monoMsNow) % 1
+  let rep (s : String) (k : Nat) : String := Id.run do
+    let mut out := ""
+    for _ in [0:k] do out := out ++ s
+    return out
+  let runs := Id.run do
+    let mut out := ""
+    for k in [1:360] do out := out ++ "".pushn '`' k ++ " "
+    return out
+  let inputs := [("newlines", "".pushn '\n' n), ("backtick lines", rep "`\n" (n / 2)),
+    ("backticks", "".pushn '`' n), ("unclosed runs", runs), ("openings", rep "<!--" (n / 4)),
+    ("comments", rep "<!-- -->\n" (n / 9)), ("fences", rep "```\n" (n / 4)),
+    ("escapes", rep "\\`" (n / 2))]
+  let mut failures := #[]
+  let result ← IO.mkRef ""
+  for (what, input) in inputs do
+    let start ← IO.monoMsNow
+    -- Into a reference, so that the result is computed before the clock is read again.
+    result.set (Workers.stripHtmlComments input)
+    let took := (← IO.monoMsNow) - start
+    if (← result.get).length > input.length then failures := failures.push s!"{what}: it grew"
+    if took ≥ 250 then failures := failures.push s!"{what}: {took} ms"
+  return failures
+
 /-- What curl is handed: every value quoted, so that nothing can end the line it is on; the body
     by file, not inline; and the requests it must not make refused before it is run. -/
 def curlConfigIsQuoted : Test := do
@@ -561,6 +688,11 @@ def all : List (String × Test) :=
    ("checkoutsAreSentAndRefusalsFail", checkoutsAreSentAndRefusalsFail),
    ("checkoutRefusalsAreOrchestras", checkoutRefusalsAreOrchestras),
    ("theAgentCliChecksItsInput", theAgentCliChecksItsInput),
+   ("theAgentReadsTheDescriptionWithoutComments", theAgentReadsTheDescriptionWithoutComments),
+   ("shortSuggestionsAreWarnedOf", shortSuggestionsAreWarnedOf),
+   ("aSuggestionNeedsNoBody", aSuggestionNeedsNoBody),
+   ("suggestionsArePostedInTheirOwnFence", suggestionsArePostedInTheirOwnFence),
+   ("strippingIsLinear", strippingIsLinear),
    ("curlConfigIsQuoted", curlConfigIsQuoted),
    ("theAgentCliTalksToTheServer", theAgentCliTalksToTheServer)]
 
