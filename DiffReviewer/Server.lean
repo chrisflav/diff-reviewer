@@ -732,8 +732,9 @@ private def withRepo (owner name : String) (k : Repo → IO Reply) : IO Reply :=
   | some repo => k repo
   | none => return .error "not found" .notFound
 
-/-- Queue an import of past reviews. The body is `{"limit": n}`, every field optional: the `n`
-    most recently updated closed pull requests (50 unless it says, at most 200). `202` with the
+/-- Queue an import of past reviews. The body is `{"limit": n, "mode": m}`, every field optional:
+    `n` closed pull requests (50 unless it says, at most 200), those the trusted reviewers
+    reviewed (`byReviewer`, the default) or the most recently updated (`recent`). `202` with the
     import; `409` with the import under way while one is, or when the repository names no trusted
     reviewers. -/
 private def calibrationImport (st : State) (owner name body : String) : IO Reply :=
@@ -749,12 +750,17 @@ private def calibrationImport (st : State) (owner name body : String) : IO Reply
             return .error s!"'limit' must be between 1 and {Calibration.maxImportLimit}" .badRequest
           pure n
         | .error _ => return .error "'limit' must be a whole number" .badRequest
+    let mode ← match j.getObjVal? "mode" with
+      | .error _ | .ok .null => pure (Calibration.ImportMode.default repo)
+      | .ok v => match v.getStr?.toOption.bind Calibration.ImportMode.ofString? with
+        | some m => pure m
+        | none => return .error "'mode' must be 'byReviewer' or 'recent'" .badRequest
     if repo.trustedReviewers.isEmpty then
       return .error s!"{repo.slug} names no trusted reviewers; set 'trustedReviewers' first"
         .conflict
     if st.services.github.isNone then
       return .error "GitHub is not configured (DIFF_REVIEWER_GITHUB_TOKEN_FILE)" .serviceUnavailable
-    match ← Calibration.requestImport repo limit with
+    match ← Calibration.requestImport repo limit mode with
     | .ok i => return .json i.toJson .accepted
     | .error cur =>
       return .json (.mkObj [("error", s!"import {cur.id} of {repo.slug} is under way"),

@@ -22,7 +22,9 @@ namespace DiffReviewerTest.Calibration
 
 /-- The closed pull requests, their reviews and their review comments; which pull requests'
     reviews are refused next for GitHub's rate limit, and which always fail; and what GitHub says
-    of the rate limit. -/
+    of the rate limit. Its search finds the closed pull requests a login reviewed, most recently
+    updated first: each was updated a second before the one listed before it, unless a review of
+    it was added since a search last looked, which updates it now. -/
 structure FakeHistory where
   gh          : FakeGitHub
   closed      : IO.Ref (Array GitHub.Pull)
@@ -36,6 +38,18 @@ structure FakeHistory where
   /-- How GitHub compares a commit with its pull request's head, when they differ: `ahead`, the
       head descends from it, or `diverged`, a force-push rewrote it. -/
   compareStatus : IO.Ref String
+  /-- When a pull request was updated, where a review added since made it later than its place
+      in `closed` says. -/
+  updated     : IO.Ref (Array (Nat × String))
+  /-- How many reviews each pull request had when a search last looked. -/
+  reviewCounts : IO.Ref (Array (Nat × Nat))
+  /-- Every search: the login, the time it was before and the page. -/
+  searchCalls : IO.Ref (Array (String × Option String × Nat))
+  /-- The most results one query gives, however it is paged: GitHub's is 1000. -/
+  searchCap   : IO.Ref Nat
+  /-- The search's rate limit: each search uses one; at none, until it resets, a search is
+      refused. -/
+  searchLimit : IO.Ref (Option GitHub.RateLimit)
 
 def mergeBase : String := "dddddddd44444444dddddddd44444444dddddddd"
 
@@ -83,7 +97,31 @@ def FakeHistory.new : IO FakeHistory := do
                (body := "rename this")),
              (13, comment 10 301 "RIGHT" 12 (commit := jobHead) (body := "and this"))]
          , rateLimited := ← IO.mkRef [], failing := ← IO.mkRef [], limit := ← IO.mkRef none
-         , reviewCalls := ← IO.mkRef #[], compareStatus := ← IO.mkRef "ahead" }
+         , reviewCalls := ← IO.mkRef #[], compareStatus := ← IO.mkRef "ahead"
+         , updated := ← IO.mkRef #[], reviewCounts := ← IO.mkRef #[]
+         , searchCalls := ← IO.mkRef #[], searchCap := ← IO.mkRef 1000
+         , searchLimit := ← IO.mkRef none }
+
+/-- 2026-10-01T00:00:00Z: when the first of the closed pull requests was updated. -/
+def historyEpoch : Int := 1790812800
+
+/-- The closed pull requests a search finds, each with when it was updated, most recently updated
+    first. A pull request with more reviews than when a search last looked was updated now. -/
+def FakeHistory.searched (f : FakeHistory) : IO (Array (GitHub.Pull × String)) := do
+  let reviews ← f.reviews.get
+  let now ← nowIso
+  let mut out := #[]
+  for (p, k) in (← f.closed.get).zipIdx do
+    let count := (reviews.filter (·.1 == p.number)).size
+    match (← f.reviewCounts.get).find? (·.1 == p.number) with
+    | some (_, c) =>
+      if c != count then
+        f.updated.modify fun us => (us.filter (·.1 != p.number)).push (p.number, now)
+    | none => pure ()
+    f.reviewCounts.modify fun cs => (cs.filter (·.1 != p.number)).push (p.number, count)
+    let at_ := ((← f.updated.get).find? (·.1 == p.number)).map (·.2)
+    out := out.push (p, at_.getD (isoOfEpoch (historyEpoch - k)))
+  return out.qsort (·.2 > ·.2)
 
 def FakeHistory.client (f : FakeHistory) : GitHub.Client :=
   { f.gh.client with
@@ -106,7 +144,22 @@ def FakeHistory.client (f : FakeHistory) : GitHub.Client :=
     compare := fun _ _ base head => do
       let status ← f.compareStatus.get
       return .ok { status := if base == head then "identical" else status }
-    rateLimit := f.limit.get }
+    rateLimit := f.limit.get
+    searchReviewedPulls := fun _ _ login before page => do
+      f.searchCalls.modify (·.push (login, before, page))
+      let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+      if let some l ← f.searchLimit.get then
+        if l.remaining == 0 && now < l.resetAt then
+          return .error (.rateLimited "GitHub answered 403: API rate limit exceeded")
+        f.searchLimit.set (some { l with remaining := l.remaining - 1 })
+      let reviews ← f.reviews.get
+      let found := (← f.searched).filter fun (p, at_) =>
+        reviews.any (fun (n, r) => n == p.number && r.author.toLower == login.toLower &&
+          r.state != "PENDING") && before.all (at_ ≤ ·)
+      let found := found.extract 0 (← f.searchCap.get)
+      return .ok ((found.extract ((page - 1) * 100) (page * 100)).map fun (p, at_) =>
+        { number := p.number, title := p.title, body := p.body, updatedAt := at_ })
+    searchRateLimit := f.searchLimit.get }
 
 def services (f : FakeHistory) (orch : Option FakeOrchestra := none) (limits : Workers.Limits := {})
     : IO Workers.Services :=
@@ -159,6 +212,9 @@ def importNamed (st : State) (id : String) : IO Json := do
 
 def import_ (st : State) (body : String := "{}") : IO Reply :=
   route st (req .post s!"{repoPath}/calibration/import" body)
+
+/-- The body of an import of the recent closed pull requests, which reads each again. -/
+def recent : String := "{\"mode\": \"recent\"}"
 
 /-- Ask for an import; answers its id. -/
 def importId (st : State) (body : String := "{}") : IO String := do
@@ -279,8 +335,9 @@ def theImportGroupsTrustedReviews : Test := withTempDb do
   let lines (s : Json) (k : String) : List (Option Nat) :=
     (((s.getObjVal? "comments").toOption.bind (·.getArr?.toOption)).map
       (·.toList.map (num · [k]))).getD []
-  -- Again: nothing new, nothing counted twice.
-  let again ← import_ st "{\"limit\": 5}"
+  -- Again, of the recent ones, which reads every pull request again: nothing new, nothing
+  -- counted twice.
+  let again ← import_ st "{\"limit\": 5, \"mode\": \"recent\"}"
   let againId := (field again "id").getD ""
   let tooMany ← import_ st "{\"limit\": 500}"
   Calibration.importStep f.client svc.log 100
@@ -293,7 +350,7 @@ def theImportGroupsTrustedReviews : Test := withTempDb do
   f.reviews.modify (· ++ #[(11, review 106 "alice" "COMMENTED" "And another." headA),
                            (12, review 204 "bob" "COMMENTED" "Also this." headB)])
   f.comments.modify (·.push (11, comment 11 106 "RIGHT" 18))
-  let thirdId ← importId st
+  let thirdId ← importId st recent
   Calibration.importStep f.client svc.log 100
   let third ← importNamed st thirdId
   let s11' ← sampleOf st 101
@@ -359,7 +416,7 @@ def theImportKeepsToItsBudget : Test := withTempDb do
   -- Under the reserve until a reset an hour away: nothing is asked.
   let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
   f.limit.set (some { remaining := 499, resetAt := now + 3600 })
-  let pausedId ← importId st
+  let pausedId ← importId st recent
   f.reviewCalls.set #[]
   Calibration.importStep f.client svc.log 100
   let paused ← importNamed st pausedId
@@ -791,6 +848,212 @@ def aForcePushedSampleRunsUnisolated : Test := withTempDb do
     ++ checkEq (num excluded ["aggregate", "scored"]) (some 0) "left out when asked"
     ++ checkEq (num summary ["overall", "scored"]) (some 0) "from the summary too"
 
+/-- A history of closed pull requests, the first most recently updated, each approved, saying
+    nothing, by each of its reviewers. -/
+def FakeHistory.ofReviewed (prs : List (Nat × List String)) : IO FakeHistory := do
+  let f ← FakeHistory.new
+  f.closed.set (prs.toArray.map fun (n, _) =>
+    { number := n, title := s!"Pull {n}", body := "", headSha := headA, baseSha := base
+    , state := "closed" })
+  f.reviews.set (prs.toArray.flatMap fun (n, rs) =>
+    rs.toArray.zipIdx.map fun (r, k) => (n, review (n * 10 + k) r "APPROVED" "" headA))
+  f.comments.set #[]
+  return f
+
+/-- An import is by reviewer unless asked otherwise: of the closed pull requests a search finds
+    each trusted reviewer reviewed, leaving out one nobody trusted did; one of the recent ones
+    reads that one too, and searches nothing; a mode the platform does not know is refused; and a
+    later import by reviewer passes over what was read since it was last updated. -/
+def importsAreByReviewerUnlessAsked : Test := withTempDb do
+  let f ← FakeHistory.new
+  -- #14 is reviewed by mallory alone.
+  f.closed.modify (·.push { number := 14, title := "Pull 14", body := "", headSha := headA
+                          , baseSha := base, state := "closed" })
+  f.reviews.modify (·.push (14, review 401 "mallory" "APPROVED" "" headA))
+  let svc ← services f
+  let st ← State.new cfg svc
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\", \"bob\"]}"
+  let byReviewer ← import_ st
+  Calibration.importStep f.client svc.log 100
+  let first ← importNamed st ((field byReviewer "id").getD "")
+  let searches ← f.searchCalls.get
+  f.searchCalls.set #[]
+  f.reviewCalls.set #[]
+  let ofRecent ← import_ st recent
+  Calibration.importStep f.client svc.log 100
+  let second ← importNamed st ((field ofRecent "id").getD "")
+  let recentSearches ← f.searchCalls.get
+  let recentReads ← f.reviewCalls.get
+  let unknown ← import_ st "{\"mode\": \"everything\"}"
+  let notText ← import_ st "{\"mode\": 1}"
+  f.reviewCalls.set #[]
+  let again ← import_ st "{\"mode\": \"byReviewer\", \"limit\": 1}"
+  Calibration.importStep f.client svc.log 100
+  let third ← importNamed st ((field again "id").getD "")
+  return checkStatus byReviewer 202 "an import, asked with no mode"
+    ++ checkEq (field byReviewer "mode") (some "byReviewer") "is by reviewer"
+    ++ checkEq (str first ["status"]) (some "done") "and done in a pass"
+    ++ checkEq (searches.toList.map (·.1)) ["alice", "bob"] "a search of each trusted reviewer's"
+    ++ checkEq (num first ["stats", "pulls"]) (some 3) "the pull requests they reviewed"
+    ++ checkEq (num first ["stats", "imported"]) (some 4) "the same samples as ever"
+    ++ checkEq (field ofRecent "mode") (some "recent") "an import of the recent ones"
+    ++ checkEq (num second ["stats", "pulls"]) (some 4) "lists mallory's #14 too"
+    ++ checkEq recentReads #[11, 12, 13, 14] "and reads every one again"
+    ++ checkEq recentSearches.size 0 "searching nothing"
+    ++ checkStatus unknown 400 "a mode the platform does not know"
+    ++ checkStatus notText 400 "a mode that is not text"
+    ++ checkStatus again 202 "by reviewer, asked by name"
+    ++ checkEq (num third ["stats", "pulls"]) (some 0)
+      "every pull request read since it was last updated"
+    ++ checkEq (num third ["stats", "skipped"]) (some 3) "is passed over, and counted"
+    ++ checkEq (← f.reviewCalls.get).size 0 "and not read"
+    ++ checkEq (str third ["status"]) (some "done") "the import is done"
+
+/-- The trusted reviewers take turns: one who reviewed much does not crowd out one who reviewed
+    little, and a pull request both reviewed is read once. A later import goes on past what the
+    first read; and a reviewer whose search is used up but not ended holds the turns until it goes
+    on. -/
+def reviewersTakeTurns : Test := withTempDb do
+  let f ← FakeHistory.ofReviewed [(21, ["alice", "bob"]), (22, ["alice"]), (23, ["alice"]),
+    (24, ["alice"]), (25, ["alice"]), (26, ["bob"]), (27, ["bob"]), (28, ["mallory"])]
+  let svc ← services f
+  let st ← State.new cfg svc
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\", \"bob\"]}"
+  let firstId ← importId st "{\"limit\": 5}"
+  Calibration.importStep f.client svc.log 100
+  let first ← importNamed st firstId
+  let firstReads ← f.reviewCalls.get
+  f.reviewCalls.set #[]
+  let secondId ← importId st "{\"limit\": 5}"
+  Calibration.importStep f.client svc.log 100
+  let second ← importNamed st secondId
+  let pull (n : Nat) : Calibration.PullRef :=
+    { number := n, title := "", body := "", baseSha := "" }
+  let walks : Array Calibration.Walk :=
+    #[{ login := "alice", done := true, hits := #[pull 1, pull 2, pull 3] },
+      { login := "bob", hits := #[pull 1] }]
+  let (taken, need) := Calibration.roundRobin walks 10
+  let (ended, after) := Calibration.roundRobin (walks.modify 1 ({ · with done := true })) 10
+  return checkEq firstReads #[21, 26, 22, 27, 23]
+      "by turns, #21 once: alice's, bob's next, alice's, bob's, alice's"
+    ++ checkEq (num first ["stats", "pulls"]) (some 5) "as many as asked for"
+    ++ checkEq (← f.reviewCalls.get) #[24, 25] "the next import: what is left of alice's"
+    ++ checkEq (num second ["stats", "pulls"]) (some 2) "bob's are all read"
+    ++ checkEq (num second ["stats", "skipped"]) (some 5) "what the first read, passed over"
+    ++ checkEq ((taken.map (·.number)), need) (#[1], some "bob")
+      "bob's search, used up, must go on before the turns can"
+    ++ checkEq ((ended.map (·.number)), after) (#[1, 2, 3], none) "once it has ended, alice's"
+
+/-- A walk on a reviewer's search: each request is the first page of what was updated at the time
+    the last page ended or before, so no query is paged far; a page that ends where it began asks
+    for the next page; a short one ends it; and what an earlier import read and was not updated
+    since is passed over, while what was updated in that second or after is not. The path a
+    search asks for, and what is read of its answer and of its headers. -/
+def walksStepBack : Test := do
+  let hit (n : Nat) (at_ : String) : GitHub.SearchHit :=
+    { number := n, title := s!"Pull {n}", body := "", updatedAt := at_ }
+  let full (at_ : String) : Array GitHub.SearchHit :=
+    (Array.range 100).map fun k => hit (k + 1) (if k == 99 then at_ else "2026-10-09T00:00:00Z")
+  let w : Calibration.Walk := { login := "alice" }
+  let stepped := w.advance (full "2026-10-02T00:00:00Z") fun _ => none
+  let tied := { w with before := some "2026-10-02T00:00:00Z" }.advance
+    (full "2026-10-02T00:00:00Z") fun _ => none
+  let readAt (n : Nat) : Option String :=
+    if n == 1 then some "2026-10-05T00:00:00Z" else if n == 2 then some "2026-10-04T00:00:00Z"
+    else none
+  let short := w.advance #[hit 1 "2026-10-04T00:00:00Z", hit 2 "2026-10-04T00:00:00Z",
+    hit 3 "2026-10-03T00:00:00Z"] readAt
+  let answer := "{\"total_count\": 1077, \"incomplete_results\": false, \"items\": [{\"number\": \
+7, \"title\": \"Fix\", \"body\": null, \"updated_at\": \"2026-10-01T00:00:00Z\", \
+\"pull_request\": {}}]}"
+  let parsed := (Json.parse answer).bind fun j => do
+    (← (← j.getObjVal? "items").getArr?).mapM GitHub.SearchHit.ofJson
+  let headers (resource : String) : Http.Response :=
+    { status := 200, body := "", headers := [("x-ratelimit-resource", resource)] }
+  return checkEq (stepped.before, stepped.page, stepped.done)
+      (some "2026-10-02T00:00:00Z", 1, false) "a full page: the next window ends where it ended"
+    ++ checkEq (tied.before, tied.page) (some "2026-10-02T00:00:00Z", 2)
+      "a full page that ends where it began: the next page of it"
+    ++ checkEq Calibration.maxSearchPages 10 "of the 1000 a query gives"
+    ++ check short.done "a short page ends the search"
+    ++ checkEq (short.skipped, short.hits.map (·.number)) (#[1], #[2, 3])
+      "#1, read since it was updated, is passed over; #2, updated as it was read, is not"
+    ++ checkEq (GitHub.searchReviewedPath "acme" "widgets" "alice" (some "2026-10-01T00:00:00Z") 2)
+      ("/search/issues?q=repo:acme/widgets+is:pr+is:closed+reviewed-by:alice+updated:%3C%3D\
+2026-10-01T00:00:00%2B00:00&sort=updated&order=desc&per_page=100&page=2")
+      "the search's path, its time with an offset"
+    ++ checkEq (GitHub.reviewedQuery "acme" "widgets" "alice")
+      "repo:acme/widgets is:pr is:closed reviewed-by:alice" "the first window, of everything"
+    ++ checkEq parsed.toOption (some #[{ number := 7, title := "Fix", body := "", updatedAt :=
+      "2026-10-01T00:00:00Z" }]) "a search's answer, its body null"
+    ++ check (GitHub.RateLimit.ofSearch (headers "search")) "the search's rate limit"
+    ++ check (!GitHub.RateLimit.ofSearch (headers "core")) "and not the rest's"
+
+/-- Past what one query of the search gives: a later import of a hundred reaches the older pull
+    requests the first did not, and reads again the one a review was added to since. -/
+def aLaterImportGoesFurtherBack : Test := withTempDb do
+  let f ← FakeHistory.ofReviewed ((List.range 120).map fun k => (1000 + k, ["alice"]))
+  -- A query gives no more than a page.
+  f.searchCap.set 100
+  let svc ← services f
+  let st ← State.new cfg svc
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\"]}"
+  let firstId ← importId st "{\"limit\": 100}"
+  Calibration.importStep f.client svc.log 1000
+  let first ← importNamed st firstId
+  let firstReads ← f.reviewCalls.get
+  f.reviewCalls.set #[]
+  f.searchCalls.set #[]
+  f.reviews.modify (·.push (1000, review 99999 "alice" "COMMENTED" "Later." headA))
+  let secondId ← importId st "{\"limit\": 100}"
+  Calibration.importStep f.client svc.log 1000
+  let second ← importNamed st secondId
+  let searches ← f.searchCalls.get
+  return checkEq firstReads ((Array.range 100).map (1000 + ·)) "the hundred most recently updated"
+    ++ checkEq (num first ["stats", "imported"]) (some 100) "each a sample"
+    ++ checkEq (← f.reviewCalls.get) (#[1000] ++ (Array.range 20).map (1100 + ·))
+      "the next import: #1000, reviewed since, and the twenty older"
+    ++ checkEq (num second ["stats", "pulls"]) (some 21) "listed"
+    ++ checkEq (num second ["stats", "skipped"]) (some 99) "the rest passed over"
+    ++ checkEq (num second ["stats", "merged"]) (some 1) "the later review joins its sample"
+    ++ checkEq (num second ["stats", "imported"]) (some 20) "the older ones are new samples"
+    ++ checkEq (searches.map (·.2.2)) #[1, 1] "two windows, each the first page of its query"
+    ++ checkEq (searches.map (·.2.1.isSome)) #[false, true] "the second before the first's end"
+
+/-- GitHub's search has a limit of its own: an import listing by reviewer pauses when it is used
+    up, asks nothing more until it resets, and then goes on with its search where it stopped. -/
+def theSearchKeepsToItsLimit : Test := withTempDb do
+  let f ← FakeHistory.ofReviewed ((List.range 120).map fun k => (1000 + k, ["alice"]))
+  let svc ← services f
+  let st ← State.new cfg svc
+  let _ ← putRepo st "{\"trustedReviewers\": [\"alice\"]}"
+  let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+  f.searchLimit.set (some { remaining := 1, resetAt := now + 60 })
+  let id ← importId st "{\"limit\": 110}"
+  Calibration.importStep f.client svc.log 1000
+  let paused ← importNamed st id
+  let callsThen := (← f.searchCalls.get).size
+  Calibration.importStep f.client svc.log 1000
+  let pausedAgain ← importNamed st id
+  let callsAgain := (← f.searchCalls.get).size
+  -- The limit resets.
+  f.searchLimit.set (some { remaining := 30, resetAt := now + 120 })
+  Calibration.importStep f.client svc.log 1000
+  let resumed ← importNamed st id
+  let searches ← f.searchCalls.get
+  return checkEq (str paused ["status"]) (some "running") "paused while listing"
+    ++ checkEq (paused.getObjVal? "pullsListed" |>.toOption) (some .null) "nothing listed yet"
+    ++ check ((str paused ["error"]).any (·.startsWith "paused until")) "and says why"
+    ++ checkEq (str paused ["resetAt"]) (some (isoOfEpoch (now + 60))) "and until when"
+    ++ checkEq callsThen 1 "the one search the limit allowed"
+    ++ checkEq callsAgain 1 "nothing asked while it is used up"
+    ++ checkEq (str pausedAgain ["updatedAt"]) (str paused ["updatedAt"]) "and nothing written"
+    ++ checkEq (str resumed ["status"]) (some "done") "past the reset, it goes on"
+    ++ checkEq (num resumed ["stats", "pulls"]) (some 110) "listing as many as asked for"
+    ++ checkEq (searches.map (·.2.1.isSome)) #[false, true]
+      "from where the search stopped, not from the start"
+    ++ checkEq (resumed.getObjVal? "error" |>.toOption) (some .null) "and no error"
+
 def all : List (String × Test) :=
   [("trustedReviewersAreASetting", trustedReviewersAreASetting),
    ("commentsAreMatchedByPlace", commentsAreMatchedByPlace),
@@ -803,6 +1066,11 @@ def all : List (String × Test) :=
    ("runsAreAggregated", runsAreAggregated),
    ("aRateLimitedPostWaits", aRateLimitedPostWaits),
    ("narrowingsByKind", narrowingsByKind),
-   ("aForcePushedSampleRunsUnisolated", aForcePushedSampleRunsUnisolated)]
+   ("aForcePushedSampleRunsUnisolated", aForcePushedSampleRunsUnisolated),
+   ("importsAreByReviewerUnlessAsked", importsAreByReviewerUnlessAsked),
+   ("reviewersTakeTurns", reviewersTakeTurns),
+   ("walksStepBack", walksStepBack),
+   ("aLaterImportGoesFurtherBack", aLaterImportGoesFurtherBack),
+   ("theSearchKeepsToItsLimit", theSearchKeepsToItsLimit)]
 
 end DiffReviewerTest.Calibration

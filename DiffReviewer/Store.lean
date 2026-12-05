@@ -253,14 +253,14 @@ structure ChargeRow where
   charged_at : String
   deriving Repr
 
-/-- A request to import the samples of a repository's recent closed pull requests, and how far
-    the workers have got with it (`0004`). -/
+/-- A request to import the samples of a repository's closed pull requests, and how far the
+    workers have got with it (`0004`). -/
 @[model (dbName := "calibration_import") (primaryKey := ["id"]) reviewdb]
 structure ImportRow where
   id : String
   owner : String
   name : String
-  /-- How many recent closed pull requests to read. -/
+  /-- How many closed pull requests to read. -/
   pull_limit : Int
   /-- `queued`, `running`, `done`, `failed` or `cancelled`. -/
   status : String
@@ -278,6 +278,12 @@ structure ImportRow where
   /-- When GitHub's rate limit resets, while the import waits for it — refused for the limit, or
       paused under the reserve (`0005`); none otherwise. -/
   reset_at : Option String
+  /-- `byReviewer` or `recent`: how the pull requests are found (`0010`); none, written before,
+      is `recent`. -/
+  mode : Option String
+  /-- While a `byReviewer` import lists its pull requests, each trusted reviewer's search so far,
+      as a JSON array (`0010`); none once listed. -/
+  walks : Option String
   deriving Repr
 
 /-- A set of calibration jobs asked for together (`0004`). -/
@@ -904,10 +910,18 @@ decided_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), \
 pr_error = 'superseded by rubrics in git; ask again' \
 WHERE status = 'pending' AND base_sha IS NULL"]
 
+/-- `0010_import_by_reviewer`: how an import finds its pull requests — the recent closed ones,
+    or a search of each trusted reviewer's — and, while it lists them by reviewer, each search so
+    far. The columns are nullable: an import written before is of the recent ones. -/
+def migration0010 : Db.Migration.Migration where
+  name := "0010_import_by_reviewer"
+  steps := [.addColumn "calibration_import" "mode" { type := .text, nullable := true },
+            .addColumn "calibration_import" "walks" { type := .text, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
-   migration0007, migration0008, migration0009]
+   migration0007, migration0008, migration0009, migration0010]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

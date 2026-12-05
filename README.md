@@ -347,8 +347,13 @@ The platform holds no real credential of GitHub, and agents hold none of the pla
   `CURL_CA_BUNDLE`), and `DIFF_REVIEWER_GITHUB_TOKEN_FILE` holding `kleis`. kleis's
   `diff-reviewer-poster` grant injects the operator's PAT for reading pull requests and posting
   reviews on the repositories it lists, so approved reviews appear under your own name.
-  Calibration's imports read only under `/repos/{owner}/{name}/` too — the closed pull requests,
+  Calibration's imports read under `/repos/{owner}/{name}/` too — the closed pull requests,
   their reviews and review comments, and a compare of two commits — which the same grant allows.
+  An import by reviewer (the default) also asks GitHub's search,
+  `GET /search/issues?q=repo:{owner}/{name} is:pr is:closed reviewed-by:{login}[ updated:<={time}]&sort=updated&order=desc&per_page=100&page={n}`,
+  which names its repository in the query rather than the path: a grant that allows only
+  `/repos/{owner}/{name}/…` refuses it, and the import fails saying so. Until the grant allows
+  that query for the repositories it lists, import with `{"mode": "recent"}`.
 - **The rubrics repository.** The same token reads it, and opens rubric proposals' pull requests
   on it. A private one (`chrisflav/review-rubrics` is) needs the fine-grained PAT behind kleis to
   include it, with **Contents: read** — and, for proposals only, **Contents: write** and **Pull
@@ -604,8 +609,23 @@ reviewed, without being shown that review, and the two are compared.
    never repeat for one repository: deleted and registered again (with `version` 0), it goes on
    from the version it had, so a page that read the old registration is refused by the new.
 2. **Import.** `POST …/calibration/import` with `{"limit": 50}` (the default; at most 200) queues
-   an import of that many of the most recently updated closed pull requests. The workers read it
-   on, 25 pull requests a pass (`GET …/calibration/import` shows how far;
+   an import of that many closed pull requests, found by `mode`:
+   - `byReviewer` (the default) — those the trusted reviewers reviewed. Each reviewer's are found
+     by a GitHub search (`reviewed-by:{login}`), most recently updated first, and taken by turns —
+     the first of each reviewer's, then the second, … — so that one prolific reviewer does not
+     crowd out the others; a pull request two of them reviewed is read once. A pull request an
+     earlier import read and that was not updated since (before that import was asked for) is
+     passed over, counted as `skipped`, and the search goes on past it: importing again reaches
+     further back, while one reviewed again since is read again. GitHub gives at most 1000
+     results a query, however it is paged; so each request is the first page of what was updated
+     when the last page ended or before (`updated:<=`), never a page far into one query, and a
+     reviewer's whole history is reachable. The search has a rate limit of its own, 30 requests a
+     minute: the import pauses when it is used up, and goes on with its search where it stopped.
+     Listing a reviewer's 1000 pull requests passed over costs 10 searches.
+   - `recent` — the most recently updated closed pull requests, whoever reviewed them, every one
+     read again. On a busy repository, 200 of them are a day or two.
+
+   The workers read it on, 25 pull requests a pass (`GET …/calibration/import` shows how far;
    `POST …/calibration/import/{id}/cancel` stops it, keeping what it stored). What one trusted
    reviewer said of one commit — every review they submitted of it, merged — becomes a **sample**
    (`GET …/calibration/samples`): the commit, the merge base of the pull request's base and that
@@ -1023,7 +1043,8 @@ find their commits — the agent's submission checked against them, comment ids 
 kept through every round trip (of reviews and rubrics), the history of a review from draft to post, the checks of a review against its diff,
 the agent CLI against the server on loopback, calibration — trusted reviewers as a versioned
 setting, the import of past reviews (what it keeps and drops, idempotence, deleted samples, the rate
-limit and the budget of a pass), the matcher, runs and their cap, a force-pushed sample run without
+limit and the budget of a pass; by reviewer: turns, each pull request once, a later import reaching
+further back, past what one query gives, and the search's own limit), the matcher, runs and their cap, a force-pushed sample run without
 isolation and scored apart, calibration jobs left alone by
 discovery and never posted by any path, and the aggregates — learned style — the examples
 picked for variety and never of the pull request under review, the style notes read from

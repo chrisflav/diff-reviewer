@@ -606,7 +606,7 @@ def theUiReadsWhatItNeeds : Test := withTempDb do
   let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
   f.limit.set (some { remaining := 4000, resetAt := now + 600 })
   f.rateLimited.set [11]
-  let limitedId ← importId st
+  let limitedId ← importId st DiffReviewerTest.Calibration.recent
   Calibration.importStep f.client svc.log 100
   let limited ← importNamed st limitedId
   f.limit.set (some { remaining := 4000, resetAt := now - 1 })

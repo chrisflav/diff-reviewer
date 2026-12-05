@@ -391,11 +391,19 @@ export type CalibrationScope = "full" | "partial" | "decision";
 
 export type CalibrationImportStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
+/**
+ * How an import finds its closed pull requests: those the trusted reviewers reviewed, by a search
+ * of each one's, taken by turns (`byReviewer`), or the most recently updated (`recent`).
+ */
+export type CalibrationImportMode = "byReviewer" | "recent";
+
 export interface CalibrationImport {
   id: string;
   owner: string;
   name: string;
   limit: number;
+  /** Absent before API 1.1.0, when every import was of the recent ones. */
+  mode?: CalibrationImportMode | string;
   status: CalibrationImportStatus | string;
   /** The closed pull requests found, once listed. */
   pullsListed: number | null;
@@ -403,8 +411,8 @@ export interface CalibrationImport {
   /** How many times reading the next pull request has failed; at 3 it is skipped. */
   failures: number;
   /**
-   * `pulls`, `reviews`, `imported`, `merged`, `known`, `deleted`, `empty`, `unreachable`,
-   * `unreadable`, `droppedLeft`, `droppedOutdated`, `droppedReplies`.
+   * `pulls`, `skipped`, `reviews`, `imported`, `merged`, `known`, `deleted`, `empty`,
+   * `unreachable`, `unreadable`, `droppedLeft`, `droppedOutdated`, `droppedReplies`.
    */
   stats: Record<string, number>;
   /**
@@ -771,13 +779,20 @@ export const api = {
       `${rubrics(owner, name)}/compare?base=${seg(base)}&head=${seg(head)}`,
     ),
 
-  /** Queue an import of the `limit` (default 50, at most 200) most recent closed pull requests. */
-  importCalibration: (owner: string, name: string, limit?: number) =>
-    request<CalibrationImport>(
-      "POST",
-      `${calibration(owner, name)}/import`,
-      limit === undefined ? {} : { limit },
-    ),
+  /**
+   * Queue an import of `limit` (default 50, at most 200) closed pull requests: those the trusted
+   * reviewers reviewed (`byReviewer`, the default), or the most recently updated (`recent`).
+   */
+  importCalibration: (
+    owner: string,
+    name: string,
+    limit?: number,
+    mode?: CalibrationImportMode,
+  ) =>
+    request<CalibrationImport>("POST", `${calibration(owner, name)}/import`, {
+      ...(limit === undefined ? {} : { limit }),
+      ...(mode === undefined ? {} : { mode }),
+    }),
   /** Stop a queued or running import; what it stored stays. */
   cancelCalibrationImport: (owner: string, name: string, id: string) =>
     request<CalibrationImport>("POST", `${calibration(owner, name)}/import/${seg(id)}/cancel`, {}),

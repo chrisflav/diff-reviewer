@@ -155,7 +155,7 @@ export function countsComments(s: CalibrationScore): boolean {
 
 /** What an import is doing, for its status line. */
 export type ImportState =
-  | { kind: "paused"; until: string | null; why: string }
+  | { kind: "paused"; until: string | null; why: string; search: boolean }
   | { kind: "rateLimited"; why: string }
   | { kind: "retrying"; why: string }
   | { kind: "active" }
@@ -163,15 +163,17 @@ export type ImportState =
 
 /**
  * An import's state: a queued or running one whose last pass stopped short says why in `error`,
- * which the workers word as `paused until <time>: …` under the reserve and `GitHub's rate limit
- * (…)` when GitHub refused. Either goes on by itself.
+ * which the workers word as `paused until <time>: …` under the reserve or when GitHub's search
+ * limit is used up (`search`), and `GitHub's rate limit (…)` when GitHub refused. Each goes on by
+ * itself.
  */
 export function importState(i: Pick<CalibrationImport, "status" | "error">): ImportState {
   if (i.status !== "queued" && i.status !== "running") return { kind: "ended", status: i.status };
   const why = i.error;
   if (why === null || why === "") return { kind: "active" };
   const paused = /^paused until (\S+):\s/.exec(why);
-  if (paused !== null) return { kind: "paused", until: paused[1] ?? null, why };
+  if (paused !== null)
+    return { kind: "paused", until: paused[1] ?? null, why, search: /GitHub's search/.test(why) };
   if (/rate limit/i.test(why)) return { kind: "rateLimited", why };
   return { kind: "retrying", why };
 }
@@ -229,6 +231,12 @@ export function importLive(i: Pick<CalibrationImport, "status">): boolean {
 /** The counts an import keeps, in the order shown, with what each means (from the README). */
 export const importStats: { key: string; label: string; means: string }[] = [
   { key: "pulls", label: "pull requests", means: "Closed pull requests listed to be read." },
+  {
+    key: "skipped",
+    label: "passed over",
+    means:
+      "Pull requests a search found that an earlier import read, not updated since: not read again.",
+  },
   {
     key: "reviews",
     label: "reviews",
