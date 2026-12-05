@@ -50,6 +50,14 @@ export function displayPath(f: DiffFile): string {
   return f.newPath ?? f.oldPath ?? "(unnamed)";
 }
 
+/**
+ * How many digits the widest of line numbers up to `max` takes, between 3 and 7: the width of a
+ * diff's number columns, as a class (no inline styles).
+ */
+export function numberDigits(max: number): number {
+  return Math.min(7, Math.max(3, String(max).length));
+}
+
 /** Lines of a file's hunks; what "large" is measured in. */
 export function lineCount(f: DiffFile): number {
   return f.hunks.reduce((n, h) => n + h.lines.length, 0);

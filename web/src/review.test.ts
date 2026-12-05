@@ -4,6 +4,7 @@ import { parseDiff } from "./diff";
 import {
   align,
   canKeepBoth,
+  commentExcerpt,
   commentProblem,
   freeze,
   fromJson,
@@ -15,6 +16,7 @@ import {
   rebase,
   resolve,
   sameReview,
+  suggestionLines,
   suggestionWarningFor,
   thaw,
   toLocal,
@@ -625,5 +627,60 @@ describe("suggestionWarningFor", () => {
     expect(suggestionWarningFor([w], { ...c, suggestion: "a\nb\nc\nd" })).toBeNull();
     const { suggestion: _, ...plain } = c;
     expect(suggestionWarningFor([w], plain)).toBeNull();
+  });
+});
+
+describe("commentExcerpt", () => {
+  it("gives a comment's first words on one line", () => {
+    expect(commentExcerpt({ file: "a", start_line: 1, end_line: 1, body: "Two\n  lines." })).toBe(
+      "Two lines.",
+    );
+    const long = "é".repeat(100);
+    expect(commentExcerpt({ file: "a", start_line: 1, end_line: 1, body: long })).toBe(
+      `${"é".repeat(80)}…`,
+    );
+  });
+
+  it("names a bare suggestion", () => {
+    const c = { file: "a", start_line: 1, end_line: 1, body: " " };
+    expect(commentExcerpt({ ...c, suggestion: "x" })).toBe("Suggested change");
+    expect(commentExcerpt(c)).toBe("");
+  });
+});
+
+describe("suggestionLines", () => {
+  it("puts the replaced lines, by their numbers in the head, before the new ones", () => {
+    const lines = suggestionLines("a\nb", "c\nd\ne", 10);
+    expect(lines.map((l) => [l.kind, l.line, l.text])).toEqual([
+      ["del", 10, "a"],
+      ["del", 11, "b"],
+      ["add", 10, "c"],
+      ["add", 11, "d"],
+      ["add", 12, "e"],
+    ]);
+    // Not as many lines come as go: no pairs, no marks.
+    expect(lines.some((l) => l.changed !== undefined)).toBe(false);
+  });
+
+  it("shows an empty suggestion as a deletion, and only new lines when the old are not known", () => {
+    expect(suggestionLines("a\nb", "", 3).map((l) => l.kind)).toEqual(["del", "del"]);
+    expect(suggestionLines(null, "x", 3)).toEqual([{ kind: "add", line: 3, text: "x" }]);
+  });
+
+  it("marks the words that changed in a pair of lines", () => {
+    const [del, add] = suggestionLines("open A LinearMap Module", "open A Module", 26);
+    expect(del?.changed).toEqual({ from: 7, to: 17 });
+    expect(add?.changed).toEqual({ from: 7, to: 7 });
+    // Whole words: `mem` and `_` differ, not a part of a word.
+    const [d2, a2] = suggestionLines("intro l (rs, mem, len)", "intro l (rs, _, len)", 1);
+    expect(d2?.changed).toEqual({ from: 13, to: 16 });
+    expect(a2?.changed).toEqual({ from: 13, to: 14 });
+    const [d3] = suggestionLines("Depth over rings", "Depth of rings", 1);
+    expect(d3?.changed).toEqual({ from: 6, to: 10 });
+  });
+
+  it("marks nothing in lines that are the same, or have nothing in common", () => {
+    const lines = suggestionLines("same\nabc", "same\nxyz", 1);
+    expect(lines.every((l) => l.changed === undefined)).toBe(true);
   });
 });

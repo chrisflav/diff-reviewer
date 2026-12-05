@@ -586,14 +586,41 @@ button.lnum[aria-pressed="true"] {
   text-decoration: underline;
 }
 
-tr.anchor td {
-  padding: 6px 8px;
+/*
+ * A comment thread under the line it ends on, across the diff, as GitHub has it: the line number
+ * columns stay empty, so that the comments start where the code does.
+ */
+table.lines > tbody > tr.anchor > td {
+  padding: 0;
   border-top: 1px solid var(--rule);
   border-bottom: 1px solid var(--rule);
   background: var(--page);
   white-space: normal;
   font-family: var(--ui);
   font-size: 1.15em;
+}
+
+table.lines > tbody > tr.anchor > td.thread {
+  border-left: 3px solid var(--rule);
+}
+
+/* Child selectors: a suggestion's own table of lines is not a thread. */
+tr.anchor > td.thread > .comment {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  max-width: none;
+  margin: 0;
+  padding: 6px 8px 8px 1px;
+}
+
+tr.anchor > td.thread > .comment + .comment {
+  border-top: 1px solid var(--rule);
+}
+
+/* Back to the size of the diff's own lines. */
+tr.anchor table.lines {
+  font-size: calc(1em / 1.15);
 }
 
 .comment {
@@ -608,33 +635,69 @@ tr.anchor td {
 .comment header {
   display: flex;
   flex-wrap: wrap;
-  justify-content: space-between;
+  align-items: center;
   gap: 4px 8px;
+}
+
+.comment header.foldable {
+  cursor: pointer;
+}
+
+.comment header .fold {
+  padding: 0 4px;
+  min-width: 2.2ch;
+}
+
+.comment .excerpt {
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .comment .tools {
   display: flex;
   gap: 6px;
+  margin-left: auto;
 }
 
 .comment .body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin: 6px 0;
+  max-width: 100ch;
 }
 
 .comment figure.suggestion {
   margin: 6px 0 0;
 }
 
-.comment figure.suggestion pre {
-  font-family: var(--data);
-  background: var(--add-bg);
-  border-left: 3px solid var(--accent);
-  font-size: 0.85em;
-  padding: 6px 8px;
-  margin: 2px 0 0;
-  overflow-x: auto;
+.comment figure.suggestion > .code {
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: var(--raised);
+  margin-top: 2px;
+}
+
+.comment figure.suggestion .note {
+  margin: 0;
+  padding: 2px 8px;
+}
+
+/* What changed between a replaced line and the line that replaces it. */
+.comment figure.suggestion mark {
+  color: inherit;
+  border-radius: 2px;
+}
+
+.comment figure.suggestion tr.del mark {
+  background: var(--del-num);
+}
+
+.comment figure.suggestion tr.add mark {
+  background: var(--add-num);
 }
 
 .comment-form {

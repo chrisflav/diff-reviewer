@@ -290,10 +290,11 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     return { allowed, descriptions, note: null, stored };
   }, [rubricWanted, rubric, rubricError, job?.prType, stored]);
 
-  // A comment picked in the list: its file is unfolded, and focus goes to it once it is drawn.
-  const [reveal, setReveal] = useState<{ file: string } | null>(null);
+  // A comment picked in the list: its file and the comment are unfolded, and focus goes to it once
+  // it is drawn.
+  const [reveal, setReveal] = useState<{ file: string; key?: number } | null>(null);
   const showComment = useCallback((c: LocalComment) => {
-    setReveal({ file: c.file });
+    setReveal({ file: c.file, key: c[KEY] });
     let tries = 0;
     const go = () => {
       const el = document.getElementById(`comment-${c[KEY]}`);
@@ -1100,7 +1101,7 @@ function DiffSection({
   selection: Selection | null;
   setSelection: (f: (s: Selection | null) => Selection | null) => void;
   actions: CommentActions;
-  reveal: { file: string } | null;
+  reveal: { file: string; key?: number } | null;
 }) {
   const onSelect = useCallback(
     (file: string, line: number, extend: boolean) =>
