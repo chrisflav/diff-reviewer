@@ -5,9 +5,10 @@ import Lean.Data.Json
 open Lean (Json)
 
 /-!
-# The agent's side: `diff-reviewer agent show|diff|submit|proposal`
+# The agent's side: `diff-reviewer agent show|diff|submit|proposal|try-suggestion`
 
-What a reviewing agent runs inside its orchestra sandbox. Each subcommand is one request to the
+What a reviewing agent runs inside its orchestra sandbox. `agent try-suggestion` checks a
+suggestion where the agent runs (see its section); each other subcommand is one request to the
 platform's agent API (`/api/agent/v1/repos/{owner}/{name}/pulls/{pr}…`), made with curl so that it
 goes through the proxy and CA bundle the sandbox is set up with. `agent proposal show|submit` are
 a rubric proposal's, of the repository and the job
@@ -91,11 +92,9 @@ def request (cfg : Config) (method slug pr suffix : String) (body : Option Strin
   return (← Http.send { method, url, headers, body }).mapError (·.message)
 
 /-- What `submit` says on standard error of an accepted review, beside the JSON on standard
-    output: the answer's `message`, the one line a person reads, then each of its `warnings`. -/
+    output: the answer's `message`, the one line a person reads. -/
 def submittedLines (answer : Json) : List String :=
-  let message := (answer.getObjValAs? String "message").toOption.toList
-  let warnings := ((answer.getObjValAs? (Array String) "warnings").toOption.getD #[]).toList
-  message ++ warnings.map (s!"warning: " ++ ·)
+  (answer.getObjValAs? String "message").toOption.toList
 
 /-- Make one request and print its answer; answers the exit code. With `summary`, an accepted
     answer is also said in a line on standard error (`submittedLines`). -/
@@ -184,6 +183,130 @@ def submitProposal (slug path job : String) : IO UInt32 := do
   match parseProposal contents with
   | .error e => fail e
   | .ok j => callProposal "POST" slug job (some j.compress)
+
+/-! ## `agent try-suggestion`
+
+A suggestion checked before it is submitted: the file with the suggestion applied, written to a
+scratch directory, never to the checkout (which may be read-only), and elaborated as the
+repository would. For a Lake project that is `lean` on the patched copy with `LEAN_PATH` the
+checkout's build, as `lake env` sets it — but not through `lake env`, which elaborates a
+`lakefile.lean` into `.lake/` and may fetch missing packages, which a read-only checkout refuses.
+A checkout with no build is reported, not built: building is the agent's call to make. -/
+
+/-- `contents` with lines `start`..`stop` (from 1, both included) replaced by `suggestion`, as
+    GitHub applies a suggestion: an empty one deletes them. -/
+def applySuggestion (contents : String) (start stop : Nat) (suggestion : String) :
+    Except String String := do
+  let pieces := contents.splitOn "\n"
+  -- A file that ends in a newline has an empty last piece, which is no line.
+  let endsInNewline := pieces.length > 1 && pieces.getLast? == some ""
+  let lines := if endsInNewline then pieces.dropLast else pieces
+  unless 1 ≤ start && start ≤ stop && stop ≤ lines.length do
+    throw s!"lines {start}-{stop} are not lines of the file, which has {lines.length}"
+  let new := if suggestion.isEmpty then [] else suggestion.splitOn "\n"
+  let out := lines.take (start - 1) ++ new ++ lines.drop stop
+  return "\n".intercalate out ++ (if endsInNewline then "\n" else "")
+
+/-- The innermost directory holding `dir` (itself included) with a `lakefile.lean` or a
+    `lakefile.toml`: the Lake project a file of `dir` belongs to. -/
+partial def findLakeRoot (dir : System.FilePath) : IO (Option System.FilePath) := do
+  if (← (dir / "lakefile.lean").pathExists) || (← (dir / "lakefile.toml").pathExists) then
+    return some dir
+  match dir.parent with
+  | some p => if p == dir then return none else findLakeRoot p
+  | none => return none
+
+/-- The `LEAN_PATH` of the Lake project at `root`, as far as it is built: its own build's
+    `.lake/build/lib/lean` and each package's, the ones that exist. -/
+def leanPathOf (root : System.FilePath) : IO (List System.FilePath) := do
+  let own := root / ".lake" / "build" / "lib" / "lean"
+  let pkgs := root / ".lake" / "packages"
+  let mut out := if ← own.isDir then [own] else []
+  if ← pkgs.isDir then
+    let entries := (← pkgs.readDir).qsort (·.fileName < ·.fileName)
+    for e in entries do
+      let lib := e.path / ".lake" / "build" / "lib" / "lean"
+      if ← lib.isDir then out := out ++ [lib]
+  return out
+
+/-- `text` with every occurrence of `old` replaced by `new`. -/
+private def replaceAll (text old new : String) : String :=
+  new.intercalate (text.splitOn old)
+
+/-- What checking a suggestion came to. -/
+inductive TryOutcome where
+  /-- It could not be checked, and why. -/
+  | cannot (why : String)
+  /-- The checker ran: whether it found no error, and what it said. -/
+  | checked (ok : Bool) (said : String)
+  deriving Repr, BEq
+
+/-- `lean` on `patched`, written into the scratch directory `dir` under `file`'s name, at the
+    project `root` with `leanPath`; what it said names the copy as `file`. -/
+private def runLean (dir root : System.FilePath) (leanPath : List System.FilePath)
+    (file patched : String) : IO TryOutcome := do
+  let copy := dir / ((file : System.FilePath).fileName.getD "Suggestion.lean")
+  IO.FS.writeFile copy patched
+  let out ← try
+      IO.Process.output { cmd := "lean", args := #[copy.toString], cwd := root
+                          env := #[("LEAN_PATH", some (System.SearchPath.toString leanPath))] }
+    catch e => return .cannot s!"`lean` did not run: {e}"
+  return .checked (out.exitCode == 0) (replaceAll (out.stdout ++ out.stderr) copy.toString file)
+
+/-- Check `suggestion` for lines `start`..`stop` of `file`: elaborate the patched copy, and answer
+    what the checker said, with the copy's path written as `file`'s. An error is a mistake of the
+    input: no such file, or no such lines. -/
+def checkSuggestion (file : String) (start stop : Nat) (suggestion : String) :
+    IO (Except String TryOutcome) := do
+  let path : System.FilePath := file
+  unless ← path.pathExists do return .error s!"{file} does not exist"
+  let patched ← match applySuggestion (← IO.FS.readFile path) start stop suggestion with
+    | .ok p => pure p
+    | .error e => return .error s!"{file}: {e}"
+  let abs ← IO.FS.realPath path
+  let some root ← findLakeRoot (abs.parent.getD ".")
+    | return .ok (.cannot s!"{file} is in no Lake project, and no other checker is known")
+  let leanPath ← leanPathOf root
+  if leanPath.isEmpty then
+    return .ok (.cannot s!"{root} has no build (.lake/build/lib/lean, nor a package's): run \
+`lake exe cache get` (Mathlib, and a project depending on it) or `lake build` there first, if the \
+checkout may be written")
+  let dir ← IO.FS.createTempDir
+  try .ok <$> runLean dir root leanPath file patched finally IO.FS.removeDirAll dir
+
+/-- `agent try-suggestion`: check the suggestion in `suggestionPath` (`-` for standard input) and
+    print what the checker said. Exits 0 when it found no error, 1 when it did (or when the input
+    is wrong), and 2 when it cannot check: no Lake project, no build, no `lean`. -/
+def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String) : IO UInt32 := do
+  let suggestion ← if suggestionPath == "-" then (← IO.getStdin).readToEnd
+    else IO.FS.readFile suggestionPath
+  -- A suggestion holds no newline after its last line, which an editor's file does.
+  let suggestion := (suggestion.dropSuffix "\n").toString
+  match ← checkSuggestion file start stop suggestion with
+  | .error e => fail e
+  | .ok (.cannot why) =>
+    IO.eprintln s!"cannot check: {why}; submit the suggestion marked \"Untested.\""
+    return 2
+  | .ok (.checked ok said) =>
+    IO.print said
+    (← IO.getStdout).flush
+    let shift : Int := (if suggestion.isEmpty then 0 else (suggestion.splitOn "\n").length) -
+      ((stop + 1 - start : Nat) : Int)
+    if shift != 0 then
+      IO.eprintln s!"note: the messages number the patched file: line {stop + 1} of {file} is \
+its line {(stop + 1 : Int) + shift}"
+    if ok then
+      IO.eprintln s!"{file}: no errors with the suggestion for lines {start}-{stop}"
+      return 0
+    return 1
+
+/-- `agent try-suggestion`'s flags: `--start <n> --end <m> --suggestion <file>`. -/
+def trySuggestionFlags : List String → Option (Nat × Nat × String)
+  | ["--start", a, "--end", b, "--suggestion", s] => do
+    let a ← a.toNat?
+    let b ← b.toNat?
+    return (a, b, s)
+  | _ => none
 
 /-- `["--job", id]`: the trailing flag every subcommand requires, since the platform answers only
     a request that names its job. -/

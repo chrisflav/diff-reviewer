@@ -237,23 +237,41 @@ def Review.checkCategories (r : Review) (allowed : List String)
         throw s!"comment {i + 1}: '{cat}' is not a category of the rubric; it is one of \
 {", ".intercalate allowed}"
 
-/-- What looks like a mistake in `r`'s suggestions, without being one for certain: a suggestion
-    replaces its comment's whole range, so one with fewer lines than the range deletes the lines it
-    leaves out when it is applied — which may be meant, and so is a warning, not a refusal. An
-    empty suggestion is taken as meant: it is posted as a block with no line, which deletes the
-    whole range (`GitHub.suggestionBlock`). -/
-def Review.suggestionWarnings (r : Review) : List String :=
+/-- A suggestion with fewer lines than the range it replaces: applying it deletes the lines it
+    leaves out. That may be meant — a tactic proof made a term proof — or a line forgotten, which
+    only a person reading the draft can tell; the agent is not told of it. -/
+structure SuggestionWarning where
+  /-- The comment's position in the review, from 1. -/
+  index : Nat
+  /-- The comment's id, when it has one. -/
+  id : Option String
+  file : String
+  range : LineRange
+  /-- How many lines the suggestion has. -/
+  lines : Nat
+  deriving Repr, BEq
+
+/-- The warning in words, as a person reads it beside the comment: "replaces lines 56–59 with 2
+    lines". -/
+def SuggestionWarning.message (w : SuggestionWarning) : String :=
+  s!"replaces lines {w.range.startLine}–{w.range.endLine} with {w.lines} \
+line{if w.lines == 1 then "" else "s"}"
+
+def SuggestionWarning.toJson (w : SuggestionWarning) : Lean.Json :=
+  .mkObj [("comment", w.index), ("id", (w.id.map Lean.Json.str).getD .null), ("file", w.file),
+    ("startLine", w.range.startLine), ("endLine", w.range.endLine), ("lines", w.lines),
+    ("message", w.message)]
+
+/-- The suggestions of `r` with fewer lines than their ranges (`SuggestionWarning`), computed
+    whenever a job is read, never stored. An empty suggestion is taken as meant: it is posted as a
+    block with no line, which deletes the whole range (`GitHub.suggestionBlock`). -/
+def Review.suggestionWarnings (r : Review) : List SuggestionWarning :=
   r.comments.zipIdx.filterMap fun (c, i) => do
     let s ← c.suggestion
     guard !s.isEmpty
     let lines := (s.splitOn "\n").length
-    let range := c.range.endLine + 1 - c.range.startLine
-    guard (lines < range)
-    let (a, b) := (c.range.startLine, c.range.endLine)
-    some s!"comment {i + 1} ({c.file}:{a}-{b}): the suggestion has {lines} \
-line{if lines == 1 then "" else "s"} and replaces all {range} lines {a}-{b}, so applying it \
-deletes {range - lines} of them; repeat every line of the range as it should read, unchanged \
-ones too, unless deleting them is meant"
+    guard (lines < c.range.endLine + 1 - c.range.startLine)
+    some { index := i + 1, id := c.id, file := c.file, range := c.range, lines }
 
 /-- A fresh comment id: 4 random bytes, hex-encoded. Short, since a person reads them in the API
     and the history; 2^32 is plenty for at most `maxInlineComments` comments. -/

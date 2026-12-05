@@ -244,6 +244,24 @@ export interface Revision {
   createdAt: string;
 }
 
+/**
+ * A suggestion with fewer lines than the range it replaces, which deletes the lines it leaves
+ * out: meant (a tactic proof made a term proof), or a line forgotten. For the person approving the
+ * draft; the agent is not told (API 1.2.0).
+ */
+export interface SuggestionWarning {
+  /** The comment's position in the review, from 1. */
+  comment: number;
+  id: string | null;
+  file: string;
+  startLine: number;
+  endLine: number;
+  /** How many lines the suggestion has. */
+  lines: number;
+  /** "replaces lines 56–59 with 2 lines". */
+  message: string;
+}
+
 export interface Job {
   id: string;
   owner: string;
@@ -256,6 +274,11 @@ export interface Job {
   review: Review | null;
   /** Why the stored review could not be read, when it could not. */
   reviewError: string | null;
+  /**
+   * The review's short suggestions, computed from it as stored whenever the job is read. Absent
+   * from a server older than API 1.2.0.
+   */
+  suggestionWarnings?: SuggestionWarning[];
   /** Sent back with every write, so that a stale page gets a 409 instead of overwriting. */
   version: number;
   createdAt: string;

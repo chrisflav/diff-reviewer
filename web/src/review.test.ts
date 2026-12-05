@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { InlineComment, Review } from "./api";
+import type { InlineComment, Review, SuggestionWarning } from "./api";
 import { parseDiff } from "./diff";
 import {
   align,
@@ -15,6 +15,7 @@ import {
   rebase,
   resolve,
   sameReview,
+  suggestionWarningFor,
   thaw,
   toLocal,
   toReview,
@@ -587,5 +588,42 @@ describe("rebase", () => {
       expect(out).toContain("a:5-5 A theirs");
     }
     expect(lines(resolve(r.review, c, "mine"))).toContain("a:5-5 A mine");
+  });
+});
+
+describe("suggestionWarningFor", () => {
+  const c: InlineComment = {
+    file: "A.lean",
+    start_line: 56,
+    end_line: 59,
+    body: "",
+    suggestion: "a\nb",
+    id: "k",
+  };
+  const w: SuggestionWarning = {
+    comment: 1,
+    id: "k",
+    file: "A.lean",
+    startLine: 56,
+    endLine: 59,
+    lines: 2,
+    message: "replaces lines 56–59 with 2 lines",
+  };
+
+  it("finds the warning of the comment it was computed for", () => {
+    expect(suggestionWarningFor([w], c)).toBe("replaces lines 56–59 with 2 lines");
+    expect(suggestionWarningFor(undefined, c)).toBeNull();
+    expect(suggestionWarningFor([], c)).toBeNull();
+    const { id: _, ...unnamed } = c;
+    expect(suggestionWarningFor([{ ...w, id: null }], unnamed)).toBe(w.message);
+  });
+
+  it("leaves it out once the comment is another", () => {
+    expect(suggestionWarningFor([w], { ...c, id: "other" })).toBeNull();
+    expect(suggestionWarningFor([w], { ...c, file: "B.lean" })).toBeNull();
+    expect(suggestionWarningFor([w], { ...c, end_line: 58 })).toBeNull();
+    expect(suggestionWarningFor([w], { ...c, suggestion: "a\nb\nc\nd" })).toBeNull();
+    const { suggestion: _, ...plain } = c;
+    expect(suggestionWarningFor([w], plain)).toBeNull();
   });
 });

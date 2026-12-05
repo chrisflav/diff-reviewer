@@ -1312,13 +1312,13 @@ waits, approved, for a person to post it again."
   | _ => s!"Accepted ({named}): the job is {job.statusRaw}."
 
 /-- What `agent submit` answers for an accepted review: the job, its version and status, where it
-    was posted (`postedUrl`, once it was), what it became in a sentence (`message`), and the
-    `warnings` of what looks like a mistake but was accepted (`Review.suggestionWarnings`). -/
-def submittedJson (job : Job) (review : Review) (message : String) : List (String × Json) :=
+    was posted (`postedUrl`, once it was), and what it became in a sentence (`message`). Nothing
+    of what a person may question in it (`Review.suggestionWarnings`): the agent cannot submit
+    again, and the person approving the draft is shown it instead. -/
+def submittedJson (job : Job) (message : String) : List (String × Json) :=
   [("jobId", job.id), ("version", job.version), ("status", job.statusRaw),
    ("error", (job.error.map Json.str).getD .null),
-   ("postedUrl", (job.postedUrl.map Json.str).getD .null), ("message", message),
-   ("warnings", .arr (review.suggestionWarnings.map Json.str).toArray)]
+   ("postedUrl", (job.postedUrl.map Json.str).getD .null), ("message", message)]
 
 /-- A sub-run's partial review, checked as the agent's review is — against the rubric commit its
     job fanned out under, with `prType` the job's (or left out) — and, for a category's sub-run,
@@ -1389,7 +1389,7 @@ give every comment the category '{c}'" .badRequest
 sub-runs' into the job's review once they are all in. " ++
     if running then s!"Job {job.id} is still running." else submittedMessage after
   return .json (.mkObj ([("subRun", (sub.key : Json)), ("subRunStatus", "submitted")] ++
-    submittedJson after review message))
+    submittedJson after message))
 
 /-- The agent's review. The body is `{"headSha", "prType", "review"}`; the job must be running and
     at that head. `prType` must be a type of the rubric at the commit the job is pinned to (or
@@ -1448,7 +1448,7 @@ show` first")
     | .ok j => pure j
     | .error e => return updateReply (.error e)
   let job ← Workers.afterDraft st.services job
-  return .json (.mkObj (submittedJson job review (submittedMessage job)))
+  return .json (.mkObj (submittedJson job (submittedMessage job)))
 
 private def agentRoute (st : State) (r : Req) : IO Reply := do
   -- A rubric proposal's routes take the proposals' agent token, and every other the agent token.

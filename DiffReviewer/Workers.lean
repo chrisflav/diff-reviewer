@@ -563,13 +563,22 @@ not comment on what is fine.
   reproduce every line of that range exactly as the new file should read, the lines it leaves
   unchanged included: a line of the range it leaves out is deleted when the suggestion is applied.
   To delete the range, give an empty suggestion; to insert lines, repeat the range's lines with
-  the new ones among them. `agent submit` warns of a suggestion with fewer lines than its range,
-  but accepts it, and an accepted review cannot be submitted again: count before submitting.
-- A comment with a `suggestion` does not say what the suggestion does: the reader sees the
-  change. Most suggestions need no words, and their `body` is empty or nearly so. Say briefly why,
-  when that is not plain, and say so when the suggestion is optional or only a guess; never
-  describe the change it shows. Not ``\"body\": \"Use `le_of_eq` here.\"`` with a suggestion that
-  uses `le_of_eq`, but `\"body\": \"\"` with the same suggestion.
+  the new ones among them.
+- The `body` of a comment with a `suggestion` carries only what the change does not show: why it
+  is better, when that is not plain, and a qualifier, \"Optional.\" or \"Untested.\". Never say
+  what the suggestion does or ask for what it already does: the reader sees the change. Most
+  suggestions need no words: leave `body` empty.
+  - Not ``\"Use `le_of_eq` here.\"``, with a suggestion that uses `le_of_eq`, but `\"\"`.
+  - Not \"Could you please name this after the equality version, and add a docstring?\", with a
+    suggestion that renames it and adds the docstring, but `\"\"`.
+  - Not ``\"Untested, but I think this works without the `simp only … at this`.\"``, with a
+    suggestion that drops it, but `\"Untested.\"`.
+- Check every code suggestion before you submit it, when the environment lets you: apply it to a
+  scratch copy of the file and check the copy as the repository would. For a Lean file,
+  `diff-reviewer agent try-suggestion <file> --start <n> --end <m> --suggestion <file>`
+  elaborates the file with lines `n`..`m` replaced by the suggestion, against the checkout's
+  build, and prints the errors; it exits 2 when it cannot check (no build, no `lean`). A
+  suggestion you could not check says \"Untested.\" in its `body`; one that fails, you fix or drop.
 - At most 200 inline comments: if you have more, merge related ones or drop the least important.
 - A review is posted only after the platform accepts it; a person may edit it first.
 

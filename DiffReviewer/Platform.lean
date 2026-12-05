@@ -385,11 +385,15 @@ private def optStr : Option String → Json
   | some s => .str s
   | none   => .null
 
+/-- A job as the API answers it. `suggestionWarnings` is computed from the review as it is read
+    (`Review.suggestionWarnings`), for the person approving the draft; it is not stored, and the
+    agent is never told of it. -/
 def Job.toJson (j : Job) : Json :=
-  let (review, reviewError) : Json × Json := match j.review? with
-    | none            => (.null, .null)
-    | some (.ok r)    => (r.toJson, .null)
-    | some (.error e) => (.null, .str e)
+  let (review, reviewError, warnings) : Json × Json × Json := match j.review? with
+    | none            => (.null, .null, .arr #[])
+    | some (.ok r)    =>
+      (r.toJson, .null, .arr (r.suggestionWarnings.map SuggestionWarning.toJson).toArray)
+    | some (.error e) => (.null, .str e, .arr #[])
   let incremental : List (String × Json) :=
     [("previousJob", optStr j.previousJob), ("incrementalSince", optStr j.incrementalSince),
      ("incrementalCommits",
@@ -399,6 +403,7 @@ def Job.toJson (j : Job) : Json :=
     ("id", j.id), ("owner", j.owner), ("name", j.name), ("prNumber", j.prNumber),
     ("headSha", optStr j.headSha), ("status", j.statusRaw),
     ("queueEntry", optStr j.queueEntry), ("review", review), ("reviewError", reviewError),
+    ("suggestionWarnings", warnings),
     ("version", j.version), ("createdAt", j.createdAt), ("updatedAt", j.updatedAt),
     ("baseSha", optStr j.baseSha), ("title", optStr j.title), ("prBody", optStr j.prBody),
     ("error", optStr j.error), ("prType", optStr j.prType), ("attempts", j.attempts),

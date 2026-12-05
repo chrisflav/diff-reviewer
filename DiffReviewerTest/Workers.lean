@@ -289,8 +289,8 @@ def anAgentReviewsAndItIsPosted : Test := withTempDb do
 {versionOf submitted}): a person reads it, may edit it, and approves it before it is posted to \
 GitHub.") "the answer says it waits for a person"
     ++ checkEq (versionOf submitted) (versionOf job) "the job's version, in the answer"
-    ++ check (((bodyJson submitted).getObjValAs? (Array String) "warnings").toOption == some #[])
-      "no warnings"
+    ++ check (((bodyJson submitted).getObjVal? "warnings").toOption.isNone)
+      "the answer warns of nothing: the agent cannot submit again"
     ++ checkEq (field shown "body") (some "Widgets.") "the description, without its comments"
     ++ checkEq (field job "prBody") (some "Widgets.\n<!-- the template -->")
       "the job keeps it as GitHub gave it"
@@ -543,15 +543,109 @@ def shortSuggestionsAreWarnedOf : Test := do
     { file := "A.lean", range := { startLine := s, endLine := e }, body := "x", suggestion := sg }
   let r : Review := { decision := .comment, body := "b"
                     , comments := [c 3 5 (some "a\nb\nc"), c 3 5 (some "a"), c 3 5 (some ""),
-                                   c 4 4 (some "a\nb"), c 4 4 none, c 1 3 (some "a\nb")] }
+                                   c 4 4 (some "a\nb"), c 4 4 none,
+                                   { c 56 59 (some "a\nb") with id := some "k" }] }
   let ws := r.suggestionWarnings
-  return checkEq ws.length 2 "the warnings"
-    ++ check (ws.head?.any (·.startsWith "comment 2 (A.lean:3-5): the suggestion has 1 line and \
-replaces all 3 lines 3-5, so applying it deletes 2 of them")) "the first, saying what it deletes"
-    ++ check (ws[1]?.any (·.startsWith "comment 6 (A.lean:1-3)")) "the second"
+  return checkEq (ws.map (·.message)) ["replaces lines 3–5 with 1 line",
+      "replaces lines 56–59 with 2 lines"] "the warnings, in words"
+    ++ checkEq (ws.map (·.index)) [2, 6] "the comments they are of"
+    ++ checkEq (ws.map (·.id)) [none, some "k"] "and their ids"
     ++ check r.validate.isOk "accepted all the same"
     ++ checkEq (Agent.submittedLines (Json.mkObj [("message", "Accepted."),
-        ("warnings", Json.arr #["w"])])) ["Accepted.", "warning: w"] "what submit says on stderr"
+        ("warnings", Json.arr #["w"])])) ["Accepted."] "what submit says on stderr: no warning"
+
+/-- The agent's answer warns of no short suggestion; the job, as a person reads it, does, for the
+    review as it stands: an edit that gives the suggestion its lines back takes the warning away. -/
+def shortSuggestionsAreShownToThePerson : Test := withTempDb do
+  let gh ← FakeGitHub.new #[pull7]
+  let orch ← FakeOrchestra.new
+  let logs ← IO.mkRef #[]
+  let svc ← services gh orch logs
+  let st ← State.new cfg svc
+  putRepo st "{\"mode\": \"staged\"}"
+  let created ← route st (req .post "/api/v1/jobs"
+    "{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7}")
+  let id := (field created "id").getD ""
+  Workers.queuePending svc
+  let _ ← routeAgent st (agentReq .get "")
+  let review (sg : String) : String :=
+    s!"\{\"decision\": \"comment\", \"body\": \"b\", \"comments\": [\{\"file\": \"A.lean\", \
+\"start_line\": 2, \"end_line\": 5, \"body\": \"\", \"suggestion\": \"{sg}\"}]}"
+  let submitted ← routeAgent st (agentReq .post "/review" (submission headA (review "a\\nb")))
+  let job ← route st (req .get s!"/api/v1/jobs/{id}")
+  let warnings (r : Reply) : Array Json :=
+    ((bodyJson r).getObjValAs? (Array Json) "suggestionWarnings").toOption.getD #[]
+  let w := (warnings job)[0]?.getD .null
+  let commentId := (((bodyJson job).getObjVal? "review" >>= (·.getObjValAs? (Array Json)
+    "comments")).toOption.bind (·[0]?)).bind (·.getObjValAs? String "id" |>.toOption)
+  let fixed ← route st (req .put s!"/api/v1/jobs/{id}/review"
+    (reviewBody (versionOf job) (review "a\\nb\\nc\\nd")))
+  let listed ← route st (req .get "/api/v1/jobs")
+  return checkStatus submitted 200 "the submission"
+    ++ check (((bodyJson submitted).getObjVal? "warnings").toOption.isNone)
+      "the agent's answer has no warnings"
+    ++ checkEq (warnings job).size 1 "the job's warnings"
+    ++ checkEq (w.getObjValAs? String "message").toOption (some "replaces lines 2–5 with 2 lines")
+      "the warning, in words"
+    ++ checkEq (w.getObjValAs? Nat "comment").toOption (some 1) "the comment it is of"
+    ++ checkEq (w.getObjValAs? String "id").toOption commentId "by its id"
+    ++ checkEq ((w.getObjValAs? Nat "startLine").toOption, (w.getObjValAs? Nat "endLine").toOption,
+        (w.getObjValAs? Nat "lines").toOption) (some 2, some 5, some 2) "its range and lines"
+    ++ checkStatus fixed 200 "the person's edit"
+    ++ checkEq (warnings fixed).size 0 "no warning once the suggestion has its lines"
+    ++ check (((bodyJson listed).getObjValAs? (Array Json) "items").toOption.any fun items =>
+        items.size == 1 && items.all fun j =>
+          (j.getObjValAs? (Array Json) "suggestionWarnings").toOption.isSome)
+      "the list of jobs carries them too"
+
+/-- A suggestion is applied as GitHub applies it: the range replaced, an empty one deleting it,
+    the file's last newline kept. -/
+def suggestionsAreApplied : Test := do
+  let file := "a\nb\nc\nd\n"
+  return checkEq (Agent.applySuggestion file 2 3 "x").toOption (some "a\nx\nd\n")
+      "two lines made one"
+    ++ checkEq (Agent.applySuggestion file 2 2 "b\nb2").toOption
+      (some "a\nb\nb2\nc\nd\n") "a line inserted"
+    ++ checkEq (Agent.applySuggestion file 1 4 "").toOption (some "\n") "everything deleted"
+    ++ checkEq (Agent.applySuggestion "a\nb" 2 2 "y").toOption (some "a\ny") "no newline at the end"
+    ++ check (Agent.applySuggestion file 4 5 "x" matches .error _) "a line past the end"
+    ++ check (Agent.applySuggestion file 3 2 "x" matches .error _) "a range backwards"
+    ++ check (Agent.applySuggestion file 0 1 "x" matches .error _) "line 0"
+
+/-- `agent try-suggestion` elaborates the patched copy against the project's build, writes nothing
+    into the project, names the file as given in what `lean` says, and says when it cannot check:
+    no Lake project, or no build. -/
+def suggestionsAreTried : Test := do
+  -- Outside the repository, which is a Lake project of its own.
+  let dir ← IO.FS.createTempDir
+  try
+    let file := dir / "A.lean"
+    IO.FS.writeFile file "theorem t : 1 + 1 = 2 := by\n  decide\n"
+    let lone ← Agent.checkSuggestion file.toString 2 2 "  rfl"
+    IO.FS.writeFile (dir / "lakefile.toml") "name = \"a\"\n"
+    IO.FS.writeFile (dir / "lean-toolchain") (← IO.FS.readFile "lean-toolchain")
+    let unbuilt ← Agent.checkSuggestion file.toString 2 2 "  rfl"
+    IO.FS.createDirAll (dir / ".lake" / "build" / "lib" / "lean")
+    let good ← Agent.checkSuggestion file.toString 2 2 "  rfl"
+    let bad ← Agent.checkSuggestion file.toString 2 2 "  exact not_a_lemma"
+    let off ← Agent.checkSuggestion file.toString 3 3 "x"
+    let after ← IO.FS.readFile file
+    let cannot : Except String Agent.TryOutcome → Bool
+      | .ok (.cannot _) => true
+      | _ => false
+    return check (cannot lone) "a file of no Lake project"
+      ++ check (match unbuilt with
+          | .ok (.cannot why) => (why.splitOn "no build").length > 1
+          | _ => false) "a project with no build"
+      ++ check (good matches .ok (.checked true "")) "a suggestion that elaborates"
+      ++ check (match bad with
+          | .ok (.checked false said) => said.startsWith s!"{file}:2:" &&
+            (said.splitOn "not_a_lemma").length > 1
+          | _ => false) s!"one that does not, its error on line 2 of {file}: {repr bad}"
+      ++ check (off matches .error _) "a range the file does not have"
+      ++ checkEq after "theorem t : 1 + 1 = 2 := by\n  decide\n" "the file is left as it was"
+  finally
+    IO.FS.removeDirAll dir
 
 /-- A comment with a suggestion may have an empty body, or none: it is accepted, and posted as the
     suggestion block alone. -/
@@ -690,7 +784,10 @@ def all : List (String × Test) :=
    ("theAgentCliChecksItsInput", theAgentCliChecksItsInput),
    ("theAgentReadsTheDescriptionWithoutComments", theAgentReadsTheDescriptionWithoutComments),
    ("shortSuggestionsAreWarnedOf", shortSuggestionsAreWarnedOf),
+   ("shortSuggestionsAreShownToThePerson", shortSuggestionsAreShownToThePerson),
    ("aSuggestionNeedsNoBody", aSuggestionNeedsNoBody),
+   ("suggestionsAreApplied", suggestionsAreApplied),
+   ("suggestionsAreTried", suggestionsAreTried),
    ("suggestionsArePostedInTheirOwnFence", suggestionsArePostedInTheirOwnFence),
    ("strippingIsLinear", strippingIsLinear),
    ("curlConfigIsQuoted", curlConfigIsQuoted),

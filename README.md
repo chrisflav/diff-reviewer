@@ -162,10 +162,26 @@ job keeps the description as GitHub gave it (`prBody`).
 standard error: whether the review was accepted as a draft, for a person to read, edit and approve
 before it is posted, or — in a `direct` repository — posted. The answer carries the `jobId`, the
 job's `version` and `status`, `postedUrl` (the review on GitHub, once posted), that line as
-`message`, and `warnings`, each also printed on standard error as `warning: …`: what was accepted
-but looks like a mistake, a suggestion with fewer lines than the range it replaces, which deletes
-the lines it leaves out. The platform does not know the address its pages are read at, so the
+and that line as `message`. The platform does not know the address its pages are read at, so the
 answer names the job rather than linking its page.
+
+What looks like a mistake but may be meant is not the agent's to hear: once accepted, its review
+cannot be submitted again. A suggestion with fewer lines than the range it replaces deletes the
+lines it leaves out, which is right for a tactic proof made a term proof and wrong for a line
+forgotten. Every job the API answers carries them as `suggestionWarnings`, computed from the
+review as it stands and never stored — `{"comment": 2, "id": "…", "file": "A.lean", "startLine":
+56, "endLine": 59, "lines": 2, "message": "replaces lines 56–59 with 2 lines"}` — and the draft's
+page shows the `message` beside the comment, for the person approving it.
+
+`agent try-suggestion <file> --start <n> --end <m> --suggestion <file | ->` checks a suggestion
+before it is submitted: it writes `<file>` with lines `n`..`m` replaced by the suggestion to a
+scratch directory (the checkout may be read-only, and is never written), runs `lean` on it from
+the Lake project holding `<file>`, with `LEAN_PATH` that project's build (`.lake/build/lib/lean`
+and each package's, as `lake env` would set it, without elaborating a `lakefile.lean` into
+`.lake/`), and prints what `lean` says, the scratch copy named as `<file>`. It exits 0 with no
+error, 1 with one, and 2 when it cannot check: no Lake project, no build, no `lean`. It builds
+nothing: in a checkout with no `.lake`, the agent runs `lake exe cache get` first if it may, and
+otherwise submits the suggestion marked "Untested.".
 
 Head commits are always whole commit ids (40 or 64 hex digits); `POST /api/v1/jobs` refuses an
 abbreviation.
@@ -1075,8 +1091,10 @@ agent API, merged by the rules above, one failing and all failing, run again, `m
 day's cap, and calibration scored on the merged draft — incremental re-review: the context of the
 posted review and the commits since, the diff since bound to the job, comments only on it, the
 follow-up line in the draft, posting refused unchecked, the decision made once, a force-push and
-a refused compare reviewed in full, GitHub not answering waited on once, and the setting — and
-that `docs/openapi.json`
+a refused compare reviewed in full, GitHub not answering waited on once, and the setting —
+suggestions: applied as GitHub applies them, tried with `lean` against a scratch project's build
+without writing it, and a short one shown on the job, not to the agent — and that
+`docs/openapi.json`
 documents exactly the routes the server answers. Nothing in it reaches the network.
 
 `docs/openapi.json` is embedded in the binary with `include_str`, and Lake rebuilds a module when

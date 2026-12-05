@@ -153,8 +153,51 @@ const review = {
       id: "c0ffee04",
       severity: "minor",
     },
+    {
+      file: "DiffReviewer/Types.lean",
+      start_line: 41,
+      end_line: 44,
+      body: "Untested.",
+      id: "c0ffee06",
+      category: "style",
+      severity: "nit",
+      // Fewer lines than the range: the page shows the job's suggestion warning beside it.
+      suggestion:
+        'def InlineComment.toJson (c : InlineComment) : Lean.Json :=\n  .mkObj [("file", c.file)]',
+    },
   ],
 };
+
+/**
+ * `job` with `suggestionWarnings` computed from its review whenever it is sent, as the server
+ * computes them (`Review.suggestionWarnings`): never stored.
+ */
+function track(job) {
+  Object.defineProperty(job, "suggestionWarnings", {
+    enumerable: true,
+    get() {
+      return (job.review?.comments ?? []).flatMap((c, i) => {
+        if (c.suggestion === undefined || c.suggestion === "") return [];
+        const lines = c.suggestion.split("\n").length;
+        if (lines >= c.end_line + 1 - c.start_line) return [];
+        const plural = lines === 1 ? "" : "s";
+        const message = `replaces lines ${c.start_line}–${c.end_line} with ${lines} line${plural}`;
+        return [
+          {
+            comment: i + 1,
+            id: c.id ?? null,
+            file: c.file,
+            startLine: c.start_line,
+            endLine: c.end_line,
+            lines,
+            message,
+          },
+        ];
+      });
+    },
+  });
+  return job;
+}
 
 const jobs = new Map();
 const revisions = new Map();
@@ -190,7 +233,7 @@ for (const [id, status, prNumber, r] of [
     },
   ],
 ]) {
-  jobs.set(id, {
+  jobs.set(id, track({
     id,
     owner: "chrisflav",
     name: "diff-reviewer",
@@ -222,7 +265,7 @@ for (const [id, status, prNumber, r] of [
     postedUrl: null,
     postNote: null,
     postedReview: null,
-  });
+  }));
   const job = jobs.get(id);
   // The agent's draft, and for the posted job the edits and what GitHub holds.
   const revs = [];
@@ -899,7 +942,7 @@ function calibrationJob(run, s, status, createdAt) {
     sampleId: s.id,
     runId: run.id,
   };
-  jobs.set(id, job);
+  jobs.set(id, track(job));
   revisions.set(id, draft === null ? [] : [revision(job, 1, "agent", draft)]);
   return job;
 }
@@ -1267,7 +1310,7 @@ function proposalJob(id, status, createdAt, error = null) {
     sampleId: null,
     runId: null,
   };
-  jobs.set(id, job);
+  jobs.set(id, track(job));
   revisions.set(id, []);
   return job;
 }
