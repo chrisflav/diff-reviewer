@@ -266,13 +266,16 @@ def Decision.toEvent : Decision → String
 /-- The body of `POST /repos/{owner}/{repo}/pulls/{number}/reviews`. Every comment is on the
     right-hand (new) side, at `line` with `start_line` for a range. Without an `event` GitHub keeps
     the review pending — a draft only its author sees; with one it is submitted as that event, which
-    need not be the review's own decision. `commitId` pins the review to the commit it was written
-    against, so that its line numbers mean what they meant. -/
+    need not be the review's own decision. A comment's suggestion is a `suggestion` code block
+    after its body, or the whole comment when the body is empty. `commitId` pins the review to the
+    commit it was written against, so that its line numbers mean what they meant. -/
 def reviewRequestBody (r : Review) (commitId : Option String) (event : Option Decision) : Json :=
   let comments : List Json := r.comments.map fun c =>
     let body := match c.suggestion with
       | none   => c.body
-      | some s => c.body ++ "\n\n```suggestion\n" ++ s ++ "\n```"
+      | some s =>
+        let block := "```suggestion\n" ++ s ++ "\n```"
+        if c.body.trimAscii.isEmpty then block else c.body ++ "\n\n" ++ block
     let fields : List (String × Json) :=
       [("path", c.file), ("line", c.range.endLine), ("side", "RIGHT"), ("body", body)]
     let fields := if c.range.startLine < c.range.endLine then

@@ -140,7 +140,10 @@ def InlineComment.ofJson (j : Lean.Json) : Except String InlineComment := do
   let file      ← (← j.getObjVal? "file").getStr?
   let startLine ← (← j.getObjVal? "start_line").getNat?
   let endLine   ← (← j.getObjVal? "end_line").getNat?
-  let body      ← (← j.getObjVal? "body").getStr?
+  -- A comment with a suggestion may say nothing more: its body may be left out.
+  let body      ← match j.getObjVal? "body" with
+    | .ok b => b.getStr?
+    | .error _ => pure ""
   let suggestion : Option String :=
     (j.getObjVal? "suggestion").toOption.bind (·.getStr?.toOption)
   let id ← optStrField j "id"
@@ -233,6 +236,23 @@ def Review.checkCategories (r : Review) (allowed : List String)
       unless allowed.contains cat do
         throw s!"comment {i + 1}: '{cat}' is not a category of the rubric; it is one of \
 {", ".intercalate allowed}"
+
+/-- What looks like a mistake in `r`'s suggestions, without being one for certain: a suggestion
+    replaces its comment's whole range, so one with fewer lines than the range deletes the lines it
+    leaves out when it is applied — which may be meant, and so is a warning, not a refusal. An
+    empty suggestion, which deletes the range, is taken as meant. -/
+def Review.suggestionWarnings (r : Review) : List String :=
+  r.comments.zipIdx.filterMap fun (c, i) => do
+    let s ← c.suggestion
+    guard !s.isEmpty
+    let lines := (s.splitOn "\n").length
+    let range := c.range.endLine + 1 - c.range.startLine
+    guard (lines < range)
+    let (a, b) := (c.range.startLine, c.range.endLine)
+    some s!"comment {i + 1} ({c.file}:{a}-{b}): the suggestion has {lines} \
+line{if lines == 1 then "" else "s"} and replaces all {range} lines {a}-{b}, so applying it \
+deletes {range - lines} of them; repeat every line of the range as it should read, unchanged \
+ones too, unless deleting them is meant"
 
 /-- A fresh comment id: 4 random bytes, hex-encoded. Short, since a person reads them in the API
     and the history; 2^32 is plenty for at most `maxInlineComments` comments. -/

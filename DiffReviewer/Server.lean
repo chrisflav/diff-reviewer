@@ -1161,7 +1161,8 @@ private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
   .mkObj [("jobId", job.id), ("owner", job.owner), ("name", job.name), ("prNumber", job.prNumber),
           ("headSha", (job.headSha.map Json.str).getD .null),
           ("baseSha", (job.baseSha.map Json.str).getD .null),
-          ("title", job.title.getD ""), ("body", job.prBody.getD ""),
+          ("title", job.title.getD ""),
+          ("body", Workers.stripHtmlComments (job.prBody.getD "")),
           ("status", job.statusRaw),
           ("instructions", Workers.instructionsFor doc rubric.styleNotes),
           ("prTypes", .arr (((doc.map (·.prTypes)).getD []).map PrType.toJson).toArray),
@@ -1286,6 +1287,33 @@ private def agentProposalSubmit (st : State) (repo : Repo) (job : Job) (body : S
   | .error (.conflict why) => return .error why .conflict
   | .error (.invalid why) => return .error why .badRequest
 
+/-- What `agent submit` tells the agent its accepted review became, in a sentence: a draft that
+    waits for a person, a review posted, or one whose post failed. The platform does not know the
+    address people read it at, so the job is named by its id, not linked. -/
+def submittedMessage (job : Job) : String :=
+  let named := s!"job {job.id}, version {job.version}"
+  if job.kind? == some .calibration then
+    s!"Accepted ({named}): a calibration review, scored against its sample and never posted."
+  else match job.status? with
+  | some .draft =>
+    s!"Accepted as a draft ({named}): a person reads it, may edit it, and approves it before it \
+is posted to GitHub."
+  | some .posted =>
+    s!"Accepted and posted to GitHub ({named}){(job.postedUrl.map (s!": " ++ ·)).getD ""}."
+  | some .approved =>
+    s!"Accepted ({named}), but posting it failed: {job.error.getD "no reason recorded"}; it \
+waits, approved, for a person to post it again."
+  | _ => s!"Accepted ({named}): the job is {job.statusRaw}."
+
+/-- What `agent submit` answers for an accepted review: the job, its version and status, where it
+    was posted (`postedUrl`, once it was), what it became in a sentence (`message`), and the
+    `warnings` of what looks like a mistake but was accepted (`Review.suggestionWarnings`). -/
+def submittedJson (job : Job) (review : Review) (message : String) : List (String × Json) :=
+  [("jobId", job.id), ("version", job.version), ("status", job.statusRaw),
+   ("error", (job.error.map Json.str).getD .null),
+   ("postedUrl", (job.postedUrl.map Json.str).getD .null), ("message", message),
+   ("warnings", .arr (review.suggestionWarnings.map Json.str).toArray)]
+
 /-- A sub-run's partial review, checked as the agent's review is — against the rubric commit its
     job fanned out under, with `prType` the job's (or left out) — and, for a category's sub-run,
     with every comment of its category. It is kept on the sub-run, not the job: once every sub-run
@@ -1350,9 +1378,12 @@ give every comment the category '{c}'" .badRequest
         IO.eprintln s!"diff-reviewer: cancelling entry {entry} of sub-run {done.agentId}: {e}"
   Workers.settleFanout st.services job.id
   let after := (← Platform.findJob job.id).getD job
-  return .json (.mkObj [("jobId", job.id), ("subRun", sub.key), ("subRunStatus", "submitted"),
-                        ("status", after.statusRaw),
-                        ("error", (after.error.map Json.str).getD .null)])
+  let running := after.status? == some .running || after.status? == some .queued
+  let message := s!"Accepted sub-run {sub.key}'s review: the platform merges it with the other \
+sub-runs' into the job's review once they are all in. " ++
+    if running then s!"Job {job.id} is still running." else submittedMessage after
+  return .json (.mkObj ([("subRun", (sub.key : Json)), ("subRunStatus", "submitted")] ++
+    submittedJson after review message))
 
 /-- The agent's review. The body is `{"headSha", "prType", "review"}`; the job must be running and
     at that head. `prType` must be a type of the rubric at the commit the job is pinned to (or
@@ -1411,8 +1442,7 @@ show` first")
     | .ok j => pure j
     | .error e => return updateReply (.error e)
   let job ← Workers.afterDraft st.services job
-  return .json (.mkObj [("jobId", job.id), ("status", job.statusRaw),
-                        ("error", (job.error.map Json.str).getD .null)])
+  return .json (.mkObj (submittedJson job review (submittedMessage job)))
 
 private def agentRoute (st : State) (r : Req) : IO Reply := do
   -- A rubric proposal's routes take the proposals' agent token, and every other the agent token.

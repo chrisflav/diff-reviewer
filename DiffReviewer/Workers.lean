@@ -381,6 +381,117 @@ def goal (job : Job) : String :=
   s!"`diff-reviewer agent submit {job.owner}/{job.name} {job.prNumber}` accepted a review of the \
 pull request."
 
+/-! ## The description as the agent reads it -/
+
+/-- The fence a line of markdown opens or closes a code block with: up to three spaces, then three
+    or more of `` ` `` or `~` — a run of backticks followed by none, or it is inline code. -/
+private def fenceOf (line : List Char) : Option (Char × Nat) := do
+  let indent := (line.takeWhile (· == ' ')).length
+  guard (indent ≤ 3)
+  let rest := line.drop indent
+  let c ← rest.head?
+  guard (c == '`' || c == '~')
+  let n := (rest.takeWhile (· == c)).length
+  guard (n ≥ 3 && (c == '~' || !(rest.drop n).contains '`'))
+  return (c, n)
+
+/-- Whether `line` closes a block fenced by `n` of `c`: as long a fence or longer, and nothing
+    after it. -/
+private def closesFence (c : Char) (n : Nat) (line : List Char) : Bool :=
+  match fenceOf line with
+  | some (c', m) => c' == c && m ≥ n && (line.dropWhile (· == ' ') |>.drop m).all (· == ' ')
+  | none => false
+
+/-- The line of `cs` from `i`, without its newline. -/
+private def lineFrom (cs : Array Char) (i : Nat) : List Char :=
+  ((cs.extract i cs.size).toList.takeWhile (· != '\n'))
+
+/-- How many backticks `cs` has from `i` on. -/
+private def backticksAt (cs : Array Char) (i : Nat) : Nat :=
+  ((cs.extract i cs.size).toList.takeWhile (· == '`')).length
+
+/-- Where the inline code that `n` backticks open closes, searching from `i`: at the next run of
+    exactly `n`, before the paragraph ends. -/
+private def closingBackticks (cs : Array Char) (i n : Nat) : Option Nat := Id.run do
+  let mut j := i
+  while j < cs.size do
+    if cs[j]! == '\n' && cs[j + 1]? == some '\n' then return none
+    if cs[j]! == '`' then
+      let m := backticksAt cs j
+      if m == n then return some j
+      j := j + m
+    else j := j + 1
+  return none
+
+/-- Whether `pat` is in `cs` at `i`. -/
+private def occursAt (cs : Array Char) (i : Nat) (pat : List Char) : Bool :=
+  pat.zipIdx.all fun (c, k) => cs[i + k]? == some c
+
+/-- A pull request's description without its HTML comments, as the agent is given it: a repository's
+    pull request template is mostly comments the author never filled in or removed (mathlib's is),
+    which GitHub does not show and the agent need not read. Markdown decides what is a comment: one
+    in a fenced code block or in inline code is text, and so is one after a backslash. An unclosed
+    `<!--` is left as it is — GitHub hides the rest of the description after it, but a stray one
+    must not cost the agent the description. The blank lines a removal leaves are collapsed to
+    one, outside code blocks. The job keeps the description as GitHub gave it. -/
+def stripHtmlComments (body : String) : String := Id.run do
+  let cs := (body.replace "\r\n" "\n").toList.toArray
+  let mut out : Array Char := #[]
+  let mut removed := false
+  let mut i := 0
+  while i < cs.size do
+    if i == 0 || cs[i - 1]! == '\n' then
+      if let some (c, n) := fenceOf (lineFrom cs i) then
+        -- The block, through its closing fence or to the end, as it is.
+        let mut j := i + (lineFrom cs i).length + 1
+        while j < cs.size && !closesFence c n (lineFrom cs j) do
+          j := j + (lineFrom cs j).length + 1
+        j := min cs.size (j + (lineFrom cs j).length + 1)
+        out := out ++ cs.extract i j
+        i := j
+        continue
+    let c := cs[i]!
+    if c == '\\' then
+      out := out ++ cs.extract i (i + 2)
+      i := i + 2
+    else if c == '`' then
+      let n := backticksAt cs i
+      let j := ((closingBackticks cs (i + n) n).map (· + n)).getD (i + n)
+      out := out ++ cs.extract i j
+      i := j
+    else if occursAt cs i "<!--".toList then
+      -- `<!-->` and `<!--->` are comments too.
+      match ((List.range' (i + 2) (cs.size - i)).find? (occursAt cs · "-->".toList)) with
+      | some j =>
+        removed := true
+        i := j + 3
+        -- A comment that ended its line leaves no trailing space.
+        if i ≥ cs.size || cs[i]! == '\n' then
+          while out.back? == some ' ' || out.back? == some '\t' do out := out.pop
+      | none =>
+        out := out ++ cs.extract i cs.size
+        i := cs.size
+    else
+      out := out.push c
+      i := i + 1
+  let text := String.ofList out.toList
+  unless removed do return text
+  let mut lines : Array String := #[]
+  let mut fence : Option (Char × Nat) := none
+  for line in text.splitOn "\n" do
+    match fence with
+    | some (c, n) =>
+      lines := lines.push line
+      if closesFence c n line.toList then fence := none
+    | none =>
+      if line.trimAscii.isEmpty then
+        unless lines.isEmpty || lines.back? == some "" do lines := lines.push ""
+      else
+        fence := fenceOf line.toList
+        lines := lines.push line
+  while fence.isNone && lines.back? == some "" do lines := lines.pop
+  return "\n".intercalate lines.toList
+
 /-- How to review and how to write the review, in markdown: what every repository's
     `instructions` start with (`instructionsFor`). -/
 def instructions : String :=
@@ -404,7 +515,8 @@ not comment on what is fine.
     \"body\": \"The summary: what matters most, in a few sentences.\",
     \"comments\": [
       {\"file\": \"path/in/repo.lean\", \"start_line\": 10, \"end_line\": 12,
-       \"body\": \"Why this is a problem.\", \"suggestion\": \"optional replacement lines\",
+       \"body\": \"Why this is a problem.\",
+       \"suggestion\": \"optional: all of lines 10-12, as they should read\",
        \"category\": \"correctness\", \"severity\": \"major\"}
     ]
   }
@@ -420,8 +532,19 @@ not comment on what is fine.
   your own for what the comment is about.
 - `decision` is `comment`, `approve` or `request_changes`.
 - A comment's lines are line numbers of the file at the head commit (the right-hand side of the
-  diff), and must lie in a hunk of the diff. `suggestion`, when given, replaces lines
-  `start_line`..`end_line` exactly.
+  diff), and must lie in a hunk of the diff.
+- `suggestion`, when given, is posted as a GitHub suggestion, which replaces the whole range
+  `start_line`..`end_line` (the one line, when they are equal) with its text. So it must
+  reproduce every line of that range exactly as the new file should read, the lines it leaves
+  unchanged included: a line of the range it leaves out is deleted when the suggestion is applied.
+  To delete the range, give an empty suggestion; to insert lines, repeat the range's lines with
+  the new ones among them. `agent submit` warns of a suggestion with fewer lines than its range,
+  but accepts it, and an accepted review cannot be submitted again: count before submitting.
+- A comment with a `suggestion` does not say what the suggestion does: the reader sees the
+  change. Most suggestions need no words, and their `body` is empty or nearly so. Say briefly why,
+  when that is not plain, and say so when the suggestion is optional or only a guess; never
+  describe the change it shows. Not ``\"body\": \"Use `le_of_eq` here.\"`` with a suggestion that
+  uses `le_of_eq`, but `\"body\": \"\"` with the same suggestion.
 - At most 200 inline comments: if you have more, merge related ones or drop the least important.
 - A review is posted only after the platform accepts it; a person may edit it first.
 

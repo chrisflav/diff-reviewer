@@ -153,6 +153,20 @@ pull request that names no job is refused (`400`), however many reviews of it ar
 head's, not yet cancelled, beside the new one's must never be given the wrong one — and so is one
 naming a job of another kind (a rubric proposal, `404`).
 
+`agent show` gives the agent the pull request's description without its HTML comments — an
+unfilled template, such as mathlib's, is mostly comments — and with the blank lines they leave
+collapsed; a comment in a fenced code block or in inline code, or an unclosed `<!--`, is kept. The
+job keeps the description as GitHub gave it (`prBody`).
+
+`agent submit` prints the platform's answer as JSON on standard output and says it in a line on
+standard error: whether the review was accepted as a draft, for a person to read, edit and approve
+before it is posted, or — in a `direct` repository — posted. The answer carries the `jobId`, the
+job's `version` and `status`, `postedUrl` (the review on GitHub, once posted), that line as
+`message`, and `warnings`, each also printed on standard error as `warning: …`: what was accepted
+but looks like a mistake, a suggestion with fewer lines than the range it replaces, which deletes
+the lines it leaves out. The platform does not know the address its pages are read at, so the
+answer names the job rather than linking its page.
+
 Head commits are always whole commit ids (40 or 64 hex digits); `POST /api/v1/jobs` refuses an
 abbreviation.
 
