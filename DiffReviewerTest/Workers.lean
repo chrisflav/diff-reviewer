@@ -674,11 +674,12 @@ private def cannot : Except String Agent.TryOutcome → Bool
 private def mentions (o : Except String Agent.TryOutcome) (what : String) : Bool :=
   match o with
   | .ok (.cannot s) | .ok (.checked _ s) => (s.splitOn what).length > 1
-  | .ok (.unchecked why errors) => ((why ++ "\n" ++ errors).splitOn what).length > 1
+  | .ok (.unchecked why errors patched) =>
+    ((why ++ "\n" ++ errors ++ "\n" ++ patched).splitOn what).length > 1
   | .error _ => false
 
 private def unchecked : Except String Agent.TryOutcome → Bool
-  | .ok (.unchecked _ _) => true
+  | .ok (.unchecked _ _ _) => true
   | _ => false
 
 /-- `agent try-suggestion` says when it cannot check — no Lake project, no build, a toolchain not
@@ -847,6 +848,14 @@ header") "an object file that cannot be read"
     ++ checkEq (Agent.firstErrors errors "B.lean") "B.lean:3:2: error: first\n  more of it\n\
 B.lean:4:2: error: second\nB.lean:5:2: error: third\n… (1 more errors)"
       "the first three errors, without the warning"
+    ++ checkEq (Agent.firstErrors "B.lean:2:0: info: noise\nB.lean:3:19: \
+error(lean.unknownIdentifier): Unknown identifier `x`\n" "B.lean")
+      "B.lean:3:19: error(lean.unknownIdentifier): Unknown identifier `x`" "a coded error"
+    ++ checkEq (Agent.namedModules ["A", "B"]) "A, B" "a few modules"
+    ++ checkEq (Agent.namedModules ((List.range 3000).map (s!"M{·}")))
+      "M0, M1, M2, M3, M4 and 2995 more" "thousands of them, five named"
+    ++ checkEq (Agent.namedModules ["".pushn 'x' 200]) ("".pushn 'x' 80 ++ "…")
+      "a name cut to 80 characters"
 
 /-- A suggestion is not blamed for what the file says without it: a build that lacks a module the
     file imports, or has a stale object file of it, or a file with errors already, is not checked
@@ -881,7 +890,9 @@ def aBrokenBuildIsNotTheSuggestions : Test := do
       ++ check (unchecked stale && mentions stale "out of date" && mentions stale "A.olean")
         s!"A's object file stale: {repr stale}"
       ++ check (unchecked broken && mentions broken "errors without the suggestion" &&
-          mentions broken "C.lean:2:2: error") s!"a file broken already: {repr broken}"
+          mentions broken "C.lean:2:2: error" && match broken with
+            | .ok (.unchecked _ _ patched) => (patched.splitOn "not_a_lemma").length > 1
+            | _ => false) s!"a file broken already: {repr broken}"
       ++ check (fixed matches .ok (.checked true "")) s!"a suggestion that fixes it: {repr fixed}"
       ++ check (match badImport with
           | .ok (.checked false s) => (s.splitOn "Nowhere").length > 1

@@ -214,8 +214,9 @@ The patched file's errors are the suggestion's only where the file has none with
 the patched file has errors, the file as it is is elaborated too, in the same sandbox and for the
 same time: errors there mean the checkout's build lacks or has stale object files for what the file
 imports — a cache of the base branch, without the modules the pull request adds or changes — or
-that the file is broken already, and either way nothing is said of the suggestion. A clean
-suggestion costs one run, one with errors two. -/
+that the file is broken already, and either way nothing is said of the suggestion; for a file
+broken already, the patched file's first errors are shown beside its own. A clean suggestion costs
+one run, one with errors two: at worst about twice the time limit. -/
 
 /-- `contents` with lines `start`..`stop` (from 1, both included) replaced by `suggestion`, as
     GitHub applies a suggestion: an empty one deletes them. -/
@@ -334,9 +335,10 @@ inductive TryOutcome where
   /-- The checker ran: whether it found no error, and what it said. -/
   | checked (ok : Bool) (said : String)
   /-- The file has errors without the suggestion too — the build lacks what it imports, or it was
-      broken already — so the patched file's cannot be told the suggestion's: why, and the first
-      of the file's own errors. -/
-  | unchecked (why : String) (errors : String)
+      broken already — so the patched file's cannot be told the suggestion's: why, the first of
+      the file's own errors, and where it was broken already, the first of the patched file's, for
+      the agent to see whether the suggestion added any (empty otherwise). -/
+  | unchecked (why : String) (errors : String) (withSuggestion : String := "")
   deriving Repr, BEq
 
 /-- The `bwrap` arguments that run `cmd` in the sandbox: `root` (the project) and `readable` (its
@@ -430,6 +432,14 @@ def missingModules (said : String) : List String :=
   (between " of module " " does not exist" ++ between "unknown module prefix '" "'").foldl
     (fun acc m => if acc.contains m then acc else acc ++ [m]) []
 
+/-- `modules` as `why` names them: the first 5, each cut to 80 characters, then how many more.
+    `lean`'s output is the pull request's to write, so a list of any length may be claimed. -/
+def namedModules (modules : List String) : String :=
+  let cut (m : String) : String :=
+    if m.length ≤ 80 then m else String.ofList (m.toList.take 80) ++ "…"
+  let shown := ", ".intercalate ((modules.take 5).map cut)
+  if modules.length > 5 then s!"{shown} and {modules.length - 5} more" else shown
+
 /-- Whether `lean`'s output `said` is of a build that cannot serve the file's imports: an object
     file missing, unreadable or of another build. -/
 def buildIsStale (said : String) : Bool :=
@@ -445,7 +455,9 @@ def firstErrors (said file : String) (n : Nat := 3) : String := Id.run do
     if line.startsWith s!"{file}:" then messages := messages.push [line]
     else if let some last := messages.back? then
       messages := messages.pop.push (last ++ [line])
-  let errors := messages.filter fun m => (m.head!.splitOn ": error:").length > 1
+  -- `error:`, or a coded one: `error(lean.unknownIdentifier):`.
+  let errors := messages.filter fun m =>
+    (m.head!.splitOn ": error:").length > 1 || (m.head!.splitOn ": error(").length > 1
   let text := if errors.isEmpty then said.trimAscii.toString
     else "\n".intercalate ((errors.toList.take n).map fun m =>
       ("\n".intercalate m).trimAsciiEnd.toString)
@@ -498,13 +510,14 @@ suggestion, so its errors cannot be told the suggestion's"
   if originalOk then return .checked false said
   let missing := missingModules originalSaid
   let why := if !missing.isEmpty then
-      s!"the checkout's build lacks {", ".intercalate missing}, which {file} imports: it has no \
+      s!"the checkout's build lacks {namedModules missing}, which {file} imports: it has no \
 object file of them (a cache of the base branch has none of the modules the pull request adds or \
 changes)"
     else if buildIsStale originalSaid then
       s!"the checkout's build is missing or out of date for what {file} imports"
     else s!"{file} has errors without the suggestion too, which would be blamed on it"
-  return .unchecked why (firstErrors originalSaid file)
+  let withSuggestion := if buildIsStale originalSaid then "" else firstErrors said file
+  return .unchecked why (firstErrors originalSaid file) withSuggestion
 
 /-- Check `suggestion` for lines `start`..`stop` of `file`: elaborate the patched copy in the
     sandbox, and where it has errors the file as it is too, for at most `limitMs` each, and answer
@@ -555,9 +568,11 @@ def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
     let why := if why.startsWith "cannot check" then why else s!"cannot check: {why}"
     IO.eprintln s!"{why}; submit the suggestion marked \"Untested.\""
     return 2
-  | .ok (.unchecked why errors) =>
+  | .ok (.unchecked why errors withSuggestion) =>
+    let patched := if withSuggestion.isEmpty then ""
+      else s!"With the suggestion, `lean` says:\n{withSuggestion}\n"
     IO.eprintln s!"cannot check: {why}. Without the suggestion, `lean` says:\n{errors}\n\
-submit the suggestion marked \"Untested.\""
+{patched}submit the suggestion marked \"Untested.\""
     return 2
   | .ok (.checked ok said) =>
     IO.print said

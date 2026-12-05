@@ -53,8 +53,8 @@ USAGE:
       when it cannot check (no Lake project, no build, no toolchain, no
       sandbox, out of time, or errors in <file> without the suggestion too:
       a build that lacks what it imports, above all; then it elaborates
-      <file> as it is too, a second run); it never runs `lean` outside the
-      sandbox.
+      <file> as it is too, a second run, so at worst about twice --timeout);
+      it never runs `lean` outside the sandbox.
 
   diff-reviewer rubrics check <dir>
       Check a checkout of the rubrics repository: every <owner>/<name>/
