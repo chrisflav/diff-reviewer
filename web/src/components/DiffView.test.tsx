@@ -29,6 +29,7 @@ function render(
   selection: Selection | null = null,
   canAdd: boolean = editable,
   warnings: SuggestionWarning[] = [],
+  suggestionSeed: (file: string, start: number, end: number) => string | null = () => null,
 ) {
   const files = parseDiff(text);
   const review = toLocal({
@@ -49,7 +50,7 @@ function render(
         onSelect={() => {}}
         onRangeChange={() => {}}
         actions={actions}
-        suggestionSeed={() => null}
+        suggestionSeed={suggestionSeed}
       />
     </SuggestionWarningsContext.Provider>,
   );
@@ -140,5 +141,50 @@ ${Array.from({ length: n }, (_, i) => `+line ${i}`).join("\n")}
     const html = render(diff, ["kept"], true, null, false);
     expect(html).not.toContain('class="lnum"');
     expect(html).toContain("Edit");
+  });
+
+  it("puts a comment under its line's code, past the line numbers", () => {
+    const html = render(diff, ["the comment"], false);
+    expect(html).toMatch(
+      /<tr class="anchor"><td colSpan="2" class="gutter"><\/td><td class="thread">/i,
+    );
+    const form = render(diff, [], true, { file: "a.ts", start: 1, end: 2, anchor: 1 });
+    expect(form).toMatch(/<tr class="anchor composer"><td colSpan="2" class="gutter"><\/td>/i);
+  });
+
+  it("shows a suggestion as a diff against the lines it replaces", () => {
+    const c: InlineComment = {
+      file: "a.ts",
+      start_line: 1,
+      end_line: 2,
+      body: "",
+      suggestion: "const x = 2;",
+    };
+    const seed = (file: string, start: number, end: number) =>
+      file === "a.ts" && start === 1 && end === 2
+        ? "const x = 1;\n<img src=x onerror=alert(1)>"
+        : null;
+    const html = render(diff, [c], false, null, false, [], seed);
+    const block = html.slice(html.indexOf('<figure class="suggestion">'));
+    expect(block).toContain('aria-label="Suggested change"');
+    expect(block.match(/<tr class="ln del">/g)).toHaveLength(2);
+    expect(block.match(/<tr class="ln add">/g)).toHaveLength(1);
+    expect(block.indexOf("&lt;img")).toBeLessThan(block.indexOf('<tr class="ln add">'));
+    // Lines are paired only when as many come as go.
+    expect(block).not.toContain("<mark>");
+    // Without the replaced lines, the new ones and a word on why.
+    const html2 = render(diff, [c], false, null, false, []);
+    const bare = html2.slice(html2.indexOf('<figure class="suggestion">'));
+    expect(bare).not.toContain('<tr class="ln del">');
+    expect(bare).toContain("does not show all the commented lines");
+  });
+
+  it("offers to fold every comment, each by a button that says whether it is open", () => {
+    const html = render(diff, ["one", "two"], true);
+    expect(html).toContain("Collapse all comments");
+    expect(html).toContain("Expand all comments");
+    expect(html.match(/aria-expanded="true"/g)).toHaveLength(2);
+    expect(html).toContain('aria-label="Comment on a.ts lines 1–2"');
+    expect(render(diff, [], true)).not.toContain("all comments");
   });
 });

@@ -617,6 +617,82 @@ export function rangeLabel(c: { start_line: number; end_line: number }): string 
   return c.start_line === c.end_line ? `line ${c.end_line}` : `lines ${c.start_line}–${c.end_line}`;
 }
 
+/** How long a folded comment's first words may be, in characters. */
+export const EXCERPT_LENGTH = 80;
+
+/** A folded comment in one line: its first words, or what it is when it has none. */
+export function commentExcerpt(c: InlineComment): string {
+  const words = c.body.replace(/\s+/g, " ").trim();
+  if (words === "") return c.suggestion !== undefined ? "Suggested change" : "";
+  const chars = Array.from(words);
+  return chars.length <= EXCERPT_LENGTH ? words : `${chars.slice(0, EXCERPT_LENGTH).join("")}…`;
+}
+
+/** A line of a suggestion shown as a diff against the lines it replaces. */
+export interface SuggestionLine {
+  kind: "del" | "add";
+  /** A replaced line's number in the head; an added line's, counted from the first replaced. */
+  line: number;
+  text: string;
+  /** What changed of the line, in characters (code points) from `from` to `to`, where known. */
+  changed?: { from: number; to: number };
+}
+
+/**
+ * Suggestion `suggestion` for the lines from `start` on, whose text in the head is `original`
+ * (null when the diff does not show them all): the replaced lines, then the new ones, as GitHub
+ * shows a suggested change. An empty suggestion deletes the lines. When as many lines go as come,
+ * each pair that differs marks what changed between them, in whole words.
+ */
+export function suggestionLines(
+  original: string | null,
+  suggestion: string,
+  start: number,
+): SuggestionLine[] {
+  const before = original === null ? [] : original.split("\n");
+  const after = suggestion === "" ? [] : suggestion.split("\n");
+  const dels = before.map((text, i): SuggestionLine => ({ kind: "del", line: start + i, text }));
+  const adds = after.map((text, i): SuggestionLine => ({ kind: "add", line: start + i, text }));
+  if (dels.length === adds.length)
+    dels.forEach((d, i) => {
+      const a = adds[i]!;
+      const span = changedSpan(d.text, a.text);
+      if (span === null) return;
+      d.changed = { from: span.prefix, to: span.before - span.suffix };
+      a.changed = { from: span.prefix, to: span.after - span.suffix };
+    });
+  return [...dels, ...adds];
+}
+
+const wordChar = /[\p{L}\p{N}_]/u;
+
+/**
+ * The common start and end of `a` and `b`, in code points and cut back to whole words; null when
+ * the lines are the same, or have nothing in common to set the change off from.
+ */
+function changedSpan(
+  a: string,
+  b: string,
+): { prefix: number; suffix: number; before: number; after: number } | null {
+  if (a === b) return null;
+  const x = Array.from(a);
+  const y = Array.from(b);
+  const inWord = (s: string[], i: number) => i >= 0 && i < s.length && wordChar.test(s[i]!);
+  let p = 0;
+  while (p < x.length && p < y.length && x[p] === y[p]) p++;
+  while (p > 0 && inWord(x, p - 1) && (inWord(x, p) || inWord(y, p))) p--;
+  let s = 0;
+  while (s < x.length - p && s < y.length - p && x[x.length - 1 - s] === y[y.length - 1 - s]) s++;
+  while (
+    s > 0 &&
+    inWord(x, x.length - s) &&
+    (inWord(x, x.length - s - 1) || inWord(y, y.length - s - 1))
+  )
+    s--;
+  if (p + s === 0) return null;
+  return { prefix: p, suffix: s, before: x.length, after: y.length };
+}
+
 /**
  * The job's warning about comment `c`'s suggestion, in words, while `c` is still the comment it
  * was computed for: the same id (when both have one), file, range and number of lines. An edit not

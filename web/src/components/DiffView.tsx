@@ -8,7 +8,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { displayPath, lineCount, type DiffFile, type DiffLine } from "../diff";
+import { displayPath, lineCount, numberDigits, type DiffFile, type DiffLine } from "../diff";
 import { commentsIn, KEY, type LocalComment, type Placement } from "../review";
 import { CommentCard, CommentForm, type CommentActions } from "./Comments";
 
@@ -47,13 +47,30 @@ export function DiffView({
   onRangeChange: (start: number, end: number) => void;
   actions: CommentActions;
   suggestionSeed: (file: string, start: number, end: number) => string | null;
-  /** A file to unfold, to show a comment on it; a new object each time it is asked for. */
-  reveal?: { file: string } | null;
+  /**
+   * A file to unfold, to show a comment on it, and the comment's key, to unfold it too; a new
+   * object each time it is asked for.
+   */
+  reveal?: { file: string; key?: number } | null;
 }) {
   const total = files.reduce((n, f) => n + lineCount(f), 0);
   // By file, not by position, so that a fold stays with its file when the diff is reloaded.
   const [open, setOpen] = useState<Map<string, boolean>>(() => new Map());
   const [wrap, setWrap] = useState(true);
+  // By comment key, so that a folded comment stays folded when the diff is reloaded.
+  const [folded, setFolded] = useState<ReadonlySet<number>>(() => new Set());
+  const fold = useCallback(
+    (key: number, to: boolean) =>
+      setFolded((s) => {
+        if (s.has(key) === to) return s;
+        const next = new Set(s);
+        if (to) next.add(key);
+        else next.delete(key);
+        return next;
+      }),
+    [],
+  );
+  const anchored = [...placement.anchored.values()].flatMap((m) => [...m.values()]).flat();
 
   const isOpen = (f: DiffFile): boolean => {
     const set = open.get(fileId(f));
@@ -68,7 +85,8 @@ export function DiffView({
     if (reveal === null) return;
     const f = files.find((x) => x.newPath === reveal.file);
     if (f !== undefined) setOpen((m) => new Map(m).set(fileId(f), true));
-  }, [reveal, files]);
+    if (reveal.key !== undefined) fold(reveal.key, false);
+  }, [reveal, files, fold]);
 
   const setAll = (to: boolean) => setOpen(new Map(files.map((f) => [fileId(f), to])));
   const toggle = useCallback(
@@ -94,6 +112,20 @@ export function DiffView({
         <button type="button" className="ghost small" onClick={() => setAll(false)}>
           Collapse all
         </button>
+        {anchored.length > 0 && (
+          <>
+            <button type="button" className="ghost small" onClick={() => setFolded(new Set())}>
+              Expand all comments
+            </button>
+            <button
+              type="button"
+              className="ghost small"
+              onClick={() => setFolded(new Set(anchored.map((c) => c[KEY])))}
+            >
+              Collapse all comments
+            </button>
+          </>
+        )}
       </div>
       {canAdd && (
         <p className="mute small-text">
@@ -124,6 +156,8 @@ export function DiffView({
             onRangeChange={onRangeChange}
             actions={actions}
             suggestionSeed={suggestionSeed}
+            folded={folded}
+            onFold={fold}
           />
         );
       })}
@@ -161,6 +195,8 @@ interface FileProps {
   onRangeChange: (start: number, end: number) => void;
   actions: CommentActions;
   suggestionSeed: (file: string, start: number, end: number) => string | null;
+  folded: ReadonlySet<number>;
+  onFold: (key: number, folded: boolean) => void;
 }
 
 // Memoised: a keystroke or a pick in one file must not redraw every other file of a long diff.
@@ -230,6 +266,9 @@ function FileTable({
   onRangeChange,
   actions,
   suggestionSeed,
+  wrap,
+  folded,
+  onFold,
 }: FileProps) {
   const path = displayPath(file);
   const commentable = canAdd && file.newPath !== null;
@@ -298,7 +337,8 @@ function FileTable({
       if (here !== undefined)
         rows.push(
           <tr key={`c${n}`} className="anchor">
-            <td colSpan={3}>
+            <td colSpan={2} className="gutter" />
+            <td className="thread">
               {here.map((c) => (
                 <CommentCard
                   key={c[KEY]}
@@ -307,6 +347,9 @@ function FileTable({
                   actions={actions}
                   split={split.has(c[KEY])}
                   suggestionSeed={suggestionSeed}
+                  folded={folded.has(c[KEY])}
+                  onFold={onFold}
+                  wrap={wrap}
                 />
               ))}
             </td>
@@ -316,7 +359,8 @@ function FileTable({
         // Keyed by itself, so it keeps what was typed while a shift-click moves it.
         rows.push(
           <tr key="composer" className="anchor composer">
-            <td colSpan={3}>
+            <td colSpan={2} className="gutter" />
+            <td className="thread">
               <div className="comment">
                 <CommentForm
                   initial={{
@@ -363,7 +407,7 @@ function FileTable({
 function digits(f: DiffFile): number {
   let max = 1;
   for (const h of f.hunks) max = Math.max(max, h.oldStart + h.oldCount, h.newStart + h.newCount);
-  return Math.min(7, Math.max(3, String(max).length));
+  return numberDigits(max);
 }
 
 const sign = { context: " ", add: "+", del: "-" } as const;

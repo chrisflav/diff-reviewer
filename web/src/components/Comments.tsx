@@ -8,12 +8,16 @@ import {
   type FormEvent,
 } from "react";
 import { severities, type InlineComment, type Severity, type SuggestionWarning } from "../api";
+import { numberDigits } from "../diff";
 import {
+  commentExcerpt,
   commentProblem,
   KEY,
   rangeLabel,
+  suggestionLines,
   suggestionWarningFor,
   type LocalComment,
+  type SuggestionLine,
 } from "../review";
 import { commentCategoryProblem } from "../rubric";
 import { CategoryTag, SeverityBadge, severityHelp } from "./Severity";
@@ -85,6 +89,9 @@ export function CommentCard({
   split = false,
   showFile = false,
   suggestionSeed,
+  folded = false,
+  onFold,
+  wrap = true,
 }: {
   comment: LocalComment;
   editable: boolean;
@@ -93,10 +100,17 @@ export function CommentCard({
   split?: boolean;
   /** Name the file too, and let it be edited: for comments the diff does not place. */
   showFile?: boolean;
-  /** The text of the commented lines, for a suggestion to start from. */
+  /** The text of the commented lines, for a suggestion to start from and to be shown against. */
   suggestionSeed?: (file: string, start: number, end: number) => string | null;
+  /** Shown as its header only. */
+  folded?: boolean;
+  /** Fold or unfold the comment; without it, the comment cannot be folded. */
+  onFold?: (key: number, folded: boolean) => void;
+  /** Wrap the suggestion's long lines, as the diff does; else they scroll. */
+  wrap?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
+  const bodyId = useId();
   const warning = suggestionWarningFor(useContext(SuggestionWarningsContext), comment);
   const card = useRef<HTMLElement>(null);
   const edit = useRef<HTMLButtonElement>(null);
@@ -112,6 +126,11 @@ export function CommentCard({
     refocus.current = true;
     setEditing(false);
   };
+
+  const foldable = onFold !== undefined;
+  const shut = foldable && folded;
+  const toggle = () => onFold?.(comment[KEY], !folded);
+  const where = `${comment.file} ${rangeLabel(comment)}`;
 
   if (editing)
     return (
@@ -136,9 +155,31 @@ export function CommentCard({
       id={`comment-${comment[KEY]}`}
       tabIndex={-1}
       className="comment"
-      aria-label={`Comment on ${comment.file} ${rangeLabel(comment)}`}
+      aria-label={`Comment on ${where}`}
     >
-      <header>
+      <header
+        className={foldable ? "foldable" : undefined}
+        onClick={(e) => {
+          // The header folds the comment as its chevron does, but a click on a button is the
+          // button's, and one that ends a selection of text is not a click.
+          if (!foldable || (e.target as Element).closest("button") !== null) return;
+          if ((window.getSelection()?.toString() ?? "") !== "") return;
+          toggle();
+        }}
+      >
+        {foldable && (
+          <button
+            type="button"
+            className="ghost small fold"
+            aria-expanded={!folded}
+            aria-controls={bodyId}
+            aria-label={`Comment on ${where}`}
+            title={folded ? "Expand" : "Collapse"}
+            onClick={toggle}
+          >
+            <span aria-hidden="true">{folded ? "▸" : "▾"}</span>
+          </button>
+        )}
         <span className="where data">
           {showFile && `${comment.file}, `}
           {rangeLabel(comment)}
@@ -147,13 +188,18 @@ export function CommentCard({
           <SeverityBadge severity={comment.severity} />
           <CategoryTag category={comment.category} />
         </span>
-        {editable && (
+        {shut && split && <span className="tag warn">range split across hunks</span>}
+        {shut && <span className="excerpt">{commentExcerpt(comment)}</span>}
+        {editable && !shut && (
           <span className="tools">
             <button
               ref={edit}
               type="button"
               className="ghost small"
-              onClick={() => setEditing(true)}
+              onClick={() => {
+                onFold?.(comment[KEY], false);
+                setEditing(true);
+              }}
             >
               Edit
             </button>
@@ -165,30 +211,109 @@ export function CommentCard({
                 actions.remove(comment[KEY]);
                 requestAnimationFrame(() => next?.focus());
               }}
-              aria-label={`Delete the comment on ${comment.file} ${rangeLabel(comment)}`}
+              aria-label={`Delete the comment on ${where}`}
             >
               Delete
             </button>
           </span>
         )}
       </header>
-      {split && (
-        <p className="warn small-text">
-          This range starts outside the hunk it ends in; GitHub refuses such a comment. Narrow it to
-          lines of one hunk.
-        </p>
-      )}
-      {comment.body !== "" && <p className="body">{comment.body}</p>}
-      {comment.suggestion !== undefined && (
-        <figure className="suggestion">
-          <figcaption className="mute small-text">
-            Suggested change
-            {warning !== null && <span className="warn">: {warning}</span>}
-          </figcaption>
-          <pre>{comment.suggestion}</pre>
-        </figure>
-      )}
+      <div id={bodyId} hidden={shut}>
+        {!shut && (
+          <>
+            {split && (
+              <p className="warn small-text">
+                This range starts outside the hunk it ends in; GitHub refuses such a comment. Narrow
+                it to lines of one hunk.
+              </p>
+            )}
+            {comment.body !== "" && <p className="body">{comment.body}</p>}
+            {comment.suggestion !== undefined && (
+              <figure className="suggestion">
+                <figcaption className="mute small-text">
+                  Suggested change
+                  {warning !== null && <span className="warn">: {warning}</span>}
+                </figcaption>
+                <SuggestionDiff
+                  original={
+                    suggestionSeed?.(comment.file, comment.start_line, comment.end_line) ?? null
+                  }
+                  suggestion={comment.suggestion}
+                  start={comment.start_line}
+                  wrap={wrap}
+                />
+              </figure>
+            )}
+          </>
+        )}
+      </div>
     </article>
+  );
+}
+
+/**
+ * A suggestion as a diff, drawn as the diff around it is: the lines it replaces, then the lines
+ * it puts in their place. Without the replaced lines (the diff does not show them all), only the
+ * new ones.
+ */
+function SuggestionDiff({
+  original,
+  suggestion,
+  start,
+  wrap,
+}: {
+  original: string | null;
+  suggestion: string;
+  start: number;
+  wrap: boolean;
+}) {
+  const lines = suggestionLines(original, suggestion, start);
+  const max = lines.reduce((m, l) => Math.max(m, l.line), 1);
+  const note =
+    original !== null
+      ? null
+      : lines.length === 0
+        ? "Deletes the commented lines, which the diff does not show."
+        : "The diff does not show all the commented lines; only the new lines are shown.";
+  return (
+    <div className={wrap ? "code wrap" : "code scroll"}>
+      {note !== null && <p className="mute small-text note">{note}</p>}
+      {lines.length > 0 && (
+        <table className={`lines digits-${numberDigits(max)}`} aria-label="Suggested change">
+          <colgroup>
+            <col className="num" />
+            <col className="num" />
+            <col />
+          </colgroup>
+          <tbody>
+            {lines.map((l, i) => (
+              <tr key={i} className={`ln ${l.kind}`}>
+                <td className="num data">{l.kind === "del" ? l.line : ""}</td>
+                <td className="num data">{l.kind === "add" ? l.line : ""}</td>
+                <td className="text data">
+                  <span className="sign">{l.kind === "del" ? "-" : "+"}</span>
+                  <span className="sr-only">{l.kind === "del" ? "removed: " : "added: "}</span>
+                  <Marked line={l} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
+function Marked({ line }: { line: SuggestionLine }) {
+  if (line.changed === undefined) return <>{line.text}</>;
+  const chars = Array.from(line.text);
+  const { from, to } = line.changed;
+  return (
+    <>
+      {chars.slice(0, from).join("")}
+      {to > from && <mark>{chars.slice(from, to).join("")}</mark>}
+      {chars.slice(to).join("")}
+    </>
   );
 }
 
