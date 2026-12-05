@@ -675,8 +675,10 @@ private def setPull (job : Job) (p : GitHub.Pull) : Job :=
              title := job.title <|> some p.title, prBody := job.prBody <|> some p.body }
 
 /-- Record `p`'s labels on `job`, as they are now: whenever the platform reads a pull request, its
-    jobs' labels follow it. Never a GitHub request of its own. -/
+    jobs' labels follow it. Never a GitHub request of its own, and no write when `job` as read
+    already has them: discovery passes over every job of every open pull request. -/
 private def refreshLabels (s : Services) (job : Job) (p : GitHub.Pull) : IO Unit := do
+  if job.labelsRaw == some (Platform.labelsString p.labels) then return
   try discard <| Platform.setLabels job.id p.labels
   catch e => s.log s!"recording the labels of job {job.id}: {e}"
 
@@ -1609,20 +1611,14 @@ again"
     | .error (.conflict why) => s.log s!"posting job {j.id} again: {why}"
     | .error .notFound | .error .unavailable => pure ()
 
-/-- The most review jobs `fillLabels` reads the pull request of in one pass. -/
-def maxLabelFillsPerPass : Nat := 5
-
 /-- The labels of review jobs made before the platform kept them: each such job's pull request is
     read once — the request queueing and posting make anyway — and its labels recorded, newest jobs
-    first and at most `maxLabelFillsPerPass` a pass. A job GitHub does not answer for is asked
+    first and at most `Platform.maxJobsWithoutLabels` a pass. A job GitHub does not answer for is asked
     again only by the next process. A job whose labels are known is kept up to date by the steps
     that read its pull request anyway: discovery, queueing and posting. -/
 def fillLabels (s : Services) : IO Unit := do
   let some gh := s.github | return
-  let tried ← s.labelsTried.get
-  let todo := ((← Platform.jobsWithoutLabels).filter (!tried.contains ·.id)).extract 0
-    maxLabelFillsPerPass
-  for job in todo do
+  for job in ← Platform.jobsWithoutLabels (← s.labelsTried.get) do
     s.labelsTried.modify (job.id :: ·)
     match ← gh.getPull job.owner job.name job.prNumber with
     | .ok p => refreshLabels s job p

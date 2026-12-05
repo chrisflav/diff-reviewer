@@ -757,10 +757,22 @@ def setLabels (id : String) (labels : Array GitHub.Label) : IO Bool := do
     HasModel.save { job with labelsRaw := some raw }.toRow
     return true
 
-/-- The review jobs that have never had their pull request's labels read, newest first: a job made
-    before the platform kept them. -/
-def jobsWithoutLabels : IO (Array Job) :=
-  return (← listJobs).filter fun j => j.labelsRaw.isNone && j.isReview
+/-- The most jobs `jobsWithoutLabels` answers, the limit of its query. -/
+def maxJobsWithoutLabels : Nat := 5
+
+/-- The review jobs that have never had their pull request's labels read, but those in `except`,
+    newest first and at most `maxJobsWithoutLabels`: jobs made before the platform kept them. -/
+def jobsWithoutLabels (except : List String := []) : IO (Array Job) := do
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let j ← from Store.JobRow
+    guard j.labels.isNone
+    guard (j.kind.isNone ∨ j.kind = some "review")
+    guard !(Db.Query.DSL.isIn j.id except)
+    select j
+    order_by_desc j.created_at
+    order_by_desc j.id
+    limit 5
+  return rows.map Job.ofRow
 
 /-- A new job for pull request `prNumber` of a registered repository. -/
 def createJob (repo : Repo) (prNumber : Nat) (headSha : Option String) : IO Job := do

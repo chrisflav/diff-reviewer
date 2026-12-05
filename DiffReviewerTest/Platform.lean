@@ -124,6 +124,11 @@ def labelsAreKeptOnTheJob : Test := withTempDb do
     SQLite.exec db "INSERT INTO review_job (id, owner, name, pr_number, head_sha, status, \
 queue_entry, review, version, created_at, updated_at) VALUES ('j1', 'acme', 'widgets', 7, NULL, \
 'draft', NULL, NULL, 3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+    SQLite.exec db "INSERT INTO review_job (id, owner, name, pr_number, head_sha, status, \
+queue_entry, review, version, created_at, updated_at, kind) VALUES ('c1', 'acme', 'widgets', 7, \
+NULL, 'draft', NULL, NULL, 1, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', 'calibration')"
+  let unread ← Platform.jobsWithoutLabels
+  let unreadBut ← Platform.jobsWithoutLabels ["j1"]
   let some before ← Platform.findJob "j1" | return #["the old job is gone"]
   let bare := Json.mkObj [("number", 7), ("title", "t"), ("head", .mkObj [("sha", "a")]),
                           ("base", .mkObj [("sha", "b")])]
@@ -131,11 +136,15 @@ queue_entry, review, version, created_at, updated_at) VALUES ('j1', 'acme', 'wid
   let wrote ← Platform.setLabels "j1" labels
   let again ← Platform.setLabels "j1" labels
   let some after ← Platform.findJob "j1" | return #["the job is gone"]
+  let read ← Platform.jobsWithoutLabels
   let shown := after.toJson.getObjValD "labels"
   return checkEq before.labelsRaw none "an old job's labels"
     ++ checkEq (before.toJson.getObjValD "labels") Json.null "shown as unknown"
     ++ checkEq ((GitHub.Pull.ofJson bare).toOption.map (·.labels.size)) (some 0)
         "a pull request without labels"
+    ++ checkEq (unread.map (·.id)) #["j1"] "the review jobs without labels, not calibration's"
+    ++ checkEq unreadBut.size 0 "those without labels, but the one tried"
+    ++ checkEq read.size 0 "those without labels, once read"
     ++ check wrote "the labels were written"
     ++ check (!again) "the same labels are not written again"
     ++ checkEq after.version 3 "the version, after the labels were written"
