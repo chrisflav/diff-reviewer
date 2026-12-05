@@ -263,6 +263,21 @@ def Decision.toEvent : Decision → String
   | .approve        => "APPROVE"
   | .requestChanges => "REQUEST_CHANGES"
 
+/-- Suggestion `s` as a comment carries it: in a `suggestion` code block, which GitHub offers to
+    apply in place of the comment's lines. Its fence is a backtick longer than the longest run of
+    them in `s` (three at least), so that a suggestion holding a fence — a Lean docstring's
+    example — does not end it early. An empty suggestion is the block with no line, which deletes
+    the lines: one with an empty line would replace them with that line. -/
+def suggestionBlock (s : String) : String := Id.run do
+  let mut longest := 0
+  let mut run := 0
+  for c in s.toList do
+    run := if c == '`' then run + 1 else 0
+    longest := max longest run
+  let fence := String.ofList (List.replicate (max 3 (longest + 1)) '`')
+  if s.isEmpty then return s!"{fence}suggestion\n{fence}"
+  return s!"{fence}suggestion\n{s}\n{fence}"
+
 /-- The body of `POST /repos/{owner}/{repo}/pulls/{number}/reviews`. Every comment is on the
     right-hand (new) side, at `line` with `start_line` for a range. Without an `event` GitHub keeps
     the review pending — a draft only its author sees; with one it is submitted as that event, which
@@ -274,7 +289,7 @@ def reviewRequestBody (r : Review) (commitId : Option String) (event : Option De
     let body := match c.suggestion with
       | none   => c.body
       | some s =>
-        let block := "```suggestion\n" ++ s ++ "\n```"
+        let block := suggestionBlock s
         if c.body.trimAscii.isEmpty then block else c.body ++ "\n\n" ++ block
     let fields : List (String × Json) :=
       [("path", c.file), ("line", c.range.endLine), ("side", "RIGHT"), ("body", body)]

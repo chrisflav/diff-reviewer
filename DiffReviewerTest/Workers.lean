@@ -576,6 +576,53 @@ def aSuggestionNeedsNoBody : Test := do
     ++ checkEq (posted ", \"body\": \"Why.\", \"suggestion\": \"x\"")
       (some "Why.\n\n```suggestion\nx\n```") "posted after its body"
 
+/-- How a suggestion is posted: an empty one as the block with no line, which deletes the range;
+    one holding a fence in a longer fence. -/
+def suggestionsArePostedInTheirOwnFence : Test := do
+  let r (sg : String) : Review :=
+    { decision := .comment, body := "b"
+    , comments := [{ file := "A.lean", range := { startLine := 3, endLine := 4 }, body := ""
+                   , suggestion := some sg }] }
+  let posted (sg : String) : Option String := do
+    let j := GitHub.reviewRequestBody (r sg) none none
+    let c ← ((j.getObjValAs? (Array Json) "comments").toOption.bind (·[0]?))
+    (c.getObjValAs? String "body").toOption
+  let doc := "/-- An example:\n```lean\nexample : True := trivial\n```\n-/"
+  return checkEq (posted "") (some "```suggestion\n```") "an empty suggestion deletes"
+    ++ checkEq (posted doc) (some s!"````suggestion\n{doc}\n````") "a fence in the suggestion"
+    ++ checkEq (GitHub.suggestionBlock "a `b` ``c``") "```suggestion\na `b` ``c``\n```"
+      "inline code in it"
+    ++ checkEq ((r "").suggestionWarnings) [] "an empty suggestion is not warned of"
+
+/-- The description is stripped in time linear in its length, at GitHub's limit of 65536
+    characters, on the inputs that made it quadratic: newlines, lines of backticks, runs of
+    backticks no run closes, and comments, closed and not. -/
+def strippingIsLinear : Test := do
+  -- Built from the clock, so that no input is a constant computed before the clock is read.
+  let n := 65536 + (← IO.monoMsNow) % 1
+  let rep (s : String) (k : Nat) : String := Id.run do
+    let mut out := ""
+    for _ in [0:k] do out := out ++ s
+    return out
+  let runs := Id.run do
+    let mut out := ""
+    for k in [1:360] do out := out ++ "".pushn '`' k ++ " "
+    return out
+  let inputs := [("newlines", "".pushn '\n' n), ("backtick lines", rep "`\n" (n / 2)),
+    ("backticks", "".pushn '`' n), ("unclosed runs", runs), ("openings", rep "<!--" (n / 4)),
+    ("comments", rep "<!-- -->\n" (n / 9)), ("fences", rep "```\n" (n / 4)),
+    ("escapes", rep "\\`" (n / 2))]
+  let mut failures := #[]
+  let result ← IO.mkRef ""
+  for (what, input) in inputs do
+    let start ← IO.monoMsNow
+    -- Into a reference, so that the result is computed before the clock is read again.
+    result.set (Workers.stripHtmlComments input)
+    let took := (← IO.monoMsNow) - start
+    if (← result.get).length > input.length then failures := failures.push s!"{what}: it grew"
+    if took ≥ 250 then failures := failures.push s!"{what}: {took} ms"
+  return failures
+
 /-- What curl is handed: every value quoted, so that nothing can end the line it is on; the body
     by file, not inline; and the requests it must not make refused before it is run. -/
 def curlConfigIsQuoted : Test := do
@@ -644,6 +691,8 @@ def all : List (String × Test) :=
    ("theAgentReadsTheDescriptionWithoutComments", theAgentReadsTheDescriptionWithoutComments),
    ("shortSuggestionsAreWarnedOf", shortSuggestionsAreWarnedOf),
    ("aSuggestionNeedsNoBody", aSuggestionNeedsNoBody),
+   ("suggestionsArePostedInTheirOwnFence", suggestionsArePostedInTheirOwnFence),
+   ("strippingIsLinear", strippingIsLinear),
    ("curlConfigIsQuoted", curlConfigIsQuoted),
    ("theAgentCliTalksToTheServer", theAgentCliTalksToTheServer)]
 

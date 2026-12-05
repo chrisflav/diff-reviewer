@@ -240,7 +240,8 @@ def Review.checkCategories (r : Review) (allowed : List String)
 /-- What looks like a mistake in `r`'s suggestions, without being one for certain: a suggestion
     replaces its comment's whole range, so one with fewer lines than the range deletes the lines it
     leaves out when it is applied — which may be meant, and so is a warning, not a refusal. An
-    empty suggestion, which deletes the range, is taken as meant. -/
+    empty suggestion is taken as meant: it is posted as a block with no line, which deletes the
+    whole range (`GitHub.suggestionBlock`). -/
 def Review.suggestionWarnings (r : Review) : List String :=
   r.comments.zipIdx.filterMap fun (c, i) => do
     let s ← c.suggestion
