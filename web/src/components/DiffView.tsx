@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
@@ -16,6 +17,49 @@ import { CommentCard, CommentForm, type CommentActions } from "./Comments";
 export const FOLD_LINES = 400;
 /** Lines of the whole diff over which only the files carrying comments start open. */
 export const FOLD_TOTAL = 3000;
+
+const noneFolded: ReadonlySet<number> = new Set();
+
+/**
+ * `folded` without the keys of comments gone (deleted, reset, reloaded away), so that a comment
+ * given such a key later does not start folded; `folded` itself when none is gone.
+ */
+export function keptFolds(folded: ReadonlySet<number>, placement: Placement): ReadonlySet<number> {
+  const known = new Set<number>();
+  for (const byLine of placement.anchored.values())
+    for (const cs of byLine.values()) for (const c of cs) known.add(c[KEY]);
+  for (const c of placement.outside) known.add(c[KEY]);
+  return [...folded].every((k) => known.has(k))
+    ? folded
+    : new Set([...folded].filter((k) => known.has(k)));
+}
+
+/** Whether focus went with an element that is no longer drawn. */
+function focusLost(): boolean {
+  const a = document.activeElement;
+  return a === null || a === document.body || !a.isConnected;
+}
+
+/**
+ * Of `folded`, the keys of each file's comments, by path: the set `prev` had for a file where it
+ * still holds, so that folding a comment in one file leaves every other file's set, and with it
+ * that file's drawing, as it was.
+ */
+export function foldedPerFile(
+  prev: ReadonlyMap<string, ReadonlySet<number>>,
+  folded: ReadonlySet<number>,
+  placement: Placement,
+): Map<string, ReadonlySet<number>> {
+  const out = new Map<string, ReadonlySet<number>>();
+  for (const [path, byLine] of placement.anchored) {
+    const keys = [...byLine.values()].flat().flatMap((c) => (folded.has(c[KEY]) ? [c[KEY]] : []));
+    const old = prev.get(path);
+    if (old !== undefined && old.size === keys.length && keys.every((k) => old.has(k)))
+      out.set(path, old);
+    else if (keys.length > 0) out.set(path, new Set(keys));
+  }
+  return out;
+}
 
 /** The new-side lines picked for a new comment; `anchor` is where a shift-click extends from. */
 export interface Selection {
@@ -71,6 +115,26 @@ export function DiffView({
     [],
   );
   const anchored = [...placement.anchored.values()].flatMap((m) => [...m.values()]).flat();
+  const kept = keptFolds(folded, placement);
+  if (kept !== folded) setFolded(kept);
+  const last = useRef<ReadonlyMap<string, ReadonlySet<number>>>(new Map());
+  const perFile = useMemo(() => {
+    const m = foldedPerFile(last.current, folded, placement);
+    last.current = m;
+    return m;
+  }, [folded, placement]);
+  const section = useRef<HTMLElement>(null);
+
+  // Folding every comment must not leave focus on a button it hides: focus goes to the chevron of
+  // the comment it was in.
+  const collapseAll = () => {
+    const at = document.activeElement?.closest<HTMLElement>("article.comment");
+    setFolded(new Set(anchored.map((c) => c[KEY])));
+    if (at === null || at === undefined || !section.current?.contains(at)) return;
+    requestAnimationFrame(() => {
+      if (focusLost()) at.querySelector<HTMLElement>("button.fold")?.focus();
+    });
+  };
 
   const isOpen = (f: DiffFile): boolean => {
     const set = open.get(fileId(f));
@@ -97,7 +161,7 @@ export function DiffView({
   if (files.length === 0) return <p className="mute">The diff is empty.</p>;
 
   return (
-    <section className="diff" aria-label="Diff">
+    <section ref={section} className="diff" aria-label="Diff">
       <div className="diff-tools">
         <span className="mute">
           {files.length} {files.length === 1 ? "file" : "files"}
@@ -117,11 +181,7 @@ export function DiffView({
             <button type="button" className="ghost small" onClick={() => setFolded(new Set())}>
               Expand all comments
             </button>
-            <button
-              type="button"
-              className="ghost small"
-              onClick={() => setFolded(new Set(anchored.map((c) => c[KEY])))}
-            >
+            <button type="button" className="ghost small" onClick={collapseAll}>
               Collapse all comments
             </button>
           </>
@@ -156,7 +216,7 @@ export function DiffView({
             onRangeChange={onRangeChange}
             actions={actions}
             suggestionSeed={suggestionSeed}
-            folded={folded}
+            folded={f.newPath === null ? noneFolded : (perFile.get(path) ?? noneFolded)}
             onFold={fold}
           />
         );

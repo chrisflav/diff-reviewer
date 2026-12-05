@@ -1134,13 +1134,19 @@ function DiffSection({
     [files, setSelection],
   );
 
+  // Each file's new-side lines by number, read once per diff and file, not once per comment drawn.
+  const lineTexts = useMemo(() => new Map<string, Map<number, string>>(), [files]);
   const suggestionSeed = useCallback(
     (file: string, start: number, end: number): string | null => {
-      const f = files?.find((x) => x.newPath === file);
-      if (f === undefined) return null;
-      const byLine = new Map<number, string>();
-      for (const h of f.hunks)
-        for (const l of h.lines) if (l.newLine !== null) byLine.set(l.newLine, l.text);
+      let byLine = lineTexts.get(file);
+      if (byLine === undefined) {
+        const f = files?.find((x) => x.newPath === file);
+        if (f === undefined) return null;
+        byLine = new Map();
+        for (const h of f.hunks)
+          for (const l of h.lines) if (l.newLine !== null) byLine.set(l.newLine, l.text);
+        lineTexts.set(file, byLine);
+      }
       const out: string[] = [];
       for (let n = start; n <= end; n++) {
         const t = byLine.get(n);
@@ -1149,7 +1155,7 @@ function DiffSection({
       }
       return out.join("\n");
     },
-    [files],
+    [files, lineTexts],
   );
 
   return (

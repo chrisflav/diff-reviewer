@@ -129,7 +129,17 @@ export function CommentCard({
 
   const foldable = onFold !== undefined;
   const shut = foldable && folded;
-  const toggle = () => onFold?.(comment[KEY], !folded);
+  const chevron = useRef<HTMLButtonElement>(null);
+  // Folding by the header can hide the button that had focus (Safari does not focus a clicked
+  // button): focus then goes to the chevron.
+  const toggle = () => {
+    onFold?.(comment[KEY], !folded);
+    if (!folded)
+      requestAnimationFrame(() => {
+        const a = document.activeElement;
+        if (a === null || a === document.body || !a.isConnected) chevron.current?.focus();
+      });
+  };
   const where = `${comment.file} ${rangeLabel(comment)}`;
 
   if (editing)
@@ -169,6 +179,7 @@ export function CommentCard({
       >
         {foldable && (
           <button
+            ref={chevron}
             type="button"
             className="ghost small fold"
             aria-expanded={!folded}
