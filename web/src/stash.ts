@@ -249,11 +249,14 @@ function thawForm(j: unknown): (RepoForm & { legacy: boolean }) | null {
   const legacy = f.evalShare === undefined;
   const share = f.evalShare === null ? Number.NaN : f.evalShare;
   if (!legacy && typeof share !== "number") return null;
+  if (f.checkSuggestions !== undefined && typeof f.checkSuggestions !== "boolean") return null;
   return {
     mode: f.mode,
     autoReview: f.autoReview,
     trustedReviewers: t as string[],
     evalShare: legacy ? DEFAULT_EVAL_SHARE : (share as number),
+    // A form kept before the setting was of a server without it: off.
+    checkSuggestions: f.checkSuggestions === true,
     legacy,
   };
 }

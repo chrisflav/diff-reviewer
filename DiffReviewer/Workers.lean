@@ -515,9 +515,28 @@ def stripHtmlComments (body : String) : String := Id.run do
   while fence.isNone && lines.back? == some "" do lines := lines.pop
   return "\n".intercalate lines.toList
 
+/-- What the instructions say of checking a code suggestion. With `check` (the repository's
+    `checkSuggestions`), to check each with `agent try-suggestion`, which elaborates the pull
+    request's code in a sandbox, and to build nothing for it; without, only to mark what the agent
+    cannot be confident of. -/
+def checkingInstructions (check : Bool) : String :=
+  if check then
+"- Check every code suggestion before you submit it:
+  `diff-reviewer agent try-suggestion <file> --start <n> --end <m> --suggestion <file>`
+  elaborates the file with lines `n`..`m` replaced by the suggestion, in a sandbox, against the
+  checkout's build, and prints the errors. Do not download a cache or build anything for it: when
+  it exits 2 (no build, no sandbox, out of time), it could not check, and the suggestion's `body`
+  says \"Untested.\". A suggestion that fails, you fix or drop.
+"
+  else
+"- When you cannot be confident that a code suggestion compiles — a proof you have not run, above
+  all — its `body` says \"Untested.\".
+"
+
 /-- How to review and how to write the review, in markdown: what every repository's
-    `instructions` start with (`instructionsFor`). -/
-def instructions : String :=
+    `instructions` start with (`instructionsFor`); `checkSuggestions` is the repository's
+    (`checkingInstructions`). -/
+def instructionsWith (checkSuggestions : Bool) : String :=
 "# Reviewing a pull request
 
 Review the change at the head commit named here, as a careful maintainer of the repository would:
@@ -564,22 +583,18 @@ not comment on what is fine.
   unchanged included: a line of the range it leaves out is deleted when the suggestion is applied.
   To delete the range, give an empty suggestion; to insert lines, repeat the range's lines with
   the new ones among them.
-- The `body` of a comment with a `suggestion` carries only what the change does not show: why it
-  is better, when that is not plain, and a qualifier, \"Optional.\" or \"Untested.\". Never say
-  what the suggestion does or ask for what it already does: the reader sees the change. Most
-  suggestions need no words: leave `body` empty.
+- The `body` of a comment with a `suggestion` may hold two things, both of them what the change
+  cannot show, and nothing else: a brief reason why the change is better, when that is not plain,
+  and a qualifier, \"Optional.\" or \"Untested.\" — either, both or neither. It never says what
+  the suggestion does, and never asks for what it already does: the reader sees the change. Most
+  suggestions need neither: leave `body` empty.
   - Not ``\"Use `le_of_eq` here.\"``, with a suggestion that uses `le_of_eq`, but `\"\"`.
   - Not \"Could you please name this after the equality version, and add a docstring?\", with a
     suggestion that renames it and adds the docstring, but `\"\"`.
   - Not ``\"Untested, but I think this works without the `simp only … at this`.\"``, with a
     suggestion that drops it, but `\"Untested.\"`.
-- Check every code suggestion before you submit it, when the environment lets you: apply it to a
-  scratch copy of the file and check the copy as the repository would. For a Lean file,
-  `diff-reviewer agent try-suggestion <file> --start <n> --end <m> --suggestion <file>`
-  elaborates the file with lines `n`..`m` replaced by the suggestion, against the checkout's
-  build, and prints the errors; it exits 2 when it cannot check (no build, no `lean`). A
-  suggestion you could not check says \"Untested.\" in its `body`; one that fails, you fix or drop.
-- At most 200 inline comments: if you have more, merge related ones or drop the least important.
+" ++ checkingInstructions checkSuggestions ++
+"- At most 200 inline comments: if you have more, merge related ones or drop the least important.
 - A review is posted only after the platform accepts it; a person may edit it first.
 
 ## Style
@@ -589,11 +604,16 @@ reviewers wrote on other pull requests. Write your comments in their style — t
 tone, how directly they say what to change — but do not copy them: every comment of yours is
 about this change, in your own words. With no examples, write plainly and briefly."
 
+/-- The instructions of a repository that does not check suggestions, the default. -/
+def instructions : String := instructionsWith false
+
 /-- The `instructions` of `GET /api/agent/v1/…/pulls/{pr}`: how to review, then the repository's
     default rubric, when it has one, then its style notes, when it has them. The pull request
     types, each with its own rubric, are beside them in `prTypes`, and the examples of its style
     in `examples`. -/
-def instructionsFor (doc : Option Rubric) (styleNotes : String := "") : String :=
+def instructionsFor (doc : Option Rubric) (styleNotes : String := "")
+    (checkSuggestions := false) : String :=
+  let instructions := instructionsWith checkSuggestions
   let withRubric := match doc with
     | some d =>
       if d.defaultRubric.trimAscii.isEmpty then instructions

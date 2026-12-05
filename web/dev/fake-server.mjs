@@ -563,6 +563,7 @@ const repos = new Map([
       autoReview: false,
       trustedReviewers: ["alice", "bob"],
       evalShare: 50,
+      checkSuggestions: false,
       version: 3,
       createdAt: now(),
     },
@@ -576,6 +577,7 @@ const repos = new Map([
       autoReview: false,
       trustedReviewers: [],
       evalShare: 50,
+      checkSuggestions: false,
       version: 1,
       createdAt: now(),
     },
@@ -625,6 +627,12 @@ function putRepo(owner, name, body) {
       return [400, { error: "'evalShare' must be between 0 and 100" }];
     evalShare = body.evalShare;
   }
+  let checkSuggestions = old?.checkSuggestions ?? false;
+  if (body.checkSuggestions !== undefined && body.checkSuggestions !== null) {
+    if (typeof body.checkSuggestions !== "boolean")
+      return [400, { error: "'checkSuggestions' must be true or false" }];
+    checkSuggestions = body.checkSuggestions;
+  }
   if (body.version !== undefined && body.version !== null && body.version !== current)
     return [
       409,
@@ -639,6 +647,7 @@ function putRepo(owner, name, body) {
     autoReview: body.autoReview ?? false,
     trustedReviewers: trusted,
     evalShare,
+    checkSuggestions,
     version: current + 1,
     createdAt: old?.createdAt ?? now(),
   };

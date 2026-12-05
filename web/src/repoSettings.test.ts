@@ -20,6 +20,7 @@ const form = (over: Partial<RepoForm> = {}): RepoForm => ({
   autoReview: false,
   trustedReviewers: ["alice", "bob"],
   evalShare: 50,
+  checkSuggestions: false,
   ...over,
 });
 
@@ -245,5 +246,46 @@ describe("style notes, which live in the rubrics repository", () => {
     expect(b).not.toHaveProperty("styleNotesVersion");
     expect(b).not.toHaveProperty("fromProposal");
     expect(formOf(old)).not.toHaveProperty("styleNotes");
+  });
+});
+
+describe("checking suggestions", () => {
+  const repo: Repo = {
+    owner: "o",
+    name: "n",
+    mode: "staged",
+    autoReview: false,
+    trustedReviewers: [],
+    evalShare: 50,
+    checkSuggestions: true,
+    version: 2,
+    createdAt: "2026-01-01T00:00:00Z",
+  };
+
+  it("is read into the form, and off from an older server", () => {
+    expect(formOf(repo).checkSuggestions).toBe(true);
+    const old: Repo = { ...repo };
+    delete old.checkSuggestions;
+    expect(formOf(old).checkSuggestions).toBe(false);
+  });
+
+  it("is sent when the server knows it, and not otherwise", () => {
+    expect(putBody(repo, { ...formOf(repo), checkSuggestions: false })).toMatchObject({
+      checkSuggestions: false,
+      version: 2,
+    });
+    const old: Repo = { ...repo };
+    delete old.checkSuggestions;
+    expect(putBody(old, formOf(old))).not.toHaveProperty("checkSuggestions");
+  });
+
+  it("merges as the other settings do", () => {
+    const one = mergeRepoSettings(
+      form(),
+      form({ checkSuggestions: true }),
+      form({ evalShare: 20 }),
+    );
+    expect(one.conflicts).toEqual([]);
+    expect(one.form).toMatchObject({ checkSuggestions: true, evalShare: 20 });
   });
 });

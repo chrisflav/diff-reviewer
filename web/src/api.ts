@@ -66,6 +66,11 @@ export interface Repo {
   maxFanout?: number;
   /** Whether a new head after a posted review is reviewed incrementally (default true; 0.8.0). */
   incremental?: boolean;
+  /**
+   * Whether the agent is asked to check its code suggestions with `agent try-suggestion`, in a
+   * sandbox (default false). Absent before API 1.2.0.
+   */
+  checkSuggestions?: boolean;
   /** Incremented by every write of the settings; sent back to have a stale write refused (409). */
   version: number;
   createdAt: string;
@@ -91,6 +96,8 @@ export interface RepoSettings {
   maxFanout?: number;
   /** Incremental re-review on or off; kept when left out. */
   incremental?: boolean;
+  /** Checking suggestions on or off; kept when left out. */
+  checkSuggestions?: boolean;
   version?: number;
   [field: string]: unknown;
 }

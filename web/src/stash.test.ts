@@ -158,6 +158,7 @@ describe("repo settings stash", () => {
     autoReview: false,
     trustedReviewers: ["alice"],
     evalShare: 50,
+    checkSuggestions: false,
   };
   const edits = {
     repo: "o/n",
@@ -187,6 +188,17 @@ describe("repo settings stash", () => {
     stashRepo(edits, { from: 3, source, picks: {} });
     const s = unstashRepo("o/n");
     expect(s === null ? "none" : reopenRepo(s)).toBeNull();
+  });
+
+  it("reads a stash from before checking suggestions as off, and keeps it on", () => {
+    const { checkSuggestions: _, ...before } = edits.form;
+    store.set(
+      "diff-reviewer:repo:o/n",
+      JSON.stringify({ ...edits, form: before, savedAt: "t", pending: null }),
+    );
+    expect(unstashRepo("o/n")?.form.checkSuggestions).toBe(false);
+    stashRepo({ ...edits, form: { ...edits.form, checkSuggestions: true } });
+    expect(unstashRepo("o/n")?.form.checkSuggestions).toBe(true);
   });
 
   it("refuses a stash it cannot read", () => {

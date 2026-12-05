@@ -117,6 +117,10 @@ structure Repo where
   /-- Whether a new head of a pull request whose review was posted is reviewed incrementally: the
       changes since the posted review only, with that review in the agent's context. -/
   incremental : Bool := true
+  /-- Whether the agent's instructions ask it to check its code suggestions with `agent
+      try-suggestion`, which elaborates the pull request's code in a sandbox. Off by default: it
+      needs a sandbox and a build in the agent's checkout, which not every deployment has. -/
+  checkSuggestions : Bool := false
   /-- Incremented by every write of the settings, so that a stale page is refused (`409`) rather
       than overwriting what it never saw. -/
   version    : Nat := 1
@@ -131,7 +135,7 @@ def Repo.toJson (r : Repo) : Json :=
           ("trustedReviewers", .arr (r.trustedReviewers.map Json.str).toArray),
           ("evalShare", r.evalShare),
           ("prType", (r.prType.map Json.str).getD .null), ("maxFanout", r.maxFanout),
-          ("incremental", r.incremental),
+          ("incremental", r.incremental), ("checkSuggestions", r.checkSuggestions),
           ("version", r.version), ("createdAt", r.createdAt)]
 
 /-- The strings a column holding a JSON array of strings holds; anything else is none. -/
@@ -156,6 +160,7 @@ private def Repo.ofRow (row : Store.RepoRow) : Repo :=
   , prType := row.pr_type.filter (!·.isEmpty)
   , maxFanout := (row.max_fanout.map (·.toNat)).getD defaultMaxFanout
   , incremental := row.incremental.getD true
+  , checkSuggestions := row.check_suggestions.getD false
   , version := (row.version.getD 1).toNat }
 
 /-- The repository as its row, for a write. -/
@@ -166,7 +171,7 @@ private def Repo.toRow (r : Repo) : Store.RepoRow :=
   , style_notes := some r.styleNotes, eval_share := some r.evalShare
   , style_notes_version := some r.styleNotesVersion, pr_type := r.prType
   , max_fanout := some r.maxFanout, incremental := some r.incremental
-  , version := some r.version }
+  , check_suggestions := some r.checkSuggestions, version := some r.version }
 
 /-! ## Provenance -/
 
@@ -596,6 +601,7 @@ structure RepoUpdate where
   prType           : Option (Option String) := none
   maxFanout        : Option Nat := none
   incremental      : Option Bool := none
+  checkSuggestions : Option Bool := none
   /-- The version of the settings the client last read (0 for a repository not yet registered);
       `none` writes whatever is there. -/
   expected         : Option Nat := none
@@ -674,7 +680,9 @@ were read (version {v}, now {current}); reload them"
                  trustedReviewers := trusted
                  evalShare := u.evalShare.getD old.evalShare, prType := u.prType.getD old.prType
                  maxFanout := u.maxFanout.getD old.maxFanout
-                 incremental := u.incremental.getD old.incremental, version := old.version + 1 }
+                 incremental := u.incremental.getD old.incremental
+                 checkSuggestions := u.checkSuggestions.getD old.checkSuggestions
+                 version := old.version + 1 }
     HasModel.save repo.toRow
     return .ok (existing.isSome, repo)
 

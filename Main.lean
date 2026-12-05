@@ -43,12 +43,15 @@ USAGE:
       incremental re-review's diff of the changes since its earlier review.
 
   diff-reviewer agent try-suggestion <file> --start <n> --end <m>
-                                     --suggestion <file | ->
+                                     --suggestion <file | -> [--timeout <s>]
       Check a suggestion before submitting it: <file> with lines <n>..<m>
       replaced by the suggestion, written to a scratch directory and
-      elaborated with `lean`, LEAN_PATH the build of the Lake project holding
-      <file>. Prints the errors. Exits 0 with none, 1 with some, and 2 when
-      it cannot check (no Lake project, no build, no `lean`).
+      elaborated with the pinned toolchain's `lean` in a bubblewrap sandbox
+      (no network, an empty environment, the checkout read-only), LEAN_PATH
+      the build of the Lake project holding <file>, for at most --timeout
+      seconds (300). Prints the errors. Exits 0 with none, 1 with some, and 2
+      when it cannot check (no Lake project, no build, no toolchain, no
+      sandbox, out of time); it never runs `lean` outside the sandbox.
 
   diff-reviewer rubrics check <dir>
       Check a checkout of the rubrics repository: every <owner>/<name>/
@@ -289,8 +292,9 @@ def main (args : List String) : IO Unit := do
   | ["agent", "proposal", "submit", repo, path, "--job", job] =>
     IO.Process.exit (← Agent.submitProposal repo path job).toUInt8
   | "agent" :: "try-suggestion" :: file :: rest =>
-    let some (start, stop, sg) := Agent.trySuggestionFlags rest | IO.print usage; IO.Process.exit 1
-    IO.Process.exit (← Agent.trySuggestion file start stop sg).toUInt8
+    let some (start, stop, sg, t) := Agent.trySuggestionFlags rest
+      | IO.print usage; IO.Process.exit 1
+    IO.Process.exit (← Agent.trySuggestion file start stop sg t).toUInt8
   | "agent" :: "submit" :: repo :: pr :: path :: rest =>
     let some job := Agent.jobFlag rest | IO.print usage; IO.Process.exit 1
     IO.Process.exit (← Agent.submit repo pr path job).toUInt8

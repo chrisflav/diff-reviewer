@@ -54,6 +54,9 @@ structure RepoRow where
   /-- Whether a new head of a pull request with a posted review is reviewed incrementally, the
       changes since that review only (`0007`); none is `true`. -/
   incremental : Option Bool
+  /-- Whether the agent is asked to check its code suggestions with `agent try-suggestion`
+      (`0011`); none is `false`. -/
+  check_suggestions : Option Bool
   deriving Repr
 
 /-- One review of one pull request at one head commit: queued, run, drafted, approved, posted. -/
@@ -923,10 +926,16 @@ def migration0010 : Db.Migration.Migration where
             .addColumn "calibration_import" "walks" { type := .text, nullable := true },
             .addColumn "calibration_import" "trusted" { type := .text, nullable := true }]
 
+/-- `0011_check_suggestions`: a repository's switch for asking the agent to check its code
+    suggestions in a sandbox. The column is nullable: a repository written before does not. -/
+def migration0011 : Db.Migration.Migration where
+  name := "0011_check_suggestions"
+  steps := [.addColumn "repo" "check_suggestions" { type := .bool, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
-   migration0007, migration0008, migration0009, migration0010]
+   migration0007, migration0008, migration0009, migration0010, migration0011]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

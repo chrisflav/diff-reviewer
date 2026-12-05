@@ -240,6 +240,10 @@
                     "type": "boolean",
                     "description": "Incremental re-review on or off; kept when left out."
                   },
+                  "checkSuggestions": {
+                    "type": "boolean",
+                    "description": "Whether the agent is asked to check its code suggestions in a sandbox; kept when left out (API 1.2.0)."
+                  },
                   "version": {
                     "type": "integer",
                     "minimum": 0,
@@ -2711,6 +2715,7 @@
           "prType",
           "maxFanout",
           "incremental",
+          "checkSuggestions",
           "version",
           "createdAt"
         ],
@@ -2761,6 +2766,10 @@
           "incremental": {
             "type": "boolean",
             "description": "Whether a new head of a pull request whose review was posted is reviewed incrementally — the changes since the posted review, with that review in the agent's context. On by default."
+          },
+          "checkSuggestions": {
+            "type": "boolean",
+            "description": "Whether the agent's instructions ask it to check each code suggestion with `diff-reviewer agent try-suggestion`, which elaborates the patched file in a bubblewrap sandbox (no network, an empty environment, the checkout read-only, a time limit) against the checkout's build, and to mark one it could not check \"Untested.\". Off by default: it needs bubblewrap and user namespaces where the agent runs, and a build in its checkout. Off, the instructions only ask for \"Untested.\" on a suggestion the agent cannot be confident compiles (API 1.2.0)."
           },
           "version": {
             "type": "integer",

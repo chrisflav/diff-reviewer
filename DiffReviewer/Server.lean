@@ -404,8 +404,9 @@ private def parseBody (body : String) : Except String Json :=
 /-- Register a repository or change its settings. Every field is optional. `prType` fixes the pull
     request type of the repository's reviews (a type of its current rubric; `""` for none, the
     agent's pick), which a fan-out needs (`DiffReviewer.Fanout`), and `maxFanout` bounds the
-    sub-runs one review fans out to; `incremental` turns incremental re-review on or off. All three
-    are kept when left out. `mode` and
+    sub-runs one review fans out to; `incremental` turns incremental re-review on or off, and
+    `checkSuggestions` whether the agent is asked to check its suggestions. All four are kept when
+    left out. `mode` and
     `autoReview` take their defaults when left out, as they always have; `trustedReviewers` keeps
     what it was, so that a client that does not know it cannot wipe it. The style notes are no
     setting: they are the rubrics repository's `<owner>/<name>/style.md`, and `styleNotes` (or
@@ -479,9 +480,13 @@ or be \"\" for none; '{t}' is not one" .badRequest
     | .error _ | .ok .null => pure none
     | .ok (.bool b) => pure (some b)
     | .ok _ => return .error "'incremental' must be true or false" .badRequest
+  let checkSuggestions ← match j.getObjVal? "checkSuggestions" with
+    | .error _ | .ok .null => pure none
+    | .ok (.bool b) => pure (some b)
+    | .ok _ => return .error "'checkSuggestions' must be true or false" .badRequest
   match ← Platform.putRepo owner name
       { mode, autoReview, trustedReviewers := trusted, evalShare, prType, maxFanout
-      , incremental, expected } with
+      , incremental, checkSuggestions, expected } with
   | .ok (existed, repo) => return .json repo.toJson (if existed then .ok else .created)
   | .error (.invalid why) => return .error why .badRequest
   | .error (.conflict why) => return .error why .conflict
@@ -1162,7 +1167,7 @@ resolved or not. Say in the summary which of its points the new commits resolve,
 stand."
 
 private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
-    (examples : Array Style.Example) : Json :=
+    (examples : Array Style.Example) (checkSuggestions := false) : Json :=
   let doc := rubric.rubric
   .mkObj [("jobId", job.id), ("owner", job.owner), ("name", job.name), ("prNumber", job.prNumber),
           ("headSha", (job.headSha.map Json.str).getD .null),
@@ -1170,7 +1175,7 @@ private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
           ("title", job.title.getD ""),
           ("body", Workers.stripHtmlComments (job.prBody.getD "")),
           ("status", job.statusRaw),
-          ("instructions", Workers.instructionsFor doc rubric.styleNotes),
+          ("instructions", Workers.instructionsFor doc rubric.styleNotes checkSuggestions),
           ("prTypes", .arr (((doc.map (·.prTypes)).getD []).map PrType.toJson).toArray),
           ("rubricSha", (rubric.sha.map Json.str).getD .null),
           ("examples", .arr (examples.map (·.toJson)))]
@@ -1209,7 +1214,7 @@ private def agentShow (st : State) (job : Job) (named : Option (Fanout.SubRun ×
     | none => pure none
   let fixed := fixedType repo rubric.rubric
   let answer (j : Job) :=
-    let a := agentJobJson j rubric examples
+    let a := agentJobJson j rubric examples repo.checkSuggestions
     match scope, fixed with
     | some sc, _ => withScope a j sc
     | none, some t =>

@@ -187,11 +187,25 @@ def submitProposal (slug path job : String) : IO UInt32 := do
 /-! ## `agent try-suggestion`
 
 A suggestion checked before it is submitted: the file with the suggestion applied, written to a
-scratch directory, never to the checkout (which may be read-only), and elaborated as the
-repository would. For a Lake project that is `lean` on the patched copy with `LEAN_PATH` the
-checkout's build, as `lake env` sets it — but not through `lake env`, which elaborates a
-`lakefile.lean` into `.lake/` and may fetch missing packages, which a read-only checkout refuses.
-A checkout with no build is reported, not built: building is the agent's call to make. -/
+scratch directory, never to the checkout, and elaborated as the repository would. Elaborating a
+Lean file runs its code — `#eval`, `run_cmd`, any `IO` — and the file is the pull request
+author's, so `lean` runs only in a bubblewrap sandbox, never outside one:
+
+- every namespace of its own (`--unshare-all`): no network, and a pid namespace of its own, whose
+  `/proc` shows the sandbox alone, not the agent's processes;
+- started from an empty environment (`env -i`, then `--clearenv`), with only `PATH`, `LEAN_PATH`,
+  `HOME` (a tmpfs), `ELAN_HOME` and `LANG` set: none of the agent's tokens;
+- the system's libraries, the toolchain, the checkout and its build bound read-only, and the
+  scratch directory the only writable path; nothing else of the machine — no `$HOME`;
+- killed after a bound (`--timeout`, 300 s by default), and with the command
+  (`--die-with-parent`).
+
+Where bubblewrap is missing or cannot make its namespaces (an unprivileged container often cannot),
+nothing is run: the suggestion cannot be checked here, and says so. With no network inside, the
+toolchain is the one the project pins and must be installed already; `lean` is run directly, not
+through elan, which would fetch one. For a Lake project `LEAN_PATH` is the checkout's build, as
+`lake env` sets it — but not through `lake env`, which elaborates a `lakefile.lean` into `.lake/`
+and may fetch missing packages. A checkout with no build is reported, not built. -/
 
 /-- `contents` with lines `start`..`stop` (from 1, both included) replaced by `suggestion`, as
     GitHub applies a suggestion: an empty one deletes them. -/
@@ -229,6 +243,26 @@ def leanPathOf (root : System.FilePath) : IO (List System.FilePath) := do
       if ← lib.isDir then out := out ++ [lib]
   return out
 
+/-- The directory elan keeps toolchain `name` in (a `lean-toolchain` line): `/` written `--` and
+    `:` written `---`, a bare version being `leanprover/lean4`'s. -/
+def toolchainDirName (name : String) : String :=
+  let full := if name.contains '/' then name else s!"leanprover/lean4:{name}"
+  "---".intercalate ((full.splitOn ":").map fun part => "--".intercalate (part.splitOn "/"))
+
+/-- The installed toolchain the project at `root` pins, or why there is none to run. -/
+def pinnedToolchain (root : System.FilePath) : IO (Except String System.FilePath) := do
+  let file := root / "lean-toolchain"
+  unless ← file.pathExists do return .error s!"{root} has no lean-toolchain"
+  let name := (← IO.FS.readFile file).trimAscii.toString
+  let elanHome : System.FilePath ← match ← IO.getEnv "ELAN_HOME" with
+    | some h => pure (System.FilePath.mk h)
+    | none => pure (System.FilePath.mk ((← IO.getEnv "HOME").getD "/") / ".elan")
+  let dir := elanHome / "toolchains" / toolchainDirName name
+  unless ← (dir / "bin" / "lean").pathExists do
+    return .error s!"the toolchain {name} is not installed ({dir}), and there is no network in \
+the sandbox to fetch it"
+  return .ok (← IO.FS.realPath dir)
+
 /-- `text` with every occurrence of `old` replaced by `new`. -/
 private def replaceAll (text old new : String) : String :=
   new.intercalate (text.splitOn old)
@@ -241,22 +275,92 @@ inductive TryOutcome where
   | checked (ok : Bool) (said : String)
   deriving Repr, BEq
 
-/-- `lean` on `patched`, written into the scratch directory `dir` under `file`'s name, at the
-    project `root` with `leanPath`; what it said names the copy as `file`. -/
-private def runLean (dir root : System.FilePath) (leanPath : List System.FilePath)
-    (file patched : String) : IO TryOutcome := do
+/-- The `bwrap` arguments that run `cmd` in the sandbox: `root` (the project) and `readable` (its
+    build, where it lies outside `root`) bound read-only, `scratch` writable, and the environment
+    `env` alone. -/
+def sandboxArgs (toolchain root scratch : System.FilePath) (readable : List System.FilePath)
+    (env : List (String × String)) (cmd : Array String) : Array String :=
+  let ro (p : System.FilePath) : Array String := #["--ro-bind", p.toString, p.toString]
+  #["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"] ++
+  (#["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"].flatMap fun p =>
+    #["--ro-bind-try", p, p]) ++
+  #["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/home/sandbox"] ++
+  ro toolchain ++ ro root ++ readable.toArray.flatMap ro ++
+  #["--bind", scratch.toString, scratch.toString] ++
+  env.toArray.flatMap (fun (k, v) => #["--setenv", k, v]) ++
+  #["--chdir", root.toString, "--"] ++ cmd
+
+/-- `bwrap` on the `PATH`, if it is there. -/
+def findBwrap : IO (Option System.FilePath) := do
+  for dir in ((← IO.getEnv "PATH").getD "").splitOn ":" do
+    unless dir.isEmpty do
+      let p := System.FilePath.mk dir / "bwrap"
+      if ← p.pathExists then return some p
+  return none
+
+/-- Run `bwrap` with `args` from an empty environment (`env -i`) — the outer one only adds
+    `outerEnv`, which the sandbox never sees — for at most `limitMs`: its output, or `none` once
+    killed for the time. -/
+def runBounded (bwrap : System.FilePath) (args : Array String) (limitMs : Nat)
+    (outerEnv : Array (String × Option String) := #[]) : IO (Option IO.Process.Output) := do
+  let child ← IO.Process.spawn { cmd := "env", args := #["-i", bwrap.toString] ++ args
+                                 env := outerEnv
+                                 stdin := .null, stdout := .piped, stderr := .piped }
+  let out ← IO.asTask child.stdout.readToEnd .dedicated
+  let err ← IO.asTask child.stderr.readToEnd .dedicated
+  let deadline := (← IO.monoMsNow) + limitMs
+  let mut code : Option UInt32 := none
+  repeat
+    if let some c ← child.tryWait then
+      code := some c
+      break
+    if (← IO.monoMsNow) ≥ deadline then break
+    IO.sleep 50
+  let some exitCode := code | do
+    -- bwrap goes, and `--die-with-parent` takes `lean` with it, closing the pipes.
+    child.kill
+    let _ ← child.wait
+    return none
+  return some { exitCode, stdout := ← IO.ofExcept out.get, stderr := ← IO.ofExcept err.get }
+
+/-- `lean` on `patched`, written into the scratch directory `dir` under `file`'s name, in the
+    sandbox, at the project `root` with `leanPath`; what it said names the copy as `file`. -/
+private def runLean (dir root toolchain : System.FilePath) (leanPath : List System.FilePath)
+    (file patched : String) (limitMs : Nat) (outerEnv : Array (String × Option String)) :
+    IO TryOutcome := do
   let copy := dir / ((file : System.FilePath).fileName.getD "Suggestion.lean")
   IO.FS.writeFile copy patched
-  let out ← try
-      IO.Process.output { cmd := "lean", args := #[copy.toString], cwd := root
-                          env := #[("LEAN_PATH", some (System.SearchPath.toString leanPath))] }
-    catch e => return .cannot s!"`lean` did not run: {e}"
+  -- The build where it really is: a package may be a link out of the checkout.
+  let mut readable : List System.FilePath := []
+  for p in leanPath do
+    let r ← IO.FS.realPath p
+    unless r.toString.startsWith (root.toString ++ "/") do readable := readable ++ [r]
+  let lean := (toolchain / "bin" / "lean").toString
+  let env := [("PATH", s!"{toolchain / "bin"}:/usr/bin:/bin"),
+    ("LEAN_PATH", System.SearchPath.toString leanPath), ("HOME", "/home/sandbox"),
+    ("ELAN_HOME", (toolchain.parent.bind (·.parent)).getD toolchain |>.toString),
+    ("LANG", "C.UTF-8")]
+  let args (cmd : Array String) := sandboxArgs toolchain root dir readable env cmd
+  let some bwrap ← findBwrap
+    | return .cannot "cannot check safely here: bubblewrap (bwrap) is not installed"
+  -- The sandbox, tried first with nothing of the pull request's in it.
+  let probe ← try runBounded bwrap (args #[lean, "--version"]) 60000 outerEnv
+    catch e => return .cannot s!"cannot check safely here: bwrap did not run: {e}"
+  match probe with
+  | some o => unless o.exitCode == 0 do
+      return .cannot s!"cannot check safely here: the sandbox did not start: \
+{(o.stderr ++ o.stdout).trimAscii}"
+  | none => return .cannot "cannot check safely here: the sandbox did not start in time"
+  let some out ← runBounded bwrap (args #[lean, copy.toString]) limitMs outerEnv
+    | return .cannot s!"`lean` ran out of time ({limitMs / 1000} s)"
   return .checked (out.exitCode == 0) (replaceAll (out.stdout ++ out.stderr) copy.toString file)
 
-/-- Check `suggestion` for lines `start`..`stop` of `file`: elaborate the patched copy, and answer
-    what the checker said, with the copy's path written as `file`'s. An error is a mistake of the
-    input: no such file, or no such lines. -/
-def checkSuggestion (file : String) (start stop : Nat) (suggestion : String) :
+/-- Check `suggestion` for lines `start`..`stop` of `file`: elaborate the patched copy in the
+    sandbox, for at most `limitMs`, and answer what the checker said, with the copy's path written
+    as `file`'s. An error is a mistake of the input: no such file, or no such lines. `outerEnv` is
+    added to the environment the sandbox is started from, which it never sees: for the tests. -/
+def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
+    (limitMs : Nat := 300000) (outerEnv : Array (String × Option String) := #[]) :
     IO (Except String TryOutcome) := do
   let path : System.FilePath := file
   unless ← path.pathExists do return .error s!"{file} does not exist"
@@ -268,24 +372,29 @@ def checkSuggestion (file : String) (start stop : Nat) (suggestion : String) :
     | return .ok (.cannot s!"{file} is in no Lake project, and no other checker is known")
   let leanPath ← leanPathOf root
   if leanPath.isEmpty then
-    return .ok (.cannot s!"{root} has no build (.lake/build/lib/lean, nor a package's): run \
-`lake exe cache get` (Mathlib, and a project depending on it) or `lake build` there first, if the \
-checkout may be written")
+    return .ok (.cannot s!"{root} has no build (.lake/build/lib/lean, nor a package's)")
+  let toolchain ← match ← pinnedToolchain root with
+    | .ok t => pure t
+    | .error why => return .ok (.cannot why)
   let dir ← IO.FS.createTempDir
-  try .ok <$> runLean dir root leanPath file patched finally IO.FS.removeDirAll dir
+  try .ok <$> runLean dir root toolchain leanPath file patched limitMs outerEnv
+  finally IO.FS.removeDirAll dir
 
 /-- `agent try-suggestion`: check the suggestion in `suggestionPath` (`-` for standard input) and
     print what the checker said. Exits 0 when it found no error, 1 when it did (or when the input
-    is wrong), and 2 when it cannot check: no Lake project, no build, no `lean`. -/
-def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String) : IO UInt32 := do
+    is wrong), and 2 when it cannot check: no Lake project, no build, no toolchain, no sandbox, or
+    out of time. -/
+def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
+    (timeoutSecs : Nat := 300) : IO UInt32 := do
   let suggestion ← if suggestionPath == "-" then (← IO.getStdin).readToEnd
     else IO.FS.readFile suggestionPath
   -- A suggestion holds no newline after its last line, which an editor's file does.
   let suggestion := (suggestion.dropSuffix "\n").toString
-  match ← checkSuggestion file start stop suggestion with
+  match ← checkSuggestion file start stop suggestion (timeoutSecs * 1000) with
   | .error e => fail e
   | .ok (.cannot why) =>
-    IO.eprintln s!"cannot check: {why}; submit the suggestion marked \"Untested.\""
+    let why := if why.startsWith "cannot check" then why else s!"cannot check: {why}"
+    IO.eprintln s!"{why}; submit the suggestion marked \"Untested.\""
     return 2
   | .ok (.checked ok said) =>
     IO.print said
@@ -300,12 +409,15 @@ its line {(stop + 1 : Int) + shift}"
       return 0
     return 1
 
-/-- `agent try-suggestion`'s flags: `--start <n> --end <m> --suggestion <file>`. -/
-def trySuggestionFlags : List String → Option (Nat × Nat × String)
+/-- `agent try-suggestion`'s flags: `--start <n> --end <m> --suggestion <file>`, then
+    `--timeout <seconds>` (300 when left out, at least 1). -/
+def trySuggestionFlags : List String → Option (Nat × Nat × String × Nat)
   | ["--start", a, "--end", b, "--suggestion", s] => do
-    let a ← a.toNat?
-    let b ← b.toNat?
-    return (a, b, s)
+    return (← a.toNat?, ← b.toNat?, s, 300)
+  | ["--start", a, "--end", b, "--suggestion", s, "--timeout", t] => do
+    let t ← t.toNat?
+    guard (t ≥ 1)
+    return (← a.toNat?, ← b.toNat?, s, t)
   | _ => none
 
 /-- `["--job", id]`: the trailing flag every subcommand requires, since the platform answers only

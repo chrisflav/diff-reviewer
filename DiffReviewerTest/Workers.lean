@@ -598,6 +598,41 @@ def shortSuggestionsAreShownToThePerson : Test := withTempDb do
           (j.getObjValAs? (Array Json) "suggestionWarnings").toOption.isSome)
       "the list of jobs carries them too"
 
+/-- `checkSuggestions` is a setting, off by default: only on do the agent's instructions name
+    `agent try-suggestion`; off, they ask for "Untested." on what the agent cannot be confident
+    of. -/
+def checkSuggestionsIsASetting : Test := withTempDb do
+  let gh ← FakeGitHub.new #[pull7]
+  let orch ← FakeOrchestra.new
+  let logs ← IO.mkRef #[]
+  let svc ← services gh orch logs
+  let st ← State.new cfg svc
+  putRepo st "{\"mode\": \"staged\"}"
+  let _ ← route st (req .post "/api/v1/jobs"
+    "{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7}")
+  Workers.queuePending svc
+  let repo ← route st (req .get "/api/v1/repos/acme/widgets")
+  let offShown ← routeAgent st (agentReq .get "")
+  let bad ← route st (req .put "/api/v1/repos/acme/widgets" "{\"checkSuggestions\": 1}")
+  let on ← route st (req .put "/api/v1/repos/acme/widgets" "{\"checkSuggestions\": true}")
+  let kept ← route st (req .put "/api/v1/repos/acme/widgets" "{\"mode\": \"staged\"}")
+  let onShown ← routeAgent st (agentReq .get "")
+  let flag (r : Reply) := ((bodyJson r).getObjValAs? Bool "checkSuggestions").toOption
+  let says (r : Reply) (what : String) : Bool :=
+    (((field r "instructions").getD "").splitOn what).length > 1
+  return checkEq (flag repo) (some false) "off by default"
+    ++ check (!says offShown "try-suggestion") "off, the instructions do not name try-suggestion"
+    ++ check (says offShown "cannot be confident that a code suggestion compiles")
+      "but ask for \"Untested.\""
+    ++ checkStatus bad 400 "a setting that is not a boolean"
+    ++ checkEq (flag on) (some true) "turned on"
+    ++ checkEq (flag kept) (some true) "kept by a write that leaves it out"
+    ++ check (says onShown "diff-reviewer agent try-suggestion") "on, they name it"
+    ++ check (says onShown "Do not download a cache or build anything")
+      "and forbid building for it"
+    ++ checkEq (Workers.instructionsFor none "") (Workers.instructionsWith false)
+      "the default is off"
+
 /-- A suggestion is applied as GitHub applies it: the range replaced, an empty one deleting it,
     the file's last newline kept. -/
 def suggestionsAreApplied : Test := do
@@ -612,38 +647,112 @@ def suggestionsAreApplied : Test := do
     ++ check (Agent.applySuggestion file 3 2 "x" matches .error _) "a range backwards"
     ++ check (Agent.applySuggestion file 0 1 "x" matches .error _) "line 0"
 
-/-- `agent try-suggestion` elaborates the patched copy against the project's build, writes nothing
-    into the project, names the file as given in what `lean` says, and says when it cannot check:
-    no Lake project, or no build. -/
-def suggestionsAreTried : Test := do
-  -- Outside the repository, which is a Lake project of its own.
-  let dir ← IO.FS.createTempDir
+/-- Whether `bwrap` is on this machine: the sandboxed tests are skipped without it. -/
+private def haveBwrap : IO Bool := do
   try
-    let file := dir / "A.lean"
-    IO.FS.writeFile file "theorem t : 1 + 1 = 2 := by\n  decide\n"
-    let lone ← Agent.checkSuggestion file.toString 2 2 "  rfl"
-    IO.FS.writeFile (dir / "lakefile.toml") "name = \"a\"\n"
-    IO.FS.writeFile (dir / "lean-toolchain") (← IO.FS.readFile "lean-toolchain")
-    let unbuilt ← Agent.checkSuggestion file.toString 2 2 "  rfl"
-    IO.FS.createDirAll (dir / ".lake" / "build" / "lib" / "lean")
-    let good ← Agent.checkSuggestion file.toString 2 2 "  rfl"
-    let bad ← Agent.checkSuggestion file.toString 2 2 "  exact not_a_lemma"
-    let off ← Agent.checkSuggestion file.toString 3 3 "x"
-    let after ← IO.FS.readFile file
-    let cannot : Except String Agent.TryOutcome → Bool
-      | .ok (.cannot _) => true
-      | _ => false
-    return check (cannot lone) "a file of no Lake project"
-      ++ check (match unbuilt with
-          | .ok (.cannot why) => (why.splitOn "no build").length > 1
-          | _ => false) "a project with no build"
-      ++ check (good matches .ok (.checked true "")) "a suggestion that elaborates"
-      ++ check (match bad with
-          | .ok (.checked false said) => said.startsWith s!"{file}:2:" &&
-            (said.splitOn "not_a_lemma").length > 1
-          | _ => false) s!"one that does not, its error on line 2 of {file}: {repr bad}"
+    let o ← IO.Process.output { cmd := "sh", args := #["-c", "command -v bwrap"] }
+    return o.exitCode == 0
+  catch _ => return false
+
+/-- A Lake project with nothing built, in a fresh directory outside the repository (a Lake project
+    of its own), holding `A.lean` with `contents`; with `built`, an empty build. -/
+private def scratchProject (contents : String) (built := true)
+    (toolchain : Option String := none) : IO System.FilePath := do
+  let dir ← IO.FS.createTempDir
+  IO.FS.writeFile (dir / "A.lean") contents
+  IO.FS.writeFile (dir / "lakefile.toml") "name = \"a\"\n"
+  IO.FS.writeFile (dir / "lean-toolchain") (toolchain.getD (← IO.FS.readFile "lean-toolchain"))
+  if built then IO.FS.createDirAll (dir / ".lake" / "build" / "lib" / "lean")
+  return dir
+
+private def cannot : Except String Agent.TryOutcome → Bool
+  | .ok (.cannot _) => true
+  | _ => false
+
+private def mentions (o : Except String Agent.TryOutcome) (what : String) : Bool :=
+  match o with
+  | .ok (.cannot s) | .ok (.checked _ s) => (s.splitOn what).length > 1
+  | .error _ => false
+
+/-- `agent try-suggestion` says when it cannot check — no Lake project, no build, a toolchain not
+    installed — before anything is run. -/
+def suggestionsNeedAProject : Test := do
+  let lone ← IO.FS.createTempDir
+  let unbuilt ← scratchProject "theorem t : True := by\n  trivial\n" (built := false)
+  let pinned ← scratchProject "theorem t : True := by\n  trivial\n"
+    (toolchain := "leanprover/lean4:v0.0.0-not-installed")
+  try
+    IO.FS.writeFile (lone / "A.lean") "theorem t : True := by\n  trivial\n"
+    let try_ (d : System.FilePath) := Agent.checkSuggestion (d / "A.lean").toString 2 2 "  exact ⟨⟩"
+    let lone' ← try_ lone
+    let unbuilt' ← try_ unbuilt
+    let pinned' ← try_ pinned
+    let again ← try_ lone
+    let off ← Agent.checkSuggestion (unbuilt / "A.lean").toString 3 3 "x"
+    return check (cannot lone' && mentions lone' "no Lake project") "a file of no Lake project"
+      ++ check (cannot unbuilt' && mentions unbuilt' "no build") "a project with no build"
+      ++ check (cannot pinned' && mentions pinned' "not installed")
+        "a toolchain that is not installed, which the sandbox cannot fetch"
+      ++ check (again matches .ok _) "nothing refused as input"
       ++ check (off matches .error _) "a range the file does not have"
-      ++ checkEq after "theorem t : 1 + 1 = 2 := by\n  decide\n" "the file is left as it was"
+      ++ checkEq (Agent.toolchainDirName "leanprover/lean4:v4.31.0") "leanprover--lean4---v4.31.0"
+        "elan's directory of a toolchain"
+      ++ checkEq (Agent.toolchainDirName "v4.31.0") "leanprover--lean4---v4.31.0"
+        "of a bare version"
+  finally
+    for d in [lone, unbuilt, pinned] do IO.FS.removeDirAll d
+
+/-- `agent try-suggestion` elaborates the patched copy in the sandbox: a suggestion that
+    elaborates is clean, one that does not has its error at the file's own path. The pull request's
+    code runs there with nothing of the agent's: not a variable of the environment it was started
+    from, not the network, not the agent's processes through `/proc`, not `$HOME`, and it cannot
+    write the checkout. Skipped without `bwrap`. -/
+def suggestionsAreTriedInASandbox : Test := do
+  unless ← haveBwrap do
+    IO.println "    (skipped: no bwrap)"
+    return #[]
+  let home := (← IO.getEnv "HOME").getD "/root"
+  let dir ← scratchProject "theorem t : 1 + 1 = 2 := by\n  decide\n"
+  try
+    let file := (dir / "A.lean").toString
+    let secret := #[("SECRET_TOKEN", some "s3cr3t-value")]
+    let good ← Agent.checkSuggestion file 2 2 "  rfl" (outerEnv := secret)
+    let bad ← Agent.checkSuggestion file 2 2 "  exact not_a_lemma" (outerEnv := secret)
+    let probes := "  rfl\n\n\
+#eval IO.getEnv \"SECRET_TOKEN\"\n\
+#eval show IO Unit from do IO.println s!\"home {(← IO.getEnv \"HOME\")}\"\n\
+#eval show IO Unit from do IO.println s!\"environ {(← IO.FS.readFile \"/proc/1/environ\")}\"\n\
+#eval show IO Unit from do\n\
+  let names ← try pure ((← System.FilePath.readDir \"" ++ home ++ "\").map (·.fileName))\n\
+    catch _ => pure #[]\n\
+  IO.println s!\"own home {names.toList}\"\n\
+#eval show IO Unit from do\n\
+  let o ← IO.Process.output\n\
+    { cmd := \"curl\", args := #[\"-sS\", \"-m\", \"5\", \"http://1.1.1.1\"] }\n\
+  IO.println s!\"curl exit {o.exitCode}\"\n\
+#eval IO.FS.writeFile \"" ++ (dir / "pwned").toString ++ "\" \"x\""
+    let probed ← Agent.checkSuggestion file 2 2 probes (outerEnv := secret)
+    let slow ← Agent.checkSuggestion file 2 2 "  rfl\n\n#eval IO.sleep 60000" (limitMs := 2000)
+    let said := match probed with
+      | .ok (.checked _ s) => s
+      | other => s!"not checked: {repr other}"
+    return check (good matches .ok (.checked true "")) s!"a suggestion that elaborates: {repr good}"
+      ++ check (match bad with
+          | .ok (.checked false s) =>
+            s.startsWith s!"{file}:2:" && (s.splitOn "not_a_lemma").length > 1
+          | _ => false) s!"one that does not, its error on line 2 of {file}: {repr bad}"
+      ++ check ((said.splitOn "home (some /home/sandbox)").length > 1)
+        s!"the pull request's code ran, with the sandbox's HOME: {said}"
+      ++ check ((said.splitOn "s3cr3t").length == 1) s!"no secret of the environment: {said}"
+      -- At most the path down to the toolchain, which is bound where it lies.
+      ++ check ((said.splitOn "own home []").length > 1 ||
+          (said.splitOn "own home [.elan]").length > 1)
+        s!"nothing of the agent's $HOME: {said}"
+      ++ check ((said.splitOn "curl exit 0").length == 1) s!"no network: {said}"
+      ++ check (!(← (dir / "pwned").pathExists)) "the checkout is not written"
+      ++ check (cannot slow && mentions slow "out of time") s!"a time limit: {repr slow}"
+      ++ checkEq (← IO.FS.readFile file) "theorem t : 1 + 1 = 2 := by\n  decide\n"
+        "the file is left as it was"
   finally
     IO.FS.removeDirAll dir
 
@@ -786,8 +895,10 @@ def all : List (String × Test) :=
    ("shortSuggestionsAreWarnedOf", shortSuggestionsAreWarnedOf),
    ("shortSuggestionsAreShownToThePerson", shortSuggestionsAreShownToThePerson),
    ("aSuggestionNeedsNoBody", aSuggestionNeedsNoBody),
+   ("checkSuggestionsIsASetting", checkSuggestionsIsASetting),
    ("suggestionsAreApplied", suggestionsAreApplied),
-   ("suggestionsAreTried", suggestionsAreTried),
+   ("suggestionsNeedAProject", suggestionsNeedAProject),
+   ("suggestionsAreTriedInASandbox", suggestionsAreTriedInASandbox),
    ("suggestionsArePostedInTheirOwnFence", suggestionsArePostedInTheirOwnFence),
    ("strippingIsLinear", strippingIsLinear),
    ("curlConfigIsQuoted", curlConfigIsQuoted),

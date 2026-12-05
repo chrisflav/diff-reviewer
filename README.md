@@ -173,15 +173,32 @@ review as it stands and never stored — `{"comment": 2, "id": "…", "file": "A
 56, "endLine": 59, "lines": 2, "message": "replaces lines 56–59 with 2 lines"}` — and the draft's
 page shows the `message` beside the comment, for the person approving it.
 
-`agent try-suggestion <file> --start <n> --end <m> --suggestion <file | ->` checks a suggestion
-before it is submitted: it writes `<file>` with lines `n`..`m` replaced by the suggestion to a
-scratch directory (the checkout may be read-only, and is never written), runs `lean` on it from
-the Lake project holding `<file>`, with `LEAN_PATH` that project's build (`.lake/build/lib/lean`
-and each package's, as `lake env` would set it, without elaborating a `lakefile.lean` into
-`.lake/`), and prints what `lean` says, the scratch copy named as `<file>`. It exits 0 with no
-error, 1 with one, and 2 when it cannot check: no Lake project, no build, no `lean`. It builds
-nothing: in a checkout with no `.lake`, the agent runs `lake exe cache get` first if it may, and
-otherwise submits the suggestion marked "Untested.".
+**Checking suggestions** is a repository's setting, `checkSuggestions`, off by default
+(`PUT /api/v1/repos/{owner}/{name}` with `"checkSuggestions": true`, or the settings page). Off,
+the agent's instructions only ask it to mark "Untested." a suggestion it cannot be confident
+compiles. On, they ask it to check each code suggestion with `agent try-suggestion`, to download
+no cache and build nothing for it, and to mark "Untested." one the command could not check.
+
+`agent try-suggestion <file> --start <n> --end <m> --suggestion <file | -> [--timeout <s>]`
+writes `<file>` with lines `n`..`m` replaced by the suggestion to a scratch directory and
+elaborates it with the `lean` of the toolchain the Lake project holding `<file>` pins, with
+`LEAN_PATH` that project's build (`.lake/build/lib/lean` and each package's, as `lake env` would
+set it, without elaborating a `lakefile.lean` into `.lake/`). It prints what `lean` says, the
+scratch copy named as `<file>`. Elaborating runs the file's code — `#eval`, `run_cmd`, any `IO` —
+and the file is the pull request author's, so `lean` runs only in a bubblewrap (`bwrap`) sandbox:
+
+- its own namespaces (`--unshare-all`): no network, and its own pid namespace, whose `/proc`
+  shows only the sandbox's processes;
+- started from an empty environment (`env -i`, then `--clearenv`): only `PATH`, `LEAN_PATH`,
+  `HOME` (a tmpfs), `ELAN_HOME` and `LANG`, none of the agent's tokens;
+- the system's libraries, the toolchain, the checkout and its build read-only, the scratch
+  directory the only writable path, nothing else of the machine (no `$HOME`);
+- killed after `--timeout` seconds (300), and with the command (`--die-with-parent`).
+
+Where `bwrap` is missing or cannot make its namespaces — an unprivileged container often cannot —
+nothing is run. The toolchain must be installed already: there is no network inside to fetch one,
+and elan is not run. It exits 0 with no error, 1 with one, and 2 when it cannot check: no Lake
+project, no build, no toolchain, no sandbox, out of time.
 
 Head commits are always whole commit ids (40 or 64 hex digits); `POST /api/v1/jobs` refuses an
 abbreviation.
@@ -1092,8 +1109,11 @@ day's cap, and calibration scored on the merged draft — incremental re-review:
 posted review and the commits since, the diff since bound to the job, comments only on it, the
 follow-up line in the draft, posting refused unchecked, the decision made once, a force-push and
 a refused compare reviewed in full, GitHub not answering waited on once, and the setting —
-suggestions: applied as GitHub applies them, tried with `lean` against a scratch project's build
-without writing it, and a short one shown on the job, not to the agent — and that
+suggestions: applied as GitHub applies them; tried in the sandbox, where the pull request's code
+reads no variable of the agent's environment, no network, no process of the agent's through
+`/proc` and nothing of its `$HOME`, writes nothing of the checkout and is stopped in time (skipped
+without `bwrap`); checking them a setting, off by default; and a short one shown on the job, not to
+the agent — and that
 `docs/openapi.json`
 documents exactly the routes the server answers. Nothing in it reaches the network.
 
