@@ -29,7 +29,9 @@
  * The repository settings are versioned too, and `chrisflav/diff-reviewer` has calibration data:
  * samples (one deleted, one whose score is stale), an import that went through, and runs over a
  * month, the last still going. A new import moves on as it is read, and pauses once, for half a
- * minute, as one under `--github-reserve` does.
+ * minute, as one under `--github-reserve` does; one by reviewer (the default) passes over the
+ * pull requests earlier imports read, and pauses first for the search's own limit; a trusted
+ * reviewer named `ghost…` is one GitHub's search refuses.
  *
  *     curl -X POST 127.0.0.1:8091/__fake/repo-bump       # someone else changes the settings
  *     curl -X POST '127.0.0.1:8091/__fake/calibration-cap?charged=20' # the daily cap is reached
@@ -669,6 +671,8 @@ calib.imports.push({
   owner: "chrisflav",
   name: "diff-reviewer",
   limit: 50,
+  mode: "recent",
+  trustedReviewers: null,
   status: "done",
   pullsListed: 40,
   pullsRead: 40,
@@ -1007,6 +1011,30 @@ function advanceImports() {
     i.status = "running";
     i.error = null;
     delete i.pausedUntil;
+    if (i.mode === "byReviewer" && i.pullsListed === null && i.searchPaused === undefined) {
+      // The search's limit, 30 requests a minute, used up while listing: a few seconds' pause.
+      i.searchPaused = true;
+      i.pausedUntil = Date.now() + 5000;
+      const at = new Date(i.pausedUntil).toISOString().replace(/\.\d+Z$/, "Z");
+      i.error = `paused until ${at}: GitHub's search allows 30 requests a minute, and they are used up`;
+      i.resetAt = at;
+      i.status = "running";
+      continue;
+    }
+    i.resetAt = null;
+    if (i.pullsListed === null && i.mode === "byReviewer") {
+      // What earlier imports read, not updated since, is passed over.
+      const read = calib.imports
+        .filter((j) => j !== i && j.owner === i.owner && j.name === i.name)
+        .reduce((n, j) => n + j.pullsRead, 0);
+      i.stats.skipped = Math.min(read, 30);
+      // A login the search refuses ends that reviewer's search alone.
+      const ghosts = i.trustedReviewers.filter((r) => r.startsWith("ghost"));
+      if (ghosts.length > 0) {
+        i.stats.unsearchable = ghosts.length;
+        i.note = `GitHub refused to search for ${ghosts.join(", ")} (GitHub answered 422: Validation Failed): a login it does not know, or one renamed; the other trusted reviewers' pull requests were read`;
+      }
+    }
     i.pullsListed ??= Math.min(i.limit, 12);
     i.stats.pulls = i.pullsListed;
     i.pullsRead = Math.min(i.pullsListed, i.pullsRead + 2);
@@ -1020,7 +1048,10 @@ function advanceImports() {
       const at = new Date(i.pausedUntil).toISOString().replace(/\.\d+Z$/, "Z");
       i.error = `paused until ${at}: GitHub's requests left before its limit resets are under the 500 kept for discovery and posting (--github-reserve)`;
     }
-    if (i.pullsRead >= i.pullsListed) i.status = "done";
+    if (i.pullsRead >= i.pullsListed) {
+      i.status = "done";
+      if (i.note !== undefined) i.error = i.note;
+    }
   }
 }
 
@@ -1051,11 +1082,16 @@ function calibrationRoute(req, res, url, parts, body) {
       const limit = body.limit ?? 50;
       if (!Number.isInteger(limit) || limit < 1 || limit > 200)
         return send(res, 400, { error: "'limit' must be between 1 and 200" });
+      const mode = body.mode ?? "byReviewer";
+      if (!["byReviewer", "recent"].includes(mode))
+        return send(res, 400, { error: "'mode' must be 'byReviewer' or 'recent'" });
       const i = {
         id: `imp-${calib.imports.length + 1}`,
         owner,
         name,
         limit,
+        mode,
+        trustedReviewers: [...repo.trustedReviewers],
         status: "queued",
         pullsListed: null,
         pullsRead: 0,

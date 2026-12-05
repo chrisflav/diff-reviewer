@@ -6,6 +6,7 @@ import {
   scoreQuery,
   UnauthorizedError,
   type CalibrationImport,
+  type CalibrationImportMode,
   type CalibrationRun,
   type CalibrationSample,
   type Page,
@@ -880,6 +881,7 @@ function Imports({
   }, [live]);
 
   const [limit, setLimit] = useState("50");
+  const [mode, setMode] = useState<CalibrationImportMode>("byReviewer");
   const [busy, setBusy] = useState(false);
   const [actError, setActError] = useState<string | null>(null);
   const n = Number(limit);
@@ -897,7 +899,7 @@ function Imports({
     setBusy(true);
     setActError(null);
     api
-      .importCalibration(owner, name, n)
+      .importCalibration(owner, name, n, mode)
       .then(reload)
       .catch(fail)
       .finally(() => setBusy(false));
@@ -923,12 +925,26 @@ function Imports({
     <section aria-labelledby="imports">
       <h2 id="imports">Imports</h2>
       <p className="mute small-text">
-        An import reads the trusted reviewers' reviews of the most recently updated closed pull
-        requests, 25 a pass. Every review is looked at once: importing again adds only reviews no
-        import has seen. GitHub's requests are shared with discovery and posting, so an import
-        pauses when few are left, and goes on by itself after GitHub's limit resets.
+        An import reads the trusted reviewers' reviews of closed pull requests, 25 a pass. By
+        reviewer, it searches each trusted reviewer's pull requests, most recently updated first,
+        taking them by turns; it passes over those an earlier import read and that were not updated
+        since, so importing again goes further back. Recent reads the most recently updated closed
+        pull requests, whoever reviewed them. Every review is looked at once: importing again adds
+        only reviews no import has seen. GitHub's requests are shared with discovery and posting,
+        and its search allows 30 a minute, so an import pauses when few are left, and goes on by
+        itself after GitHub's limit resets.
       </p>
       <form className="inline" onSubmit={start}>
+        <label>
+          Which{" "}
+          <select
+            value={mode}
+            onChange={(e) => setMode(e.target.value as CalibrationImportMode)}
+          >
+            <option value="byReviewer">Reviewed by the trusted reviewers</option>
+            <option value="recent">The most recently updated</option>
+          </select>
+        </label>
         <label>
           Closed pull requests to read{" "}
           <input
@@ -990,7 +1006,15 @@ function ImportView({
       <header>
         <span className={`status s-${i.status}`}>{i.status}</span>{" "}
         <span className="data mute">{i.requestedAt}</span>{" "}
-        <span className="mute small-text">(up to {i.limit} pull requests)</span>
+        <span className="mute small-text">
+          (up to {i.limit} pull requests
+          {i.mode === "recent"
+            ? ", the most recently updated"
+            : i.mode === "byReviewer"
+              ? ", reviewed by the trusted reviewers"
+              : ""}
+          )
+        </span>
       </header>
       <p>
         {total === null ? (
@@ -1022,7 +1046,10 @@ function ImportView({
               until <span className="data">{st.until}</span>
             </>
           )}
-          , when GitHub's rate limit resets: the requests left are kept for discovery and posting.
+          {st.search
+            ? ", when GitHub's search limit resets: it allows 30 searches a minute."
+            : ", when GitHub's rate limit resets: the requests left are kept for discovery and " +
+              "posting."}{" "}
           It goes on by itself. <span className="body mute small-text">{st.why}</span>
         </p>
       )}

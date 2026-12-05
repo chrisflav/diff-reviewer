@@ -139,7 +139,18 @@ describe("importState", () => {
       kind: "paused",
       until: "2026-10-25T12:00:00Z",
       why: expect.stringContaining("paused") as unknown as string,
+      search: false,
     });
+  });
+
+  it("tells a pause for GitHub's search limit from one under the reserve", () => {
+    const s = importState({
+      status: "running",
+      error:
+        "paused until 2026-10-25T12:01:00Z: GitHub's search allows 30 requests a minute, and they are used up",
+    });
+    expect(s.kind === "paused" && s.search).toBe(true);
+    expect(s.kind === "paused" ? s.until : null).toBe("2026-10-25T12:01:00Z");
   });
 
   it("tells a rate limit from another error, and an ended import from both", () => {

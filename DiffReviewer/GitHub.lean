@@ -1,5 +1,6 @@
 import DiffReviewer.Types
 import DiffReviewer.Http
+import Std.Time
 import Lean.Data.Json
 
 open Lean (Json)
@@ -9,12 +10,14 @@ open Lean (Json)
 
 What the platform needs of GitHub's REST API: the open pull requests of a repository (discovery),
 one pull request's title, body, base and head, its diff, and posting a review; and for
-calibration, the recent closed pull requests, their reviews and inline review comments, and the
-merge base a commit of one had. Of the rubrics repository (`DiffReviewer.Rubrics`): its branch's
-head, commits, trees and blobs, the commits that change a directory, and — for a rubric proposal
-only — a tree, a commit, a branch and a pull request of its own, and reading that pull request.
-Every path is under `/repos/{owner}/{name}/`, which is what kleis's `diff-reviewer-poster` grant
-allows.
+calibration, the recent closed pull requests, or those a trusted reviewer reviewed (a search),
+their reviews and inline review comments, and the merge base a commit of one had. Of the rubrics
+repository (`DiffReviewer.Rubrics`): its branch's head, commits, trees and blobs, the commits that
+change a directory, and — for a rubric proposal only — a tree, a commit, a branch and a pull request
+of its own, and reading that pull request.
+Every path but the search is under `/repos/{owner}/{name}/`, which is what kleis's
+`diff-reviewer-poster` grant allows; the search (`GET /search/issues`) names its repository in its
+query instead, `repo:{owner}/{name}`, and is always of one reviewed repository.
 
 `Client` is a record of functions rather than a module of them, so that the workers and the
 server can be run against a fake in the suite; `Client.curl` is the real one. It sends
@@ -319,9 +322,84 @@ def RateLimit.ofResponse? (r : Http.Response) : Option RateLimit := do
   let resetAt ← (← r.header? "x-ratelimit-reset").toNat?
   return { remaining, resetAt := resetAt }
 
+/-- The time an answer refused for a rate limit says to wait until (`Retry-After`, in seconds from
+    `now`, as GitHub's secondary limits send it), if it says. -/
+def retryAfterOf? (r : Http.Response) (now : Int) : Option Int := do
+  let secs ← (← r.header? "retry-after").trimAscii.toString.toNat?
+  return now + secs
+
+/-- When the last answer refused for a rate limit said to try again (`retryAfterOf?`), if it said:
+    one per process, as the rate limits are. -/
+initialize lastRetryAfter : IO.Ref (Option Int) ← IO.mkRef none
+
+/-- Whether `r`'s rate limit is the search's, a budget of its own. -/
+def RateLimit.ofSearch (r : Http.Response) : Bool :=
+  r.header? "x-ratelimit-resource" == some "search"
+
 /-- The rate limit the curl client last saw. One per process: the platform holds one GitHub
-    token, and every request with it draws on one budget. -/
+    token, and every request with it draws on one budget — but the search's, which is a budget of
+    its own (`lastSearchRateLimit`). -/
 initialize lastRateLimit : IO.Ref (Option RateLimit) ← IO.mkRef none
+
+/-- The rate limit of GitHub's search the curl client last saw: 30 requests a minute, apart from
+    the rest (`X-RateLimit-Resource: search`). -/
+initialize lastSearchRateLimit : IO.Ref (Option RateLimit) ← IO.mkRef none
+
+/-- A closed pull request a search found: what an import keeps of it before reading it. The
+    search gives no base: reading it asks for the pull request. -/
+structure SearchHit where
+  number    : Nat
+  title     : String
+  body      : String
+  /-- When it was last updated, as GitHub gives it (`2026-10-01T12:00:00Z`). -/
+  updatedAt : String
+  deriving Repr, BEq
+
+def SearchHit.ofJson (j : Json) : Except String SearchHit := do
+  return { number := ← j.getObjValAs? Nat "number", title := ← j.getObjValAs? String "title"
+         , body := (j.getObjValAs? String "body").toOption.getD ""
+         , updatedAt := ← j.getObjValAs? String "updated_at" }
+
+/-- A page of a search: what it found, and whether GitHub says the search ran out of time before
+    it had looked everywhere (`incomplete_results`) — then a short page is not the end. -/
+structure SearchPage where
+  items      : Array SearchHit
+  incomplete : Bool := false
+  deriving Repr, BEq
+
+def SearchPage.ofJson (j : Json) : Except String SearchPage := do
+  return { items := ← (← (← j.getObjVal? "items").getArr?).mapM SearchHit.ofJson
+         , incomplete := (j.getObjValAs? Bool "incomplete_results").toOption.getD false }
+
+/-- The most results GitHub's search gives one query, however it is paged. -/
+def searchResultCap : Nat := 1000
+
+/-- The query of the closed pull requests of `owner/name` that `login` reviewed, updated at
+    `before` or earlier when it says. GitHub takes a time in a qualifier with an offset, not `Z`. -/
+def reviewedQuery (owner name login : String) (before : Option String := none) : String :=
+  let q := s!"repo:{owner}/{name} is:pr is:closed reviewed-by:{login}"
+  match before with
+  | none => q
+  | some t =>
+    let t := if t.endsWith "Z" then (t.dropEnd 1).toString ++ "+00:00" else t
+    s!"{q} updated:<={t}"
+
+/-- `q` as a query string's value: a space is `+`, and every byte but a letter, a digit and
+    `-._~:/` is percent-encoded. -/
+def encodeQuery (q : String) : String :=
+  let hex (n : Nat) : Char := "0123456789ABCDEF".toList[n % 16]!
+  String.join <| q.toUTF8.toList.map fun b =>
+    let c := Char.ofNat b.toNat
+    if c == ' ' then "+"
+    else if c.isAlphanum || "-._~:/".contains c then c.toString
+    else String.ofList ['%', hex (b.toNat / 16), hex b.toNat]
+
+/-- The path of page `page` of the search for the closed pull requests of `owner/name` that
+    `login` reviewed (`reviewedQuery`), most recently updated first, 100 a page. -/
+def searchReviewedPath (owner name login : String) (before : Option String) (page : Nat) :
+    String :=
+  s!"/search/issues?q={encodeQuery (reviewedQuery owner name login before)}&sort=updated\
+&order=desc&per_page=100&page={page}"
 
 /-- What the platform does on GitHub. Every operation answers an error rather than throwing:
     GitHub being unreachable is a state a worker records and retries, not a crash. -/
@@ -340,6 +418,17 @@ structure Client where
   /-- The most recently updated closed pull requests of `owner/name`, at most `limit`. -/
   listClosedPulls : (owner name : String) → (limit : Nat) → IO (Except Error (Array Pull)) :=
     fun _ _ _ => return .error (.definite "listing closed pull requests is not supported")
+  /-- Page `page`, of 100, of the closed pull requests of `owner/name` that `login` reviewed,
+      most recently updated first, updated at `before` or earlier when it says
+      (`searchReviewedPath`). -/
+  searchReviewedPulls : (owner name login : String) → (before : Option String) → (page : Nat) →
+      IO (Except Error SearchPage) :=
+    fun _ _ _ _ _ => return .error (.definite "searching pull requests is not supported")
+  /-- What GitHub last said of the search's rate limit, if it has said anything. -/
+  searchRateLimit : IO (Option RateLimit) := pure none
+  /-- When the last answer refused for a rate limit said to try again (`Retry-After`, epoch
+      seconds), if it said. -/
+  retryAfter : IO (Option Int) := pure none
   /-- The inline review comments on a pull request, every page of them. -/
   listReviewComments : (owner name : String) → (number : Nat) →
       IO (Except Error (Array ReviewComment)) :=
@@ -440,9 +529,14 @@ def Client.curl (token : String) (api : String) (maxDiffBytes : Nat := defaultMa
     | .error (.noAnswer _ 63) => return .error (.tooLarge maxDiffBytes)
     | .error (.noAnswer why _) => return .error (.indefinite why)
     | .ok r =>
-      if let some l := RateLimit.ofResponse? r then lastRateLimit.set (some l)
+      if let some l := RateLimit.ofResponse? r then
+        if RateLimit.ofSearch r then lastSearchRateLimit.set (some l)
+        else lastRateLimit.set (some l)
       if 200 ≤ r.status && r.status < 300 then return .ok r
-      else if rateLimited r then return .error (.rateLimited (errorOf r))
+      else if rateLimited r then
+        let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+        lastRetryAfter.set (retryAfterOf? r now)
+        return .error (.rateLimited (errorOf r))
       else if r.status < 500 then return .error (.definite (errorOf r))
       else return .error (.indefinite (errorOf r))
   let parse {α : Type} (f : Json → Except String α) (r : Http.Response) : Except Error α :=
@@ -485,6 +579,11 @@ def Client.curl (token : String) (api : String) (maxDiffBytes : Nat := defaultMa
           all := all ++ xs
           if xs.size < 100 then break
       return .ok (all.extract 0 limit)
+    searchReviewedPulls := fun owner name login before page => do
+      return (← call "GET" (searchReviewedPath owner name login before page)).bind
+        (parse SearchPage.ofJson)
+    searchRateLimit := lastSearchRateLimit.get
+    retryAfter := lastRetryAfter.get
     listReviewComments := fun owner name number =>
       pages s!"/repos/{owner}/{name}/pulls/{number}/comments?" ReviewComment.ofJson
     mergeBase := fun owner name base head => do

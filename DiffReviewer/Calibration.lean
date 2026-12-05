@@ -12,9 +12,12 @@ open Lean (Json)
 How good are the agent's reviews? Calibration answers it against the reviews the people a
 repository trusts (`Repo.trustedReviewers`) wrote on its past pull requests:
 
-  * **Import** (`requestImport`, then `importStep` on every pass of the workers). The recent closed
-    pull requests are listed, and of each, the reviews by trusted reviewers and their inline
-    comments are read. What one reviewer said of one commit — every review they submitted of it,
+  * **Import** (`requestImport`, then `importStep` on every pass of the workers). Closed pull
+    requests are listed, and of each, the reviews by trusted reviewers and their inline comments
+    are read. By default (`byReviewer`) they are those the trusted reviewers reviewed, found by a
+    search of each reviewer's (`listByReviewer`), taken by turns so that one prolific reviewer does
+    not crowd out the others; or (`recent`) the most recently updated closed pull requests,
+    reviewed by anyone. What one reviewer said of one commit — every review they submitted of it,
     merged — is a **sample**: the commit, the base the pull request had there (the merge base of
     its base and that commit, which is what GitHub's diff of the pull request showed), the
     reviewer, the strongest state of the reviews (`CHANGES_REQUESTED`, then `APPROVED`, then
@@ -29,11 +32,17 @@ repository trusts (`Repo.trustedReviewers`) wrote on its past pull requests:
   * **Idempotent.** Every review looked at is recorded with what became of it
     (`Store.ReviewSeenRow`) and never looked at again: importing again adds only reviews not seen
     — to the sample of their group when there is one — counts nothing twice, and adds nothing to
-    a group whose sample a person deleted.
+    a group whose sample a person deleted. A `byReviewer` import passes over, for a reviewer, the
+    pull requests an import that trusted that reviewer read and that were not updated since
+    (`skipped`), and searches on past them: importing again reaches further back, and a reviewer
+    trusted later has their reviews of the pull requests read before imported all the same. An
+    import reads by the trusted reviewers it was asked with (`Import.trusted`), and is what records
+    who they were. A pull request skipped as `unreadable` counts as read, as one read whole does.
   * **Bounded.** An import reads a bounded number of pull requests a pass. It pauses, to go on
     later, when GitHub says its rate limit is reached, and when the requests left fall under a
-    reserve kept for discovery and posting, until the limit resets. A pull request that fails three
-    times is skipped as `unreadable`. A person may cancel an import.
+    reserve kept for discovery and posting, until the limit resets; and a search, which has a
+    limit of its own (30 requests a minute), when that one is used up. A pull request that fails
+    three times is skipped as `unreadable`. A person may cancel an import.
   * **Runs** (`createRun`). A run asks for one `calibration` job per sample, at the sample's commit
     and with its base for the diff. The jobs go through the queue and the agent as any review does,
     with the same prompt and rubric — and a token narrowed to cloning and fetching from GitHub
@@ -263,14 +272,135 @@ structure PullRef where
   number  : Nat
   title   : String
   body    : String
+  /-- Empty for one a search found, which says no base: reading it asks for the pull request. -/
   baseSha : String
+  /-- When GitHub last updated it, as a search found it; empty otherwise. -/
+  updatedAt : String := ""
+  deriving Repr, BEq, Inhabited
 
 def PullRef.toJson (p : PullRef) : Json :=
-  .mkObj [("number", p.number), ("title", p.title), ("body", p.body), ("baseSha", p.baseSha)]
+  .mkObj ([("number", (p.number : Json)), ("title", p.title), ("body", p.body),
+           ("baseSha", p.baseSha)] ++
+    if p.updatedAt.isEmpty then [] else [("updatedAt", (p.updatedAt : Json))])
 
 def PullRef.ofJson (j : Json) : Except String PullRef := do
   return { number := ← j.getObjValAs? Nat "number", title := ← j.getObjValAs? String "title"
-         , body := ← j.getObjValAs? String "body", baseSha := ← j.getObjValAs? String "baseSha" }
+         , body := ← j.getObjValAs? String "body", baseSha := ← j.getObjValAs? String "baseSha"
+         , updatedAt := (j.getObjValAs? String "updatedAt").toOption.getD "" }
+
+/-- How an import finds the closed pull requests it reads. -/
+inductive ImportMode where
+  /-- Those each trusted reviewer reviewed, by a search of theirs, taken by turns. -/
+  | byReviewer
+  /-- The most recently updated, reviewed by anyone. -/
+  | recent
+  deriving Repr, BEq, Inhabited
+
+def ImportMode.toString : ImportMode → String
+  | .byReviewer => "byReviewer"
+  | .recent => "recent"
+
+def ImportMode.ofString? : String → Option ImportMode
+  | "byReviewer" => some .byReviewer
+  | "recent" => some .recent
+  | _ => none
+
+/-- The mode an import is of unless it says: `byReviewer` for a repository with trusted
+    reviewers, whose own reviews it is after. -/
+def ImportMode.default (repo : Repo) : ImportMode :=
+  if repo.trustedReviewers.isEmpty then .recent else .byReviewer
+
+/-- One trusted reviewer's search, as far as a `byReviewer` import has got with it. Each request
+    is the first page of the closed pull requests the reviewer reviewed, updated at `before` or
+    earlier, and the next one's `before` is the last of them: no query is paged far, and GitHub's
+    cap of 1000 results a query (`GitHub.searchResultCap`) is never reached. Only when a whole
+    page shares one time (to the second) is the next page of the same query asked for. -/
+structure Walk where
+  login   : String
+  before  : Option String := none
+  page    : Nat := 1
+  /-- Every pull request the reviewer reviewed has been found. -/
+  done    : Bool := false
+  /-- What was found, most recently updated first, less what an earlier import read and was not
+      updated since. -/
+  hits    : Array PullRef := #[]
+  /-- What was found and passed over so. -/
+  skipped : Array Nat := #[]
+  /-- Why GitHub refused to search for the reviewer (`422`: a login it does not know, or one
+      renamed): their search ended with nothing more, and the others go on. -/
+  refused : Option String := none
+  deriving Repr, BEq, Inhabited
+
+def Walk.toJson (w : Walk) : Json :=
+  .mkObj [("login", w.login), ("before", (w.before.map Json.str).getD .null), ("page", w.page),
+          ("done", w.done), ("hits", .arr (w.hits.map PullRef.toJson)),
+          ("skipped", .arr (w.skipped.map fun (n : Nat) => (n : Json))),
+          ("refused", (w.refused.map Json.str).getD .null)]
+
+def Walk.ofJson (j : Json) : Except String Walk := do
+  return { login := ← j.getObjValAs? String "login"
+         , before := (j.getObjValAs? String "before").toOption
+         , page := ← j.getObjValAs? Nat "page", done := ← j.getObjValAs? Bool "done"
+         , hits := ← (← (← j.getObjVal? "hits").getArr?).mapM PullRef.ofJson
+         , skipped := ← (← (← j.getObjVal? "skipped").getArr?).mapM (·.getNat?)
+         , refused := (j.getObjValAs? String "refused").toOption }
+
+/-- The results GitHub's search gives a page. -/
+def searchPageSize : Nat := 100
+
+/-- The most pages of one query a walk asks for: GitHub gives no more (`GitHub.searchResultCap`). -/
+def maxSearchPages : Nat := GitHub.searchResultCap / searchPageSize
+
+/-- `w` on, with `found`, what its next request found. A pull request an earlier import that
+    trusted the reviewer read (`readAt`: when the last such import was asked for) and that was not
+    updated since is passed over; one found already is not kept twice. A short page ends the
+    search, unless GitHub says it is incomplete: then the same request is made again. -/
+def Walk.advance (w : Walk) (found : GitHub.SearchPage)
+    (readAt : Nat → Option String) : Walk := Id.run do
+  let mut w := w
+  let page := found.items
+  for h in page do
+    if w.hits.any (·.number == h.number) || w.skipped.contains h.number then continue
+    -- Updated before the import that read it was asked for: nothing new since. The same second
+    -- is not before, and is read again.
+    if (readAt h.number).any (h.updatedAt < ·) then
+      w := { w with skipped := w.skipped.push h.number }
+    else
+      w := { w with hits := w.hits.push { number := h.number, title := h.title, body := h.body
+                                         , baseSha := "", updatedAt := h.updatedAt } }
+  if page.size < searchPageSize then
+    return if found.incomplete then w else { w with done := true }
+  let last := (page.back?.map (·.updatedAt)).getD ""
+  if w.before == some last then
+    if w.page ≥ maxSearchPages then return { w with done := true }
+    return { w with page := w.page + 1 }
+  return { w with before := some last, page := 1 }
+
+/-- The pull requests of `walks`, by turns — the first of each reviewer's not taken yet, then the
+    second, … — at most `limit`, each once. When a reviewer's turn comes and what their search found
+    is used up but it has not ended, it must go on before the turns can: that reviewer, with what
+    is taken so far. -/
+def roundRobin (walks : Array Walk) (limit : Nat) : Array PullRef × Option String := Id.run do
+  let mut taken : Array PullRef := #[]
+  let mut next : Array Nat := walks.map fun _ => 0
+  -- Each round takes one from some reviewer, or ends: at most as many rounds as there are hits.
+  for _ in [0:(walks.map (·.hits.size)).sum + 1] do
+    let mut progressed := false
+    for k in [0:walks.size] do
+      if taken.size ≥ limit then return (taken, none)
+      let w := walks[k]!
+      let mut n := next[k]!
+      while h : n < w.hits.size do
+        if taken.any (·.number == w.hits[n].number) then n := n + 1 else break
+      next := next.set! k n
+      if h : n < w.hits.size then
+        taken := taken.push w.hits[n]
+        next := next.set! k (n + 1)
+        progressed := true
+      else if !w.done then
+        return (taken, some w.login)
+    if !progressed then break
+  return (taken, none)
 
 /-- The default and the most closed pull requests an import reads. -/
 def defaultImportLimit : Nat := 50
@@ -283,8 +413,8 @@ def maxPullFailures : Nat := 3
 /-- What an import counts, in this order. Every review is counted once, by the import that first
     looks at it. -/
 def statKeys : List String :=
-  ["pulls", "reviews", "imported", "merged", "known", "deleted", "empty", "unreachable",
-   "unreadable", "ownPosts",
+  ["pulls", "skipped", "unsearchable", "reviews", "imported", "merged", "known", "deleted",
+   "empty", "unreachable", "unreadable", "ownPosts",
    "droppedLeft", "droppedOutdated", "droppedReplies"]
 
 /-- A request to import, and how far it has got. -/
@@ -306,11 +436,20 @@ structure Import where
   /-- When GitHub's rate limit resets, while the import waits for it: refused for the limit, or
       paused under the reserve. -/
   resetAt    : Option String := none
+  mode       : ImportMode := .recent
+  /-- The trusted reviewers it was asked with, in whose reviews it reads; `none` for one asked
+      before they were recorded, which then reads by the repository's. -/
+  trusted    : Option (List String) := none
+  /-- While a `byReviewer` import lists its pull requests: each trusted reviewer's search. -/
+  walks      : Option (Array Walk) := none
 
 def Import.stat (i : Import) (k : String) : Nat := ((i.stats.lookup k).getD 0)
 
 def Import.toJson (i : Import) : Json :=
   .mkObj [("id", i.id), ("owner", i.owner), ("name", i.name), ("limit", i.limit),
+          ("mode", i.mode.toString),
+          ("trustedReviewers", (i.trusted.map fun ts => Json.arr (ts.toArray.map Json.str)).getD
+            .null),
           ("status", i.status),
           ("pullsListed", (i.pulls.map fun ps => (ps.size : Json)).getD .null),
           ("pullsRead", i.nextIndex), ("failures", i.failures),
@@ -327,7 +466,11 @@ private def Import.ofRow (r : Store.ImportRow) : Import :=
   { id := r.id, owner := r.owner, name := r.name, limit := r.pull_limit.toNat
   , status := r.status, pulls, nextIndex := r.next_index.toNat, failures := r.failures.toNat
   , stats, error := r.error, requestedAt := r.requested_at, updatedAt := r.updated_at
-  , resetAt := r.reset_at }
+  , resetAt := r.reset_at, mode := (r.mode.bind ImportMode.ofString?).getD .recent
+  , trusted := r.trusted.bind fun raw =>
+      (Json.parse raw >>= (·.getArr?) >>= (·.toList.mapM (·.getStr?))).toOption
+  , walks := r.walks.bind fun raw =>
+      (Json.parse raw >>= (·.getArr?) >>= (·.mapM Walk.ofJson)).toOption }
 
 private def Import.toRow (i : Import) : Store.ImportRow :=
   { id := i.id, owner := i.owner, name := i.name, pull_limit := i.limit, status := i.status
@@ -335,7 +478,9 @@ private def Import.toRow (i : Import) : Store.ImportRow :=
   , next_index := i.nextIndex, failures := i.failures
   , stats := (Json.mkObj (i.stats.map fun (k, v) => (k, (v : Json)))).compress
   , error := i.error, requested_at := i.requestedAt, updated_at := i.updatedAt
-  , reset_at := i.resetAt }
+  , reset_at := i.resetAt, mode := some i.mode.toString
+  , trusted := i.trusted.map fun ts => (Json.arr (ts.toArray.map Json.str)).compress
+  , walks := i.walks.map fun ws => (Json.arr (ws.map Walk.toJson)).compress }
 
 private def fetchImports : Sqlite.M (Array Import) := do
   let rows ← HasModel.fetch <| query% do
@@ -351,15 +496,16 @@ def importsOf (owner name : String) : IO (Array Import) := do
 
 private def active (i : Import) : Bool := i.status == "queued" || i.status == "running"
 
-/-- Queue an import of the `limit` most recently updated closed pull requests of `repo`. One
-    import of a repository runs at a time: while one is queued or running, another is refused
-    with it (`.error`). -/
-def requestImport (repo : Repo) (limit : Nat) : IO (Except Import Import) := do
+/-- Queue an import of `limit` closed pull requests of `repo`: those its trusted reviewers
+    reviewed (`byReviewer`), or the most recently updated (`recent`). One import of a repository
+    runs at a time: while one is queued or running, another is refused with it (`.error`). -/
+def requestImport (repo : Repo) (limit : Nat) (mode := ImportMode.default repo) :
+    IO (Except Import Import) := do
   let now ← nowIso
   let i : Import :=
     { id := ← randomHex 8, owner := repo.owner, name := repo.name, limit, status := "queued"
     , pulls := none, nextIndex := 0, failures := 0, stats := [], error := none
-    , requestedAt := now, updatedAt := now }
+    , requestedAt := now, updatedAt := now, mode, trusted := some repo.trustedReviewers }
   Store.transact do
     if let some cur := (← fetchImports).find? fun j =>
         j.owner == repo.owner && j.name == repo.name && active j then
@@ -573,12 +719,19 @@ def importPull (gh : GitHub.Client) (repo : Repo) (p : PullRef) :
     groups := match groups.findIdx? (·.1 == key) with
       | some i => groups.modify i fun (k, ps) => (k, ps.push part)
       | none => groups.push (key, #[part])
+  -- A pull request a search found says no base: it is asked for, once there is a group.
+  let baseSha ← if p.baseSha.isEmpty && !groups.isEmpty then
+      match ← gh.getPull repo.owner repo.name p.number with
+      | .ok pull => pure pull.baseSha
+      | .error (.definite _) => return .ok (addStats stats [("unreadable", 1)])
+      | .error e => return .error (readError e)
+    else pure p.baseSha
   let mut bases : List (String × Option String) := []
   for ((commit, _), parts) in groups do
     let base ← match bases.lookup commit with
       | some b => pure b
       | none =>
-        let b ← match ← gh.mergeBase repo.owner repo.name p.baseSha commit with
+        let b ← match ← gh.mergeBase repo.owner repo.name baseSha commit with
           | .ok b => pure (some b)
           | .error (.definite _) => pure none
           | .error e => return .error (readError e)
@@ -618,6 +771,34 @@ def pausedFor (gh : GitHub.Client) (reserve : Nat) : IO (Option String) := do
 resets are under the {reserve} kept for discovery and posting (--github-reserve)"
   return none
 
+/-- Why GitHub's search is not to be asked anything more now, if it is not: its own limit, 30
+    requests a minute, is used up until it resets. -/
+def searchPausedFor (gh : GitHub.Client) : IO (Option String) := do
+  let some l ← gh.searchRateLimit | return none
+  if l.remaining == 0 && (← nowEpoch) < l.resetAt then
+    return some s!"paused until {isoOfEpoch l.resetAt}: GitHub's search allows 30 requests a \
+minute, and they are used up"
+  return none
+
+/-- When GitHub's search limit resets, as its last answer said. -/
+private def searchResetOf (gh : GitHub.Client) : IO (Option String) := do
+  return (← gh.searchRateLimit).map (isoOfEpoch ·.resetAt)
+
+/-- For each pull request of `owner/name` and trusted reviewer an import other than `except` read
+    it by, when the last of those imports was asked for: it was read after, so a pull request not
+    updated since has nothing new of that reviewer's. An import reads only its trusted reviewers'
+    reviews, so one that did not trust a reviewer says nothing of theirs; nor does one that did not
+    record whom it trusted. A pull request skipped as `unreadable` counts as read. -/
+private def readAtOf (owner name except : String) : IO (Nat → String → Option String) := do
+  let mut at_ : Std.HashMap (Nat × String) String := {}
+  for j in ← Store.run fetchImports do
+    unless j.owner == owner && j.name == name && j.id != except do continue
+    for p in (j.pulls.getD #[]).extract 0 j.nextIndex do
+      for login in j.trusted.getD [] do
+        if (at_.get? (p.number, login)).all (· < j.requestedAt) then
+          at_ := at_.insert (p.number, login) j.requestedAt
+  return fun n login => at_.get? (n, login)
+
 /-- How one import's pass ended. -/
 private inductive Pass where
   /-- Out of budget, done, cancelled, or waiting to retry a pull request: the next import may go
@@ -626,39 +807,122 @@ private inductive Pass where
   /-- GitHub is not to be asked anything more on this pass. -/
   | stop
 
+/-- List the pull requests of `byReviewer` import `i` of `repo`: search each trusted reviewer's on
+    until the turns (`roundRobin`) give `i.limit`, or every search has ended. What each search has
+    found is written after each request, so a pass cut short — by the search's rate limit, or
+    GitHub not answering — goes on where it stopped. The listed import, or how the pass ends. -/
+private def listByReviewer (gh : GitHub.Client) (log : String → IO Unit) (repo : Repo)
+    (i : Import) (budget : Nat) : IO (Except Pass (Import × Array PullRef)) := do
+  let mut i := i
+  let mut walks := i.walks.getD (repo.trustedReviewers.toArray.map ({ login := · }))
+  let readAt ← readAtOf repo.owner repo.name i.id
+  -- Waiting for a time GitHub gave (`Retry-After`, or a minute): nothing is asked, or written.
+  if let some t := i.resetAt then
+    if (← nowIso) < t then return .error (.next budget)
+  repeat
+    let (taken, need) := roundRobin walks i.limit
+    let some login := need
+      | let skipped := (walks.foldl (init := #[]) fun acc w =>
+            acc ++ w.skipped.filter (!acc.contains ·)).size
+        let refused := (walks.filter (·.refused.isSome)).size
+        -- What is kept of the searches once listed: whose ended and why, not what they found.
+        let listed : Import := { i with pulls := some taken, status := "running", error := none,
+                                        walks := some (walks.map ({ · with hits := #[],
+                                                                           skipped := #[] }))
+                                        resetAt := none,
+                                        stats := addStats i.stats [("pulls", taken.size),
+                                                                   ("skipped", skipped),
+                                                                   ("unsearchable", refused)] }
+        let some i' ← saveImport listed | return .error (.next budget)
+        log s!"calibration import {i.id} of {repo.slug}: {taken.size} closed pull request(s) \
+the trusted reviewers reviewed, {skipped} read before and passed over"
+        return .ok (i', taken)
+    let some k := walks.findIdx? (·.login == login) | return .error (.next budget)
+    let w := walks[k]!
+    if let some why ← searchPausedFor gh then
+      importFailed i why (resetAt := ← searchResetOf gh)
+      return .error (.next budget)
+    match ← gh.searchReviewedPulls repo.owner repo.name login w.before w.page with
+    | .ok found =>
+      walks := walks.set! k (w.advance found (readAt · login))
+      -- Short and incomplete: GitHub ran out of time; the same request is made on the next pass.
+      let incomplete := found.incomplete && found.items.size < searchPageSize
+      let error := if incomplete then some s!"GitHub's search of the pull requests {login} \
+reviewed was incomplete; it is asked again on the next pass" else none
+      let some i' ← saveImport { i with walks := some walks, status := "running", resetAt := none,
+                                        error } | return .error (.next budget)
+      i := i'
+      if incomplete then return .error (.next budget)
+    | .error (.rateLimited why) =>
+      -- A secondary limit says when to try again (`Retry-After`); without that, a minute at
+      -- least, or until the search's own limit resets.
+      let now ← nowEpoch
+      let searchReset := ((← gh.searchRateLimit).map (·.resetAt)).getD 0
+      let until_ := ((← gh.retryAfter).filter (· > now)).getD (max (now + 60) searchReset)
+      importFailed i s!"GitHub's rate limit ({why}); it goes on by itself"
+        (resetAt := some (isoOfEpoch until_))
+      return .error .stop
+    | .error (.definite why) =>
+      if why.startsWith "GitHub answered 422" then
+        -- A login GitHub does not know, or one renamed: that search ends, the others go on.
+        log s!"calibration import {i.id} of {repo.slug}: GitHub refused to search for {login}: \
+{why}"
+        walks := walks.set! k { w with done := true, refused := some why }
+        let some i' ← saveImport { i with walks := some walks, status := "running" }
+          | return .error (.next budget)
+        i := i'
+      else
+        importFailed i s!"searching the pull requests {login} reviewed: {why}" "failed"
+        return .error (.next budget)
+    | .error e =>
+      importFailed i s!"searching the pull requests {login} reviewed: {e.message}"
+      return .error (.next budget)
+  return .error (.next budget)
+
 /-- Read import `i` of `repo` on, at most `budget` pull requests. -/
 private def runImport (gh : GitHub.Client) (log : String → IO Unit) (reserve : Nat)
     (repo : Repo) (i : Import) (budget : Nat) : IO Pass := do
   let mut i := i
   let mut budget := budget
+  -- It reads by the trusted reviewers it was asked with: that is what records who they were.
+  let repo := match i.trusted with
+    | some ts => { repo with trustedReviewers := ts }
+    | none => repo
   if let some why ← pausedFor gh reserve then
     importFailed i why (resetAt := ← resetOf gh)
     return .stop
   let pulls ← match i.pulls with
     | some ps => pure ps
     | none =>
-      match ← gh.listClosedPulls repo.owner repo.name i.limit with
-      | .ok ps =>
-        let ps := ps.map fun p =>
-          ({ number := p.number, title := p.title, body := p.body, baseSha := p.baseSha }
-            : PullRef)
-        let listed : Import := { i with pulls := some ps, status := "running", error := none,
-                                        resetAt := none,
-                                        stats := addStats i.stats [("pulls", ps.size)] }
-        let some i' ← saveImport listed | return .next budget
-        i := i'
-        log s!"calibration import {i.id} of {repo.slug}: {ps.size} closed pull request(s)"
-        pure ps
-      | .error (.rateLimited why) =>
-        importFailed i s!"GitHub's rate limit ({why}); it goes on by itself"
-          (resetAt := ← resetOf gh)
-        return .stop
-      | .error (.definite why) =>
-        importFailed i s!"listing the closed pull requests: {why}" "failed"
-        return .next budget
-      | .error e =>
-        importFailed i s!"listing the closed pull requests: {e.message}"
-        return .next budget
+      if i.mode == .byReviewer then
+        match ← listByReviewer gh log repo i budget with
+        | .ok (i', ps) =>
+          i := i'
+          pure ps
+        | .error pass => return pass
+      else
+        match ← gh.listClosedPulls repo.owner repo.name i.limit with
+        | .ok ps =>
+          let ps := ps.map fun p =>
+            ({ number := p.number, title := p.title, body := p.body, baseSha := p.baseSha }
+              : PullRef)
+          let listed : Import := { i with pulls := some ps, status := "running", error := none,
+                                          resetAt := none,
+                                          stats := addStats i.stats [("pulls", ps.size)] }
+          let some i' ← saveImport listed | return .next budget
+          i := i'
+          log s!"calibration import {i.id} of {repo.slug}: {ps.size} closed pull request(s)"
+          pure ps
+        | .error (.rateLimited why) =>
+          importFailed i s!"GitHub's rate limit ({why}); it goes on by itself"
+            (resetAt := ← resetOf gh)
+          return .stop
+        | .error (.definite why) =>
+          importFailed i s!"listing the closed pull requests: {why}" "failed"
+          return .next budget
+        | .error e =>
+          importFailed i s!"listing the closed pull requests: {e.message}"
+          return .next budget
   while i.nextIndex < pulls.size && budget > 0 do
     let some p := pulls[i.nextIndex]? | break
     if let some why ← pausedFor gh reserve then
@@ -690,7 +954,13 @@ read again on the next pass" }
     let some i' ← saveImport next | return .next budget
     i := i'
   if i.nextIndex ≥ pulls.size then
-    if let some _ ← saveImport { i with status := "done" } then
+    -- What the searches GitHub refused were, said once the import is done.
+    let refused := ((i.walks.getD #[]).filterMap fun w =>
+      w.refused.map fun why => s!"{w.login} ({why})").toList
+    let note := if refused.isEmpty then none
+      else some s!"GitHub refused to search for {", ".intercalate refused}: a login it does not \
+know, or one renamed; the other trusted reviewers' pull requests were read"
+    if let some _ ← saveImport { i with status := "done", error := i.error <|> note } then
       log s!"calibration import {i.id} of {repo.slug} is done: {i.stat "imported"} new \
 sample(s)"
   return .next budget
