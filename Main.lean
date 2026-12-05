@@ -51,7 +51,10 @@ USAGE:
       the build of the Lake project holding <file>, for at most --timeout
       seconds (300). Prints the errors. Exits 0 with none, 1 with some, and 2
       when it cannot check (no Lake project, no build, no toolchain, no
-      sandbox, out of time); it never runs `lean` outside the sandbox.
+      sandbox, out of time, or errors in <file> without the suggestion too:
+      a build that lacks what it imports, above all; then it elaborates
+      <file> as it is too, a second run, so at worst about twice --timeout);
+      it never runs `lean` outside the sandbox.
 
   diff-reviewer rubrics check <dir>
       Check a checkout of the rubrics repository: every <owner>/<name>/
@@ -293,8 +296,9 @@ def main (args : List String) : IO Unit := do
     IO.Process.exit (← Agent.submitProposal repo path job).toUInt8
   | "agent" :: "try-suggestion" :: file :: rest =>
     let some (start, stop, sg, t) := Agent.trySuggestionFlags rest
-      | IO.print usage; IO.Process.exit 1
+      | IO.eprintln Agent.trySuggestionUsage; IO.Process.exit 1
     IO.Process.exit (← Agent.trySuggestion file start stop sg t).toUInt8
+  | ["agent", "try-suggestion"] => IO.eprintln Agent.trySuggestionUsage; IO.Process.exit 1
   | "agent" :: "submit" :: repo :: pr :: path :: rest =>
     let some job := Agent.jobFlag rest | IO.print usage; IO.Process.exit 1
     IO.Process.exit (← Agent.submit repo pr path job).toUInt8

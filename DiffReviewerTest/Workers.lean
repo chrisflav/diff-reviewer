@@ -630,6 +630,8 @@ def checkSuggestionsIsASetting : Test := withTempDb do
     ++ check (says onShown "diff-reviewer agent try-suggestion") "on, they name it"
     ++ check (says onShown "Do not download a cache or build anything")
       "and forbid building for it"
+    ++ check (says onShown "as when the build lacks a module the pull request adds")
+      "and say that a build without the pull request's modules cannot check"
     ++ checkEq (Workers.instructionsFor none "") (Workers.instructionsWith false)
       "the default is off"
 
@@ -672,7 +674,13 @@ private def cannot : Except String Agent.TryOutcome → Bool
 private def mentions (o : Except String Agent.TryOutcome) (what : String) : Bool :=
   match o with
   | .ok (.cannot s) | .ok (.checked _ s) => (s.splitOn what).length > 1
+  | .ok (.unchecked why errors patched) =>
+    ((why ++ "\n" ++ errors ++ "\n" ++ patched).splitOn what).length > 1
   | .error _ => false
+
+private def unchecked : Except String Agent.TryOutcome → Bool
+  | .ok (.unchecked _ _ _) => true
+  | _ => false
 
 /-- `agent try-suggestion` says when it cannot check — no Lake project, no build, a toolchain not
     installed — before anything is run. -/
@@ -823,6 +831,75 @@ def suggestionsAreTriedInASandbox : Test := do
   finally
     IO.FS.removeDirAll dir
 
+/-- What `lean` says of a build that cannot serve a file's imports is read for the modules it
+    lacks, and of a file's errors the first few are kept, each whole. -/
+def buildProblemsAreRead : Test := do
+  let missing := "B.lean:1:0: error: object file '/p/.lake/build/lib/lean/Sub/A.olean' of module \
+Sub.A does not exist\nB.lean:1:0: error: unknown module prefix 'C'\n\nNo directory 'C' or file \
+'C.olean' in the search path entries:\n/p/.lake/build/lib/lean\n"
+  let errors := "B.lean:2:2: warning: unused\nB.lean:3:2: error: first\n  more of it\n\
+B.lean:4:2: error: second\nB.lean:5:2: error: third\nB.lean:6:2: error: fourth\n"
+  return checkEq (Agent.missingModules missing) ["Sub.A", "C"] "the modules missing"
+    ++ checkEq (Agent.missingModules (missing ++ missing)) ["Sub.A", "C"] "each once"
+    ++ checkEq (Agent.missingModules errors) [] "none in errors of the file's own"
+    ++ check (Agent.buildIsStale "B.lean:1:0: error: failed to read file '/p/A.olean', invalid \
+header") "an object file that cannot be read"
+    ++ check (!Agent.buildIsStale errors) "errors of the file's own"
+    ++ checkEq (Agent.firstErrors errors "B.lean") "B.lean:3:2: error: first\n  more of it\n\
+B.lean:4:2: error: second\nB.lean:5:2: error: third\n… (1 more errors)"
+      "the first three errors, without the warning"
+    ++ checkEq (Agent.firstErrors "B.lean:2:0: info: noise\nB.lean:3:19: \
+error(lean.unknownIdentifier): Unknown identifier `x`\n" "B.lean")
+      "B.lean:3:19: error(lean.unknownIdentifier): Unknown identifier `x`" "a coded error"
+    ++ checkEq (Agent.namedModules ["A", "B"]) "A, B" "a few modules"
+    ++ checkEq (Agent.namedModules ((List.range 3000).map (s!"M{·}")))
+      "M0, M1, M2, M3, M4 and 2995 more" "thousands of them, five named"
+    ++ checkEq (Agent.namedModules ["".pushn 'x' 200]) ("".pushn 'x' 80 ++ "…")
+      "a name cut to 80 characters"
+
+/-- A suggestion is not blamed for what the file says without it: a build that lacks a module the
+    file imports, or has a stale object file of it, or a file with errors already, is not checked
+    (`unchecked`), naming the modules; a suggestion that fixes the file is clean, and one that
+    breaks a clean file's imports is its own error. Skipped without `bwrap`. -/
+def aBrokenBuildIsNotTheSuggestions : Test := do
+  unless ← haveBwrap do
+    IO.println "    (skipped: no bwrap)"
+    return #[]
+  let dir ← scratchProject "def a : Nat := 1\n"
+  try
+    let lib := dir / ".lake" / "build" / "lib" / "lean"
+    IO.FS.createDirAll (lib / "Sub")
+    let b := dir / "B.lean"
+    IO.FS.writeFile b "import A\n\ntheorem t : a = 1 := by\n  rfl\n"
+    let noA ← Agent.checkSuggestion b.toString 4 4 "  rfl"
+    IO.FS.writeFile b "import Sub.A\n\ntheorem t : True := by\n  trivial\n"
+    let noSubA ← Agent.checkSuggestion b.toString 4 4 "  trivial"
+    IO.FS.writeFile (lib / "A.olean") "not an object file"
+    IO.FS.writeFile b "import A\n\ntheorem t : a = 1 := by\n  rfl\n"
+    let stale ← Agent.checkSuggestion b.toString 4 4 "  rfl"
+    let c := dir / "C.lean"
+    IO.FS.writeFile c "theorem t : 1 = 2 := by\n  rfl\n\ntheorem u : 2 = 2 := by\n  rfl\n"
+    let broken ← Agent.checkSuggestion c.toString 5 5 "  exact not_a_lemma"
+    let fixed ← Agent.checkSuggestion c.toString 1 2 "theorem t : 1 = 1 := by\n  rfl"
+    IO.FS.writeFile c "theorem t : 1 = 1 := by\n  rfl\n"
+    let badImport ← Agent.checkSuggestion c.toString 1 1 "import Nowhere\n\ntheorem t : 1 = 1 := by"
+    return check (unchecked noA && mentions noA "build lacks A, which" &&
+        mentions noA "unknown module prefix 'A'") s!"A's object file missing: {repr noA}"
+      ++ check (unchecked noSubA && mentions noSubA "build lacks Sub.A, which")
+        s!"Sub.A's: {repr noSubA}"
+      ++ check (unchecked stale && mentions stale "out of date" && mentions stale "A.olean")
+        s!"A's object file stale: {repr stale}"
+      ++ check (unchecked broken && mentions broken "errors without the suggestion" &&
+          mentions broken "C.lean:2:2: error" && match broken with
+            | .ok (.unchecked _ _ patched) => (patched.splitOn "not_a_lemma").length > 1
+            | _ => false) s!"a file broken already: {repr broken}"
+      ++ check (fixed matches .ok (.checked true "")) s!"a suggestion that fixes it: {repr fixed}"
+      ++ check (match badImport with
+          | .ok (.checked false s) => (s.splitOn "Nowhere").length > 1
+          | _ => false) s!"one that breaks a clean file's imports: {repr badImport}"
+  finally
+    IO.FS.removeDirAll dir
+
 /-- A comment with a suggestion may have an empty body, or none: it is accepted, and posted as the
     suggestion block alone. -/
 def aSuggestionNeedsNoBody : Test := do
@@ -968,6 +1045,8 @@ def all : List (String × Test) :=
    ("suggestionsAreTriedInASandbox", suggestionsAreTriedInASandbox),
    ("buildsOutOfTheCheckout", buildsOutOfTheCheckout),
    ("outputIsBoundedAndPrintable", outputIsBoundedAndPrintable),
+   ("buildProblemsAreRead", buildProblemsAreRead),
+   ("aBrokenBuildIsNotTheSuggestions", aBrokenBuildIsNotTheSuggestions),
    ("suggestionsArePostedInTheirOwnFence", suggestionsArePostedInTheirOwnFence),
    ("strippingIsLinear", strippingIsLinear),
    ("curlConfigIsQuoted", curlConfigIsQuoted),
