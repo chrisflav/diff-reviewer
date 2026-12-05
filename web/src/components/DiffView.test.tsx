@@ -2,9 +2,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { parseDiff } from "../diff";
 import type { InlineComment, SuggestionWarning } from "../api";
-import { placeComments, toLocal } from "../review";
+import { KEY, placeComments, toLocal } from "../review";
 import { SuggestionWarningsContext, type CommentActions } from "./Comments";
-import { DiffView, FOLD_LINES, type Selection } from "./DiffView";
+import { DiffView, FOLD_LINES, foldedPerFile, keptFolds, type Selection } from "./DiffView";
 
 const actions: CommentActions = {
   add: () => {},
@@ -186,5 +186,50 @@ ${Array.from({ length: n }, (_, i) => `+line ${i}`).join("\n")}
     expect(html.match(/aria-expanded="true"/g)).toHaveLength(2);
     expect(html).toContain('aria-label="Comment on a.ts lines 1–2"');
     expect(render(diff, [], true)).not.toContain("all comments");
+  });
+
+  describe("folds", () => {
+    const two = `diff --git a/a.ts b/a.ts
+--- a/a.ts
++++ b/a.ts
+@@ -1 +1 @@
+-a
++b
+diff --git a/b.ts b/b.ts
+--- a/b.ts
++++ b/b.ts
+@@ -1 +1 @@
+-a
++b
+`;
+    const files = parseDiff(two);
+    const comments = toLocal({
+      decision: "comment",
+      body: "",
+      comments: [
+        { file: "a.ts", start_line: 1, end_line: 1, body: "on a" },
+        { file: "b.ts", start_line: 1, end_line: 1, body: "on b" },
+        { file: "c.ts", start_line: 1, end_line: 1, body: "outside" },
+      ],
+    }).comments;
+    const placement = placeComments(files, comments);
+    const [onA, onB, outside] = comments.map((c) => c[KEY]) as [number, number, number];
+
+    it("leave a file's set as it was when a comment in another file folds", () => {
+      const before = foldedPerFile(new Map(), new Set([onB]), placement);
+      expect([...(before.get("b.ts") ?? [])]).toEqual([onB]);
+      expect(before.has("a.ts")).toBe(false);
+      const after = foldedPerFile(before, new Set([onA, onB]), placement);
+      // The same object, so that the memoised file of b.ts is not drawn again.
+      expect(after.get("b.ts")).toBe(before.get("b.ts"));
+      expect([...(after.get("a.ts") ?? [])]).toEqual([onA]);
+    });
+
+    it("forget the comments that are gone, and only those", () => {
+      const kept = new Set([onA, outside]);
+      expect(keptFolds(kept, placement)).toBe(kept);
+      const gone = placeComments(files, comments.slice(1));
+      expect([...keptFolds(kept, gone)]).toEqual([outside]);
+    });
   });
 });
