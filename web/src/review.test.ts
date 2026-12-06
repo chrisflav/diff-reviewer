@@ -149,9 +149,12 @@ describe("parseReview", () => {
     const comment = { file: "a", start_line: 1, end_line: 1, body: "x" };
     const review = (decision: string, body: string, n: number) =>
       JSON.stringify({ decision, body, comments: Array.from({ length: n }, () => comment) });
-    // An empty summary is refused, except on an approval.
+    // An empty summary is refused only on a review with nothing else to say, and never on an
+    // approval.
     expect(parseReview(review("comment", " ", 0))).toMatch(/summary is empty/);
     expect(parseReview(review("request_changes", "", 0))).toMatch(/summary is empty/);
+    expect(typeof parseReview(review("comment", "", 1))).toBe("object");
+    expect(typeof parseReview(review("request_changes", " ", 2))).toBe("object");
     expect(typeof parseReview(review("approve", "", 0))).toBe("object");
     expect(typeof parseReview(review("comment", "s", MAX_COMMENTS))).toBe("object");
     expect(parseReview(review("comment", "s", MAX_COMMENTS + 1))).toMatch(/at most 200/);

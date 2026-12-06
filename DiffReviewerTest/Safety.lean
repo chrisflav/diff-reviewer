@@ -439,8 +439,10 @@ diff --git \"a/sp ace/\\303\\251t\\303\\251.lean\" \"b/sp ace/\\303\\251t\\303\\
     ++ check (Diff.check (at_ "A.lean" 14 15) diff matches .error _) "past the hunk"
     ++ check (Diff.check (at_ "A.lean" 10 50) diff matches .error _) "across two hunks"
     ++ check (Diff.check (at_ "B.lean" 1 1) diff matches .error _) "a file the diff leaves alone"
-    ++ check (({ at_ "A.lean" 5 5 with body := "" } : Review).validate matches .error _)
-      "a comment saying nothing"
+    ++ check (({ at_ "A.lean" 5 5 with body := "", comments := [] } : Review).validate
+      matches .error _) "a comment saying nothing"
+    ++ check (({ at_ "A.lean" 5 5 with body := "" } : Review).validate matches .ok ())
+      "a comment whose inline comments say something, without a summary"
     ++ check (({ at_ "A.lean" 5 5 with body := "", decision := .approve } : Review).validate
       matches .ok ()) "an approval may say nothing"
     ++ check (({ at_ "A.lean" 5 5 with

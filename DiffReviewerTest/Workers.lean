@@ -900,6 +900,22 @@ def aBrokenBuildIsNotTheSuggestions : Test := do
   finally
     IO.FS.removeDirAll dir
 
+/-- A review's summary may be empty when its inline comments say something, whatever it decides;
+    one with neither is refused unless it approves. -/
+def aSummaryIsNeededOnlyWithoutComments : Test := do
+  let one : List InlineComment :=
+    [{ file := "A.lean", range := { startLine := 3, endLine := 3 }, body := "x"
+     , suggestion := none }]
+  let r (d : Decision) (body : String) (cs : List InlineComment) : Review :=
+    { decision := d, body, comments := cs }
+  return check ((r .comment "" one).validate matches .ok ()) "a comment without a summary"
+    ++ check ((r .requestChanges " " one).validate matches .ok ())
+      "a request for changes without a summary"
+    ++ check ((r .comment "" []).validate matches .error _) "a comment saying nothing"
+    ++ check ((r .requestChanges "" []).validate matches .error _)
+      "a request for changes saying nothing"
+    ++ check ((r .approve "" []).validate matches .ok ()) "an approval saying nothing"
+
 /-- A comment with a suggestion may have an empty body, or none: it is accepted, and posted as the
     suggestion block alone. -/
 def aSuggestionNeedsNoBody : Test := do
@@ -1039,6 +1055,7 @@ def all : List (String × Test) :=
    ("shortSuggestionsAreWarnedOf", shortSuggestionsAreWarnedOf),
    ("shortSuggestionsAreShownToThePerson", shortSuggestionsAreShownToThePerson),
    ("aSuggestionNeedsNoBody", aSuggestionNeedsNoBody),
+   ("aSummaryIsNeededOnlyWithoutComments", aSummaryIsNeededOnlyWithoutComments),
    ("checkSuggestionsIsASetting", checkSuggestionsIsASetting),
    ("suggestionsAreApplied", suggestionsAreApplied),
    ("suggestionsNeedAProject", suggestionsNeedAProject),
