@@ -76,8 +76,88 @@ queue_entry, review, version, created_at, updated_at) VALUES ('j1', 'acme', 'wid
     ++ checkEq job.rubricSha none "pinned to no commit of a rubrics repository"
     ++ check (← Rubrics.current "acme" "widgets").isNone "no rubric"
 
+/-- A pull request's labels are read cut down: a colour is six hexadecimal digits or none, a label
+    without a name is dropped, names and descriptions are capped, and so is their number. -/
+def labelsAreReadCutDown : Test := do
+  let label (name color : String) (description : Json := .null) : Json :=
+    .mkObj [("name", name), ("color", color), ("description", description)]
+  let many := (List.range 40).toArray.map fun i => label s!"l{i}" "ededed"
+  let labels : Array Json := #[
+    label "t-algebra" "D4C5F9" "Algebra",
+    label "awaiting-author" "#ffffff",
+    label "short" "fff",
+    label "not hex" "gggggg",
+    label "  " "000000",
+    label ("x".pushn 'y' 300) "000000" ("d".pushn 'e' 500),
+    .mkObj [("color", "000000")],
+    label "<b>bold</b>" "0e8a16" ""]
+  let pull (ls : Array Json) : Json :=
+    .mkObj [("number", 7), ("title", "t"), ("body", Json.null),
+            ("head", .mkObj [("sha", "A")]), ("base", .mkObj [("sha", "B")]),
+            ("labels", .arr ls)]
+  match GitHub.Pull.ofJson (pull labels), GitHub.Pull.ofJson (pull many) with
+  | .ok p, .ok q =>
+    let ls := p.labels
+    return checkEq (ls.map (·.name)).size 6 "labels with a name"
+      ++ checkEq ls[0]? (some { name := "t-algebra", color := some "d4c5f9"
+                              , description := some "Algebra" }) "a label, its colour lower-cased"
+      ++ checkEq (ls.map (·.color)).toList.reduceOption ["d4c5f9", "000000", "0e8a16"]
+          "the colours kept: only six hexadecimal digits"
+      ++ checkEq (ls[4]?.map (·.name.length)) (some GitHub.maxLabelNameChars) "a long name"
+      ++ checkEq (ls[4]?.bind (·.description.map (·.length)))
+          (some GitHub.maxLabelDescriptionChars) "a long description"
+      ++ checkEq (ls[5]?.map (·.name)) (some "<b>bold</b>") "a name is kept as text"
+      ++ checkEq (ls[5]?.bind (·.description)) none "an empty description is none"
+      ++ checkEq q.labels.size GitHub.maxLabels "the number of labels"
+      ++ checkEq (GitHub.validColor? "AbCdEf") (some "abcdef") "a valid colour"
+      ++ checkEq (GitHub.validColor? "abcdef0") none "seven digits"
+      ++ checkEq (GitHub.validColor? "red") none "a colour name"
+  | .error e, _ | _, .error e => return #[s!"a pull request with labels did not parse: {e}"]
+
+/-- A pull request without `labels` has none, and a job written before `0012` has its labels
+    recorded without a new version. -/
+def labelsAreKeptOnTheJob : Test := withTempDb do
+  let path ← Store.pathRef.get
+  Sqlite.runDB path do
+    let _ ← Db.Migration.migrate (Store.migrations.take 11) 0
+    let db ← read
+    SQLite.exec db "INSERT INTO review_job (id, owner, name, pr_number, head_sha, status, \
+queue_entry, review, version, created_at, updated_at) VALUES ('j1', 'acme', 'widgets', 7, NULL, \
+'draft', NULL, NULL, 3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+    SQLite.exec db "INSERT INTO review_job (id, owner, name, pr_number, head_sha, status, \
+queue_entry, review, version, created_at, updated_at, kind) VALUES ('c1', 'acme', 'widgets', 7, \
+NULL, 'draft', NULL, NULL, 1, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', 'calibration')"
+  let unread ← Platform.jobsWithoutLabels
+  let unreadBut ← Platform.jobsWithoutLabels ["j1"]
+  let some before ← Platform.findJob "j1" | return #["the old job is gone"]
+  let bare := Json.mkObj [("number", 7), ("title", "t"), ("head", .mkObj [("sha", "a")]),
+                          ("base", .mkObj [("sha", "b")])]
+  let labels : Array GitHub.Label := #[{ name := "WIP", color := some "ff0000" }]
+  let wrote ← Platform.setLabels "j1" labels
+  let again ← Platform.setLabels "j1" labels
+  let some after ← Platform.findJob "j1" | return #["the job is gone"]
+  let read ← Platform.jobsWithoutLabels
+  let shown := after.toJson.getObjValD "labels"
+  return checkEq before.labelsRaw none "an old job's labels"
+    ++ checkEq (before.toJson.getObjValD "labels") Json.null "shown as unknown"
+    ++ checkEq ((GitHub.Pull.ofJson bare).toOption.map (·.labels.size)) (some 0)
+        "a pull request without labels"
+    ++ checkEq (unread.map (·.id)) #["j1"] "the review jobs without labels, not calibration's"
+    ++ checkEq unreadBut.size 0 "those without labels, but the one tried"
+    ++ checkEq read.size 0 "those without labels, once read"
+    ++ check wrote "the labels were written"
+    ++ check (!again) "the same labels are not written again"
+    ++ checkEq after.version 3 "the version, after the labels were written"
+    ++ checkEq after.updatedAt before.updatedAt "updatedAt, after the labels were written"
+    ++ checkEq (shown.getArrVal? 0 |>.toOption |>.bind (·.getObjValAs? String "color" |>.toOption))
+        (some "ff0000") "the colour shown"
+    ++ checkEq (shown.getArrVal? 0 |>.toOption |>.map (·.getObjValD "description"))
+        (some Json.null) "no description"
+
 def all : List (String × Test) :=
   [("reviewRoundTrips", reviewRoundTrips),
+   ("labelsAreReadCutDown", labelsAreReadCutDown),
+   ("labelsAreKeptOnTheJob", labelsAreKeptOnTheJob),
    ("isoOfEpochIsUtc", isoOfEpochIsUtc),
    ("slugPartsAreChecked", slugPartsAreChecked),
    ("transitionsAreTheOnesAPersonMakes", transitionsAreTheOnesAPersonMakes),

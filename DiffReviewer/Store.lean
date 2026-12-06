@@ -145,6 +145,9 @@ structure JobRow where
       reviewed before rubrics lived in git (its `rubric_version` says), or with no rubrics
       repository to read. -/
   rubric_sha : Option String
+  /-- The pull request's labels, as a JSON array of `{"name", "color", "description"}`, as GitHub
+      gave them when the platform last read the pull request (`0012`). None until it has. -/
+  labels : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -932,10 +935,16 @@ def migration0011 : Db.Migration.Migration where
   name := "0011_check_suggestions"
   steps := [.addColumn "repo" "check_suggestions" { type := .bool, nullable := true }]
 
+/-- `0012_pull_labels`: the labels of a job's pull request. The column is nullable: a job written
+    before has none until the platform reads its pull request again. -/
+def migration0012 : Db.Migration.Migration where
+  name := "0012_pull_labels"
+  steps := [.addColumn "review_job" "labels" { type := .text, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
-   migration0007, migration0008, migration0009, migration0010, migration0011]
+   migration0007, migration0008, migration0009, migration0010, migration0011, migration0012]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

@@ -265,6 +265,9 @@ for (const [id, status, prNumber, r] of [
     postedUrl: null,
     postNote: null,
     postedReview: null,
+    // The pull request's labels, as the platform keeps them: a pale one, a dark one, one without a
+    // colour, and a name that is markup only as text. The failed job's were never read.
+    labels: status === "failed" ? null : labelsOf(prNumber),
   }));
   const job = jobs.get(id);
   // The agent's draft, and for the posted job the edits and what GitHub holds.
@@ -285,6 +288,16 @@ for (const [id, status, prNumber, r] of [
     });
   }
   revisions.set(id, revs);
+}
+
+function labelsOf(prNumber) {
+  const all = [
+    { name: "t-algebra", color: "d4c5f9", description: "Algebra (groups, rings, fields, …)" },
+    { name: "awaiting-author", color: "0e8a16", description: "A reviewer asked for changes" },
+    { name: "WIP", color: null, description: null },
+    { name: "<b>not bold</b>", color: "1d2939", description: "<img src=x onerror=alert(1)>" },
+  ];
+  return prNumber === 12 ? all : all.slice(0, 2);
 }
 
 function revision(job, version, author, r) {

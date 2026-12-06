@@ -1,6 +1,7 @@
 import { useCallback, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, UnauthorizedError, type Job, type JobKind, type Repo } from "../api";
+import { GitHubMark, LabelChips } from "../components/PullRef";
 import { countSeverity } from "../review";
 import { useLoad } from "../useLoad";
 
@@ -134,6 +135,8 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
                     <Link to={`/jobs/${j.id}`}>
                       {j.owner}/{j.name}#{j.prNumber}
                     </Link>
+                    {j.kind !== "proposal" && <GitHubMark job={j} />}
+                    <LabelChips labels={j.labels} />
                   </td>
                   {kind !== "review" && (
                     <td>

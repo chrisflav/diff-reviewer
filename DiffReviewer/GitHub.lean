@@ -29,6 +29,48 @@ credential.
 
 namespace DiffReviewer.GitHub
 
+/-- A label on a pull request, as the platform keeps it: shown to a person, never acted on. What
+    GitHub gives is anyone's with triage rights on the repository, so it is cut down when read
+    (`Label.ofJson?`): the colour is six hexadecimal digits or none, and the name and description
+    are capped. -/
+structure Label where
+  name        : String
+  /-- Six lower-case hexadecimal digits, without the `#`; none when GitHub gave anything else. -/
+  color       : Option String := none
+  description : Option String := none
+  deriving Repr, BEq
+
+/-- The most labels kept of a pull request; the rest are dropped. -/
+def maxLabels : Nat := 30
+/-- The longest label name kept, in characters; GitHub's own limit is 50. -/
+def maxLabelNameChars : Nat := 100
+/-- The longest label description kept, in characters; GitHub's own limit is 100. -/
+def maxLabelDescriptionChars : Nat := 200
+
+/-- `s` if it is a colour as GitHub writes one, six hexadecimal digits, in lower case. -/
+def validColor? (s : String) : Option String :=
+  if s.length == 6 && s.all Char.isHexDigit then some s.toLower else none
+
+/-- The label `j` is, cut down to what the platform keeps; none for one without a name. -/
+def Label.ofJson? (j : Json) : Option Label := do
+  let name := ((j.getObjValAs? String "name").toOption.getD "").trimAscii.toString
+  guard !name.isEmpty
+  let description := (j.getObjValAs? String "description").toOption.filter (!·.isEmpty)
+  return { name := name.take maxLabelNameChars |>.toString
+         , color := (j.getObjValAs? String "color").toOption.bind validColor?
+         , description := description.map (·.take maxLabelDescriptionChars |>.toString) }
+
+def Label.toJson (l : Label) : Json :=
+  .mkObj [("name", l.name), ("color", (l.color.map Json.str).getD .null),
+          ("description", (l.description.map Json.str).getD .null)]
+
+/-- The labels of a JSON array of them, cut down as `Label.ofJson?` does and at most
+    `maxLabels`; anything else is none. -/
+def labelsOfJson (j : Json) : Array Label :=
+  match j.getArr? with
+  | .ok ls => (ls.filterMap Label.ofJson?).extract 0 maxLabels
+  | .error _ => #[]
+
 /-- What the platform keeps of a pull request. -/
 structure Pull where
   number  : Nat
@@ -50,6 +92,8 @@ structure Pull where
   htmlUrl : String := ""
   /-- The repository its head branch is of, `owner/name`, in lower case. -/
   headRepo : String := ""
+  /-- Its labels, cut down as `labelsOfJson` does. -/
+  labels  : Array Label := #[]
   deriving Repr, BEq
 
 def Pull.ofJson (j : Json) : Except String Pull := do
@@ -69,8 +113,10 @@ def Pull.ofJson (j : Json) : Except String Pull := do
   let htmlUrl := (j.getObjValAs? String "html_url").toOption.getD ""
   let headRepo := (((j.getObjVal? "head").bind (·.getObjVal? "repo")).bind
     (·.getObjValAs? String "full_name")).toOption.getD ""
+  let labels := ((j.getObjVal? "labels").toOption.map labelsOfJson).getD #[]
   return { number, title, body, headSha := headSha.toLower, baseSha := baseSha.toLower, draft
-         , author, state, merged, mergeCommitSha, htmlUrl, headRepo := headRepo.toLower }
+         , author, state, merged, mergeCommitSha, htmlUrl, headRepo := headRepo.toLower
+         , labels }
 
 /-- A commit, as the git data API gives it (`GET /repos/{o}/{n}/git/commits/{sha}`) — or as a
     listing of commits does (`GET /repos/{o}/{n}/commits`), which nests it. -/
