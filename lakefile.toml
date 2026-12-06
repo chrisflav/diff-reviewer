@@ -1,5 +1,5 @@
 name = "diff-reviewer"
-version = "0.1.0"
+version = "0.2.0"
 defaultTargets = ["diff-reviewer"]
 testDriver = "diffReviewerTest"
 
