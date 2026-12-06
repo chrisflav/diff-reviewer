@@ -489,8 +489,11 @@ export const MAX_COMMENTS = 200;
 export function reviewProblem(r: Review): string | null {
   if (r.comments.length > MAX_COMMENTS)
     return `The review carries ${r.comments.length} inline comments; a review may carry at most ${MAX_COMMENTS}.`;
-  if (r.decision !== "approve" && r.body.trim() === "")
-    return "The summary is empty; GitHub requires one unless the review approves.";
+  if (r.decision !== "approve" && r.body.trim() === "" && r.comments.length === 0)
+    return (
+      "The review says nothing: the summary is empty and there are no inline comments. " +
+      "GitHub requires one or the other unless the review approves."
+    );
   for (const [i, c] of r.comments.entries()) {
     const p = commentProblem(c);
     if (p !== null) return `Comment ${i + 1}: ${p}`;

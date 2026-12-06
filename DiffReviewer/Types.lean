@@ -194,10 +194,11 @@ def validCommentId (s : String) : Bool :=
 def maxInlineComments : Nat := 200
 
 /-- Why `r` could not be posted as a GitHub review, or `ok`: a comment or a request for changes
-    says something in its summary (GitHub refuses either with an empty body), and every comment
-    names a file and a line range starting at 1 with its end at or after its start, and says
-    something; and there are at most `maxInlineComments` comments. A comment's `id`, when it has
-    one, is `validCommentId` and unique within the review, and its `category` says something.
+    says something, in its summary or in an inline comment (GitHub refuses either with neither),
+    and every comment names a file and a line range starting at 1 with its end at or after its
+    start, and says something; and there are at most `maxInlineComments` comments. A comment's
+    `id`, when it has one, is `validCommentId` and unique within the review, and its `category`
+    says something.
     Checked when a review is written — submitted, edited — and again before it is posted, so a
     review that GitHub would refuse is refused before it is stored. Whether the comments' lines
     are in the diff is `Diff.check`, and whether their categories are the rubric's
@@ -206,8 +207,9 @@ def Review.validate (r : Review) : Except String Unit := do
   if r.comments.length > maxInlineComments then
     throw s!"the review carries {r.comments.length} inline comments; a review may carry at most \
 {maxInlineComments} inline comments, so merge or drop the least important"
-  if r.decision != .approve && r.body.trimAscii.isEmpty then
-    throw "the summary ('body') is empty; GitHub requires one unless the review approves"
+  if r.decision != .approve && r.body.trimAscii.isEmpty && r.comments.isEmpty then
+    throw "the review says nothing: its summary ('body') is empty and it has no inline comments; \
+GitHub requires one or the other unless the review approves"
   for (c, i) in r.comments.zipIdx do
     let at_ := s!"comment {i + 1}"
     if c.file.trimAscii.isEmpty then throw s!"{at_} names no file"
