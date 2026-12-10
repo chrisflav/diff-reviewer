@@ -28,8 +28,11 @@ structure Request where
   timeout  : Nat := 60
   /-- Refuse an answer larger than this many bytes (curl exits 63). -/
   maxBytes : Option Nat := none
-  /-- A host reached directly, never through `HTTPS_PROXY`. -/
+  /-- A host reached directly, never through `HTTPS_PROXY`: `*` for every host, `""` for none,
+      whatever `NO_PROXY` says. -/
   noproxy  : Option String := none
+  /-- The proxy to use, in place of whatever `HTTPS_PROXY` names. -/
+  proxy    : Option String := none
 
 /-- What the server answered. -/
 structure Response where
@@ -109,6 +112,7 @@ def config (r : Request) (bodyFile : Option System.FilePath := none)
     s!"write-out = {quote (statusMarker ++ "%{http_code}")}"] ++
     (r.maxBytes.map (s!"max-filesize = {·}")).toList ++
     (r.noproxy.map (s!"noproxy = {quote ·}")).toList ++
+    (r.proxy.map (s!"proxy = {quote ·}")).toList ++
     r.headers.map (fun (k, v) => s!"header = {quote s!"{k}: {v}"}") ++
     (bodyFile.map (fun f => s!"data-binary = {quote ("@" ++ f.toString)}")).toList ++
     (headerFile.map (fun f => s!"dump-header = {quote f.toString}")).toList

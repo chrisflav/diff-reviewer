@@ -185,14 +185,19 @@ private def tokenFromEnv (var : String) : IO (Option String) := do
   return some tok
 
 private def cmdServe (flags : List String) : IO Unit := do
-  let some password ← IO.getEnv "DIFF_REVIEWER_PASSWORD"
-    | IO.eprintln "error: set DIFF_REVIEWER_PASSWORD to the password the platform is to require"
-      IO.Process.exit 1
+  let password := (← IO.getEnv "DIFF_REVIEWER_PASSWORD").filter (!·.isEmpty)
   let apiToken ← tokenFromEnv "DIFF_REVIEWER_API_TOKEN_FILE"
   let agentToken ← tokenFromEnv "DIFF_REVIEWER_AGENT_TOKEN_FILE"
   let proposerAgentToken ← tokenFromEnv "DIFF_REVIEWER_PROPOSER_AGENT_TOKEN_FILE"
+  let oidcSecret ← tokenFromEnv "DIFF_REVIEWER_OIDC_CLIENT_SECRET_FILE"
+  let oidcEnv ← Oidc.envVars.mapM fun k => return (k, ← IO.getEnv k)
+  let oidc ← match Oidc.Config.ofEnv (fun k => (oidcEnv.lookup k).join) oidcSecret with
+    | .ok o => pure o
+    | .error e =>
+      IO.eprintln s!"error: {e}"
+      IO.Process.exit 1
   let cfg ← match serveFlags flags with
-    | .ok f => pure (f { password, apiToken, agentToken, proposerAgentToken })
+    | .ok f => pure (f { password, oidc, apiToken, agentToken, proposerAgentToken })
     | .error e =>
       IO.eprintln s!"error: {e}"
       IO.Process.exit 1
@@ -200,6 +205,14 @@ private def cmdServe (flags : List String) : IO Unit := do
     IO.eprintln s!"error: {e}"
     IO.Process.exit 1
   let log (m : String) : IO Unit := IO.eprintln s!"diff-reviewer: {m}"
+  if let some o := oidc then
+    log s!"signing in with OpenID Connect at {o.issuer}, as client {o.clientId}, back at \
+{o.redirectUri}{if password.isNone then "; no password" else ""}"
+    if o.redirectUri.startsWith "https://" && !cfg.secureCookie then
+      log "the OIDC redirect URI is https, but --secure-cookie is not given"
+    -- Asked again at each sign-in until it answers: a provider down now is not a reason to stop.
+    if let .error e ← Oidc.discover o then
+      log s!"OpenID Connect discovery failed (sign-ins fail until it answers): {e}"
   if apiToken.isNone then
     log "no DIFF_REVIEWER_API_TOKEN_FILE: only a signed-in browser reaches /api/v1"
   if agentToken.isNone then

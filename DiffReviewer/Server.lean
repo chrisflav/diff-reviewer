@@ -5,6 +5,7 @@ import DiffReviewer.Platform
 import DiffReviewer.Workers
 import DiffReviewer.Proposal
 import DiffReviewer.Style
+import DiffReviewer.Oidc
 
 open Lean (Json)
 open Std.Net
@@ -18,7 +19,8 @@ open Std.Http.Server (Handler)
 `diff-reviewer serve` answers, on one port:
 
   * `GET /api/openapi.json` — the API's own description, uncredentialed.
-  * `POST /api/login`, `POST /api/logout`, `GET /api/session` — the authentication surface.
+  * `POST /api/login`, `POST /api/logout`, `GET /api/session`, and with OpenID Connect
+    `GET /api/oidc/login` and `GET /api/oidc/callback` — the authentication surface.
   * `/api/v1/…` — the repositories and review jobs, calibration
     (`/api/v1/repos/{owner}/{name}/calibration/…`) and rubric proposals
     (`/api/v1/repos/{owner}/{name}/proposals/…`); see `docs/openapi.json`.
@@ -33,15 +35,35 @@ it without a socket; `serve` adapts `Std.Http` to it and back.
 
 ## Authentication
 
-One person runs the platform — the one whose name approved reviews are posted under — and three
+One person runs the platform — the one whose name approved reviews are posted under — and these
 credentials reach it, none of which stands in for another:
 
-  * **the password**, only ever sent to `POST /api/login`, which exchanges it for an `HttpOnly`,
-    `SameSite=Strict` session cookie. Failed attempts are rate-limited per client address, and
-    over all addresses together: past the limit, every attempt — right or wrong — is an
-    immediate `429` for a delay that doubles with each further failure, so the password cannot be
-    guessed at the speed of the network. Nothing waits in the handler: a slow refusal would hold
-    a request thread.
+  * **the password**, if there is one, only ever sent to `POST /api/login`, which exchanges it for
+    an `HttpOnly`, `SameSite=Strict` session cookie. Failed attempts are rate-limited per client
+    address, and over all addresses together: past the limit, every attempt — right or wrong — is
+    an immediate `429` for a delay that doubles with each further failure, so the password cannot
+    be guessed at the speed of the network. Nothing waits in the handler: a slow refusal would
+    hold a request thread. With OpenID Connect configured the password is optional; without one,
+    `POST /api/login` takes only the API token.
+  * **a sign-in at the OpenID provider** (`DiffReviewer.Oidc`), when one is configured, which ends
+    in the same session cookie. The platform is a confidential client using the authorization
+    code flow with PKCE (`S256`), `state` and `nonce`; no token of the provider's reaches the
+    browser. `GET /api/oidc/login` keeps the sign-in's `state`, `nonce` and PKCE verifier here,
+    names them by a random value in an `HttpOnly`, `SameSite=Lax` cookie scoped to the callback
+    and good for ten minutes (`Lax`, because the provider sends the browser back with a cross-site
+    top-level `GET`), and sends the browser to the provider; starting a sign-in is rate-limited as
+    password attempts are, and at most `Oidc.maxPending` are kept. `GET /api/oidc/callback` takes
+    the sign-in out of the store whatever happens next — once only — checks the `state` against
+    it, exchanges the code at the token endpoint with the client secret, validates the ID token
+    (trusting it on TLS rather than its signature, as OpenID Connect Core §3.1.3.7 allows for a
+    token the client fetched itself: see `DiffReviewer.Oidc`), and lets in only a listed subject
+    or a member of the configured group: the default is that nobody may sign in, and the
+    platform refuses to start configured so. A callback that fails for any reason redirects to the
+    sign-in screen with the same `sign_in=failed`, never quoting the provider; the reason goes to
+    the log, never a code, a token or a secret. A browser that did not start the sign-in has no
+    cookie naming it, so another site cannot sign it in to an account of its choosing. Requests to
+    the provider never go through `HTTPS_PROXY` (kleis), only through the proxy configured for
+    them, if any.
   * **the API token** (`apiToken`), what a script sends as `Authorization: Bearer` to `/api/v1/`.
     The session cookie reaches the same routes, and `POST /api/login` takes the token too, never
     rate-limited — it cannot be guessed — so that the operator can sign in while password
@@ -57,7 +79,8 @@ credentials reach it, none of which stands in for another:
     it. kleis holds it, under an account of its own.
 
 Writes must be `application/json`, which with `SameSite=Strict` is what keeps a cross-site form
-from making one.
+from making one. The two OpenID Connect routes are the only `GET`s that change anything, as the
+protocol has them: the first only starts a sign-in, and the second needs the cookie the first set.
 -/
 
 namespace DiffReviewer.Server
@@ -95,8 +118,10 @@ def Reply.noContent : Reply := { status := .noContent, contentType := "" }
 /-! ## Server state -/
 
 structure Config where
-  /-- What a person signs in with. -/
-  password : String
+  /-- What a person signs in with (`DIFF_REVIEWER_PASSWORD`); optional with OpenID Connect. -/
+  password : Option String := none
+  /-- The OpenID provider a person signs in at, if any. -/
+  oidc : Option Oidc.Config := none
   /-- The bearer for `/api/v1/` (`DIFF_REVIEWER_API_TOKEN_FILE`). Without one only a signed-in
       browser reaches the API. -/
   apiToken : Option String := none
@@ -128,22 +153,30 @@ structure Config where
   /-- The bounds the workers keep to. -/
   limits : Workers.Limits := {}
 
-/-- Why `cfg`'s credentials are unsafe to serve with, if they are: a short secret, or one secret
-    used for two credentials, which would make them interchangeable. -/
+/-- Why `cfg`'s credentials are unsafe to serve with, if they are: no way for a person to sign
+    in, a short secret, one secret used for two credentials, which would make them
+    interchangeable, or an OpenID Connect configuration that lets nobody in or is unsafe. -/
 def Config.check (cfg : Config) : Except String Unit := do
-  if cfg.password.length < 12 then throw "the password is shorter than 12 characters"
-  -- Every token stands for one credential only: the platform's own, and its two on orchestra —
-  -- which refuses a token two clients share, and a token of one side that reached the other must
-  -- not open it.
-  let tokens : List (String × String) :=
-    [("the API token", cfg.apiToken), ("the agent token", cfg.agentToken),
-     ("the proposals' agent token", cfg.proposerAgentToken),
-     ("the orchestra token", cfg.orchestraToken),
-     ("the orchestra proposer token", cfg.proposerToken)].filterMap fun (w, t) => t.map (w, ·)
-  for ((what, tok), i) in tokens.zipIdx do
-    if tok.length < 32 then throw s!"{what} is shorter than 32 characters"
-    if tok == cfg.password then throw s!"{what} is the password"
-    for (other, tok') in tokens.drop (i + 1) do
+  if cfg.password.isNone && cfg.oidc.isNone then
+    throw "set DIFF_REVIEWER_PASSWORD, or configure OpenID Connect (DIFF_REVIEWER_OIDC_ISSUER): \
+otherwise nobody can sign in"
+  if let some p := cfg.password then
+    if p.length < 12 then throw "the password is shorter than 12 characters"
+  if let some o := cfg.oidc then o.check
+  -- Every token stands for one credential only: the platform's own, its two on orchestra — which
+  -- refuses a token two clients share, and a token of one side that reached the other must not
+  -- open it — and its client secret at the OpenID provider.
+  let tokens : List (String × String × Nat) :=
+    [("the API token", cfg.apiToken, 32), ("the agent token", cfg.agentToken, 32),
+     ("the proposals' agent token", cfg.proposerAgentToken, 32),
+     ("the orchestra token", cfg.orchestraToken, 32),
+     ("the orchestra proposer token", cfg.proposerToken, 32),
+     ("the OIDC client secret", cfg.oidc.map (·.clientSecret), 16)].filterMap
+      fun (w, t, n) => t.map (w, ·, n)
+  for ((what, tok, n), i) in tokens.zipIdx do
+    if tok.length < n then throw s!"{what} is shorter than {n} characters"
+    if some tok == cfg.password then throw s!"{what} is the password"
+    for (other, tok', _) in tokens.drop (i + 1) do
       if tok == tok' then throw s!"{what} and {other} are the same"
 
 private def nowEpoch : IO Int :=
@@ -166,6 +199,13 @@ structure State where
   loginByAddress : IO.Ref (Array (String × Lockout))
   /-- Failed logins from everywhere. -/
   loginGlobal : IO.Ref Lockout
+  /-- OpenID Connect sign-ins under way. -/
+  oidcPending : IO.Ref (Array Oidc.Pending)
+  /-- What discovery said of the provider, and when. -/
+  oidcProvider : IO.Ref (Option (Oidc.Provider × Int))
+  /-- OpenID Connect sign-ins started, by client address and from everywhere. -/
+  oidcByAddress : IO.Ref (Array (String × Lockout))
+  oidcGlobal : IO.Ref Lockout
   /-- The current epoch second; replaced in the suite. -/
   clock : IO Int := nowEpoch
 
@@ -175,20 +215,15 @@ def State.new (cfg : Config) (services : Option Workers.Services := none)
     | some s => pure s
     | none => Workers.Services.new
   return { cfg, sessions := ← IO.mkRef #[], services, loginByAddress := ← IO.mkRef #[]
-         , loginGlobal := ← IO.mkRef {}, clock }
+         , loginGlobal := ← IO.mkRef {}, oidcPending := ← IO.mkRef #[]
+         , oidcProvider := ← IO.mkRef none, oidcByAddress := ← IO.mkRef #[]
+         , oidcGlobal := ← IO.mkRef {}, clock }
 
 def sessionCookieName : String := "diff_reviewer_session"
 
 /-- Length-independent comparison, so a wrong secret takes as long to refuse as a right one takes
     to accept. -/
-def constantTimeEq (a b : String) : Bool := Id.run do
-  let x := a.toUTF8
-  let y := b.toUTF8
-  let byte (b : ByteArray) (i : Nat) : UInt8 := if h : i < b.size then b[i] else 0
-  let mut diff : UInt8 := if x.size == y.size then 0 else 1
-  for i in [0:max x.size y.size] do
-    diff := diff ||| (byte x i ^^^ byte y i)
-  return diff == 0
+def constantTimeEq (a b : String) : Bool := Oidc.constantTimeEq a b
 
 private def issueSession (st : State) : IO String := do
   let id ← randomHex 32
@@ -309,34 +344,70 @@ def clientAddress (st : State) (r : Req) : String :=
     | none => peer
   else peer
 
+/-- What one rate limit counts: by address and over all addresses, and how many of each the
+    window allows. -/
+private structure Limiter where
+  byAddress   : IO.Ref (Array (String × Lockout))
+  global      : IO.Ref Lockout
+  limit       : Nat
+  globalLimit : Nat
+
+private def State.passwordLimiter (st : State) : Limiter :=
+  { byAddress := st.loginByAddress, global := st.loginGlobal, limit := loginFailureLimit
+  , globalLimit := loginGlobalLimit }
+
+/-- OpenID Connect sign-ins one address may start within `loginWindowSeconds` before it must
+    wait, and all addresses together: each keeps a sign-in in the store until it expires. A sign-in
+    that succeeds clears its address's count. -/
+def oidcStartLimit : Nat := 10
+
+def oidcGlobalStartLimit : Nat := 200
+
+private def State.oidcLimiter (st : State) : Limiter :=
+  { byAddress := st.oidcByAddress, global := st.oidcGlobal, limit := oidcStartLimit
+  , globalLimit := oidcGlobalStartLimit }
+
+/-- The seconds an attempt from `addr` must still wait, and whether because of its own address
+    (`true`) or of all addresses together, or `none` if it may be made. -/
+private def Limiter.wait (l : Limiter) (now : Int) (addr : String) :
+    IO (Option (Int × Bool)) := do
+  let mine := ((← l.byAddress.get).find? (·.1 == addr)).map (·.2)
+  if let some w := mine.bind (·.wait now) then return some (w, true)
+  if let some w := (← l.global.get).wait now then return some (w, false)
+  return none
+
+/-- Count an attempt from `addr` against `l`. -/
+private def Limiter.record (l : Limiter) (now : Int) (addr : String) : IO Unit := do
+  -- Only whether the window holds `globalLimit` attempts matters, so no more are kept.
+  l.global.modify fun g =>
+    let g := g.fail now l.globalLimit
+    { g with failures := g.failures.extract (g.failures.size - l.globalLimit) g.failures.size }
+  l.byAddress.modify fun t =>
+    let mine := ((t.find? (·.1 == addr)).map (·.2)).getD {}
+    let rest := (t.filter fun (a, x) => a != addr && !x.expired now)
+    -- Bounded: forget the address whose last attempt is oldest.
+    let rest := if rest.size < loginMaxAddresses then rest else
+      (rest.qsort fun x y => x.2.failures.back?.getD 0 > y.2.failures.back?.getD 0).pop
+    rest.push (addr, mine.fail now l.limit)
+
+private def Limiter.clear (l : Limiter) (addr : String) : IO Unit :=
+  l.byAddress.modify (·.filter (·.1 != addr))
+
 /-- The seconds a password attempt from `addr` must still wait, and why, or `none` if it may be
     made: its own address's lock first, then the one over all addresses. -/
 private def loginWait (st : State) (addr : String) : IO (Option (Int × String)) := do
-  let now ← st.clock
-  let mine := ((← st.loginByAddress.get).find? (·.1 == addr)).map (·.2)
-  if let some w := mine.bind (·.wait now) then
-    return some (w, s!"too many failed logins; try again in {w} seconds")
-  if let some w := (← st.loginGlobal.get).wait now then
+  match ← st.passwordLimiter.wait (← st.clock) addr with
+  | some (w, true) => return some (w, s!"too many failed logins; try again in {w} seconds")
+  | some (w, false) =>
     return some (w, s!"too many failed logins from everywhere; try again in {w} seconds, or sign \
 in with the API token")
-  return none
+  | none => return none
 
 private def loginFailed (st : State) (addr : String) : IO Unit := do
-  let now ← st.clock
-  -- Only whether the window holds `loginGlobalLimit` failures matters, so no more are kept.
-  st.loginGlobal.modify fun l =>
-    let l := l.fail now loginGlobalLimit
-    { l with failures := l.failures.extract (l.failures.size - loginGlobalLimit) l.failures.size }
-  st.loginByAddress.modify fun t =>
-    let mine := ((t.find? (·.1 == addr)).map (·.2)).getD {}
-    let rest := (t.filter fun (a, l) => a != addr && !l.expired now)
-    -- Bounded: forget the address whose last failure is oldest.
-    let rest := if rest.size < loginMaxAddresses then rest else
-      (rest.qsort fun x y => x.2.failures.back?.getD 0 > y.2.failures.back?.getD 0).pop
-    rest.push (addr, mine.fail now loginFailureLimit)
+  st.passwordLimiter.record (← st.clock) addr
 
 private def loginSucceeded (st : State) (addr : String) : IO Unit :=
-  st.loginByAddress.modify (·.filter (·.1 != addr))
+  st.passwordLimiter.clear addr
 
 /-! ## Paths -/
 
@@ -358,7 +429,9 @@ def apiSegments (path : String) : Option (List String) := do
   return segs
 
 /-- The paths reachable without a credential. -/
-def publicPaths : Array String := #["/api/login", "/api/logout", "/api/session", "/api/openapi.json"]
+def publicPaths : Array String :=
+  #["/api/login", "/api/logout", "/api/session", "/api/openapi.json", "/api/oidc/login",
+    Oidc.callbackPath]
 
 /-! ## The API -/
 
@@ -1531,6 +1604,123 @@ private def serveStatic (root : System.FilePath) (path : String) : IO Reply := d
   return { status := .ok, body := ← IO.FS.readBinFile file
          , contentType := contentTypeOf file.toString, headers := [("Cache-Control", cache)] }
 
+/-! ## OpenID Connect -/
+
+/-- The cookie naming a sign-in under way. -/
+def oidcCookieName : String := "diff_reviewer_oidc"
+
+/-- `Lax`, so that the provider's redirect back — a cross-site top-level `GET` — carries it, and
+    only to the callback. -/
+private def oidcCookieHeader (st : State) (value : String) (maxAge : Nat) : String :=
+  let attrs := s!"{oidcCookieName}={value}; HttpOnly; SameSite=Lax; Path={Oidc.callbackPath}; \
+Max-Age={maxAge}"
+  if st.cfg.secureCookie then attrs ++ "; Secure" else attrs
+
+/-- Where a sign-in that failed sends the browser: the sign-in screen, which says so in words of
+    its own. -/
+def oidcFailedLocation : String := "/?sign_in=failed"
+
+/-- Where a browser starting too many sign-ins is sent. -/
+def oidcBusyLocation : String := "/?sign_in=busy"
+
+/-- A redirect to `location`, setting `cookies`. -/
+def Reply.redirect (location : String) (cookies : List String := []) : Reply :=
+  { status := .found, contentType := ""
+  , headers := [("Location", location), ("Cache-Control", "no-store")] ++
+      cookies.map (("Set-Cookie", ·)) }
+
+/-- How long discovery's answer is used before it is asked again, in seconds. -/
+def oidcDiscoveryTtlSeconds : Int := 3600
+
+/-- The provider as discovery describes it: asked once an hour at most. -/
+def oidcProvider (st : State) (o : Oidc.Config) : IO (Except String Oidc.Provider) := do
+  let now ← st.clock
+  if let some (p, at_) ← st.oidcProvider.get then
+    if now < at_ + oidcDiscoveryTtlSeconds then return .ok p
+  match ← Oidc.discover o with
+  | .ok p =>
+    st.oidcProvider.set (some (p, now))
+    return .ok p
+  | .error e => return .error e
+
+private def oidcLog (msg : String) : IO Unit :=
+  IO.eprintln s!"diff-reviewer: OpenID Connect: {msg}"
+
+/-- `GET /api/oidc/login`: start a sign-in, and send the browser to the provider. -/
+private def oidcLogin (st : State) (o : Oidc.Config) (r : Req) : IO Reply := do
+  let now ← st.clock
+  let addr := clientAddress st r
+  if let some (w, mine) ← st.oidcLimiter.wait now addr then
+    oidcLog s!"too many sign-ins started {if mine then s!"from {addr}" else "from everywhere"}; \
+refused for {w} seconds"
+    return .redirect oidcBusyLocation
+  st.oidcLimiter.record now addr
+  let prov ← match ← oidcProvider st o with
+    | .ok p => pure p
+    | .error e =>
+      oidcLog s!"discovery failed: {e}"
+      return .redirect oidcFailedLocation
+  let p ← Oidc.Pending.new now
+  st.oidcPending.modify (Oidc.Pending.insert · p now)
+  return .redirect (Oidc.authorizationUrl o prov p)
+    [oidcCookieHeader st p.ref Oidc.pendingTtlSeconds]
+
+/-- `GET /api/oidc/callback`: finish the sign-in the cookie names, once, or refuse it. Every
+    refusal is the same redirect; why goes to the log. -/
+private def oidcCallback (st : State) (o : Oidc.Config) (r : Req) : IO Reply := do
+  let clear := oidcCookieHeader st "" 0
+  let fail (why : String) : IO Reply := do
+    oidcLog s!"sign-in refused: {why}"
+    return .redirect oidcFailedLocation [clear]
+  let some ref := (r.header "cookie").bind (cookieValue · oidcCookieName)
+    | fail "no sign-in was started in this browser (no cookie)"
+  let now ← st.clock
+  -- Taken out of the store whatever happens next: a sign-in is finished once, or not at all.
+  let pending ← st.oidcPending.modifyGet fun ps =>
+    (ps.find? (constantTimeEq ·.ref ref), ps.filter fun p => !constantTimeEq p.ref ref)
+  let some p := pending | fail "no such sign-in under way (unknown, or already finished)"
+  if p.expires ≤ now then return ← fail "the sign-in took too long"
+  let some params := Oidc.queryParams r.query | fail "the query string does not decode"
+  let get (k : String) : Except String (Option String) := Oidc.param params k
+  let (state, error, code, iss) ← match get "state", get "error", get "code", get "iss" with
+    | .ok s, .ok e, .ok c, .ok i => pure (s, e, c, i)
+    | .error e, _, _, _ | _, .error e, _, _ | _, _, .error e, _ | _, _, _, .error e =>
+      return ← fail e
+  unless state.any (constantTimeEq · p.state) do
+    return ← fail "the state is not the sign-in's"
+  if let some e := error then
+    return ← fail s!"the provider answered error '{Oidc.sanitize e}'"
+  -- RFC 9207: an authorization response naming its issuer must name this one.
+  if let some i := iss then
+    unless i == o.issuer do return ← fail s!"the response is from issuer '{Oidc.sanitize i 200}'"
+  let some code := code.filter (!·.isEmpty) | fail "the response has no code"
+  let prov ← match ← oidcProvider st o with
+    | .ok prov => pure prov
+    | .error e => return ← fail s!"discovery failed: {e}"
+  let tokens ← match ← Oidc.exchange o prov code p.verifier with
+    | .ok t => pure t
+    | .error e => return ← fail e
+  let some idToken := (tokens.getObjValAs? String "id_token").toOption
+    | fail "the token endpoint's answer has no ID token"
+  let who ← match Oidc.decodeJwt idToken >>= fun (_, claims) =>
+      Oidc.validateIdToken o claims p.nonce now with
+    | .ok who => pure who
+    | .error e => return ← fail e
+  let access := (tokens.getObjValAs? String "access_token").toOption
+  if let .error e ← Oidc.authorizeWith o prov who access then return ← fail e
+  st.oidcLimiter.clear (clientAddress st r)
+  let sid ← issueSession st
+  oidcLog s!"'{Oidc.sanitize who.sub}' signed in"
+  return .redirect "/" [clear, cookieHeader st sid st.cfg.sessionTtlSeconds]
+
+/-- What the sign-in screen needs to know: whether there is a password to ask for, and the
+    provider's name if there is one. -/
+private def signInOptions (st : State) : List (String × Json) :=
+  [("password", Json.bool st.cfg.password.isSome),
+   ("oidc", match st.cfg.oidc with
+     | some o => .mkObj [("name", o.name)]
+     | none => .null)]
+
 /-! ## Routing -/
 
 /-- Answer one request. The credential is required first, before any route runs, except for the
@@ -1538,7 +1728,8 @@ private def serveStatic (root : System.FilePath) (path : String) : IO Reply := d
 
     Two things keep a write from being forged by another site: the cookie is `SameSite=Strict`,
     and a write has to be JSON (or a `DELETE`), which from another origin needs a CORS preflight
-    this server never grants. So: no CORS headers, and no `GET` that changes anything. -/
+    this server never grants. So: no CORS headers, and no `GET` that changes anything but the two
+    of OpenID Connect, which the protocol makes `GET`s (see the module's comment). -/
 def route (st : State) (r : Req) : IO Reply := do
   if r.path.startsWith "/api/agent/" then
     try return ← agentRoute st r
@@ -1566,11 +1757,14 @@ def route (st : State) (r : Req) : IO Reply := do
       let some p := field "password"
         | return .error "expected a JSON body of the form {\"password\": \"…\"} or \
 {\"token\": \"…\"}" .badRequest
+      let some password := st.cfg.password
+        | return .error "there is no password: sign in with single sign-on or the API token"
+            .unauthorized
       let addr := clientAddress st r
       if let some (wait, why) ← loginWait st addr then
         return { Reply.error why .tooManyRequests with
                  headers := [("Cache-Control", "no-store"), ("Retry-After", toString wait)] }
-      unless constantTimeEq p st.cfg.password do
+      unless constantTimeEq p password do
         loginFailed st addr
         return .error "invalid password" .unauthorized
       loginSucceeded st addr
@@ -1585,7 +1779,15 @@ def route (st : State) (r : Req) : IO Reply := do
     return { Reply.json (.mkObj [("authenticated", false)]) with
              headers := [("Cache-Control", "no-store"), ("Set-Cookie", cookieHeader st "" 0)] }
   if r.path == "/api/session" then
-    return .json (.mkObj [("authenticated", Json.bool (← authenticated st r))])
+    return .json (.mkObj (("authenticated", Json.bool (← authenticated st r)) :: signInOptions st))
+  if r.path == "/api/oidc/login" || r.path == Oidc.callbackPath then
+    let some o := st.cfg.oidc | return .error "not found" .notFound
+    unless r.method == .get do return .error "method not allowed" .methodNotAllowed
+    try
+      return ← if r.path == Oidc.callbackPath then oidcCallback st o r else oidcLogin st o r
+    catch e =>
+      oidcLog s!"{r.path}: {e}"
+      return .redirect oidcFailedLocation
   if isSite then
     match st.cfg.siteDir with
     | some root => return ← serveStatic root r.path
