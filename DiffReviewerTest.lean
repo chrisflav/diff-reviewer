@@ -11,3 +11,4 @@ import DiffReviewerTest.Validity
 import DiffReviewerTest.Fanout
 import DiffReviewerTest.Incremental
 import DiffReviewerTest.GitRubrics
+import DiffReviewerTest.Oidc

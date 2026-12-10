@@ -16,7 +16,7 @@ def agentToken : String := "agent-0123456789abcdef0123456789abcdef"
 def proposerAgentToken : String := "proposer-0123456789abcdef0123456789abcdef"
 
 def cfg : Config :=
-  { password, apiToken := some apiToken, agentToken := some agentToken
+  { password := some password, apiToken := some apiToken, agentToken := some agentToken
   , proposerAgentToken := some proposerAgentToken }
 
 /-- A request with `token` as its bearer, the API token unless said otherwise. -/
@@ -109,12 +109,12 @@ def loginsAreRateLimited : Test := do
 
 def credentialsAreChecked : Test := do
   return check (cfg.check matches .ok ()) "the suite's own configuration"
-    ++ check (({ cfg with password := "short" } : Config).check matches .error _) "a short password"
+    ++ check (({ cfg with password := some "short" } : Config).check matches .error _) "a short password"
     ++ check (({ cfg with apiToken := some "short" } : Config).check matches .error _)
       "a short token"
     ++ check (({ cfg with agentToken := some apiToken } : Config).check matches .error _)
       "one token for both"
-    ++ check (({ cfg with password := apiToken } : Config).check matches .error _)
+    ++ check (({ cfg with password := some apiToken } : Config).check matches .error _)
       "the password as a token"
 
 def pathsNameOnlyThemselves : Test := do

@@ -10,17 +10,30 @@ import { ProposalPage, ProposalsPage } from "./pages/Proposals";
 import { RepoSettingsPage } from "./pages/RepoSettings";
 import { ReposPage } from "./pages/Repos";
 import { RubricPage } from "./pages/Rubric";
+import { oidcLoginPath, signInError, signInOptions, type SignInOptions } from "./signIn";
 import { UnsavedContext } from "./unsaved";
 
 type AuthState = "checking" | "unreachable" | "signedOut" | "signedIn";
 
 export function App() {
   const [auth, setAuth] = useState<AuthState>("checking");
+  const [options, setOptions] = useState<SignInOptions>({ password: true, oidc: null });
+  // What a single sign-on that came back refused says: read once, and taken out of the address
+  // so that a reload does not say it again.
+  const [returned] = useState(() => {
+    const search = window.location.search;
+    if (new URLSearchParams(search).has("sign_in"))
+      window.history.replaceState(null, "", window.location.pathname);
+    return search;
+  });
 
   useEffect(() => {
     api
       .session()
-      .then((s) => setAuth(s.authenticated ? "signedIn" : "signedOut"))
+      .then((s) => {
+        setOptions(signInOptions(s));
+        setAuth(s.authenticated ? "signedIn" : "signedOut");
+      })
       .catch((err: unknown) => setAuth(err instanceof NetworkError ? "unreachable" : "signedOut"));
   }, []);
 
@@ -32,7 +45,14 @@ export function App() {
     return (
       <div className="center error">The server could not be reached. Reload to try again.</div>
     );
-  if (auth === "signedOut") return <Login onSignedIn={() => setAuth("signedIn")} />;
+  if (auth === "signedOut")
+    return (
+      <Login
+        options={options}
+        ssoError={signInError(returned, options.oidc ?? "single sign-on")}
+        onSignedIn={() => setAuth("signedIn")}
+      />
+    );
 
   return <SignedIn onUnauthorized={onUnauthorized} onSignedOut={() => setAuth("signedOut")} />;
 }
@@ -130,8 +150,18 @@ function Layout({ onSignedOut }: { onSignedOut: () => void }) {
   );
 }
 
-function Login({ onSignedIn }: { onSignedIn: () => void }) {
+export function Login({
+  options,
+  ssoError = null,
+  onSignedIn,
+}: {
+  options: SignInOptions;
+  /** Why the single sign-on the browser came back from was refused, if it was. */
+  ssoError?: string | null;
+  onSignedIn: () => void;
+}) {
   // The API token signs in too, and no limit refuses it: the way in while password attempts are.
+  // Without a password it is the only form there is, behind its button.
   const [withToken, setWithToken] = useState(false);
   const [secret, setSecret] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -160,36 +190,56 @@ function Login({ onSignedIn }: { onSignedIn: () => void }) {
     setError(null);
   };
 
+  // A form to show: the password's, or the token's once asked for.
+  const showForm = withToken || options.password;
+
   return (
     <form className="login" onSubmit={submit}>
       <h1 className="wordmark">diff-reviewer</h1>
-      <label>
-        {withToken ? "API token" : "Password"}
-        <input
-          key={withToken ? "token" : "password"}
-          type="password"
-          className={withToken ? "data" : ""}
-          autoFocus
-          autoComplete={withToken ? "off" : "current-password"}
-          value={secret}
-          onChange={(e) => setSecret(e.target.value)}
-        />
-      </label>
-      {error !== null && (
+      {options.oidc !== null && (
+        // A plain link: the server sends the browser on to the provider.
+        <a className="button" href={oidcLoginPath}>
+          Sign in with {options.oidc}
+        </a>
+      )}
+      {ssoError !== null && (
         <p className="error" role="alert">
-          {error}
+          {ssoError}
         </p>
       )}
-      <button type="submit" disabled={secret === ""}>
-        Sign in
-      </button>
-      <button
-        type="button"
-        className={limited && !withToken ? "" : "ghost"}
-        onClick={() => switchTo(!withToken)}
-      >
-        {withToken ? "Sign in with the password" : "Sign in with API token"}
-      </button>
+      {showForm && (
+        <>
+          <label>
+            {withToken ? "API token" : "Password"}
+            <input
+              key={withToken ? "token" : "password"}
+              type="password"
+              className={withToken ? "data" : ""}
+              autoFocus
+              autoComplete={withToken ? "off" : "current-password"}
+              value={secret}
+              onChange={(e) => setSecret(e.target.value)}
+            />
+          </label>
+          {error !== null && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+          <button type="submit" disabled={secret === ""}>
+            Sign in
+          </button>
+        </>
+      )}
+      {(options.password || !withToken) && (
+        <button
+          type="button"
+          className={limited && !withToken ? "" : "ghost"}
+          onClick={() => switchTo(!withToken)}
+        >
+          {withToken ? "Sign in with the password" : "Sign in with API token"}
+        </button>
+      )}
     </form>
   );
 }

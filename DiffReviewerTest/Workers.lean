@@ -1043,6 +1043,20 @@ def curlConfigIsQuoted : Test := do
     ++ check (Http.check { r with url := "http://127.0.0.1:8090/a" }).isNone "http to loopback"
     ++ checkEq (Http.hostOf "https://orch.example:8443/api") "orch.example" "a host"
     ++ checkEq (Http.hostOf "http://[::1]:80/") "::1" "an IPv6 host"
+    -- Userinfo makes the host curl reaches another than the one read: refused, everywhere.
+    ++ check (!Http.allowedUrl "http://127.0.0.1:80@evil.example/x") "loopback as userinfo"
+    ++ check (!Http.allowedUrl "http://[::1]@evil.example/") "IPv6 loopback as userinfo"
+    ++ check (!Http.allowedUrl "http://localhost@evil.example") "a name as userinfo"
+    ++ check (!Http.allowedUrl "https://user@api.github.com/repos") "userinfo over https"
+    ++ check (!Http.allowedUrl "https://user:pw@api.github.com/") "a password over https"
+    ++ check (!Http.allowedUrl "http://127.0.0.1\\@evil.example/") "a backslash"
+    ++ check (!Http.allowedUrl "http://127.0.0.1:x/") "a port that is not a number"
+    ++ check (!Http.allowedUrl "http://127.0.0.1:1:2/") "two ports"
+    ++ check (!Http.allowedUrl "https:///x") "no host"
+    ++ check (Http.allowedUrl "http://127.0.0.1?a@b") "an @ in the query, not the authority"
+    ++ check (Http.allowedUrl "http://[::1]:8090/a") "IPv6 loopback with a port"
+    ++ check (Http.allowedUrl "https://api.github.com") "a host alone"
+    ++ check (Http.allowedUrl "https://id.example:8443/.well-known/x") "a host and a port"
 
 /-- The agent CLI against a real server on loopback: curl, the config it is handed, and the agent
     API's answer. -/

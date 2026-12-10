@@ -147,6 +147,17 @@ button {
   cursor: pointer;
 }
 
+/* A link that looks like a button: single sign-on, which is a navigation. */
+a.button {
+  padding: 6px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--accent-text);
+  text-align: center;
+  text-decoration: none;
+}
+
 button.ghost {
   background: transparent;
   color: var(--text);

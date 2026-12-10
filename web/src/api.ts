@@ -5,6 +5,8 @@
  * attaches a credential.
  */
 
+import type { Session } from "./signIn";
+
 export class UnauthorizedError extends Error {
   constructor() {
     super("unauthorized");
@@ -761,7 +763,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 export const api = {
-  session: () => request<{ authenticated: boolean }>("GET", "/api/session"),
+  /** Whether this browser is signed in, and how it may sign in (API 1.4.0). */
+  session: () => request<Session>("GET", "/api/session"),
   login: (password: string) =>
     request<{ authenticated: boolean }>("POST", "/api/login", { password }),
   /** Sign in with the API token: never rate-limited, the way in while password attempts are not. */

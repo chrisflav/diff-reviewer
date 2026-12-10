@@ -126,7 +126,7 @@ ignored.
 
 | Variable | |
 | --- | --- |
-| `DIFF_REVIEWER_PASSWORD` | Required. What you sign in with, at least 12 characters. Accepted only by `POST /api/login`, which is rate-limited: after 5 failures from one address (an IPv6 /64) within 15 minutes every attempt from it is refused (`429`, at once, with `Retry-After`) for 15 seconds, doubling with each further failure; after 100 from all addresses together, every password attempt is refused for a while. Sign in with the API token then. |
+| `DIFF_REVIEWER_PASSWORD` | Required, unless OpenID Connect is configured (then optional: without it, the sign-in screen offers single sign-on and the API token). What you sign in with, at least 12 characters. Accepted only by `POST /api/login`, which is rate-limited: after 5 failures from one address (an IPv6 /64) within 15 minutes every attempt from it is refused (`429`, at once, with `Retry-After`) for 15 seconds, doubling with each further failure; after 100 from all addresses together, every password attempt is refused for a while. Sign in with the API token then. |
 | `DIFF_REVIEWER_API_TOKEN_FILE` | The bearer scripts send to `/api/v1/` (`Authorization: Bearer …`). `POST /api/login` also takes it (`{"token": …}`) and issues a session, with no rate limit: the way in while password attempts are refused. Unset, only a signed-in browser reaches the API. |
 | `DIFF_REVIEWER_AGENT_TOKEN_FILE` | The bearer of `/api/agent/v1/` — every route but a rubric proposal's — and good for nothing else. Unset, those routes refuse everything. kleis holds it, never the agent. |
 | `DIFF_REVIEWER_PROPOSER_AGENT_TOKEN_FILE` | The bearer of a rubric proposal's agent routes (`/api/agent/v1/repos/{owner}/{name}/proposals/…`), and of nothing else: the agent token does not reach them, nor this one a pull request's. Unset, they refuse everything. kleis holds it, under an account of its own (see [Behind kleis](#behind-kleis)). |
@@ -138,12 +138,22 @@ ignored.
 | `DIFF_REVIEWER_RUBRICS_MAPPING` | An export's mapping of old rubric versions to commits, loaded on start-up (see [Moving the rubrics out of the database](#moving-the-rubrics-out-of-the-database)). |
 | `DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE` | The platform's second API client token on orchestra, which rubric proposals are queued with (see [On orchestra](#on-orchestra)). Unset, proposal jobs stay `pending`, with why in their `error`. |
 | `DIFF_REVIEWER_ORCHESTRA_URL`, `DIFF_REVIEWER_ORCHESTRA_TOKEN_FILE` | Orchestra, and the platform's API client token on it. Without both, jobs stay `pending` (and the log says so once). Orchestra is always reached directly, never through `HTTPS_PROXY` (its host is curl's `noproxy`): the proxy is kleis, there for GitHub, and the orchestra token is not one kleis should see. Add the host to `NO_PROXY` too, for anything else in the environment. |
-| `HTTPS_PROXY`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` | Every outgoing request is made with `curl`, which reads these as usual (and no `~/.curlrc`: it runs with `-q`). Only `https` is used, or `http` to loopback. |
+| `DIFF_REVIEWER_OIDC_ISSUER` | Turns on single sign-on with OpenID Connect: the provider's issuer, exactly as it names itself (`https://id.example`). Unset, there is none, and every other `DIFF_REVIEWER_OIDC_*` must be unset too. See [Signing in with OpenID Connect](#signing-in-with-openid-connect). |
+| `DIFF_REVIEWER_OIDC_CLIENT_ID`, `DIFF_REVIEWER_OIDC_CLIENT_SECRET_FILE` | The platform's client at the provider, and the file holding its secret (at least 16 characters, sent only to the token endpoint, as `client_secret_basic`). Required with the issuer. |
+| `DIFF_REVIEWER_OIDC_REDIRECT_URI` | The callback's full URL, as registered at the provider: `https://reviews.example/api/oidc/callback`. Its path must be `/api/oidc/callback`. |
+| `DIFF_REVIEWER_PUBLIC_URL` | The address the platform is reached at (`https://reviews.example`): without `DIFF_REVIEWER_OIDC_REDIRECT_URI`, the redirect URI is this with `/api/oidc/callback` added. It is never taken from a request's `Host`. |
+| `DIFF_REVIEWER_OIDC_SUBJECTS` | The subjects (`sub`) that may sign in, separated by commas or spaces. |
+| `DIFF_REVIEWER_OIDC_GROUP` | A group whose members may sign in, from the ID token's `groups` claim (or the userinfo endpoint's, when the ID token has none). With subjects too, either lets in. With neither, `serve` refuses to start: nobody may sign in unless named. |
+| `DIFF_REVIEWER_OIDC_ACR` | The authentication levels a sign-in may have, separated by spaces: the ID token's `acr` must be one of them, and all are sent as `acr_values`. They are matched exactly, with no order among them: list **every** level to accept, stronger ones included, as the full identifiers the provider writes in `acr` (for pyle, a passkey or better is `phr phrh`; see [below](#signing-in-with-openid-connect)). Unset, whatever the provider requires. |
+| `DIFF_REVIEWER_OIDC_SCOPES` | The scopes asked for, separated by spaces; they must include `openid`. By default `openid`, and `groups` with `DIFF_REVIEWER_OIDC_GROUP`. |
+| `DIFF_REVIEWER_OIDC_NAME` | What the sign-in button calls the provider: "Sign in with …". `single sign-on` by default. |
+| `DIFF_REVIEWER_OIDC_PROXY` | The proxy requests to the provider go through. Unset, none: requests to the provider never use `HTTPS_PROXY` or `ALL_PROXY` (curl's `noproxy` is `*` for them), since that proxy is kleis, there for GitHub, and has no business seeing the client secret or the tokens. Set, this proxy and no other, whatever `NO_PROXY` says. |
+| `HTTPS_PROXY`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE` | Every outgoing request is made with `curl`, which reads these as usual (and no `~/.curlrc`: it runs with `-q`) — but for requests to the OpenID provider, which never use the proxy (`DIFF_REVIEWER_OIDC_PROXY`). Only `https` is used, or `http` to loopback. |
 
 The three secrets must differ, and each token must be at least 32 characters
 (`openssl rand -hex 32`): `serve` refuses to start otherwise. So must the orchestra token for
 proposals: at least 32 characters, and none of the password, the API token, the agent token or
-the orchestra token for reviews.
+the orchestra token for reviews. And so must the OpenID Connect client secret: none of the others.
 
 The agent CLI reads `~/.config/diff-reviewer/agent.json`, `{"url": "https://reviews.example",
 "token": "kleis"}`, and `DIFF_REVIEWER_URL` and `DIFF_REVIEWER_TOKEN` override either field.
@@ -223,6 +233,76 @@ suggestion, so that the agent can see whether it added any. A clean suggestion c
 
 Head commits are always whole commit ids (40 or 64 hex digits); `POST /api/v1/jobs` refuses an
 abbreviation.
+
+### Signing in with OpenID Connect
+
+With `DIFF_REVIEWER_OIDC_ISSUER` set, the sign-in screen offers "Sign in with …" above the password
+form — and without `DIFF_REVIEWER_PASSWORD`, in place of it; the API token signs in either way.
+The platform is a confidential client of the provider, using the authorization code flow with
+PKCE (`S256`), `state` and `nonce`, and no token of the provider's ever reaches the browser:
+
+1. `GET /api/oidc/login` reads the provider's `/.well-known/openid-configuration` (at most once
+   an hour; its `issuer` must be the configured one exactly, its endpoints `https`), keeps a fresh
+   `state`, `nonce` and PKCE verifier on the server, sets an `HttpOnly`, `SameSite=Lax` cookie
+   naming them (for `/api/oidc/callback` only, ten minutes; `Secure` with `--secure-cookie`), and
+   redirects to the provider. Starting sign-ins is rate-limited per client address — 10 within 15
+   minutes; not over all addresses together, which would let a few dozen addresses lock
+   everyone out — and at most 256 are kept at once, a new one pushing out the oldest.
+2. The provider sends the browser back to `GET /api/oidc/callback`, which finishes the sign-in its
+   cookie names, once: the `state` must be the sign-in's (and `iss`, when sent, the issuer); the
+   code is exchanged at the token endpoint with the client secret (`client_secret_basic`) and the
+   verifier; the ID token's `iss` must be the issuer, its `aud` hold the client id (and with
+   several audiences `azp` be it), `exp` be ahead and `iat` recent (two minutes' skew), `nonce` the
+   one sent, and `acr` exactly one of `DIFF_REVIEWER_OIDC_ACR`, if set. The subject must then be listed or
+   in the group. Then the browser gets the same session cookie a password gives, and `/`.
+3. Anything else — the provider's `error`, a stale or replayed callback, another browser's — sends
+   the browser to the sign-in screen with one fixed message; the reason is in the server log, which
+   never holds a code, a token or a secret.
+
+**The ID token's signature is not checked.** OpenID Connect Core §3.1.3.7 lets a client trust an ID
+token it received directly from the token endpoint, over TLS, on the TLS server authentication
+instead of its signature, and that is the only way this one gets an ID token: so the platform needs
+neither ES256 nor RS256 nor the provider's key set. A token saying `alg: none` is refused anyway.
+This rests on the token endpoint being `https` with a certificate curl verifies, and on nothing
+between the platform and the provider: which is why requests to the provider never go through
+`HTTPS_PROXY`. Plain `http` is accepted for a provider on loopback only (the tests' fake).
+
+Signing out ends the platform's session only; the provider's stays.
+
+**With pyle.** Register the platform as a confidential client, with its callback and its address:
+
+```sh
+pyle client add diff-reviewer --name diff-reviewer \
+  --redirect https://reviews.example/api/oidc/callback --post-logout https://reviews.example/
+```
+
+`client add` prints the client secret once: put it in a file only the platform's user reads. pyle
+requires PKCE (`S256`), matches the redirect URI exactly, and requires the client's `--min-acr`
+(`mfa` by default) for every sign-in; `DIFF_REVIEWER_OIDC_ACR` can ask for more. pyle's ID token
+carries the session's own level, which may be more than asked, as one of three identifiers, lowest
+first: `https://refeds.org/profile/mfa` (two factors), `phr` (a passkey) and `phrh` (a passkey
+that never leaves its device). So list the level wanted and every one above it:
+`DIFF_REVIEWER_OIDC_ACR="phr phrh"` for a passkey or better, `phrh` alone for the strongest.
+(`mfa` alone would never match: the identifier is the URI. And since `--min-acr` already ensures
+`mfa`, listing it adds nothing.) pyle reads `acr_values` as "any of these", so the session must
+reach the weakest listed.
+Then:
+
+```sh
+DIFF_REVIEWER_OIDC_ISSUER=https://id.example \
+DIFF_REVIEWER_OIDC_CLIENT_ID=diff-reviewer \
+DIFF_REVIEWER_OIDC_CLIENT_SECRET_FILE=/etc/diff-reviewer/oidc-client-secret \
+DIFF_REVIEWER_PUBLIC_URL=https://reviews.example \
+DIFF_REVIEWER_OIDC_SUBJECTS=<your sub at pyle> \
+DIFF_REVIEWER_OIDC_NAME=pyle \
+  .lake/build/bin/diff-reviewer serve --secure-cookie …
+```
+
+pyle's `sub` is the account's random handle, which an ID token from it shows; or let a pyle group in
+with `DIFF_REVIEWER_OIDC_GROUP` (pyle releases `groups` with the `groups` scope, which is then asked
+for). Behind kleis, nothing more is needed: the platform reaches pyle directly whatever
+`HTTPS_PROXY` says, and `DIFF_REVIEWER_OIDC_PROXY` names a proxy only if pyle must be reached
+through one.
 
 ### On orchestra
 
@@ -1094,7 +1174,12 @@ lake test
 
 The suite covers the review format, the job transitions, that the migrations build the declared
 schema and bring an old database up to date, the credentials (each reaches only its own routes)
-and the login rate limit per address, a review's whole life over the API, the workers —
+and the login rate limit per address, single sign-on with OpenID Connect — SHA-256, base64 and the
+PKCE challenge against their published vectors, each check of the ID token failing in turn, who
+may sign in, discovery's document, the store of sign-ins bounded, requests to the provider past
+the proxy and the secret only in `Authorization`, the configurations `serve` refuses to start with,
+and whole sign-ins against a fake provider on loopback: the session they end in, and a replayed,
+forged, refused, late, cross-issuer or unauthorized callback each ending at the same redirect — a review's whole life over the API, the workers —
 discovery, its cap and cancellations, queueing with the checkout each task asks for (and a
 checkout orchestra refuses, in its own words, failing the job) and the narrowing each kind of job
 is queued with, following, posting once whatever GitHub answers,
