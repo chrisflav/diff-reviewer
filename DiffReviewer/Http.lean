@@ -83,19 +83,42 @@ def quote (s : String) : String :=
     | c    => acc.push c
   "\"" ++ esc ++ "\""
 
-/-- The host of an `http(s)://host[:port]/…` URL. -/
-def hostOf (url : String) : String :=
+/-- The authority of an `http(s)://…` URL: what follows the scheme, up to the first `/`, `?` or
+    `#`. -/
+def authorityOf (url : String) : String :=
   let rest := match url.splitOn "://" with
     | [_, r] => r
     | _ => url
-  let authority := (rest.splitOn "/").headD ""
+  String.ofList (rest.toList.takeWhile fun c => c != '/' && c != '?' && c != '#')
+
+/-- The host of an `http(s)://host[:port]/…` URL. Meaningful only for a URL whose authority is
+    `plainAuthority`: in `http://127.0.0.1@evil.example/` the host is `evil.example`. -/
+def hostOf (url : String) : String :=
+  let authority := authorityOf url
   if authority.startsWith "[" then ((authority.splitOn "]").headD "").drop 1 |>.toString
   else (authority.splitOn ":").headD ""
 
-/-- Whether `url` may be requested: `https`, or `http` to loopback. -/
+/-- Whether `url`'s authority is a plain `host[:port]`, a host curl reaches being the one `hostOf`
+    reads: no userinfo (`user@`), which would make them differ, no backslash, nothing but
+    printable ASCII, and a port of digits, if any. -/
+def plainAuthority (url : String) : Bool :=
+  let a := authorityOf url
+  let port (p : String) : Bool := p.isEmpty || (p.startsWith ":" && p.length > 1 &&
+    (p.drop 1).all Char.isDigit)
+  !a.isEmpty && a.all (fun c => '!' ≤ c && c ≤ '~' && c != '@' && c != '\\') &&
+    if a.startsWith "[" then
+      match a.splitOn "]" with
+      | [h, p] => h.length > 1 && port p
+      | _ => false
+    else match a.splitOn ":" with
+      | [h] => !h.isEmpty
+      | [h, p] => !h.isEmpty && port s!":{p}"
+      | _ => false
+
+/-- Whether `url` may be requested: `https`, or `http` to loopback, to a plain authority. -/
 def allowedUrl (url : String) : Bool :=
-  url.startsWith "https://" ||
-    (url.startsWith "http://" && ["127.0.0.1", "localhost", "::1"].contains (hostOf url))
+  plainAuthority url && (url.startsWith "https://" ||
+    (url.startsWith "http://" && ["127.0.0.1", "localhost", "::1"].contains (hostOf url)))
 
 /-- The marker that separates the body from the status curl writes after it. -/
 private def statusMarker : String := "\n--diff-reviewer-status:"

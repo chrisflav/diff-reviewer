@@ -144,7 +144,7 @@ ignored.
 | `DIFF_REVIEWER_PUBLIC_URL` | The address the platform is reached at (`https://reviews.example`): without `DIFF_REVIEWER_OIDC_REDIRECT_URI`, the redirect URI is this with `/api/oidc/callback` added. It is never taken from a request's `Host`. |
 | `DIFF_REVIEWER_OIDC_SUBJECTS` | The subjects (`sub`) that may sign in, separated by commas or spaces. |
 | `DIFF_REVIEWER_OIDC_GROUP` | A group whose members may sign in, from the ID token's `groups` claim (or the userinfo endpoint's, when the ID token has none). With subjects too, either lets in. With neither, `serve` refuses to start: nobody may sign in unless named. |
-| `DIFF_REVIEWER_OIDC_ACR` | Authentication levels a sign-in must reach, any one of them (`phr phrh`): sent as `acr_values`, and the ID token's `acr` must be one. Unset, whatever the provider requires. |
+| `DIFF_REVIEWER_OIDC_ACR` | The authentication levels a sign-in may have, separated by spaces: the ID token's `acr` must be one of them, and all are sent as `acr_values`. They are matched exactly, with no order among them: list **every** level to accept, stronger ones included, as the full identifiers the provider writes in `acr` (for pyle, a passkey or better is `phr phrh`; see [below](#signing-in-with-openid-connect)). Unset, whatever the provider requires. |
 | `DIFF_REVIEWER_OIDC_SCOPES` | The scopes asked for, separated by spaces; they must include `openid`. By default `openid`, and `groups` with `DIFF_REVIEWER_OIDC_GROUP`. |
 | `DIFF_REVIEWER_OIDC_NAME` | What the sign-in button calls the provider: "Sign in with …". `single sign-on` by default. |
 | `DIFF_REVIEWER_OIDC_PROXY` | The proxy requests to the provider go through. Unset, none: requests to the provider never use `HTTPS_PROXY` or `ALL_PROXY` (curl's `noproxy` is `*` for them), since that proxy is kleis, there for GitHub, and has no business seeing the client secret or the tokens. Set, this proxy and no other, whatever `NO_PROXY` says. |
@@ -246,13 +246,14 @@ PKCE (`S256`), `state` and `nonce`, and no token of the provider's ever reaches 
    `state`, `nonce` and PKCE verifier on the server, sets an `HttpOnly`, `SameSite=Lax` cookie
    naming them (for `/api/oidc/callback` only, ten minutes; `Secure` with `--secure-cookie`), and
    redirects to the provider. Starting sign-ins is rate-limited per client address — 10 within 15
-   minutes — and over all addresses, and at most 256 are kept at once.
+   minutes; not over all addresses together, which would let a few dozen addresses lock
+   everyone out — and at most 256 are kept at once, a new one pushing out the oldest.
 2. The provider sends the browser back to `GET /api/oidc/callback`, which finishes the sign-in its
    cookie names, once: the `state` must be the sign-in's (and `iss`, when sent, the issuer); the
    code is exchanged at the token endpoint with the client secret (`client_secret_basic`) and the
    verifier; the ID token's `iss` must be the issuer, its `aud` hold the client id (and with
    several audiences `azp` be it), `exp` be ahead and `iat` recent (two minutes' skew), `nonce` the
-   one sent, and `acr` one of `DIFF_REVIEWER_OIDC_ACR`, if set. The subject must then be listed or
+   one sent, and `acr` exactly one of `DIFF_REVIEWER_OIDC_ACR`, if set. The subject must then be listed or
    in the group. Then the browser gets the same session cookie a password gives, and `/`.
 3. Anything else — the provider's `error`, a stale or replayed callback, another browser's — sends
    the browser to the sign-in screen with one fixed message; the reason is in the server log, which
@@ -277,7 +278,14 @@ pyle client add diff-reviewer --name diff-reviewer \
 
 `client add` prints the client secret once: put it in a file only the platform's user reads. pyle
 requires PKCE (`S256`), matches the redirect URI exactly, and requires the client's `--min-acr`
-(`mfa` by default) for every sign-in; `DIFF_REVIEWER_OIDC_ACR` can ask for more (`phr`, a passkey).
+(`mfa` by default) for every sign-in; `DIFF_REVIEWER_OIDC_ACR` can ask for more. pyle's ID token
+carries the session's own level, which may be more than asked, as one of three identifiers, lowest
+first: `https://refeds.org/profile/mfa` (two factors), `phr` (a passkey) and `phrh` (a passkey
+that never leaves its device). So list the level wanted and every one above it:
+`DIFF_REVIEWER_OIDC_ACR="phr phrh"` for a passkey or better, `phrh` alone for the strongest.
+(`mfa` alone would never match: the identifier is the URI. And since `--min-acr` already ensures
+`mfa`, listing it adds nothing.) pyle reads `acr_values` as "any of these", so the session must
+reach the weakest listed.
 Then:
 
 ```sh

@@ -216,8 +216,11 @@ structure Config where
   allowedSubjects : List String := []
   /-- The group whose members may sign in. -/
   requiredGroup : Option String := none
-  /-- The authentication levels a sign-in must reach, any one of them: sent as `acr_values`, and
-      the ID token's `acr` must be one. Empty: whatever the provider requires. -/
+  /-- The authentication levels a sign-in may have, every one of them listed, as the exact
+      identifiers the provider puts in `acr`: the ID token's `acr` must be one of them, and they
+      are all sent as `acr_values`. Levels are not ordered here — a provider may answer with a
+      level stronger than asked (pyle answers with the session's own), so a stronger level that
+      should be let in must be listed too. Empty: whatever the provider requires. -/
   acrValues : List String := []
   /-- What the sign-in button calls the provider. -/
   name : String := "single sign-on"
@@ -401,7 +404,16 @@ def Pending.new (now : Int) : IO Pending := do
 def challenge (verifier : String) : String :=
   base64 (sha256 verifier.toUTF8) (url := true)
 
-/-- `pending` with `p` added, the expired dropped, and at most `maxPending` kept. -/
+/-- `pending` with `p` added, the expired dropped, and at most `maxPending` kept: past it, the
+    oldest is pushed out.
+
+    Pushing out rather than refusing the new sign-in is deliberate. With starts limited per
+    address (`Server.oidcStartLimit`, 10 in 15 minutes), filling the store takes a few dozen
+    addresses. Refused when full, they could keep it full — each entry lives ten minutes, about as
+    long as an address must wait to start more — and nobody could start a sign-in at all. Pushed
+    out, the operator's sign-in is lost only if the store is overrun in the seconds between its
+    start and its callback, which needs those addresses to spend their starts at that very moment;
+    and a second try then goes through, the addresses being held back by their limit. -/
 def Pending.insert (pending : Array Pending) (p : Pending) (now : Int) : Array Pending :=
   let live := pending.filter (·.expires > now)
   let live := if live.size < maxPending then live else live.extract (live.size + 1 - maxPending)

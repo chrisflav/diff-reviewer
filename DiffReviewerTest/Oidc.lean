@@ -117,8 +117,14 @@ def idTokenClaimsAreChecked : Test := do
     ++ refused "no subject" (with_ base "sub" none)
     ++ refused "an empty subject" (with_ base "sub" (some ""))
     ++ refused "no acr when one is required" (.mkObj base) acrCfg
-    ++ refused "a weaker acr" (with_ base "acr" (some "mfa")) acrCfg
+    ++ refused "a weaker acr" (with_ base "acr" (some "https://refeds.org/profile/mfa")) acrCfg
+    ++ refused "an acr by a short name it is not" (with_ base "acr" (some "mfa")) acrCfg
     ++ check (ok acrCfg (with_ base "acr" (some "phr"))) "an acr asked for"
+    -- The provider answers with the session's own level, which may be more than asked: accepted
+    -- when listed, and only then.
+    ++ check (ok acrCfg (with_ base "acr" (some "phrh"))) "a stronger level, listed"
+    ++ refused "a stronger level, not listed" (with_ base "acr" (some "phrh"))
+      { oidcCfg with acrValues := ["phr"] }
     ++ refused "groups that are not strings" (with_ base "groups" (some (.arr #[1])))
     ++ check (decoded.toOption.map (·.2.compress) == some (Json.mkObj base).compress)
       "a JWT decoded"
@@ -182,6 +188,12 @@ def startUpRefusals : Test := do
     ++ check (parse (without "DIFF_REVIEWER_OIDC_ISSUER" ++
         [("DIFF_REVIEWER_OIDC_ISSUER", "http://127.0.0.1:9000")]) matches .ok (some _))
       "an http issuer on loopback"
+    ++ refused "an http issuer whose loopback is userinfo"
+      (parse (without "DIFF_REVIEWER_OIDC_ISSUER" ++
+        [("DIFF_REVIEWER_OIDC_ISSUER", "http://127.0.0.1:80@evil.example")]))
+    ++ refused "an https issuer with userinfo"
+      (parse (without "DIFF_REVIEWER_OIDC_ISSUER" ++
+        [("DIFF_REVIEWER_OIDC_ISSUER", "https://user@id.example")]))
     ++ refused "half a configuration" (parse (without "DIFF_REVIEWER_OIDC_ISSUER"))
     ++ refused "a client secret without an issuer" (parse [] (some clientSecret))
     ++ refused "scopes without openid" (parse (goodEnv ++ [("DIFF_REVIEWER_OIDC_SCOPES", "email")]))
@@ -211,6 +223,12 @@ def discoveryIsChecked : Test := do
       "an endpoint with a space"
     ++ check (p (doc [("code_challenge_methods_supported", .arr #["plain"])]) matches .error _)
       "no S256"
+    ++ check (p (doc [("token_endpoint", "http://127.0.0.1:80@evil.example/token")])
+        matches .error _) "a plain-http endpoint whose loopback is userinfo"
+    ++ check (p (doc [("token_endpoint", "http://[::1]@evil.example/token")]) matches .error _)
+      "a plain-http endpoint whose IPv6 loopback is userinfo"
+    ++ check (p (doc [("userinfo_endpoint", "https://user@id.example/userinfo")])
+        matches .error _) "an https endpoint with userinfo"
     ++ checkEq (Oidc.discoveryUrl "https://id.example/")
       s!"{issuer}/.well-known/openid-configuration" "the discovery URL"
 
@@ -221,11 +239,12 @@ def pendingIsBounded : Test := do
     (fun acc i => Oidc.Pending.insert acc (mk i (now + 600)) now) #[]
   let pruned := Oidc.Pending.insert #[mk 0 (now - 1), mk 1 (now + 1)] (mk 2 (now + 600)) now
   let p ← Oidc.Pending.new now
-  let url := Oidc.authorizationUrl { oidcCfg with acrValues := ["phr"] }
+  let url := Oidc.authorizationUrl { oidcCfg with acrValues := ["phr", "phrh"] }
     { authorizationEndpoint := s!"{issuer}/authorize", tokenEndpoint := s!"{issuer}/token" } p
   let q := Oidc.queryParams ((url.splitOn "?").getD 1 "") |>.getD []
   return checkEq full.size Oidc.maxPending "at most maxPending"
     ++ checkEq (full.back?.map (·.ref)) (some s!"r{Oidc.maxPending + 9}") "the newest kept"
+    ++ checkEq (full[0]?.map (·.ref)) (some "r10") "the oldest pushed out, not the new refused"
     ++ checkEq (pruned.map (·.ref)).toList ["r1", "r2"] "the expired dropped"
     ++ checkEq p.verifier.length 43 "a 43-character verifier"
     ++ check (p.state != p.nonce && p.ref != p.state) "fresh values"
@@ -234,7 +253,7 @@ def pendingIsBounded : Test := do
     ++ checkEq (q.lookup "state") (some p.state) "the state"
     ++ checkEq (q.lookup "nonce") (some p.nonce) "the nonce"
     ++ checkEq (q.lookup "redirect_uri") (some oidcCfg.redirectUri) "the redirect URI"
-    ++ checkEq (q.lookup "acr_values") (some "phr") "the levels asked for"
+    ++ checkEq (q.lookup "acr_values") (some "phr phrh") "every level listed, asked for"
     ++ checkEq (q.lookup "code_verifier") none "never the verifier"
 
 def requestsAreDirect : Test := do
@@ -485,7 +504,8 @@ def callbacksAreRefused : Test := withTempDb <| withFakeIdp fun f base => do
   failures := failures ++ failed (← callback late c s code) "a sign-in that took too long"
   return failures
 
-/-- Starting sign-ins is rate-limited per address; another address may still start one. -/
+/-- Starting sign-ins is rate-limited per address, and only per address: however many addresses
+    have used up their starts, another may still start one. -/
 def signInsAreRateLimited : Test := withTempDb <| withFakeIdp fun _ base => do
   let st ← State.new (cfgFor base)
   let mut failures := #[]
@@ -493,13 +513,17 @@ def signInsAreRateLimited : Test := withTempDb <| withFakeIdp fun _ base => do
     let r ← route st (get "/api/oidc/login" (peer := "192.0.2.1"))
     failures := failures ++ check ((location r).startsWith base) s!"sign-in {i + 1}"
   let busy ← route st (get "/api/oidc/login" (peer := "192.0.2.1"))
+  -- Far more starts, from many addresses, than the store holds.
+  for a in [0:40] do
+    for _ in [0:oidcStartLimit + 1] do
+      let _ ← route st (get "/api/oidc/login" (peer := s!"198.51.100.{a}"))
   let other ← route st (get "/api/oidc/login" (peer := "192.0.2.2"))
   let off ← State.new DiffReviewerTest.Server.cfg
   let none_ ← route off (get "/api/oidc/login")
   let session ← route off (get "/api/session")
   return failures
     ++ checkEq (location busy) oidcBusyLocation "one too many"
-    ++ check ((location other).startsWith base) "another address"
+    ++ check ((location other).startsWith base) "another address, after 440 starts from 40"
     ++ checkStatus none_ 404 "no OIDC configured"
     ++ checkEq ((DiffReviewerTest.Server.bodyJson session).getObjVal? "oidc" |>.toOption)
       (some .null) "the session says there is none"

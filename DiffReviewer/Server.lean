@@ -51,8 +51,11 @@ credentials reach it, none of which stands in for another:
     browser. `GET /api/oidc/login` keeps the sign-in's `state`, `nonce` and PKCE verifier here,
     names them by a random value in an `HttpOnly`, `SameSite=Lax` cookie scoped to the callback
     and good for ten minutes (`Lax`, because the provider sends the browser back with a cross-site
-    top-level `GET`), and sends the browser to the provider; starting a sign-in is rate-limited as
-    password attempts are, and at most `Oidc.maxPending` are kept. `GET /api/oidc/callback` takes
+    top-level `GET`), and sends the browser to the provider. Starting sign-ins is rate-limited per
+    client address, as password attempts are, but not over all addresses together: that would
+    let a few dozen addresses lock everyone out, the operator included (`oidcStartLimit`). At most
+    `Oidc.maxPending` sign-ins are kept, a new one pushing out the oldest (`Oidc.Pending.insert`
+    says why that and not a refusal). `GET /api/oidc/callback` takes
     the sign-in out of the store whatever happens next — once only — checks the `state` against
     it, exchanges the code at the token endpoint with the client secret, validates the ID token
     (trusting it on TLS rather than its signature, as OpenID Connect Core §3.1.3.7 allows for a
@@ -203,9 +206,8 @@ structure State where
   oidcPending : IO.Ref (Array Oidc.Pending)
   /-- What discovery said of the provider, and when. -/
   oidcProvider : IO.Ref (Option (Oidc.Provider × Int))
-  /-- OpenID Connect sign-ins started, by client address and from everywhere. -/
+  /-- OpenID Connect sign-ins started, by client address. -/
   oidcByAddress : IO.Ref (Array (String × Lockout))
-  oidcGlobal : IO.Ref Lockout
   /-- The current epoch second; replaced in the suite. -/
   clock : IO Int := nowEpoch
 
@@ -216,8 +218,7 @@ def State.new (cfg : Config) (services : Option Workers.Services := none)
     | none => Workers.Services.new
   return { cfg, sessions := ← IO.mkRef #[], services, loginByAddress := ← IO.mkRef #[]
          , loginGlobal := ← IO.mkRef {}, oidcPending := ← IO.mkRef #[]
-         , oidcProvider := ← IO.mkRef none, oidcByAddress := ← IO.mkRef #[]
-         , oidcGlobal := ← IO.mkRef {}, clock }
+         , oidcProvider := ← IO.mkRef none, oidcByAddress := ← IO.mkRef #[], clock }
 
 def sessionCookieName : String := "diff_reviewer_session"
 
@@ -344,28 +345,30 @@ def clientAddress (st : State) (r : Req) : String :=
     | none => peer
   else peer
 
-/-- What one rate limit counts: by address and over all addresses, and how many of each the
-    window allows. -/
+/-- What one rate limit counts: by address, how many attempts the window allows one, and — for
+    the password — over all addresses, with how many the window allows them together. -/
 private structure Limiter where
-  byAddress   : IO.Ref (Array (String × Lockout))
-  global      : IO.Ref Lockout
-  limit       : Nat
-  globalLimit : Nat
+  byAddress : IO.Ref (Array (String × Lockout))
+  limit     : Nat
+  global    : Option (IO.Ref Lockout × Nat) := none
 
 private def State.passwordLimiter (st : State) : Limiter :=
-  { byAddress := st.loginByAddress, global := st.loginGlobal, limit := loginFailureLimit
-  , globalLimit := loginGlobalLimit }
+  { byAddress := st.loginByAddress, limit := loginFailureLimit
+  , global := some (st.loginGlobal, loginGlobalLimit) }
 
 /-- OpenID Connect sign-ins one address may start within `loginWindowSeconds` before it must
-    wait, and all addresses together: each keeps a sign-in in the store until it expires. A sign-in
-    that succeeds clears its address's count. -/
+    wait. A sign-in that succeeds clears its address's count.
+
+    There is no limit over all addresses together, as there is for the password: it would count
+    every start, and a few hundred from a few dozen addresses would lock everyone out — the
+    operator too, who may have no password and no API token to fall back on. A start guesses
+    nothing, so there is nothing to slow down over all addresses; what a flood of starts could
+    exhaust is the store of sign-ins under way, which is bounded (`Oidc.maxPending`, each kept at
+    most `Oidc.pendingTtlSeconds`) on its own. -/
 def oidcStartLimit : Nat := 10
 
-def oidcGlobalStartLimit : Nat := 200
-
 private def State.oidcLimiter (st : State) : Limiter :=
-  { byAddress := st.oidcByAddress, global := st.oidcGlobal, limit := oidcStartLimit
-  , globalLimit := oidcGlobalStartLimit }
+  { byAddress := st.oidcByAddress, limit := oidcStartLimit }
 
 /-- The seconds an attempt from `addr` must still wait, and whether because of its own address
     (`true`) or of all addresses together, or `none` if it may be made. -/
@@ -373,15 +376,17 @@ private def Limiter.wait (l : Limiter) (now : Int) (addr : String) :
     IO (Option (Int × Bool)) := do
   let mine := ((← l.byAddress.get).find? (·.1 == addr)).map (·.2)
   if let some w := mine.bind (·.wait now) then return some (w, true)
-  if let some w := (← l.global.get).wait now then return some (w, false)
+  if let some (global, _) := l.global then
+    if let some w := (← global.get).wait now then return some (w, false)
   return none
 
 /-- Count an attempt from `addr` against `l`. -/
 private def Limiter.record (l : Limiter) (now : Int) (addr : String) : IO Unit := do
-  -- Only whether the window holds `globalLimit` attempts matters, so no more are kept.
-  l.global.modify fun g =>
-    let g := g.fail now l.globalLimit
-    { g with failures := g.failures.extract (g.failures.size - l.globalLimit) g.failures.size }
+  if let some (global, limit) := l.global then
+    -- Only whether the window holds `limit` attempts matters, so no more are kept.
+    global.modify fun g =>
+      let g := g.fail now limit
+      { g with failures := g.failures.extract (g.failures.size - limit) g.failures.size }
   l.byAddress.modify fun t =>
     let mine := ((t.find? (·.1 == addr)).map (·.2)).getD {}
     let rest := (t.filter fun (a, x) => a != addr && !x.expired now)
