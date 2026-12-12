@@ -14,10 +14,11 @@ What the workers do for the inbox on every pass (`step`), for each registered re
     (`GitHub.involvedQuery`), `reviewed-by`, `assignee`, `review-requested` (which takes in
     requests of the operator's teams) and `mentions`, each paged to its end. A pull request found
     is kept with what it was found as and the `updated_at` the search gave; one whose `updated_at`
-    is not the one its lifecycle was read at is `dirty`. A kept open pull request no search found
-    any longer — merged, closed, or the operator no longer involved — is `dirty` once, so that
-    reading it says which; one the operator is no longer involved in is then left alone until a
-    search finds it again. When a search is cut short, nothing is taken as gone.
+    is later than the one its lifecycle was read at is `dirty` — later, not different: GitHub's
+    search index lags, and may give an older one than GraphQL did. A kept open pull request no
+    search found any longer — merged, closed, or the operator no longer involved — is `dirty`
+    once, so that reading it says which; one the operator is no longer involved in is then left
+    alone until a search finds it again. When a search is cut short, nothing is taken as gone.
   * **Reading**, the lifecycle of each `dirty` pull request, and of each open one the operator is
     involved in that was last read more than `refreshSeconds` ago — a thread resolved does not
     move `updated_at` — through GraphQL, `batch` pull requests a query (`Inbox.pullsQuery`), at
@@ -28,7 +29,11 @@ Bounded as the calibration imports are: GitHub's search, 30 requests a minute, i
 anything once its limit is used up, and GraphQL, whose points are a budget apart from REST's, not
 once fewer than `reserve` are left — the token is shared, with orchestra too. A refusal for a rate
 limit ends the pass, and the repository waits, with why and until when (`Inbox.SyncState`), until
-the limit resets. Any other failure is recorded and tried again on the next pass.
+the limit resets. Any other failure is recorded and tried again after a wait that doubles with
+each failure in a row (`backoff`): a repository's searches, and each pull request apart, behind
+those that are due, so that one GitHub will not answer for does not hold up the rest. Part of an
+answer GitHub could not give — an error whose path is in one pull request — is a failure of that
+pull request alone, and what was kept of it stays as it was.
 -/
 
 namespace DiffReviewer.InboxSync
@@ -94,6 +99,11 @@ private def limitedStop (gh : GitHub.Client) (why : String) (reset : Option Int)
   return .limited s!"GitHub's rate limit ({why}); the inbox goes on by itself"
     (some (isoOfEpoch until_))
 
+/-- Seconds to wait after the `failures`-th failure in a row: a minute, doubled each time, at most
+    six hours. -/
+def backoff (failures : Nat) : Nat :=
+  min (60 * 2 ^ (min failures 10 - 1)) (6 * 3600)
+
 /-- Every pull request search `query` finds, page by page; and whether that is all of them — not
     cut by GitHub's cap, nor by a page GitHub says is incomplete. -/
 def searchAll (gh : GitHub.Client) (query : String) :
@@ -134,7 +144,7 @@ def discover (gh : GitHub.Client) (login : String) (repo : Repo) (now : String) 
     let t := if t.syncedAt.isNone then { t with title := h.title, author := h.author.toLower }
       else t
     Inbox.save { t with involvement := as', searchUpdatedAt := some h.updatedAt, seenAt := some now
-                        dirty := t.dirty || t.fetchedUpdatedAt != some h.updatedAt }
+                        dirty := t.dirty || t.fetchedUpdatedAt.all (· < h.updatedAt) }
   if complete then
     for t in kept do
       if t.state == "open" && !t.involvement.isEmpty && !found.any (·.1.number == t.number) then
@@ -142,45 +152,64 @@ def discover (gh : GitHub.Client) (login : String) (repo : Repo) (now : String) 
   return .ok ()
 
 /-- The pull requests of `rows` to read now, most needed first: never read, then moved, then the
-    most recently updated. -/
-def toRead (rows : Array Inbox.Tracked) (staleBefore : String) : Array Inbox.Tracked :=
+    most recently updated, and those whose last read failed after all of them; not one waiting
+    out its backoff at `now`. -/
+def toRead (rows : Array Inbox.Tracked) (staleBefore now : String) : Array Inbox.Tracked :=
   let due := rows.filter fun t =>
-    t.dirty || (t.state == "open" && !t.involvement.isEmpty && t.syncedAt.all (· < staleBefore))
+    !t.retryAt.any (now < ·) &&
+    (t.dirty || (t.state == "open" && !t.involvement.isEmpty && t.syncedAt.all (· < staleBefore)))
   let rank (t : Inbox.Tracked) : Nat :=
-    if t.syncedAt.isNone then 0 else if t.dirty then 1 else 2
+    if t.failures > 0 then 3 else if t.syncedAt.isNone then 0 else if t.dirty then 1 else 2
   due.toList.mergeSort (fun a b => rank a < rank b ||
     (rank a == rank b && (a.updatedAt.getD "") ≥ (b.updatedAt.getD ""))) |>.toArray
 
 /-- Read the lifecycle of `batch`, pull requests of `owner/name`, in one GraphQL query, and keep
     what it says. Answers the query's cost in points. -/
 def read (gh : GitHub.Client) (login owner name : String) (batch : Array Inbox.Tracked)
-    (now : String) : IO (Except Stop Nat) := do
+    (nowE : Int) : IO (Except Stop Nat) := do
+  let now := isoOfEpoch nowE
   if batch.isEmpty then return .ok 0
+  -- A failed read of `t`: kept as it was, with why, waiting longer each time.
+  let failed (t : Inbox.Tracked) (why : String) : IO Unit :=
+    Inbox.save { t with error := some why, failures := t.failures + 1
+                        retryAt := some (isoOfEpoch (nowE + backoff (t.failures + 1))) }
   match ← gh.graphql (Inbox.pullsQuery batch.size)
       (Inbox.pullsVariables owner name login (batch.map (·.number))) with
   | .error (.rateLimited why) =>
     return .error (← limitedStop gh why ((← gh.graphqlRateLimit).map (·.resetAt)))
   | .error e =>
     let why := s!"reading the pull requests: {e.message}"
-    for t in batch do
-      unless t.error == some why do Inbox.save { t with error := some why }
+    for t in batch do failed t why
     return .error (.failed why)
   | .ok a =>
     let repoJ := (a.data.getObjVal? "repository").toOption.getD .null
     for (t, i) in batch.zipIdx do
+      -- GitHub's errors about this pull request: those whose path goes through its alias.
+      let mine := a.paths.filter fun (p, _) => p.contains s!"p{i}"
       match repoJ.getObjVal? s!"p{i}" with
+      -- Not there: missing, unless GitHub says it failed otherwise than by not finding it.
       | .ok .null | .error _ =>
-        let why := s!"GitHub has no pull request {t.slug} the token can read\
-{if a.errors.isEmpty then "" else s!" ({"; ".intercalate a.errors.toList})"}"
-        Inbox.save { t with error := some why, dirty := false, syncedAt := some now }
+        if !mine.all (·.2.1 == "NOT_FOUND") then
+          failed t s!"GitHub could not answer for {t.slug}: \
+{"; ".intercalate (mine.map (·.2.2)).toList}"
+        else if t.syncedAt.isNone && t.involvement.isEmpty then
+          -- Never read, no search found it, and not there: nothing to keep.
+          Inbox.remove t.owner t.name t.number
+        else
+          let why := s!"GitHub has no pull request {t.slug} the token can read\
+{if mine.isEmpty then "" else s!" ({"; ".intercalate (mine.map (·.2.2)).toList})"}"
+          Inbox.save { t with error := some why, dirty := false, syncedAt := some now }
       | .ok node =>
+        if !mine.isEmpty then
+          failed t s!"GitHub answered {t.slug} in part: \
+{"; ".intercalate (mine.map (·.2.2)).toList}"
+        else
         match t.withLifecycle login node with
         | .ok t' =>
+          let t' := t'.withCounts login
           Inbox.save { t' with fetchedUpdatedAt := t'.updatedAt, syncedAt := some now
-                               dirty := false, error := none }
-        | .error e =>
-          Inbox.save { t with error := some s!"GitHub's answer could not be read: {e}"
-                              dirty := false, syncedAt := some now }
+                               dirty := false, error := none, failures := 0, retryAt := none }
+        | .error e => failed t s!"GitHub's answer could not be read: {e}"
     let cost := ((a.data.getObjVal? "rateLimit").toOption.bind
       (·.getObjValAs? Nat "cost" |>.toOption)).getD 0
     return .ok cost
@@ -216,15 +245,19 @@ def step (gh : GitHub.Client) (log : String → IO Unit) (settings : Settings) :
       return
     sync ← refreshTeams gh settings sync now
     sync := { sync with resetAt := none }
-    if sync.searchedAt.all (· ≤ isoOfEpoch (now - settings.searchSeconds)) then
+    if sync.searchedAt.all (· ≤ isoOfEpoch (now - settings.searchSeconds)) &&
+        !sync.retryAt.any (nowS < ·) then
       match ← discover gh settings.login repo nowS with
-      | .ok () => sync := { sync with searchedAt := some nowS, error := none }
+      | .ok () =>
+        sync := { sync with searchedAt := some nowS, error := none, failures := 0, retryAt := none }
       | .error s@(.limited _ _) =>
         stop sync s
         return
-      | .error (.failed why) => sync := { sync with error := some why }
-    let due := toRead (← Inbox.ofRepo repo.owner repo.name)
-      (isoOfEpoch (now - settings.refreshSeconds))
+      | .error (.failed why) =>
+        sync := { sync with error := some why, failures := sync.failures + 1
+                            retryAt := some (isoOfEpoch (now + backoff (sync.failures + 1))) }
+    let due := toRead (← Inbox.ofRepo repo.owner repo.name (threads := false))
+      (isoOfEpoch (now - settings.refreshSeconds)) nowS
     let due := due.extract 0 budget
     let mut read_ := 0
     let mut cost := 0
@@ -233,7 +266,9 @@ def step (gh : GitHub.Client) (log : String → IO Unit) (settings : Settings) :
         stop sync s
         return
       let batch := due.extract (i * settings.batch) ((i + 1) * settings.batch)
-      match ← read gh settings.login repo.owner repo.name batch nowS with
+      -- The batch is read with its threads: a failure keeps them as they were.
+      let batch ← batch.filterMapM fun t => Inbox.find t.owner t.name t.number
+      match ← read gh settings.login repo.owner repo.name batch now with
       | .ok c =>
         read_ := read_ + batch.size
         cost := cost + c
@@ -248,20 +283,45 @@ def step (gh : GitHub.Client) (log : String → IO Unit) (settings : Settings) :
       log s!"inbox: read {read_} pull request(s) of {repo.slug} (GraphQL cost {cost})"
     Inbox.saveSync sync
 
+/-- Why a pull request could not be read now. -/
+inductive RefreshError where
+  /-- GitHub has no such pull request the token can read. -/
+  | missing (why : String)
+  | failed (why : String)
+
+/-- Seconds within which a pull request read is not read again for a person's refresh. -/
+def refreshCooldown : Nat := 30
+
 /-- Read pull request `number` of `repo` now, whether or not the inbox has it yet: a person's
-    "refresh". Answers it as kept, or why it could not be read. -/
+    "refresh". Answers it as kept, or why it could not be read. One read in the last
+    `refreshCooldown` seconds is answered as kept, without asking GitHub again; a number GitHub
+    has no pull request for is not kept. -/
 def refreshOne (gh : GitHub.Client) (settings : Settings) (repo : Repo) (number : Nat) :
-    IO (Except String Inbox.Tracked) := do
-  let t := (← Inbox.find repo.owner repo.name number).getD
-    { owner := repo.owner, name := repo.name, number }
-  if let some (.limited why _) ← graphqlPaused gh settings.reserve then return .error why
-  match ← read gh settings.login repo.owner repo.name #[t] (← nowIso) with
-  | .error (.limited why _) | .error (.failed why) => return .error why
+    IO (Except RefreshError Inbox.Tracked) := do
+  let now ← nowEpoch
+  let kept ← Inbox.find repo.owner repo.name number
+  if let some t := kept then
+    if t.error.isNone && t.syncedAt.any (· ≥ isoOfEpoch (now - refreshCooldown)) then
+      return .ok t
+  let t := kept.getD { owner := repo.owner, name := repo.name, number }
+  if let some (.limited why _) ← graphqlPaused gh settings.reserve then return .error (.failed why)
+  -- What a failed refresh leaves of a pull request the inbox did not have: nothing.
+  let forget : IO Unit := do
+    if kept.isNone then
+      if let some t' ← Inbox.find repo.owner repo.name number then
+        if t'.syncedAt.isNone && t'.involvement.isEmpty then
+          Inbox.remove repo.owner repo.name number
+  match ← read gh settings.login repo.owner repo.name #[t] now with
+  | .error (.limited why _) | .error (.failed why) =>
+    forget
+    return .error (.failed why)
   | .ok _ =>
     match ← Inbox.find repo.owner repo.name number with
     | some t' =>
-      if let some e := t'.error then return .error e
+      if let some e := t'.error then
+        forget
+        return .error (.failed e)
       return .ok t'
-    | none => return .error s!"{t.slug} was not kept"
+    | none => return .error (.missing s!"GitHub has no pull request {t.slug} the token can read")
 
 end DiffReviewer.InboxSync

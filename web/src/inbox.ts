@@ -14,7 +14,8 @@ import type {
   TimelineEvent,
 } from "./api";
 
-export type InboxTab = "waiting" | "requested" | "assigned" | "author" | "closed";
+export type InboxTab =
+  "waiting" | "requested" | "assigned" | "author" | "closed";
 
 export const inboxTabs: { id: InboxTab; label: string }[] = [
   { id: "waiting", label: "Waiting for me" },
@@ -57,7 +58,11 @@ export function tabOf(state: string): InboxTab | null {
 export function itemsOf(items: InboxItem[], tab: InboxTab): InboxItem[] {
   const under = items.filter((i) => tabOf(i.state) === tab);
   const key = (i: InboxItem): string =>
-    (tab === "waiting" ? i.since : tab === "closed" ? i.closedAt : i.updatedAt) ?? "";
+    (tab === "waiting"
+      ? i.since
+      : tab === "closed"
+        ? i.closedAt
+        : i.updatedAt) ?? "";
   return [...under].sort((a, b) => {
     const c = key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0;
     return tab === "waiting" ? c : -c;
@@ -94,7 +99,10 @@ export function age(iso: string | null | undefined, now: number): string {
 }
 
 /** The head's checks, in a word, and the class that colours it. */
-export function ciOf(ci: string | null): { text: string; tone: "ok" | "bad" | "wait" | "none" } {
+export function ciOf(ci: string | null): {
+  text: string;
+  tone: "ok" | "bad" | "wait" | "none";
+} {
   switch (ci) {
     case "SUCCESS":
       return { text: "passing", tone: "ok" };
@@ -122,7 +130,9 @@ export function eventText(e: TimelineEvent): string {
   const subject = e.subject === null ? "someone" : e.subject;
   switch (e.kind) {
     case "review":
-      return reviewStates[e.state ?? ""] ?? "reviewed";
+      return e.reply === true
+        ? "replied in a thread"
+        : (reviewStates[e.state ?? ""] ?? "reviewed");
     case "comment":
       return "commented";
     case "commit":
@@ -171,7 +181,10 @@ export interface ReviewGroup {
  * The threads the operator started, under the review of theirs each was posted with, oldest
  * review first; threads whose review the timeline does not have come last, under none.
  */
-export function threadsByReview(threads: ReviewThread[], events: TimelineEvent[]): ReviewGroup[] {
+export function threadsByReview(
+  threads: ReviewThread[],
+  events: TimelineEvent[],
+): ReviewGroup[] {
   const reviews = events.filter((e) => e.kind === "review" && e.mine);
   const groups = new Map<number | null, ReviewThread[]>();
   for (const t of threads) {
@@ -200,5 +213,9 @@ export const threadStatusText: Record<ThreadStatus, string> = {
 
 /** What the agent said of a comment, in a word. */
 export function addressedText(a: Pick<CommentAssessment, "addressed">): string {
-  return a.addressed === true ? "addressed" : a.addressed === false ? "not addressed" : "partly";
+  return a.addressed === true
+    ? "addressed"
+    : a.addressed === false
+      ? "not addressed"
+      : "partly";
 }

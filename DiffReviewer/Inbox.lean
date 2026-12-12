@@ -26,8 +26,9 @@ mentioned — with their lifecycle as GitHub tells it, and says of each whose mo
       - never reviewed by the operator: *requested*, when their review is requested now, of them
         or of a team of theirs; else *assigned*; else *mentioned*; else nothing to show;
       - reviewed: *waiting for me* when a trigger fired after their last review — each fires on
-        what someone else did after it; else *approved*, when that review approved; else
-        *waiting on author*.
+        what someone else did after it, or in the same second; else *approved*, when that review
+        approved; else *waiting on author*. A review that is only replies in threads is not a
+        review here (`myReviews`).
     Each state carries its reasons: who did what, when.
   * **Was it addressed?** (`threadStatus`). Each review thread the operator started is `resolved`
     (GitHub's `isResolved`), `outdated` (the lines it was on changed), `replied` (the last word in
@@ -47,6 +48,10 @@ def maxEventBodyChars : Nat := 1000
 
 /-- The longest body kept of a comment in a review thread: what an agent is shown of it. -/
 def maxThreadBodyChars : Nat := 4000
+
+/-- The longest title, and commit headline, kept. -/
+def maxTitleChars : Nat := 300
+def maxHeadlineChars : Nat := 200
 
 /-- `s`, cut to `n` characters, with an ellipsis when it was cut. -/
 def cut (s : String) (n : Nat) : String :=
@@ -79,6 +84,9 @@ structure Event where
   place   : Option String := none
   /-- The job whose review this is, by the marker its body carries. -/
   jobId   : Option String := none
+  /-- A review that is only replies in threads, without a body, a decision or a thread of its
+      own: GitHub makes one of each reply. Not a review for the inbox's purposes. -/
+  reply   : Bool := false
   deriving Repr, BEq, Inhabited
 
 private def optJson {α : Type} (f : α → Json) : Option α → Json
@@ -91,7 +99,8 @@ def Event.toJson (e : Event) : Json :=
           ("commit", optJson Json.str e.commit), ("label", optJson Json.str e.label),
           ("subject", optJson Json.str e.subject), ("team", e.team),
           ("body", optJson Json.str e.body), ("url", optJson Json.str e.url),
-          ("place", optJson Json.str e.place), ("jobId", optJson Json.str e.jobId)]
+          ("place", optJson Json.str e.place), ("jobId", optJson Json.str e.jobId),
+          ("reply", e.reply)]
 
 private def str? (j : Json) (k : String) : Option String := (j.getObjValAs? String k).toOption
 
@@ -108,7 +117,7 @@ def Event.ofJson? (j : Json) : Option Event := do
          , state := str? j "state", commit := str? j "commit", label := str? j "label"
          , subject := str? j "subject", team := (j.getObjValAs? Bool "team").toOption.getD false
          , body := str? j "body", url := str? j "url", place := str? j "place"
-         , jobId := str? j "jobId" }
+         , jobId := str? j "jobId", reply := (j.getObjValAs? Bool "reply").toOption.getD false }
 
 /-- A review of a person's or a team's that is requested. -/
 structure Requested where
@@ -212,6 +221,12 @@ structure Tracked where
   syncedAt         : Option String := none
   dirty       : Bool := true
   error       : Option String := none
+  /-- How many of the operator's threads are in each status as of the last read, as stored
+      (`ThreadCounts`, JSON); none when it was not counted. -/
+  countsRaw   : Option String := none
+  /-- Reads that failed in a row, and when the next may be. -/
+  failures    : Nat := 0
+  retryAt     : Option String := none
   deriving Repr, Inhabited
 
 def Tracked.slug (t : Tracked) : String := s!"{t.owner}/{t.name}#{t.number}"
@@ -224,7 +239,8 @@ private def arrOf {α : Type} (raw : String) (f : Json → Option α) : Array α
   | .ok xs => xs.filterMap f
   | .error _ => #[]
 
-def Tracked.ofRow (r : Store.InboxPullRow) : Tracked :=
+/-- `r` as kept; without its threads unless `threads`, for a list that shows only their counts. -/
+def Tracked.ofRow (r : Store.InboxPullRow) (threads := true) : Tracked :=
   { owner := r.owner, name := r.name, number := r.number.toNat, title := r.title
   , author := r.author, state := r.state, draft := r.draft, headSha := r.head_sha
   , baseSha := r.base_sha
@@ -234,11 +250,13 @@ def Tracked.ofRow (r : Store.InboxPullRow) : Tracked :=
   , assignees := arrOf r.assignees (·.getStr?.toOption)
   , requests := arrOf r.requests Requested.ofJson?, ci := r.ci_state, openedAt := r.opened_at
   , updatedAt := r.updated_at, closedAt := r.closed_at
-  , events := arrOf r.events Event.ofJson?, threads := arrOf r.threads Thread.ofJson?
+  , events := arrOf r.events Event.ofJson?
+  , threads := if threads then arrOf r.threads Thread.ofJson? else #[]
   , truncated := r.truncated, involvement := stringsOfRaw (some r.involvement)
   , searchUpdatedAt := r.search_updated_at, seenAt := r.seen_at
   , fetchedUpdatedAt := r.fetched_updated_at, syncedAt := r.synced_at, dirty := r.dirty
-  , error := r.error }
+  , error := r.error, countsRaw := r.thread_counts, failures := (r.failures.getD 0).toNat
+  , retryAt := r.retry_at }
 
 def Tracked.toRow (t : Tracked) : Store.InboxPullRow :=
   { owner := t.owner, name := t.name, number := t.number, title := t.title, author := t.author
@@ -251,7 +269,8 @@ def Tracked.toRow (t : Tracked) : Store.InboxPullRow :=
   , threads := (Json.arr (t.threads.map (·.toJson))).compress, truncated := t.truncated
   , involvement := rawOfStrings t.involvement, search_updated_at := t.searchUpdatedAt
   , seen_at := t.seenAt, fetched_updated_at := t.fetchedUpdatedAt, synced_at := t.syncedAt
-  , dirty := t.dirty, error := t.error }
+  , dirty := t.dirty, error := t.error, thread_counts := t.countsRaw
+  , failures := some t.failures, retry_at := t.retryAt }
 
 /-! ## Reading GitHub's answer -/
 
@@ -296,7 +315,7 @@ def timelinePage : Nat := 100
 /-- The fields read of each pull request (`pullsQuery`). -/
 def pullFragment : String :=
 "fragment pr on PullRequest {
-  number title state isDraft createdAt updatedAt closedAt body
+  number title state isDraft createdAt updatedAt closedAt body lastEditedAt
   author { login }
   headRefOid baseRefOid
   labels(first: 30) { nodes { name color description } }
@@ -306,14 +325,20 @@ def pullFragment : String :=
   }
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
   mine: reviews(last: 50, author: $login) {
-    nodes { databaseId state submittedAt body url commit { oid } author { login } }
+    nodes {
+      databaseId state submittedAt body url commit { oid } author { login }
+      comments(first: 10) { totalCount nodes { replyTo { databaseId } } }
+    }
   }
-  reviewThreads(first: 100) {
+  reviewThreads(last: 100) {
     totalCount
     nodes {
       id isResolved isOutdated path line originalLine resolvedBy { login }
-      comments(first: 50) {
+      comments(first: 1) {
         totalCount
+        nodes { databaseId author { login } body createdAt url pullRequestReview { databaseId } }
+      }
+      latest: comments(last: 49) {
         nodes { databaseId author { login } body createdAt url pullRequestReview { databaseId } }
       }
     }
@@ -322,7 +347,7 @@ def pullFragment : String :=
       REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT, LABELED_EVENT, UNLABELED_EVENT,
       ASSIGNED_EVENT, UNASSIGNED_EVENT, MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT,
       HEAD_REF_FORCE_PUSHED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
-    totalCount
+    filteredCount
     nodes {
       __typename
       ... on PullRequestCommit {
@@ -430,7 +455,8 @@ private def eventsOfNode (login : String) (n : Json) : Array Event :=
       let author := ((c.getObjVal? "author" >>= (·.getObjVal? "user")).toOption.bind
         (str? · "login")).map String.toLower
       one { kind := "commit", time := (str? c "committedDate").getD "", actor := author.getD ""
-          , commit := (str? c "oid").map String.toLower, body := str? c "messageHeadline" }
+          , commit := (str? c "oid").map String.toLower
+          , body := (str? c "messageHeadline").map (cut · maxHeadlineChars) }
     | none => #[]
   | some "PullRequestReview" =>
     match reviewEvent? n with
@@ -487,10 +513,12 @@ def Tracked.withLifecycle (t : Tracked) (login : String) (j : Json) : Except Str
   let author := (login? j "author").getD ""
   let openedAt := str? j "createdAt"
   let body := (str? j "body").getD ""
+  -- A mention in the description dates from its last edit, which may be what added it.
   let description : Array Event :=
     if author != me && mentions login body then
-      #[{ kind := "mention", time := openedAt.getD "", actor := author, place := some "description"
-        , url := some t.url, body := some (cut body 300) }]
+      #[{ kind := "mention", time := (str? j "lastEditedAt" <|> openedAt).getD ""
+        , actor := author, place := some "description", url := some t.url
+        , body := some (cut body 300) }]
     else #[]
   let timeline := (j.getObjVal? "timelineItems").toOption.getD .null
   let fromTimeline := (nodes j "timelineItems").flatMap (eventsOfNode login)
@@ -498,14 +526,25 @@ def Tracked.withLifecycle (t : Tracked) (login : String) (j : Json) : Except Str
   let seen := fromTimeline.filterMap fun e => if e.kind == "review" then e.id else none
   let mine := (nodes j "mine").filterMap reviewEvent? |>.filter fun e =>
     !(e.id.any seen.contains)
+  -- The operator's reviews that are only replies: a comment, no body, every comment a reply.
+  let replies := (nodes j "mine").filterMap fun n => do
+    guard (str? n "state" == some "COMMENTED" && ((str? n "body").getD "").trimAscii.isEmpty)
+    let cs := (n.getObjVal? "comments").toOption.getD .null
+    let read := nodes n "comments"
+    guard (read.size > 0 && (nat? cs "totalCount").getD read.size == read.size)
+    guard (read.all fun c => (c.getObjVal? "replyTo").toOption.any (· != .null))
+    nat? n "databaseId"
   let threadsJ := (j.getObjVal? "reviewThreads").toOption.getD .null
   let threads := (nodes j "reviewThreads").map fun th =>
-    let cs := (nodes th "comments").map fun c =>
-      ({ id := (nat? c "databaseId").getD 0, author := (login? c "author").getD ""
-       , body := shownBody ((str? c "body").getD "") maxThreadBodyChars
-       , time := (str? c "createdAt").getD "", url := (str? c "url").getD ""
-       , reviewId := (c.getObjVal? "pullRequestReview").toOption.bind (nat? · "databaseId") }
-        : ThreadComment)
+    let comment (c : Json) : ThreadComment :=
+      { id := (nat? c "databaseId").getD 0, author := (login? c "author").getD ""
+      , body := shownBody ((str? c "body").getD "") maxThreadBodyChars
+      , time := (str? c "createdAt").getD "", url := (str? c "url").getD ""
+      , reviewId := (c.getObjVal? "pullRequestReview").toOption.bind (nat? · "databaseId") }
+    -- The first comment, which says whose thread it is, and the latest, which say where it is.
+    let first := (nodes th "comments").map comment
+    let latest := (nodes th "latest").map comment |>.filter fun c => !first.any (·.id == c.id)
+    let cs := first ++ latest
     let total := ((th.getObjVal? "comments").toOption.bind (nat? · "totalCount")).getD cs.size
     ({ id := (str? th "id").getD "", path := (str? th "path").getD "", line := nat? th "line"
      , originalLine := nat? th "originalLine"
@@ -521,11 +560,13 @@ def Tracked.withLifecycle (t : Tracked) (login : String) (j : Json) : Except Str
     else none
   let events := (description ++ fromTimeline ++ mine ++ inThreads).toList.mergeSort
     (fun a b => a.time ≤ b.time) |>.toArray
+  let events := events.map fun e =>
+    if e.kind == "review" && e.id.any replies.contains then { e with reply := true } else e
   let total (x : Json) := (nat? x "totalCount").getD 0
   let ci := (nodes j "commits")[0]?.bind fun n =>
     (n.getObjVal? "commit" >>= (·.getObjVal? "statusCheckRollup")).toOption.bind (str? · "state")
   return { t with
-    title := (str? j "title").getD t.title, author, state
+    title := cut ((str? j "title").getD t.title) maxTitleChars, author, state
     draft := (j.getObjValAs? Bool "isDraft").toOption.getD false
     headSha := (str? j "headRefOid").map String.toLower
     baseSha := (str? j "baseRefOid").map String.toLower
@@ -534,7 +575,7 @@ def Tracked.withLifecycle (t : Tracked) (login : String) (j : Json) : Except Str
     requests := (nodes j "reviewRequests").filterMap requestedOf?
     ci, openedAt, updatedAt := str? j "updatedAt", closedAt := str? j "closedAt"
     events, threads
-    truncated := total timeline > (nodes j "timelineItems").size ||
+    truncated := (nat? timeline "filteredCount").getD 0 > (nodes j "timelineItems").size ||
       total threadsJ > threads.size }
 
 /-! ## Whose move it is -/
@@ -573,9 +614,10 @@ structure Status where
   assigned  : Bool := false
   deriving Repr, Inhabited
 
-/-- The operator's reviews of `t`, oldest first. -/
+/-- The operator's reviews of `t`, oldest first: not those that are only replies in threads,
+    which neither answer a trigger nor say which commit was reviewed. -/
 def myReviews (me : String) (t : Tracked) : Array Event :=
-  t.events.filter fun e => e.kind == "review" && e.actor == me.toLower
+  t.events.filter fun e => e.kind == "review" && !e.reply && e.actor == me.toLower
 
 /-- The review request standing now that is the operator's: of them, or of a team of theirs. -/
 def requestedOf (me : String) (teams : List String) (t : Tracked) : Option Requested :=
@@ -602,7 +644,9 @@ private def requestReason (t : Tracked) (r : Requested) (kind : String) (again :
 def fired (me : String) (teams : List String) (t : Tracked) (last : Event) (trigger : Trigger) :
     Array Reason :=
   let me := me.toLower
-  let after (e : Event) : Bool := e.time > last.time && e.actor != me
+  -- In the same second as the review counts: GitHub's times are to the second, and what
+  -- someone else did then the operator had not seen.
+  let after (e : Event) : Bool := e.time ≥ last.time && e.actor != me
   match trigger with
   | .mention =>
     (t.events.filter fun e => e.kind == "mention" && after e).map fun e =>
@@ -614,10 +658,16 @@ def fired (me : String) (teams : List String) (t : Tracked) (last : Event) (trig
       { kind := "mention", time := some e.time, actor := e.actor, url := e.url
       , text := s!"mentioned{by_ e.actor} in {place}" }
   | .reRequest =>
-    -- GitHub drops a request once its reviewer reviews: one standing now was made since.
+    -- A request standing now that was made after the review. GitHub drops a request when its
+    -- reviewer reviews, but not for a reply in a thread, nor a team's for a member's review.
+    -- Only when the timeline read holds no request of it at all, and is not all of it, is one
+    -- standing taken to be since.
     match requestedOf me teams t with
-    | some r => #[requestReason t r "reRequest" true]
     | none => #[]
+    | some r =>
+      match latest t fun e => e.kind == "reviewRequested" && e.subject == some r.who with
+      | some e => if after e then #[requestReason t r "reRequest" true] else #[]
+      | none => if t.truncated then #[requestReason t r "reRequest" true] else #[]
   | .newCommits =>
     match last.commit, t.headSha with
     | some c, some h =>
@@ -630,8 +680,10 @@ def fired (me : String) (teams : List String) (t : Tracked) (last : Event) (trig
   | .labelRemoved name =>
     let same (l : String) := l.toLower == name.toLower
     if t.labels.any (same ·.name) then #[] else
-    match latest t fun e => e.kind == "unlabeled" && e.label.any same && after e with
+    -- Its latest removal, which must be somebody else's, after the review.
+    match latest t fun e => e.kind == "unlabeled" && e.label.any same with
     | some e =>
+      if !after e then #[] else
       #[{ kind := "labelRemoved", time := some e.time, actor := e.actor
         , text := s!"label {name} removed{by_ e.actor}" }]
     | none => #[]
@@ -711,6 +763,11 @@ def ThreadCounts.toJson (c : ThreadCounts) : Json :=
   .mkObj [("open", c.open_), ("replied", c.replied), ("outdated", c.outdated),
           ("resolved", c.resolved)]
 
+def ThreadCounts.ofJson? (j : Json) : Option ThreadCounts := do
+  let n (k : String) := (j.getObjValAs? Nat k).toOption
+  return { open_ := ← n "open", replied := ← n "replied", outdated := ← n "outdated"
+         , resolved := ← n "resolved" }
+
 def threadCounts (me : String) (t : Tracked) : ThreadCounts :=
   t.threads.foldl (init := {}) fun c th =>
     match threadStatus me th with
@@ -719,6 +776,15 @@ def threadCounts (me : String) (t : Tracked) : ThreadCounts :=
     | some ("outdated", _) => { c with outdated := c.outdated + 1 }
     | some ("resolved", _) => { c with resolved := c.resolved + 1 }
     | _ => c
+
+/-- The counts as kept at the last read (`Tracked.countsRaw`), or counted from the threads. -/
+def keptCounts (me : String) (t : Tracked) : ThreadCounts :=
+  (t.countsRaw.bind (Json.parse · |>.toOption) |>.bind ThreadCounts.ofJson?).getD
+    (threadCounts me t)
+
+/-- `t` with its thread counts kept, for a list that does not read the threads. -/
+def Tracked.withCounts (me : String) (t : Tracked) : Tracked :=
+  { t with countsRaw := some (threadCounts me t).toJson.compress }
 
 /-- What the agent said of one of the operator's earlier comments: whether the code it reviewed
     addresses it — `true`, `false` or `partial` — and why, briefly. -/
@@ -743,8 +809,9 @@ def Assessment.toJson (a : Assessment) : Json :=
   .mkObj [("id", a.id), ("addressed", addressed), ("note", a.note)]
 
 /-- The assessments of a submission's `previousComments`, checked: each an object with the `id`
-    of a comment in `offered` (what `agent show` printed), once, `addressed` `true`, `false` or
-    `"partial"`, and a `note` of at most `maxNoteChars` characters. -/
+    of a comment, once, `addressed` `true`, `false` or `"partial"`, and a `note` of at most
+    `maxNoteChars` characters. Only those of comments in `offered` (what `agent show` printed)
+    are kept; the others are dropped. -/
 def assessmentsOfJson (j : Json) (offered : List Nat) : Except String (Array Assessment) := do
   let xs ← match j with
     | .arr xs => pure xs
@@ -756,8 +823,9 @@ def assessmentsOfJson (j : Json) (offered : List Nat) : Except String (Array Ass
     let at_ := s!"'previousComments' entry {i + 1}"
     let some id := (x.getObjValAs? Nat "id").toOption
       | throw s!"{at_}: 'id' must be the id of a comment `agent show` printed"
-    unless offered.contains id do
-      throw s!"{at_}: comment {id} is not one of the earlier comments `agent show` printed"
+    -- One never offered — or offered to another job — is not kept, and not refused: the agent
+    -- may have been shown comments the inbox has since forgotten.
+    unless offered.contains id do continue
     if out.any (·.id == id) then throw s!"{at_}: comment {id} is reported twice"
     let addressed ← match x.getObjVal? "addressed" with
       | .ok (.bool true) => pure "true"
@@ -824,15 +892,23 @@ def find (owner name : String) (number : Nat) : IO (Option Tracked) := do
 def save (t : Tracked) : IO Unit :=
   Store.run <| HasModel.save t.toRow
 
-/-- The pull requests of `owner/name` in the inbox. -/
-def ofRepo (owner name : String) : IO (Array Tracked) := do
+/-- The pull requests of `owner/name` in the inbox; without their threads unless `threads`. -/
+def ofRepo (owner name : String) (threads := true) : IO (Array Tracked) := do
   let rows ← Store.run <| HasModel.fetch <| query% do
     let p ← from Store.InboxPullRow
     guard p.owner = owner
     guard p.name = name
     select p
     order_by_desc p.number
-  return rows.map Tracked.ofRow
+  return rows.map (Tracked.ofRow · threads)
+
+/-- Forget pull request `number` of `owner/name`. -/
+def remove (owner name : String) (number : Nat) : IO Unit := do
+  Store.run do
+    let _ ← HasModel.delete (α := Store.InboxPullRow)
+      (.and (.eq (.var Store.InboxPullRowIndex.owner .text) (.text owner))
+        (.and (.eq (.var Store.InboxPullRowIndex.name .text) (.text name))
+              (.eq (.var Store.InboxPullRowIndex.number .int) (.int (number : Int)))))
 
 /-- How far the sync has got with one repository. -/
 structure SyncState where
@@ -843,13 +919,16 @@ structure SyncState where
   teamsAt    : Option String := none
   error      : Option String := none
   resetAt    : Option String := none
+  /-- Discovery's failures in a row, and when it may be tried again. -/
+  failures   : Nat := 0
+  retryAt    : Option String := none
   deriving Repr, Inhabited
 
 def SyncState.toJson (s : SyncState) : Json :=
   .mkObj [("owner", s.owner), ("name", s.name), ("searchedAt", optJson Json.str s.searchedAt),
           ("teams", .arr (s.teams.map Json.str).toArray),
           ("teamsAt", optJson Json.str s.teamsAt), ("error", optJson Json.str s.error),
-          ("resetAt", optJson Json.str s.resetAt)]
+          ("resetAt", optJson Json.str s.resetAt), ("retryAt", optJson Json.str s.retryAt)]
 
 def findSync (owner name : String) : IO SyncState := do
   let rows ← Store.run <| HasModel.fetch <| query% do
@@ -859,7 +938,8 @@ def findSync (owner name : String) : IO SyncState := do
     select s
   return match rows[0]? with
     | some r => { owner, name, searchedAt := r.searched_at, teams := stringsOfRaw r.teams
-                , teamsAt := r.teams_at, error := r.error, resetAt := r.reset_at }
+                , teamsAt := r.teams_at, error := r.error, resetAt := r.reset_at
+                , failures := (r.failures.getD 0).toNat, retryAt := r.retry_at }
     | none => { owner, name }
 
 def saveSync (s : SyncState) : IO Unit := do
@@ -867,7 +947,8 @@ def saveSync (s : SyncState) : IO Unit := do
   Store.run <| HasModel.save
     ({ owner := s.owner, name := s.name, searched_at := s.searchedAt
      , teams := some (rawOfStrings s.teams), teams_at := s.teamsAt, error := s.error
-     , reset_at := s.resetAt, updated_at := now } : Store.InboxSyncRow)
+     , reset_at := s.resetAt, updated_at := now, failures := some s.failures
+     , retry_at := s.retryAt } : Store.InboxSyncRow)
 
 /-! ## As the API answers -/
 
@@ -904,7 +985,7 @@ def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs 
           ("state", st.state), ("since", optJson Json.str st.since),
           ("reasons", .arr (st.reasons.map (·.toJson))),
           ("requested", optJson Requested.toJson st.requested), ("assigned", st.assigned),
-          ("lastReview", last), ("threads", (threadCounts me t).toJson),
+          ("lastReview", last), ("threads", (keptCounts me t).toJson),
           ("involvement", .arr (t.involvement.map Json.str).toArray),
           ("latestJob", optJson jobJson jobs[0]?),
           ("syncedAt", optJson Json.str t.syncedAt), ("dirty", t.dirty),

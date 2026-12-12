@@ -59,7 +59,11 @@ const event = (over: Partial<TimelineEvent>): TimelineEvent => ({
   ...over,
 });
 
-const thread = (id: string, reviewId: number | null, mine = true): ReviewThread => ({
+const thread = (
+  id: string,
+  reviewId: number | null,
+  mine = true,
+): ReviewThread => ({
   id,
   path: "A.lean",
   line: 3,
@@ -153,19 +157,30 @@ describe("ciOf", () => {
 
 describe("eventText", () => {
   it("says what happened", () => {
-    expect(eventText(event({ kind: "review", state: "APPROVED" }))).toBe("approved");
-    expect(eventText(event({ kind: "unlabeled", label: "awaiting-author" }))).toBe(
-      "removed the label awaiting-author",
+    expect(eventText(event({ kind: "review", state: "APPROVED" }))).toBe(
+      "approved",
     );
     expect(
-      eventText(event({ kind: "reviewRequested", subject: "acme/reviewers", team: true })),
+      eventText(event({ kind: "review", state: "COMMENTED", reply: true })),
+    ).toBe("replied in a thread");
+    expect(
+      eventText(event({ kind: "unlabeled", label: "awaiting-author" })),
+    ).toBe("removed the label awaiting-author");
+    expect(
+      eventText(
+        event({
+          kind: "reviewRequested",
+          subject: "acme/reviewers",
+          team: true,
+        }),
+      ),
     ).toBe("requested a review from team acme/reviewers");
     expect(eventText(event({ kind: "mention", place: "description" }))).toBe(
       "mentioned you in the description",
     );
-    expect(eventText(event({ kind: "commit", commit: "abcdef1234", body: "Fix" }))).toBe(
-      "pushed abcdef1: Fix",
-    );
+    expect(
+      eventText(event({ kind: "commit", commit: "abcdef1234", body: "Fix" })),
+    ).toBe("pushed abcdef1: Fix");
     expect(eventText(event({ kind: "somethingNewer" }))).toBe("somethingNewer");
   });
 });
@@ -178,17 +193,26 @@ describe("threadsByReview", () => {
   ];
   it("groups the operator's threads under their reviews, oldest first", () => {
     const groups = threadsByReview(
-      [thread("a", 30), thread("b", 10), thread("c", 30), thread("d", 20, false)],
+      [
+        thread("a", 30),
+        thread("b", 10),
+        thread("c", 30),
+        thread("d", 20, false),
+      ],
       events,
     );
-    expect(groups.map((g) => [g.review?.id ?? null, g.threads.map((t) => t.id)])).toEqual([
+    expect(
+      groups.map((g) => [g.review?.id ?? null, g.threads.map((t) => t.id)]),
+    ).toEqual([
       [10, ["b"]],
       [30, ["a", "c"]],
     ]);
   });
   it("puts a thread whose review the timeline lacks last, under none", () => {
     const groups = threadsByReview([thread("a", 99), thread("b", 10)], events);
-    expect(groups.map((g) => [g.review?.id ?? null, g.threads.map((t) => t.id)])).toEqual([
+    expect(
+      groups.map((g) => [g.review?.id ?? null, g.threads.map((t) => t.id)]),
+    ).toEqual([
       [10, ["b"]],
       [null, ["a"]],
     ]);

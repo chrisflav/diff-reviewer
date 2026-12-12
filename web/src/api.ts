@@ -500,6 +500,11 @@ export interface TimelineEvent {
   jobId: string | null;
   /** A review of the operator's. */
   mine: boolean;
+  /**
+   * A review that is only replies in threads: no body, no decision, no thread of its own. The
+   * inbox does not count it as a review. Absent from a server before it.
+   */
+  reply?: boolean;
 }
 
 export interface ThreadComment {
@@ -557,7 +562,14 @@ export interface SubRun {
   key: string;
   /** The category it reviews; null for the default review. */
   category: string | null;
-  status: "pending" | "queued" | "running" | "submitted" | "failed" | "cancelled" | string;
+  status:
+    | "pending"
+    | "queued"
+    | "running"
+    | "submitted"
+    | "failed"
+    | "cancelled"
+    | string;
   queueEntry: string | null;
   attempts: number;
   error: string | null;
@@ -622,7 +634,8 @@ export interface CalibrationSample {
 
 export type CalibrationScope = "full" | "partial" | "decision";
 
-export type CalibrationImportStatus = "queued" | "running" | "done" | "failed" | "cancelled";
+export type CalibrationImportStatus =
+  "queued" | "running" | "done" | "failed" | "cancelled";
 
 /**
  * How an import finds its closed pull requests: those the trusted reviewers reviewed, by a search
@@ -704,7 +717,12 @@ export interface CalibrationScore {
   /** `agree` is null when the person's state stands for no decision (`DISMISSED`). */
   decision: { agent: Decision; human: string; agree: boolean | null };
   /** `key` is `<agent comment id>:<GitHub comment id>`; `gap` the lines between the ranges. */
-  pairs: { key: string; gap: number; agent: AgentComment; human: HumanComment }[];
+  pairs: {
+    key: string;
+    gap: number;
+    agent: AgentComment;
+    human: HumanComment;
+  }[];
   unmatchedAgent: AgentComment[];
   unmatchedHuman: HumanComment[];
 }
@@ -895,7 +913,11 @@ export interface RubricProposal {
   /** The commit merging it made, once merged. */
   mergeSha: string | null;
   /** Only in the answer for one proposal. */
-  document?: { defaultRubric: string; prTypes: PrType[]; [field: string]: unknown } | null;
+  document?: {
+    defaultRubric: string;
+    prTypes: PrType[];
+    [field: string]: unknown;
+  } | null;
   documentError?: string | null;
   styleNotes?: string | null;
   /** The style notes at its base, when it proposes some. */
@@ -918,7 +940,11 @@ export class NetworkError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<T> {
   const init: RequestInit = { method, credentials: "same-origin" };
   if (body !== undefined) {
     init.headers = { "Content-Type": "application/json" };
@@ -959,7 +985,8 @@ export const api = {
     request<{ authenticated: boolean }>("POST", "/api/login", { token }),
   logout: () => request<{ authenticated: boolean }>("POST", "/api/logout"),
 
-  repos: () => request<{ items: Repo[] }>("GET", "/api/v1/repos").then((r) => r.items),
+  repos: () =>
+    request<{ items: Repo[] }>("GET", "/api/v1/repos").then((r) => r.items),
   /** One repository, with its settings and their version (API 0.6.0). */
   repo: (owner: string, name: string) =>
     request<Repo>("GET", `/api/v1/repos/${seg(owner)}/${seg(name)}`),
@@ -975,13 +1002,22 @@ export const api = {
 
   /** Review jobs, unless `kind` asks for calibration or proposal jobs, or all. */
   jobs: (kind: JobKind | "all" = "review") =>
-    request<{ items: Job[] }>("GET", `/api/v1/jobs?kind=${kind}`).then((r) => r.items),
+    request<{ items: Job[] }>("GET", `/api/v1/jobs?kind=${kind}`).then(
+      (r) => r.items,
+    ),
   job: (id: string) => request<Job>("GET", `/api/v1/jobs/${seg(id)}`),
-  createJob: (owner: string, name: string, prNumber: number, headSha: string | null) =>
+  createJob: (
+    owner: string,
+    name: string,
+    prNumber: number,
+    headSha: string | null,
+  ) =>
     request<Job>(
       "POST",
       "/api/v1/jobs",
-      headSha === null ? { owner, name, prNumber } : { owner, name, prNumber, headSha },
+      headSha === null
+        ? { owner, name, prNumber }
+        : { owner, name, prNumber, headSha },
     ),
   putReview: (id: string, version: number, review: Review) =>
     request<Job>("PUT", `/api/v1/jobs/${seg(id)}/review`, { version, review }),
@@ -997,7 +1033,10 @@ export const api = {
     request<Job>("POST", `/api/v1/jobs/${seg(id)}/post`, { version }),
   /** One page of the writes of the job's review, oldest first. */
   revisions: (id: string, limit = 50, offset = 0) =>
-    request<Page<Revision>>("GET", `/api/v1/jobs/${seg(id)}/revisions?${pageQuery(limit, offset)}`),
+    request<Page<Revision>>(
+      "GET",
+      `/api/v1/jobs/${seg(id)}/revisions?${pageQuery(limit, offset)}`,
+    ),
 
   /** The rubric in use, at its commit, and what is wrong with the branch's head, if anything. */
   rubrics: (owner: string, name: string) =>
@@ -1034,7 +1073,11 @@ export const api = {
     }),
   /** Stop a queued or running import; what it stored stays. */
   cancelCalibrationImport: (owner: string, name: string, id: string) =>
-    request<CalibrationImport>("POST", `${calibration(owner, name)}/import/${seg(id)}/cancel`, {}),
+    request<CalibrationImport>(
+      "POST",
+      `${calibration(owner, name)}/import/${seg(id)}/cancel`,
+      {},
+    ),
   /** One page of the repository's imports, newest first. */
   calibrationImports: (owner: string, name: string, limit = 50, offset = 0) =>
     request<Page<CalibrationImport>>(
@@ -1059,7 +1102,10 @@ export const api = {
       }`,
     ),
   calibrationSample: (owner: string, name: string, id: string) =>
-    request<CalibrationSample>("GET", `${calibration(owner, name)}/samples/${seg(id)}`),
+    request<CalibrationSample>(
+      "GET",
+      `${calibration(owner, name)}/samples/${seg(id)}`,
+    ),
   /** Delete a sample; importing again neither brings it back nor adds to it. */
   deleteCalibrationSample: (owner: string, name: string, id: string) =>
     request<void>("DELETE", `${calibration(owner, name)}/samples/${seg(id)}`),
@@ -1071,8 +1117,11 @@ export const api = {
   createCalibrationRun: (
     owner: string,
     name: string,
-    which: ({ samples: string[] } | { count: number }) & { split?: "eval" | "pool" },
-  ) => request<CalibrationRun>("POST", `${calibration(owner, name)}/runs`, which),
+    which: ({ samples: string[] } | { count: number }) & {
+      split?: "eval" | "pool";
+    },
+  ) =>
+    request<CalibrationRun>("POST", `${calibration(owner, name)}/runs`, which),
   /** One page of the runs, newest first, each with its aggregate. */
   calibrationRuns: (
     owner: string,
@@ -1148,7 +1197,11 @@ export const api = {
     request<InboxPull>("POST", `${pulls(owner, name, number)}/refresh`, {}),
   /** Cancel a pending, queued or running proposal job: it fails, and its run is cancelled. */
   cancelProposalJob: (owner: string, name: string, jobId: string) =>
-    request<Job>("POST", `${proposals(owner, name)}/jobs/${seg(jobId)}/cancel`, {}),
+    request<Job>(
+      "POST",
+      `${proposals(owner, name)}/jobs/${seg(jobId)}/cancel`,
+      {},
+    ),
 };
 
 function rubrics(owner: string, name: string): string {
@@ -1244,5 +1297,7 @@ export function canPost(s: string): boolean {
 
 /** Whether a person may edit the review now; mirrors `JobStatus.personCanEdit` in Lean. */
 export function canEdit(s: string): boolean {
-  return s === "pending" || s === "draft" || s === "approved" || s === "rejected";
+  return (
+    s === "pending" || s === "draft" || s === "approved" || s === "rejected"
+  );
 }

@@ -1192,29 +1192,38 @@ to them or asking for their review, on every registered repository, and whose mo
   the rest.
 - **Read through GraphQL.** A pull request found is read with one GraphQL query per 10 of them:
   its title, author, state, labels, heads, assignees and requested reviewers (people and teams),
-  the state of its head's checks, its review threads (up to 100, each with up to 50 comments, and
-  GitHub's `isResolved` and `isOutdated`), the last 100 events of its timeline — commits and
+  the state of its head's checks, its latest 100 review threads (each with its first comment and
+  its latest 49, and GitHub's `isResolved` and `isOutdated`), the last 100 events of its timeline — commits and
   force-pushes, reviews by anyone, comments, review requests and their removal, labels added and
   removed, assignments, merging and closing — and every review of the operator's apart from those.
   A query of 10 pull requests costs GitHub about 10 points of the 5000 an hour. The operator's
   teams are read once a day, with a query of their own: a token without `read:org` sees none, and
   then a review requested of a team is not taken for the operator's.
 - **Incremental.** A pull request is read again only when a search gives it a later `updated_at`
-  than the one it was read at, and every 6 hours anyway — a thread resolved does not move it. One
+  than the one it was read at — later, not merely different: the search's index lags — and every
+  6 hours anyway — a thread resolved does not move it. One
   no search finds any longer is read once more, to see whether it was merged or closed; it is kept,
   marked so, under *recently closed* for 14 days. At most 50 pull requests are read a pass.
 - **Within GitHub's limits.** The token is shared with orchestra. The search is not asked anything
   once its 30 requests a minute are used up, and GraphQL not once fewer than `--github-reserve`
   points are left; a refusal for a rate limit ends the pass, and the repository says why and until
-  when (`GET /api/v1/inbox`'s `repos`).
+  when (`GET /api/v1/inbox`'s `repos`). Any other failure waits a minute, doubled with each
+  failure in a row up to 6 hours: a repository's searches (`retryAt`), and each pull request apart,
+  read after those that are due. GitHub answering part of a pull request — an error in its
+  threads, say — is a failure of that pull request: what was kept of it stays, and it is read
+  again.
 - **Whose move.** Computed when read, from what was kept: a pull request merged or closed is that.
   One the operator never reviewed is *requested* when their review is requested now (directly or
   of a team of theirs), else *assigned*, else *mentioned*. One they reviewed is *waiting for me*
   when one of the repository's **re-review triggers** fired after their last review, each on what
   somebody else did: `mention` (they are mentioned, in a comment, a review or the description),
-  `reRequest` (their review is requested again — GitHub drops a request when its reviewer reviews,
-  so one standing now was made since), `newCommits` (the head is not the commit they last
-  reviewed) and `labelRemoved:<label>` (the label was removed, and is not back). Otherwise it is
+  `reRequest` (their review is requested, of them or of a team of theirs, and the latest such
+  request was made after their last review), `newCommits` (the head is not the commit they last
+  reviewed) and `labelRemoved:<label>` (the label's latest removal, and it is not back). What
+  somebody else did in the same second as the review counts as after it. A review that is only
+  replies in threads — no body, no decision, no thread of its own; GitHub makes one of each reply
+  — is not a review here: it answers no trigger, and the commit last reviewed stays the one
+  before. A mention in the description dates from its last edit. Otherwise it is
   *approved* when their last review approved, and *waiting on author* when it did not. Each state
   says why: "label awaiting-author removed by X", "review re-requested by X", "mentioned by X in a
   comment", with when.
@@ -1229,8 +1238,9 @@ to them or asking for their review, on every registered repository, and whose mo
   under the review it was in. An agent reviewing a pull request the operator reviewed before is
   shown their comments that are not resolved (`agent show`'s `previousComments`) and asked to say
   of each whether the code it reviews addresses it — `true`, `false` or `"partial"`, with a note —
-  in its submission's `previousComments`; the platform checks each against what it was shown and
-  keeps them on the job (`previousComments`), and the pull request's page shows the latest beside
+  in its submission's `previousComments`; the platform keeps those on comments `agent show`
+  printed for the job, whatever became of the threads since, drops any other, and keeps them on
+  the job (`previousComments`), and the pull request's page shows the latest beside
   each thread. A [fan-out](#fan-out)'s general sub-run reports them; a category's is shown none.
 - **The pages.** The inbox is the front-end's landing page, with a tab for each state; a pull
   request's page (`/pulls/{owner}/{name}/{number}`) has its lifecycle, the operator's reviews and
@@ -1238,10 +1248,13 @@ to them or asking for their review, on every registered repository, and whose mo
   diff since their last review, and a button for an agent's review. The routes:
   `GET /api/v1/inbox`, `GET /api/v1/pulls/{owner}/{name}/{number}` (and `…/changes`, the diff since
   the operator's last review), and `POST …/refresh`, which reads the pull request now, whether or
-  not the inbox has it yet.
+  not the inbox has it yet — not again within 30 seconds of the last read, and a number GitHub has
+  no pull request for is a `404` and not kept. Drafts are shown as any other pull request, marked
+  *draft*: a draft the operator is involved in is theirs to know of.
 - **Its limits.** The timeline is the last 100 events: an older one is not shown, and a trigger
   whose event is older than that is missed, but for the operator's own reviews, which are read
-  apart. A thread with more than 50 comments is read in part. Mentions are found by `@login` in
+  apart. A thread with more than 50 comments is read in part, its first and its latest, and the
+  page says so; a pull request with more than 100 threads loses its oldest. Mentions are found by `@login` in
   what was written, so a team's mention is not one.
 
 ## Tests

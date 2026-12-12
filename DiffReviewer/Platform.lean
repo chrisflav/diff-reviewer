@@ -97,8 +97,9 @@ def maxFanoutLimit : Nat := maxCategories + 1
 inductive Trigger where
   /-- The operator is mentioned (`@login`) in a comment, a review or the description. -/
   | mention
-  /-- The operator's review is requested again: GitHub drops the request when they review, so a
-      request standing now was made since. -/
+  /-- The operator's review is requested again: a request of them, or of a team of theirs,
+      standing now, whose latest making is after their last review. GitHub drops a request when
+      its reviewer reviews, but not for a reply in a thread, so one standing now need not be new. -/
   | reRequest
   /-- The pull request's head is not the commit the operator last reviewed. -/
   | newCommits
@@ -128,7 +129,8 @@ def Trigger.ofString? (s : String) : Option Trigger :=
   | _ =>
     if s.startsWith "labelRemoved:" then
       let n := (s.drop "labelRemoved:".length).toString.trimAscii.toString
-      if n.isEmpty || n.length > maxTriggerLabelChars || n.toList.any (fun c => c.toNat < 32) then none
+      if n.isEmpty || n.length > maxTriggerLabelChars || n.toList.any (fun c => c.toNat < 32) then
+        none
       else some (.labelRemoved n)
     else none
 
@@ -419,6 +421,14 @@ structure Job where
   /-- What the agent said of the operator's earlier inline comments it was shown, as stored: a
       JSON array of `{"id", "addressed", "note"}` (`DiffReviewer.Inbox`). -/
   previousCommentsRaw : Option String := none
+  /-- The ids of the operator's earlier comments `agent show` offered its agent, a JSON array. -/
+  previousOfferedRaw : Option String := none
+
+/-- The ids a job's `previousOfferedRaw` holds; none when it holds nothing readable. -/
+def offeredIds (raw : Option String) : List Nat :=
+  match raw.bind (Json.parse · |>.toOption) with
+  | some (.arr xs) => xs.toList.filterMap (·.getNat?.toOption)
+  | _ => []
 
 def Job.status? (j : Job) : Option JobStatus := JobStatus.ofString? j.statusRaw
 
@@ -513,7 +523,7 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , incrementalCommitsRaw := row.incremental_commits, fullReviewReason := row.full_review_reason
   , incrementalHead := row.incremental_head, isolated := row.isolated
   , rubricSha := row.rubric_sha, labelsRaw := row.labels
-  , previousCommentsRaw := row.previous_comments }
+  , previousCommentsRaw := row.previous_comments, previousOfferedRaw := row.previous_offered }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -532,7 +542,7 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , incremental_commits := j.incrementalCommitsRaw, full_review_reason := j.fullReviewReason
   , incremental_head := j.incrementalHead, isolated := j.isolated
   , rubric_sha := j.rubricSha, labels := j.labelsRaw
-  , previous_comments := j.previousCommentsRaw }
+  , previous_comments := j.previousCommentsRaw, previous_offered := j.previousOfferedRaw }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -832,6 +842,20 @@ def setPreviousComments (id raw : String) : IO Bool := do
     let some job ← fetchJob id | return false
     HasModel.save { job with previousCommentsRaw := some raw }.toRow
     return true
+
+/-- Record on job `id` the ids of the operator's earlier comments `agent show` offered its agent,
+    adding to those offered before: what its report is checked against, whatever became of the
+    threads since. Like `setPreviousComments`, not a revision of the job. -/
+def addPreviousOffered (id : String) (ids : List Nat) : IO Unit := do
+  if ids.isEmpty then return
+  Store.transact do
+    let some job ← fetchJob id | return
+    let before := offeredIds job.previousOfferedRaw
+    let all := before ++ ids.filter (!before.contains ·)
+    unless all.length == before.length do
+      HasModel.save { job with
+        previousOfferedRaw :=
+          some (Json.arr (all.map (fun (n : Nat) => (n : Json))).toArray).compress }.toRow
 
 /-- The most jobs `jobsWithoutLabels` answers, the limit of its query. -/
 def maxJobsWithoutLabels : Nat := 5

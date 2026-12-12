@@ -480,6 +480,10 @@ def searchPullsPath (query : String) (page : Nat) : String :=
 structure GraphqlAnswer where
   data   : Json
   errors : Array String := #[]
+  /-- Each error's `path`, its keys and indices as text (`["repository", "p3", "title"]`), with its
+      `type` (`NOT_FOUND`, …; empty when it has none) and message: which part of `data` it is
+      about, and what. An error without a path is not here. -/
+  paths  : Array (List String × String × String) := #[]
 
 /-- `q` without its leading white space, commas and `#` comments: what says which operation it
     is. -/
@@ -494,10 +498,53 @@ private def graphqlBody (q : String) : List Char := Id.run do
     | [] => break
   return cs
 
-/-- `q` if it is a GraphQL query, and so a read: its operation starts with the keyword `query`. A
-    mutation or a subscription is refused before anything is sent, and so is the shorthand
-    `{ … }`, which GraphQL takes as a query but kleis's grant does not. -/
+/-- How many operations document `q` defines (not fragments): each definition at its top level
+    that is not `fragment …`, the shorthand `{ … }` among them. Strings and `#` comments are
+    skipped, so that a brace in them does not count. -/
+def graphqlOperations (q : String) : Nat := Id.run do
+  let mut cs := q.toList
+  let mut depth := 0
+  let mut ops := 0
+  let mut inDef := false
+  repeat
+    match cs with
+    | [] => break
+    | c :: rest =>
+      cs := rest
+      if c == '#' then cs := cs.dropWhile (· != '\n')
+      else if c == '"' then
+        -- A string: to its closing quote, past any escaped character.
+        let mut r := cs
+        repeat
+          match r with
+          | [] => break
+          | '\\' :: _ :: r' => r := r'
+          | '"' :: r' =>
+            r := r'
+            break
+          | _ :: r' => r := r'
+        cs := r
+      else if c == '{' || c == '(' || c == '[' then
+        if depth == 0 && !inDef then
+          ops := ops + 1
+          inDef := true
+        depth := depth + 1
+      else if c == '}' || c == ')' || c == ']' then
+        depth := depth - 1
+        if depth == 0 && c == '}' then inDef := false
+      else if depth == 0 && !inDef && (c.isAlpha || c == '_') then
+        let word := String.ofList (c :: cs.takeWhile fun d => d.isAlphanum || d == '_')
+        cs := cs.dropWhile fun d => d.isAlphanum || d == '_'
+        inDef := true
+        unless word == "fragment" do ops := ops + 1
+  return ops
+
+/-- `q` if it is a GraphQL query, and so a read: one operation, which starts with the keyword
+    `query`. A mutation or a subscription is refused before anything is sent, and so is a document
+    of several operations, and the shorthand `{ … }`, which GraphQL takes as a query but kleis's
+    grant does not. -/
 def graphqlQuery? (q : String) : Option String :=
+  if graphqlOperations q != 1 then none else
   match graphqlBody q with
   | 'q' :: 'u' :: 'e' :: 'r' :: 'y' :: rest =>
     if rest.head?.any (fun c => c.isAlphanum || c == '_') then none else some q
@@ -519,7 +566,13 @@ def GraphqlAnswer.ofBody (body : String) : Except Error GraphqlAnswer := do
   match j.getObjVal? "data" with
   | .ok .null | .error _ =>
     throw (.definite s!"GitHub refused the query: {"; ".intercalate messages.toList}")
-  | .ok d => return { data := d, errors := messages }
+  | .ok d =>
+    let paths := errs.filterMap fun e => do
+      let p ← (e.getObjVal? "path" >>= (·.getArr?)).toOption
+      let msg := (e.getObjValAs? String "message").toOption.getD e.compress
+      let type := (e.getObjValAs? String "type").toOption.getD ""
+      return (p.toList.map fun x => (x.getStr?.toOption).getD x.compress, type, msg)
+    return { data := d, errors := messages, paths }
 
 /-- What the platform does on GitHub. Every operation answers an error rather than throwing:
     GitHub being unreachable is a state a worker records and retries, not a crash. -/

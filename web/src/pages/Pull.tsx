@@ -1,6 +1,12 @@
 import { useCallback, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { api, UnauthorizedError, type PullChanges, type TimelineEvent } from "../api";
+import {
+  api,
+  githubLink,
+  UnauthorizedError,
+  type PullChanges,
+  type TimelineEvent,
+} from "../api";
 import { DiffView } from "../components/DiffView";
 import { LabelChips } from "../components/PullRef";
 import { parseDiff } from "../diff";
@@ -32,8 +38,16 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const { owner = "", name = "", number = "" } = useParams();
   const n = Number(number);
   const navigate = useNavigate();
-  const fetchPull = useCallback(() => api.pull(owner, name, n), [owner, name, n]);
-  const { data: pull, error, setError, setData } = useLoad(fetchPull, onUnauthorized);
+  const fetchPull = useCallback(
+    () => api.pull(owner, name, n),
+    [owner, name, n],
+  );
+  const {
+    data: pull,
+    error,
+    setError,
+    setData,
+  } = useLoad(fetchPull, onUnauthorized);
   const [busy, setBusy] = useState<"refresh" | "review" | null>(null);
   const [changes, setChanges] = useState<PullChanges | null>(null);
   const [changesError, setChangesError] = useState<string | null>(null);
@@ -115,16 +129,18 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
       </p>
       <h1>
         {pull.title}{" "}
-        <a
-          className="external-mark"
-          href={pull.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          title="On GitHub"
-          aria-label="On GitHub (opens in a new tab)"
-        >
-          ↗
-        </a>
+        {githubLink(pull.url) !== null && (
+          <a
+            className="external-mark"
+            href={githubLink(pull.url) ?? undefined}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="On GitHub"
+            aria-label="On GitHub (opens in a new tab)"
+          >
+            ↗
+          </a>
+        )}
       </h1>
       {error !== null && <p className="error">{error}</p>}
 
@@ -138,8 +154,12 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
             <ul className="reasons">
               {pull.reasons.map((r, i) => (
                 <li key={i}>
-                  {r.url !== null ? (
-                    <a href={r.url} target="_blank" rel="noopener noreferrer">
+                  {githubLink(r.url) !== null ? (
+                    <a
+                      href={githubLink(r.url) ?? undefined}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
                       {r.text}
                     </a>
                   ) : (
@@ -160,7 +180,8 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
         <dt>GitHub</dt>
         <dd>
           {pull.prState}
-          {pull.draft && ", draft"} · checks <span className={`ci ci-${ci.tone}`}>{ci.text}</span>
+          {pull.draft && ", draft"} · checks{" "}
+          <span className={`ci ci-${ci.tone}`}>{ci.text}</span>
           {pull.headSha !== null && (
             <>
               {" "}
@@ -175,7 +196,9 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
         </dd>
         <dt>Triggers</dt>
         <dd>
-          <span className="data">{pull.reReviewTriggers.join(", ") || "none"}</span>{" "}
+          <span className="data">
+            {pull.reReviewTriggers.join(", ") || "none"}
+          </span>{" "}
           <Link className="small-text" to={`/repos/${pull.owner}/${pull.name}`}>
             settings
           </Link>
@@ -183,28 +206,41 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
         <dt>Read</dt>
         <dd className="mute">
           <span className="data" title={pull.syncedAt ?? undefined}>
-            {pull.syncedAt === null ? "never" : `${age(pull.syncedAt, now)} ago`}
+            {pull.syncedAt === null
+              ? "never"
+              : `${age(pull.syncedAt, now)} ago`}
           </span>
-          {pull.dirty && " (changed on GitHub since; read again on the next pass)"}
+          {pull.dirty &&
+            " (changed on GitHub since; read again on the next pass)"}
           {pull.error !== null && <span className="error"> {pull.error}</span>}
         </dd>
       </dl>
 
       <p className="actions">
         {liveJob !== undefined ? (
-          <Link className="button" to={`/jobs/${encodeURIComponent(liveJob.id)}`}>
+          <Link
+            className="button"
+            to={`/jobs/${encodeURIComponent(liveJob.id)}`}
+          >
             Agent review: {liveJob.status}
           </Link>
         ) : (
           <button
             type="button"
             onClick={review}
-            disabled={busy !== null || pull.prState !== "open" || pull.headSha === null}
+            disabled={
+              busy !== null || pull.prState !== "open" || pull.headSha === null
+            }
           >
             {busy === "review" ? "Starting…" : "Review with the agent"}
           </button>
         )}
-        <button type="button" className="ghost" onClick={refresh} disabled={busy !== null}>
+        <button
+          type="button"
+          className="ghost"
+          onClick={refresh}
+          disabled={busy !== null}
+        >
           {busy === "refresh" ? "Reading…" : "Read from GitHub now"}
         </button>
       </p>
@@ -213,7 +249,9 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
       {groups.length === 0 ? (
         <p className="mute">You started no review thread here.</p>
       ) : (
-        groups.map((g, i) => <ThreadGroup key={g.review?.id ?? `loose-${i}`} group={g} now={now} />)
+        groups.map((g, i) => (
+          <ThreadGroup key={g.review?.id ?? `loose-${i}`} group={g} now={now} />
+        ))
       )}
 
       <h2 id="changes-h">Changes since your last review</h2>
@@ -257,7 +295,9 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
               <li key={j.id}>
                 <Link to={`/jobs/${encodeURIComponent(j.id)}`}>{j.id}</Link>{" "}
                 <span className={`status s-${j.status}`}>{j.status}</span>{" "}
-                <span className="data mute">{j.headSha?.slice(0, 10) ?? ""}</span>{" "}
+                <span className="data mute">
+                  {j.headSha?.slice(0, 10) ?? ""}
+                </span>{" "}
                 <span className="mute">{age(j.updatedAt, now)} ago</span>
               </li>
             ))}
@@ -283,15 +323,18 @@ function Event({ event: e, now }: { event: TimelineEvent; now: number }) {
         {e.jobId !== null && (
           <>
             {" "}
-            <Link className="tag agent-tag" to={`/jobs/${encodeURIComponent(e.jobId)}`}>
+            <Link
+              className="tag agent-tag"
+              to={`/jobs/${encodeURIComponent(e.jobId)}`}
+            >
               agent review
             </Link>
           </>
         )}
-        {e.url !== null && (
+        {githubLink(e.url) !== null && (
           <a
             className="external-mark"
-            href={e.url}
+            href={githubLink(e.url) ?? undefined}
             target="_blank"
             rel="noopener noreferrer"
             aria-label="On GitHub (opens in a new tab)"
@@ -315,9 +358,13 @@ function ThreadGroup({ group: g, now }: { group: ReviewGroup; now: number }) {
           "Threads of an earlier review"
         ) : (
           <>
-            Review {age(g.review.at, now)} ago <span className="mute">({eventText(g.review)})</span>
+            Review {age(g.review.at, now)} ago{" "}
+            <span className="mute">({eventText(g.review)})</span>
             {g.review.jobId !== null && (
-              <Link className="tag agent-tag" to={`/jobs/${encodeURIComponent(g.review.jobId)}`}>
+              <Link
+                className="tag agent-tag"
+                to={`/jobs/${encodeURIComponent(g.review.jobId)}`}
+              >
                 agent review
               </Link>
             )}
@@ -333,16 +380,20 @@ function ThreadGroup({ group: g, now }: { group: ReviewGroup; now: number }) {
               <div className="thread-head">
                 <span className={`thread-status ts-${t.status ?? "none"}`}>
                   {t.status === null ? "—" : threadStatusText[t.status]}
-                  {t.status === "replied" && t.repliedBy !== null && ` (${t.repliedBy})`}
-                  {t.status === "resolved" && t.resolvedBy !== null && ` by ${t.resolvedBy}`}
+                  {t.status === "replied" &&
+                    t.repliedBy !== null &&
+                    ` (${t.repliedBy})`}
+                  {t.status === "resolved" &&
+                    t.resolvedBy !== null &&
+                    ` by ${t.resolvedBy}`}
                 </span>{" "}
                 <span className="data">
                   {t.path}:{t.line ?? t.originalLine ?? "?"}
                 </span>
-                {first !== undefined && (
+                {first !== undefined && githubLink(first.url) !== null && (
                   <a
                     className="external-mark"
-                    href={first.url}
+                    href={githubLink(first.url) ?? undefined}
                     target="_blank"
                     rel="noopener noreferrer"
                     aria-label="On GitHub (opens in a new tab)"
@@ -363,9 +414,15 @@ function ThreadGroup({ group: g, now }: { group: ReviewGroup; now: number }) {
                   ))}
                 </ul>
               )}
-              {t.truncated && <p className="mute small-text">More replies on GitHub.</p>}
+              {t.truncated && (
+                <p className="mute small-text">
+                  Replies between the first and the latest are on GitHub only.
+                </p>
+              )}
               {t.assessment !== null && (
-                <p className={`assessment as-${String(t.assessment.addressed)}`}>
+                <p
+                  className={`assessment as-${String(t.assessment.addressed)}`}
+                >
                   Agent: <strong>{addressedText(t.assessment)}</strong>
                   {t.assessment.note !== "" && <> — {t.assessment.note}</>}{" "}
                   <Link
@@ -417,7 +474,12 @@ function Changes({ changes }: { changes: PullChanges }) {
           selection={null}
           onSelect={noop}
           onRangeChange={noop}
-          actions={{ update: noop, remove: noop, add: noop, cancelSelection: noop }}
+          actions={{
+            update: noop,
+            remove: noop,
+            add: noop,
+            cancelSelection: noop,
+          }}
           suggestionSeed={() => null}
         />
       )}

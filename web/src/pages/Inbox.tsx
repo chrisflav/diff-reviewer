@@ -1,8 +1,15 @@
 import { useCallback } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, type InboxItem } from "../api";
+import { api, githubLink, type InboxItem } from "../api";
 import { LabelChips } from "../components/PullRef";
-import { age, ciOf, inboxTabs, itemsOf, tabCounts, type InboxTab } from "../inbox";
+import {
+  age,
+  ciOf,
+  inboxTabs,
+  itemsOf,
+  tabCounts,
+  type InboxTab,
+} from "../inbox";
 import { useLoad } from "../useLoad";
 
 /** The path of a pull request's page. */
@@ -26,9 +33,14 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
     <>
       <h1>Inbox</h1>
       {error !== null && <p className="error">{error}</p>}
-      {data?.note !== undefined && <p className="notice warn-notice">{data.note}</p>}
+      {data?.note !== undefined && (
+        <p className="notice warn-notice">{data.note}</p>
+      )}
       {troubled.map((r) => (
-        <p key={`${r.owner}/${r.name}`} className="notice warn-notice small-text">
+        <p
+          key={`${r.owner}/${r.name}`}
+          className="notice warn-notice small-text"
+        >
           {r.owner}/{r.name}: {r.error}
           {r.resetAt !== null && ` (until ${r.resetAt})`}
         </p>
@@ -85,7 +97,12 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
             </thead>
             <tbody>
               {shown.map((i) => (
-                <Row key={`${i.owner}/${i.name}#${i.number}`} item={i} tab={tab} now={now} />
+                <Row
+                  key={`${i.owner}/${i.name}#${i.number}`}
+                  item={i}
+                  tab={tab}
+                  now={now}
+                />
               ))}
             </tbody>
           </table>
@@ -95,10 +112,19 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   );
 }
 
-function Row({ item: i, tab, now }: { item: InboxItem; tab: InboxTab; now: number }) {
+function Row({
+  item: i,
+  tab,
+  now,
+}: {
+  item: InboxItem;
+  tab: InboxTab;
+  now: number;
+}) {
   const reason = i.reasons[0];
   const ci = ciOf(i.ci);
-  const when = tab === "waiting" ? i.since : tab === "closed" ? i.closedAt : i.updatedAt;
+  const when =
+    tab === "waiting" ? i.since : tab === "closed" ? i.closedAt : i.updatedAt;
   return (
     <tr className={i.draft ? "draft-pr" : undefined}>
       <td>
@@ -106,16 +132,18 @@ function Row({ item: i, tab, now }: { item: InboxItem; tab: InboxTab; now: numbe
           {i.owner}/{i.name}#{i.number}
         </span>{" "}
         <Link to={pullPath(i.owner, i.name, i.number)}>{i.title}</Link>
-        <a
-          className="external-mark"
-          href={i.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          title="On GitHub"
-          aria-label={`${i.owner}/${i.name}#${i.number} on GitHub (opens in a new tab)`}
-        >
-          ↗
-        </a>
+        {githubLink(i.url) !== null && (
+          <a
+            className="external-mark"
+            href={githubLink(i.url) ?? undefined}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="On GitHub"
+            aria-label={`${i.owner}/${i.name}#${i.number} on GitHub (opens in a new tab)`}
+          >
+            ↗
+          </a>
+        )}
         {i.draft && <span className="tag">draft</span>}
         <LabelChips labels={i.labels} />
       </td>
@@ -123,14 +151,20 @@ function Row({ item: i, tab, now }: { item: InboxItem; tab: InboxTab; now: numbe
       <td>
         {reason === undefined ? (
           <span className="mute">—</span>
-        ) : reason.url !== null ? (
-          <a href={reason.url} target="_blank" rel="noopener noreferrer">
+        ) : githubLink(reason.url) !== null ? (
+          <a
+            href={githubLink(reason.url) ?? undefined}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
             {reason.text}
           </a>
         ) : (
           reason.text
         )}
-        {i.reasons.length > 1 && <span className="mute"> (+{i.reasons.length - 1})</span>}
+        {i.reasons.length > 1 && (
+          <span className="mute"> (+{i.reasons.length - 1})</span>
+        )}
       </td>
       <td className="data mute" title={when ?? undefined}>
         {age(when, now)}

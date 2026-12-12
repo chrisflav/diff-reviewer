@@ -155,6 +155,9 @@ structure JobRow where
       JSON array of `{"id", "addressed", "note"}` — whether the code it reviewed addresses it
       (`0013`). None when it was shown none, or said nothing of them. -/
   previous_comments : Option String
+  /-- The ids of the operator's earlier comments `agent show` offered the agent (`0013`), a JSON
+      array: what its report is checked against. -/
+  previous_offered : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -591,6 +594,13 @@ structure InboxPullRow where
   dirty : Bool
   /-- Why the last read of it failed, until one succeeds. -/
   error : Option String
+  /-- How many of the threads the operator started are in each status, as of the last read
+      (`Inbox.ThreadCounts`, JSON): what the inbox's list shows without reading `threads`. -/
+  thread_counts : Option String
+  /-- Reads that failed in a row, and when the next may be tried: each failure doubles the wait,
+      so that one pull request GitHub will not answer for does not hold up the others. -/
+  failures : Option Int
+  retry_at : Option String
   deriving Repr
 
 /-- How far the inbox's sync has got with one registered repository (`0013`): when its searches
@@ -608,6 +618,10 @@ structure InboxSyncRow where
   error : Option String
   reset_at : Option String
   updated_at : String
+  /-- Discovery's failures in a row other than for a rate limit, and when it may be tried again:
+      each doubles the wait. -/
+  failures : Option Int
+  retry_at : Option String
   deriving Repr
 
 /-- Calibration's jobs are found by their kind, among every review the platform has made. -/
@@ -1024,6 +1038,7 @@ def migration0013 : Db.Migration.Migration where
   steps := [
     .addColumn "repo" "re_review_triggers" { type := .text, nullable := true },
     .addColumn "review_job" "previous_comments" { type := .text, nullable := true },
+    .addColumn "review_job" "previous_offered" { type := .text, nullable := true },
     .createTable "inbox_pull"
       { columns := .ofList
           [("owner", { type := .text, nullable := false }),
@@ -1051,7 +1066,10 @@ def migration0013 : Db.Migration.Migration where
            ("fetched_updated_at", { type := .text, nullable := true }),
            ("synced_at", { type := .text, nullable := true }),
            ("dirty", { type := .bool, nullable := false }),
-           ("error", { type := .text, nullable := true })],
+           ("error", { type := .text, nullable := true }),
+           ("thread_counts", { type := .text, nullable := true }),
+           ("failures", { type := .int, nullable := true }),
+           ("retry_at", { type := .text, nullable := true })],
         primaryKey := ["owner", "name", "number"] },
     .createTable "inbox_sync"
       { columns := .ofList
@@ -1062,7 +1080,9 @@ def migration0013 : Db.Migration.Migration where
            ("teams_at", { type := .text, nullable := true }),
            ("error", { type := .text, nullable := true }),
            ("reset_at", { type := .text, nullable := true }),
-           ("updated_at", { type := .text, nullable := false })],
+           ("updated_at", { type := .text, nullable := false }),
+           ("failures", { type := .int, nullable := true }),
+           ("retry_at", { type := .text, nullable := true })],
         primaryKey := ["owner", "name"] }]
 
 /-- The migrations, in the order they are applied. Appended to, never edited. -/

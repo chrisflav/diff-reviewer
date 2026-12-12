@@ -982,7 +982,7 @@ follow")])
     let sync ← Inbox.findSync repo.owner repo.name
     repos := repos.push (sync.toJson.setObjVal! "reReviewTriggers"
       (.arr (repo.reReviewTriggers.map (Json.str ·.toString)).toArray))
-    for t in ← Inbox.ofRepo repo.owner repo.name do
+    for t in ← Inbox.ofRepo repo.owner repo.name (threads := false) do
       let state := (Inbox.status me sync.teams repo.reReviewTriggers t).state
       if state == "none" then continue
       if t.state != "open" && !t.closedAt.any (· ≥ cutoff) then continue
@@ -1053,7 +1053,8 @@ private def refreshReply (st : State) (owner name number : String) : IO Reply :=
       | return .error "DIFF_REVIEWER_GITHUB_LOGIN is not set: the inbox follows nobody" .conflict
     match ← InboxSync.refreshOne gh (st.services.limits.inbox me) repo n with
     | .ok _ => pullReply st owner name number
-    | .error why => return .error why .badGateway
+    | .error (.missing why) => return .error why .notFound
+    | .error (.failed why) => return .error why .badGateway
 
 /-- Every route under `/api/v1/`, with the methods it answers. `DiffReviewerTest.Server` checks
     this against `docs/openapi.json`, so a route without a spec entry fails the suite. -/
@@ -1400,8 +1401,8 @@ whether the code at the head commit addresses it, and report every one in the su
 points again as comments of your own."
 
 /-- The assessments of `previousComments` in submission `j` of `job`'s review, checked against
-    the comments `agent show` offers (`Inbox.assessmentsOfJson`), as the job stores them; none
-    when it has none. -/
+    the comments `agent show` offered this job (`Job.previousOfferedRaw`) and offers now
+    (`Inbox.assessmentsOfJson`), as the job stores them; none when it has none. -/
 private def assessmentsOf (st : State) (job : Job) (category : Option String) (j : Json) :
     IO (Except String (Option String)) := do
   match j.getObjVal? "previousComments" with
@@ -1410,7 +1411,8 @@ private def assessmentsOf (st : State) (job : Job) (category : Option String) (j
     if category.isSome then
       return .error s!"'previousComments': this review covers the category '{category.getD ""}' \
 only; the general review reports on the earlier comments"
-    let (_, offered) ← previousCommentsOf st job none
+    let (_, now) ← previousCommentsOf st job none
+    let offered := offeredIds job.previousOfferedRaw ++ now
     return (Inbox.assessmentsOfJson v offered).map fun as_ =>
       some (Json.arr (as_.map (·.toJson))).compress
 
@@ -1479,7 +1481,9 @@ submit with `prType` `{t}`.")
     a.setObjVal! "incremental" incremental
       |>.setObjVal! "instructions"
         (instructions ++ incrementalInstructions (j.incrementalSince.getD ""))
-  let (previous, _) ← previousCommentsOf st job (scope.bind (·.category.map (·.name)))
+  let (previous, offered) ← previousCommentsOf st job (scope.bind (·.category.map (·.name)))
+  -- What the submission is checked against, whatever becomes of the threads before it.
+  Platform.addPreviousOffered job.id offered
   let answer (j : Job) : Json :=
     let a := (answer j).setObjVal! "previousComments" (.arr previous)
     if previous.isEmpty then a else
