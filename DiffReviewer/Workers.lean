@@ -173,6 +173,10 @@ structure Services where
       answered: each is asked once a process, so that one GitHub refuses does not hold up the
       rest on every pass. -/
   labelsTried : IO.Ref (List String)
+  /-- Whether `agent show` lists the references a run may read without their text, which the agent
+      reads one at a time (`agent reference`, of an agent image that has it), rather than giving
+      their text (`DIFF_REVIEWER_AGENT_REFERENCES`, `inline` by default). -/
+  referencesOnRequest : Bool := false
 
 def Services.new (github : Option GitHub.Client := none)
     (orchestra : Option Orchestra.Client := none)
@@ -207,6 +211,9 @@ structure Scope where
   sub      : Fanout.SubRun
   /-- The category it reviews, with what belongs in it; `none` for the default review. -/
   category : Option Category
+  /-- The concern that category is, with what the job's type adds to it; `none` for a plain
+      category, and for the default review. -/
+  concern  : Option (Concern × String) := none
   /-- The categories the other sub-runs review. -/
   others   : List String
   /-- What its agent names it by: `<job>.<key>`, and `<job>.<key>.<n>` for its `n`th run. -/
@@ -308,8 +315,10 @@ repository's trusted reviewers wrote on other pull requests — but do not copy 
   | none =>
     s!"3. Pick the pull request type, of the `prTypes` it printed, whose description fits the \
 change, and review the change by that type's `rubric` together with the `instructions` (with no \
-`prTypes`, by the `instructions` alone). Give every inline comment {severity} and a `category`: \
-one of that type's `categories`, or, when it lists none, a word or two of your own. {style}"
+`prTypes`, by the `instructions` alone), and by each of the type's `concerns`, when it lists \
+any, in order, as the instructions' section on them says. Give every inline comment {severity} \
+and a `category`: one of that type's `categories`, or, when it lists none, a word or two of your \
+own. {style}"
   | some sc =>
     let n := sc.others.length + 1
     let side := if n == 1 then "This review is run on its own, as a fan-out review of no \
@@ -320,9 +329,11 @@ none)"
     match sc.category with
     | some c =>
       let what := if c.description.trimAscii.isEmpty then "" else s!" — {c.description}"
+      let rubric := if sc.concern.isSome then s!", and by the rubric of `{c.name}` the \
+instructions end with, check by check," else ""
       s!"3. {side} Yours covers only the category `{c.name}`{what}. Review the change by the \
-`instructions` and {typeLine} only as they bear on `{c.name}`, and leave everything else to the \
-other reviews. Give every inline comment the `category` `{c.name}` and {severity}. {style}"
+`instructions` and {typeLine} only as they bear on `{c.name}`{rubric} and leave everything else \
+to the other reviews. Give every inline comment the `category` `{c.name}` and {severity}. {style}"
     | none =>
       let others := if sc.others.isEmpty then "" else
         s!" The others each cover one category: {", ".intercalate (sc.others.map (s!"`{·}`"))}; \
@@ -628,18 +639,33 @@ about this change, in your own words. With no examples, write plainly and briefl
 /-- The instructions of a repository that does not check suggestions, the default. -/
 def instructions : String := instructionsWith false
 
+/-- What the `instructions` say of the `references`: given whole beside them, or listed, each to
+    be read with `agent reference`. -/
+def referencesInstructions (slug : String) (pr : Nat) (ref : String) (onRequest : Bool) :
+    String :=
+  let what := "\n\n# References\n\n`references` lists the documents the rubric points to by \
+name — a naming convention, a style guide — each with what it is for."
+  if onRequest then
+    s!"{what} Read one with `diff-reviewer agent reference {slug} {pr} <name> --job {ref}` before \
+you judge what it governs, and cite its rule in a comment only where the author needs it; read \
+none that the change gives no occasion for."
+  else
+    s!"{what} Each is given whole, as its `text`: read the one a check points to before you judge \
+what it governs, and cite its rule in a comment only where the author needs it."
+
 /-- The `instructions` of `GET /api/agent/v1/…/pulls/{pr}`: how to review, then the repository's
-    default rubric, when it has one, then its style notes, when it has them. The pull request
-    types, each with its own rubric, are beside them in `prTypes`, and the examples of its style
-    in `examples`. -/
+    default rubric, when it has one, then `extra` — the concerns of the review, and what is said
+    of the references — then its style notes, when it has them. The pull request types, each with
+    its own rubric, are beside them in `prTypes`, and the examples of its style in `examples`. -/
 def instructionsFor (doc : Option Rubric) (styleNotes : String := "")
-    (checkSuggestions := false) : String :=
+    (checkSuggestions := false) (extra : String := "") : String :=
   let instructions := instructionsWith checkSuggestions
   let withRubric := match doc with
     | some d =>
       if d.defaultRubric.trimAscii.isEmpty then instructions
       else instructions ++ "\n\n# The repository's rubric\n\n" ++ d.defaultRubric
     | none => instructions
+  let withRubric := withRubric ++ extra
   if styleNotes.trimAscii.isEmpty then withRubric
   else withRubric ++ "\n\n# How reviews of this repository are written\n\n" ++ styleNotes
 
@@ -651,10 +677,20 @@ def scopeInstructions (scope : Scope) : String :=
   match scope.category with
   | some c =>
     let what := if c.description.trimAscii.isEmpty then "" else s!" ({c.description})"
+    let rubric := match scope.concern with
+      | none => ""
+      | some (k, note) =>
+        let refs := if k.references.isEmpty then "" else
+          s!"\n\nReferences: {", ".intercalate (k.references.map (s!"`{·}`"))}."
+        let body := if k.rubric.trimAscii.isEmpty then "" else s!"\n\n{k.rubric}"
+        let add := if note.trimAscii.isEmpty then "" else
+          s!"\n\n### For this type of pull request\n\n{note}"
+        s!"\n\n## The rubric of `{c.name}`\n\nWork through its checks in order, against the \
+whole change.{refs}{body}{add}"
     s!"\n\n# This review's scope\n\nThis review is one of several of the change, run side by \
 side and merged by the platform. It covers only the category `{c.name}`{what}: review the change \
 for that alone, and give every inline comment the `category` `{c.name}`; leave everything else to \
-the other reviews.{others} Submit with `prType` as `prType` names it here."
+the other reviews.{others} Submit with `prType` as `prType` names it here.{rubric}"
   | none =>
     s!"\n\n# This review's scope\n\nThis review is one of several of the change, run side by \
 side and merged by the platform. It is the general review: what matters that no category of the \
@@ -664,8 +700,8 @@ others covers.{others} Submit with `prType` as `prType` names it here."
     document's for a review of none. -/
 def categoryOf (doc : Rubric) (prType : Option String) (name : String) : Option Category :=
   match prType.bind doc.findType? with
-  | some t => t.categories.find? (·.name == name)
-  | none => (doc.prTypes.flatMap (·.categories)).find? (·.name == name)
+  | some t => (doc.allCategories t).find? (·.name == name)
+  | none => doc.everyCategory.find? (·.name == name)
 
 /-- The scope of each of `subs`, the sub-runs of `job`, under the rubric the job fanned out by (at
     its pinned commit); named for the run about to be queued (`next`), or for the latest. -/
@@ -678,7 +714,9 @@ def scopesOf (s : Services) (job : Job) (subs : Array Fanout.SubRun) (next := tr
   return subs.map fun sub =>
     let category := sub.category.map fun name =>
       ((doc.bind (categoryOf · job.prType name)).getD { name })
-    { sub, category, others := match sub.category with
+    { sub, category
+      concern := (doc.bind fun d => sub.category.bind (d.concernOf job.prType ·))
+      others := match sub.category with
         | some c => cats.filter (· != c)
         | none => cats
       ref := if next then sub.agentIdFor (sub.attempts + 1) else sub.agentId }

@@ -6,7 +6,7 @@
  * Pure functions only, so that what the pages do can be checked without a browser.
  */
 
-import type { RubricProposal, RubricProposalDiff } from "./api";
+import type { ConcernUse, RubricProposal, RubricProposalDiff } from "./api";
 
 /** The statuses of a proposal job still to write its proposal; mirrors `liveStatuses` in Lean. */
 export const LIVE_PROPOSAL_JOB = ["pending", "queued", "running"];
@@ -46,7 +46,14 @@ export function rubricUnchanged(d: RubricProposalDiff): boolean {
     (d.fanout ?? null) === null &&
     d.typesAdded.length === 0 &&
     d.typesRemoved.length === 0 &&
-    d.typesChanged.length === 0
+    d.typesChanged.length === 0 &&
+    (d.defaultReferences ?? null) === null &&
+    (d.concernsAdded ?? []).length === 0 &&
+    (d.concernsRemoved ?? []).length === 0 &&
+    (d.concernsChanged ?? []).length === 0 &&
+    (d.referencesAdded ?? []).length === 0 &&
+    (d.referencesRemoved ?? []).length === 0 &&
+    (d.referencesChanged ?? []).length === 0
   );
 }
 
@@ -60,6 +67,16 @@ export function diffCounts(d: RubricProposalDiff): string {
   if (d.typesAdded.length > 0) parts.push(`${n(d.typesAdded.length, "type", "types")} added`);
   if (d.typesRemoved.length > 0) parts.push(`${n(d.typesRemoved.length, "type", "types")} removed`);
   if (d.typesChanged.length > 0) parts.push(`${n(d.typesChanged.length, "type", "types")} changed`);
+  const counted = (k: number, one: string, many: string, what: string) => {
+    if (k > 0) parts.push(`${n(k, one, many)} ${what}`);
+  };
+  counted((d.concernsAdded ?? []).length, "concern", "concerns", "added");
+  counted((d.concernsRemoved ?? []).length, "concern", "concerns", "removed");
+  counted((d.concernsChanged ?? []).length, "concern", "concerns", "changed");
+  counted((d.referencesAdded ?? []).length, "reference", "references", "added");
+  counted((d.referencesRemoved ?? []).length, "reference", "references", "removed");
+  counted((d.referencesChanged ?? []).length, "reference", "references", "changed");
+  if ((d.defaultReferences ?? null) !== null) parts.push("the default rubric's references");
   if (d.styleNotes !== null) parts.push("the style notes");
   return parts.length === 0 ? "no changes" : parts.join(", ");
 }
@@ -298,4 +315,19 @@ export function parseRationale(md: string): Block[] {
   }
   flush();
   return out;
+}
+
+/**
+ * What a type adds to each concern, changed: a note before and after, for each concern whose note
+ * differs (one the type starts or stops using shows its note against nothing).
+ */
+export function noteChanges(
+  before: ConcernUse[],
+  after: ConcernUse[],
+): { name: string; before: string; after: string }[] {
+  const names = [...new Set([...before, ...after].map((u) => u.name))];
+  const noteIn = (us: ConcernUse[], n: string) => us.find((u) => u.name === n)?.note ?? "";
+  return names
+    .map((name) => ({ name, before: noteIn(before, name), after: noteIn(after, name) }))
+    .filter((c) => c.before !== c.after);
 }

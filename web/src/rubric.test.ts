@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { RubricView } from "./api";
 import {
+  bytesText,
   categoriesFor,
+  concernUsers,
   categoryProblem,
   commentCategoryProblem,
   commitTitle,
@@ -61,6 +63,57 @@ const view: RubricView = {
   derivedFrom: [],
   derivedFromPulls: [],
 };
+
+describe("concerns", () => {
+  const d: RubricDoc = {
+    defaultRubric: "",
+    prTypes: [
+      {
+        name: "feature",
+        description: "",
+        rubric: "",
+        categories: [{ name: "style", description: "" }],
+        concerns: [
+          { name: "correctness", note: "" },
+          { name: "naming", note: "Check the new names." },
+        ],
+      },
+      { name: "rename", description: "", rubric: "", categories: [], concerns: [] },
+      {
+        name: "docs",
+        description: "",
+        rubric: "",
+        categories: [],
+        concerns: [{ name: "naming", note: "" }],
+      },
+    ],
+  };
+
+  it("are categories of the types that use them, after their own", () => {
+    expect(categoriesFor(d, "feature")).toEqual(["style", "correctness", "naming"]);
+    expect(categoriesFor(d, "docs")).toEqual(["naming"]);
+    expect(categoriesFor(d, "rename")).toEqual([]);
+    expect(categoriesFor(d, null)).toEqual(["style", "correctness", "naming"]);
+  });
+
+  it("are listed with the types that use them", () => {
+    expect(concernUsers(d, "naming")).toEqual(["feature", "docs"]);
+    expect(concernUsers(d, "correctness")).toEqual(["feature"]);
+    expect(concernUsers(d, "gone")).toEqual([]);
+  });
+
+  it("know their fields from the front matter of a newer build", () => {
+    expect(typeExtras(d.prTypes[0]!)).toEqual([]);
+  });
+});
+
+describe("bytesText", () => {
+  it("says a size as the check does", () => {
+    expect(bytesText(812)).toBe("812 B");
+    expect(bytesText(1024)).toBe("1.0 KiB");
+    expect(bytesText(14540)).toBe("14.2 KiB");
+  });
+});
 
 describe("categoriesFor", () => {
   it("answers the type's categories, or none for a type that lists none: free text", () => {

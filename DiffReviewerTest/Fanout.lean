@@ -99,8 +99,8 @@ def theFanoutIsPlanned : Test := do
     ++ checkEq (str? (diffJson doc { doc with prTypes := doc.prTypes.map fun t =>
         { t with fanout := false } }) ["typesChanged"])
       (some "[{\"categoriesAdded\":[],\"categoriesChanged\":[],\"categoriesRemoved\":[],\
-\"description\":null,\"fanout\":{\"after\":false,\"before\":true},\"name\":\"feature\",\
-\"rubric\":null}]")
+\"concerns\":null,\"description\":null,\"fanout\":{\"after\":false,\"before\":true},\
+\"name\":\"feature\",\"references\":null,\"rubric\":null}]")
       "a type whose fanout alone changed is changed"
     ++ checkEq (Fanout.keysOf ["Correctness", "naming!", "default", "42", "naming?", ""])
       ["default", "correctness", "naming", "default-2", "c42", "naming-2", "c"] "the keys"

@@ -249,3 +249,49 @@ describe("ProposalPull", () => {
     expect(html).toContain("#3");
   });
 });
+describe("ProposalDiffView of concern notes", () => {
+  const withNotes: RubricProposalDiff = {
+    defaultRubric: null,
+    typesAdded: [
+      {
+        name: "golf",
+        description: "Shorter proofs.",
+        rubric: "",
+        categories: [],
+        concerns: [
+          { name: "proofs", note: "Shorter is not the goal." },
+          { name: "scope", note: "" },
+        ],
+      },
+    ],
+    typesRemoved: [],
+    typesChanged: [
+      {
+        name: "feature",
+        description: null,
+        rubric: null,
+        categoriesAdded: [],
+        categoriesRemoved: [],
+        categoriesChanged: [],
+        concerns: {
+          before: [{ name: "naming", note: "Check every name." }],
+          after: [{ name: "naming", note: "Check every new name." }],
+        },
+      },
+    ],
+    styleNotes: null,
+  };
+  const html = renderToStaticMarkup(<ProposalDiffView diff={withNotes} />);
+
+  it("shows a changed note before and after", () => {
+    expect(html).toContain("What feature adds to naming");
+    expect(html).toMatch(/class="tl del">.*Check every name\./);
+    expect(html).toMatch(/class="tl add">.*Check every new name\./);
+  });
+
+  it("shows an added type's notes", () => {
+    expect(html).toContain("For proofs");
+    expect(html).toContain("Shorter is not the goal.");
+    expect(html).not.toContain("For scope");
+  });
+});

@@ -1488,6 +1488,7 @@ def agentRoutes : Array (String × Array String) :=
   #[("repos/{owner}/{name}/pulls/{pr}",        #["get"]),
     ("repos/{owner}/{name}/pulls/{pr}/diff",   #["get"]),
     ("repos/{owner}/{name}/pulls/{pr}/review", #["post"]),
+    ("repos/{owner}/{name}/pulls/{pr}/references/{reference}", #["get"]),
     ("repos/{owner}/{name}/proposals/{jobId}", #["get", "post"])]
 
 /-- The segments of an `/api/agent/v1/…` path, checked as `apiSegments` checks them. -/
@@ -1647,8 +1648,21 @@ only; the general review reports on the earlier comments"
     return (Inbox.assessmentsOfJson v offered).map fun as_ =>
       some (Json.arr (as_.map (·.toJson))).compress
 
+/-- A reference as `agent show` lists it: with its text, or, served on request, without. -/
+private def referenceJson (x : Reference) (withText : Bool) : Json :=
+  .mkObj ([("name", (x.name : Json)), ("description", x.description),
+           ("bytes", x.text.utf8ByteSize)] ++
+    (if withText then [("text", (x.text : Json))] else []))
+
+/-- What a run is given of the rubric beyond the default rubric: `extra`, the end of its
+    instructions — its concerns, and what is said of the references — and the `references`. -/
+structure RunRubric where
+  extra      : String := ""
+  references : List Reference := []
+  onRequest  : Bool := false
+
 private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
-    (examples : Array Style.Example) (checkSuggestions := false) : Json :=
+    (examples : Array Style.Example) (checkSuggestions := false) (run : RunRubric := {}) : Json :=
   let doc := rubric.rubric
   .mkObj [("jobId", job.id), ("owner", job.owner), ("name", job.name), ("prNumber", job.prNumber),
           ("headSha", (job.headSha.map Json.str).getD .null),
@@ -1656,10 +1670,41 @@ private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
           ("title", job.title.getD ""),
           ("body", Workers.stripHtmlComments (job.prBody.getD "")),
           ("status", job.statusRaw),
-          ("instructions", Workers.instructionsFor doc rubric.styleNotes checkSuggestions),
-          ("prTypes", .arr (((doc.map (·.prTypes)).getD []).map PrType.toJson).toArray),
+          ("instructions",
+            Workers.instructionsFor doc rubric.styleNotes checkSuggestions run.extra),
+          ("prTypes", .arr ((doc.map fun d => d.prTypes.map d.agentTypeJson).getD []).toArray),
+          ("references", .arr (run.references.map (referenceJson · !run.onRequest)).toArray),
           ("rubricSha", (rubric.sha.map Json.str).getD .null),
           ("examples", .arr (examples.map (·.toJson)))]
+
+/-- What a run of `job` is given of the rubric beyond the default rubric (`RunRubric`): a sub-run,
+    its concern and the references it and the type point to; a run of a fixed type `fixed`, the
+    type's concerns and their references; a run of no type, every concern and every reference a
+    type points to. `ref` is what its agent names the job by. -/
+private def runRubric (st : State) (job : Job) (doc : Option Rubric)
+    (scope : Option Workers.Scope) (fixed : Option String) (ref : String) : RunRubric :=
+  match doc with
+  | none => {}
+  | some d =>
+    let onRequest := st.services.referencesOnRequest
+    let (concernsMd, prType, concerns) : String × Option String × List Concern :=
+      match scope with
+      | some sc => ("", job.prType, (sc.concern.map Prod.fst).toList)
+      | none => (d.concernsMarkdown fixed, fixed, (d.concernsFor fixed).map Prod.fst)
+    let references := d.referencesFor prType concerns
+    let refs := if references.isEmpty then "" else
+      Workers.referencesInstructions s!"{job.owner}/{job.name}" job.prNumber ref onRequest
+    let concernsMd := if concernsMd.isEmpty then "" else "\n\n" ++ concernsMd
+    { extra := concernsMd ++ refs, references, onRequest }
+
+/-- What `answer` weighs, in bytes of JSON — the whole, then its instructions, its types, its
+    references and its examples — for the log: what the agent reads of it, which it is not told. -/
+def promptSizeText (answer : Json) : String :=
+  let size (k : String) : String := match answer.getObjVal? k with
+    | .ok v => bytesText v.compress.utf8ByteSize
+    | .error _ => bytesText 0
+  s!"{bytesText answer.compress.utf8ByteSize}: instructions {size "instructions"}, types \
+{size "prTypes"}, references {size "references"}, examples {size "examples"}"
 
 /-- The type `repo` fixes for its reviews (`Repo.prType`), when `doc` still names it: a type the
     rubric has dropped since is no longer fixed, and the agent picks again. -/
@@ -1694,8 +1739,9 @@ private def agentShow (st : State) (job : Job) (named : Option (Fanout.SubRun ×
         |>.find? (·.sub.id == s.id)).map fun sc => { sc with ref := s.agentIdFor n })
     | none => pure none
   let fixed := fixedType repo rubric.rubric
+  let run := runRubric st job rubric.rubric scope fixed ((scope.map (·.ref)).getD job.id)
   let answer (j : Job) :=
-    let a := agentJobJson j rubric examples repo.checkSuggestions
+    let a := agentJobJson j rubric examples repo.checkSuggestions run
     match scope, fixed with
     | some sc, _ => withScope a j sc
     | none, some t =>
@@ -1731,6 +1777,11 @@ submit with `prType` `{t}`.")
     if notes.isEmpty then a else
     let instructions := (a.getObjValAs? String "instructions").toOption.getD ""
     a.setObjVal! "instructions" (instructions ++ Notes.instructions)
+  -- Built once a reply, and weighed for the log.
+  let respond (j : Job) : IO Reply := do
+    let a := answer j
+    st.services.log s!"agent show of job {(scope.map (·.ref)).getD job.id}: {promptSizeText a}"
+    return .json a
   if let some (s, n) := named then
     if s.status == "queued" && n == s.attempts then
       let _ ← Fanout.update s.id fun _ cur => do
@@ -1738,12 +1789,12 @@ submit with `prType` `{t}`.")
         return { cur with status := "running" }
   -- The notes are of the commit the job is pinned to, as the rubric is: what its score is judged
   -- derived by. The first read starts the job.
-  if job.status? != some .queued then return .json (answer job)
+  if job.status? != some .queued then return ← respond job
   match ← Platform.updateJob job.id fun j => do
       unless j.status? == some .queued do return j
       return { j with statusRaw := JobStatus.running.toString }
   with
-  | .ok j => return .json (answer j)
+  | .ok j => respond j
   | .error _ => return .error "not found" .notFound
 
 /-- The rubric proposal job `id` of `owner/name` an agent is running: a `proposal` job of that
@@ -1965,6 +2016,23 @@ show` first")
   let job ← Workers.afterDraft st.services job
   return .json (.mkObj (submittedJson job (submittedMessage job)))
 
+/-- Reference `name` of the rubric `job` is pinned to, as markdown: what `agent reference` prints.
+    Any reference of the rubric, not only those `agent show` lists: a rubric may point to one in
+    its text. -/
+private def agentReference (st : State) (job : Job) (name : String) : IO Reply := do
+  let rubric ← match ← jobRubric st job with
+    | .ok r => pure r
+    | .error reply => return reply
+  let some x := rubric.rubric.bind (·.findReference? name)
+    | let names := ((rubric.rubric.map (·.references.map (·.name))).getD [])
+      let known := if names.isEmpty then "the rubric has none" else
+        s!"it has {", ".intercalate names}"
+      return .error s!"the rubric has no reference '{name}'; {known}" .notFound
+  let head := if x.description.trimAscii.isEmpty then s!"# {x.name}\n\n"
+    else s!"# {x.name}\n\n{x.description}\n\n"
+  return { status := .ok, body := (head ++ x.text ++ "\n").toUTF8
+         , contentType := "text/markdown; charset=utf-8" }
+
 private def agentRoute (st : State) (r : Req) : IO Reply := do
   -- A rubric proposal's routes take the proposals' agent token, and every other the agent token.
   let proposalRoute := match agentSegments r.path with
@@ -1991,11 +2059,14 @@ private def agentRoute (st : State) (r : Req) : IO Reply := do
       | none => diffReply st job (text := true)
       | some since => rangeDiffReply st job since
   | ["repos", o, n, "pulls", pr, "review"], .post => pull o n pr (agentSubmit st · · r.body)
+  | ["repos", o, n, "pulls", pr, "references", x], .get =>
+    pull o n pr fun job _ => agentReference st job x
   | ["repos", o, n, "proposals", id], .get => proposal o n id (agentProposalShow st)
   | ["repos", o, n, "proposals", id], .post =>
     proposal o n id (agentProposalSubmit st · · r.body)
   | ["repos", _, _, "pulls", _], _ | ["repos", _, _, "pulls", _, "diff"], _
-  | ["repos", _, _, "pulls", _, "review"], _ | ["repos", _, _, "proposals", _], _ =>
+  | ["repos", _, _, "pulls", _, "review"], _ | ["repos", _, _, "proposals", _], _
+  | ["repos", _, _, "pulls", _, "references", _], _ =>
     return .error "method not allowed" .methodNotAllowed
   | _, _ => return .error "not found" .notFound
 

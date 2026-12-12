@@ -147,6 +147,7 @@ ignored.
 | `DIFF_REVIEWER_GITHUB_API` | GitHub's API root, `https://api.github.com` by default. |
 | `DIFF_REVIEWER_RUBRICS_REPO` | The rubrics repository, `owner/name` (`chrisflav/review-rubrics`), read through the GitHub token: see [Rubrics](#rubrics). Unset, reviews have no rubric and there are no rubric proposals (it logs this once). |
 | `DIFF_REVIEWER_RUBRICS_BRANCH` | The branch whose head is the rubrics in use, and that rubric proposals' pull requests are opened into; `main` by default. |
+| `DIFF_REVIEWER_AGENT_REFERENCES` | How `agent show` gives an agent the rubric's [references](#concerns-and-references): `inline` (the default), each with its text; `on-request`, listed by name, description and size, each read with `diff-reviewer agent reference`. Set `on-request` only once the agent image in use has that command and kleis's `reviewer` spec allows its route (see [Behind kleis](#behind-kleis)); an older image cannot read them. |
 | `DIFF_REVIEWER_RUBRICS_MAPPING` | An export's mapping of old rubric versions to commits, loaded on start-up (see [Moving the rubrics out of the database](#moving-the-rubrics-out-of-the-database)). |
 | `DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE` | The platform's second API client token on orchestra, which rubric proposals are queued with (see [On orchestra](#on-orchestra)). Unset, proposal jobs stay `pending`, with why in their `error`. |
 | `DIFF_REVIEWER_ORCHESTRA_URL`, `DIFF_REVIEWER_ORCHESTRA_TOKEN_FILE` | Orchestra, and the platform's API client token on it. Without both, jobs stay `pending` (and the log says so once). Orchestra is always reached directly, never through `HTTPS_PROXY` (its host is curl's `noproxy`): the proxy is kleis, there for GitHub, and the orchestra token is not one kleis should see. Add the host to `NO_PROXY` too, for anything else in the environment. |
@@ -466,6 +467,11 @@ The platform holds no real credential of GitHub, and agents hold none of the pla
   (`task_upstream`, `task_issue`). GitHub is read-only to the agent, so an agent can never post
   anything itself. The extension's setup writes `~/.config/diff-reviewer/agent.json` with the
   platform's URL and the placeholder token `kleis`, which kleis strips and replaces.
+- **References on request.** `GET /api/agent/v1/repos/{o}/{n}/pulls/{pr}/references/{name}`,
+  which `agent reference` asks, is a review route like `…/diff`: the extension must map it to an
+  operation (`read_reference`) that the `reviewer` spec allows for the task's repository and pull
+  request, as it does the others. Until it does, keep `DIFF_REVIEWER_AGENT_REFERENCES` at
+  `inline`.
 - **A proposal agent's side.** A rubric proposal's routes are of the repository and the job, with
   no pull request, and the extension must add them — repository-bound, emitting
   `repository($o, $n)` and no `pull` fact:
@@ -561,11 +567,15 @@ reviewed against.
 
 ```
 acme/widgets/
-  rubric.md            the default rubric; front matter: fanout, types (their order)
+  rubric.md            the default rubric; front matter: fanout, types (their order), references
   style.md             the style notes
   types/
-    feature.md         a pull request type; front matter: description, fanout, categories
-    refactor.md
+    feature.md         a pull request type; front matter: description, fanout, categories,
+    refactor.md          concerns, references
+  concerns/            optional: rubrics shared between types (see below)
+    naming.md          a concern; front matter: description, references
+  references/          optional: documents the rubrics point to
+    naming.md          a reference; front matter: description
 ```
 
 `acme/widgets/rubric.md`:
@@ -612,7 +622,9 @@ the API a user needs.
   and a byte order mark is dropped. The bounds: front matter of at most 64 KiB and 1000 keys and
   items, at most 50 types and 50 categories a type, names of at most 100 characters — two types'
   names must differ in more than case, and `types/` holds nothing but `<type>.md` files, no
-  dotfile — rubrics of at most 64 KiB, style notes of at most 16 KiB.
+  dotfile — rubrics of at most 64 KiB, style notes of at most 16 KiB. `concerns/` and
+  `references/` are read as `types/` is, and bounded as
+  [Concerns and references](#concerns-and-references) says.
 - **What to write.** The *default rubric* is what every review of the repository should look at:
   the conventions a maintainer checks first, what the repository cares about and what it does not.
   A *pull request type* is a kind of change that is reviewed differently: its `description` says
@@ -648,8 +660,10 @@ the API a user needs.
   one commit for all its jobs when it is made — or, made before the rubrics repository was read,
   when its first job is queued after. Running a failed review again pins it anew.
 - **How agents use them.** `agent show` gives the agent the default rubric at the end of its
-  `instructions`, then the style notes, the types in `prTypes`, each with its rubric and
-  categories, and the commit they are of (`rubricSha`). The agent picks the type that fits,
+  `instructions`, then the concerns of the review, then the style notes; the types in `prTypes`,
+  each with its rubric and categories (its concerns among them), the references the review may
+  read (`references`), and the commit they are of (`rubricSha`). The log says what all of that
+  weighs, each time it is read; the agent is not told. The agent picks the type that fits,
   reviews by its rubric, and gives every comment a `severity` — `nit`, `minor`, `major` or
   `blocker` — and a `category`. Its submission must name one of the types as `prType` (or `null`
   when there are none), and each category must be one of that type's — or is free text when that
@@ -669,6 +683,78 @@ the API a user needs.
   calibration, the categories of style examples — and are not part of what is posted: a posted
   review stays in the operator's plain style, which [Review style](#review-style) is how the
   agent learns.
+
+### Concerns and references
+
+A type's rubric that asks one run to check correctness, naming, placement, proofs and
+documentation at once reads better as one rubric per concern, each an ordered list of checks, and
+most of them are the same for several types. So a rubrics directory may hold:
+
+- **Concerns**, `concerns/<concern>.md`: in its front matter a `description`, a line saying what
+  belongs in it, and `references`; in its body its rubric — best a numbered list of checks, each
+  saying what to look at, how to look for it in the checkout, how severe it is and what the
+  comment should be. A type uses a concern by naming it in its `concerns`, a list of names, or a
+  mapping of each name to what the type adds to its rubric for that type:
+
+  ```markdown
+  ---
+  description: Adds new definitions or theorems.
+  categories:
+    style: Style-guide points the linters do not catch.
+  concerns:
+    correctness:
+    naming: |
+      A new name is checked against the neighbouring declarations first.
+  references: [style-guide]
+  ---
+  ```
+
+  A concern a type uses is one of its categories, after its own `categories`, described by the
+  concern's `description`: a comment is filed under it, calibration counts by it, filters show
+  it, and a fan-out runs a sub-run of it. A plain category with the name of a concern, in any
+  type, is refused: comments under the two could not be told apart.
+- **References**, `references/<reference>.md`: in its front matter a `description`; in its body
+  the text — a naming convention, a style guide, a deprecation policy, distilled from the
+  repository's own documentation. `rubric.md`, a type and a concern point to the ones they rely on
+  by `references`, a list of names; a name that is not there is an error in the file naming it,
+  at its line.
+- **What a run is given.** A review of no fan-out is one run: its `instructions` hold every
+  concern of its type, in the type's order, as an ordered checklist — a section a concern, its
+  rubric, then what the type adds — told to go through them one at a time and to read its
+  comments together before submitting: merge two that make one point, drop one not worth the
+  author's time, hold each to the style notes. With no type fixed, the agent picks one, and the
+  instructions hold every concern a type uses, once, each saying the types it is for and what each
+  adds. Beside them, `references` lists the references the default rubric, the type (or every
+  type) and its concerns point to. With fan-out, a concern's sub-run is told its concern's whole
+  rubric and the type's note, not a line of description, and given only the references it and
+  the type point to; the general sub-run gets no concern.
+- **References inline or on request.** By default each reference is given whole, as its `text`:
+  the agent image deployed now (0.2.0) only prints what `agent show` answers. Set
+  `DIFF_REVIEWER_AGENT_REFERENCES=on-request` once the image has `diff-reviewer agent reference
+  <owner/repo> <pr> <name> --job <id>` (`GET /api/agent/v1/repos/{o}/{n}/pulls/{pr}/references/
+  {name}`, any reference of the job's rubric, as markdown) and kleis allows the route: `agent
+  show` then lists them by name, description and size, and the agent reads the ones a check points
+  to. Rubrics change nothing for it.
+- **Bounds.** A concern's rubric is at most 32 KiB, all concerns' 128 KiB together, at most 30
+  of them; a reference at most 32 KiB, all 128 KiB together, at most 30; a type's note on a
+  concern at most 16 KiB; a concern's or a reference's description at most 1 KiB; a type's
+  categories and concerns together at most 50. Every problem of a directory is said at once, in
+  the file it is in.
+- **Size.** `diff-reviewer rubrics check` prints, for each type and for a review of no type, what
+  a run is given — the rubric, its concerns, its references, in bytes — and how many runs a type
+  that fans out makes. The rubric page and `GET …/rubrics` (`runSizes`) show the same, and the
+  log says what each `agent show` weighs.
+- **An older platform.** A platform without them (0.4.1, and any release before the one that
+  adds them) leaves `concerns/` and `references/` unread and
+  keeps a type's `concerns` and `references` as front matter it does not know: the reviews would
+  run without them, and a comment filed under a concern would be refused, unless the type lists
+  no categories at all. **Merge a rubric that uses them into the rubrics branch only once a
+  platform that reads them is deployed.** A snapshot an older platform kept of a commit still
+  reads, without its concerns and references, and is read again from GitHub by a job pinned to it
+  and by the next pass over the branch, when the commit is its head or the last that read.
+- **Written back as written.** A proposal accepted writes descriptions double-quoted and a note
+  of several lines as a `|` block, as they are written by hand, so that it changes only the
+  files it changes.
 
 **Merge rights on the rubrics repository are control over reviews.** Everything in it goes into
 the agents' prompts: whoever can merge to its branch decides what every review looks at, and what
@@ -1097,6 +1183,11 @@ categories:
 ---
 ```
 
+- **Cost.** Every sub-run is a paid agent run, each reading the whole change: a review that fans
+  out over `n` categories and concerns costs about `n + 1` single runs. A type with ten concerns
+  fans out to eleven. Leave fan-out off unless the reviews of one run show that it misses what a
+  narrower run finds, and turn it on for one type, by its front matter and the repository's fixed
+  `prType`, rather than for the document.
 - **The type is fixed per repository.** The agent picks a pull request's type while it reviews it,
   which is too late: the sub-runs, one per category of the type, are queued before any agent has
   read the change. Of the ways out — a cheap classifying run first, then the fan-out; fanning out
@@ -1113,7 +1204,8 @@ categories:
   review), and its prompt names it so: `--job <job>.<key>`, sent as `X-Diff-Reviewer-Job`. The
   agent API binds every request to the job and the sub-run: the job alone is refused (`409`), and
   a sub-run must be queued or running. `agent show` gives it the rubric at the commit the job
-  fanned out under, its scope (`subRun`, and at the end of its `instructions`) and the type (`prType`). Its
+  fanned out under, its scope (`subRun`, and at the end of its `instructions`, with its concern's
+  whole rubric when its category is a concern) and the type (`prType`). Its
   submission is a partial review, checked as a review is, with every comment of its category for a
   category's sub-run, and kept on the sub-run. A run that ends without a submission is run once
   more (`<job>.<key>.2`, which its agent is named by too), charged against the day's cap like the
@@ -1452,7 +1544,12 @@ person's change not, by style notes alone, and by pull request — left out; the
 own posts kept out of the samples; the job header required — fan-out: planned from the fixed type or the document, queued as sub-runs
 under their own external ids and cancelled with their job, each bound to its job and itself on the
 agent API, merged by the rules above, one failing and all failing, run again, `maxFanout` and the
-day's cap, and calibration scored on the merged draft — incremental re-review: the context of the
+day's cap, and calibration scored on the merged draft — concerns and references: read from
+their files with every error in the file naming what is missing, bounded one by one and together,
+a concern a category of the types that use it, written back and diffed, the ordered checklist a
+run is given and its size, the references whole or listed and `agent reference` reading one, a
+sub-run told its own concern's rubric, and a snapshot an older reader kept read again —
+incremental re-review: the context of the
 posted review and the commits since, the diff since bound to the job, comments only on it, the
 follow-up line in the draft, posting refused unchecked, the decision made once, a force-push and
 a refused compare reviewed in full, GitHub not answering waited on once, and the setting —

@@ -16,3 +16,4 @@ import DiffReviewerTest.Inbox
 import DiffReviewerTest.Interdiff
 import DiffReviewerTest.Runs
 import DiffReviewerTest.PostActions
+import DiffReviewerTest.Concerns
