@@ -114,7 +114,8 @@ checked when a review fans out — `--max-calibration-jobs-per-day` (default 20)
 jobs runs make (and their retries) per repository, apart from it, `--github-reserve` (default 500)
 the GitHub requests calibration imports leave for discovery and posting, `--max-proposals-per-day`
 (default 2) the rubric proposals a person may ask for per repository, and `--max-diff-bytes`
-(default 5242880) the diff reviewed.
+(default 5242880) the largest diff the platform reads: the diff a job reviews, and each of the
+pull request diffs the inbox compares for "Changes since your last review".
 
 Releases (`v*` tags) attach a Linux x86_64 binary and its sha256 to the GitHub release; it runs on
 Debian bookworm and newer. They also publish the image review tasks run in on orchestra,
@@ -1248,13 +1249,38 @@ to them or asking for their review, on every registered repository, and whose mo
   each thread. A [fan-out](#fan-out)'s general sub-run reports them; a category's is shown none.
 - **The pages.** The inbox is the front-end's landing page, with a tab for each state; a pull
   request's page (`/pulls/{owner}/{name}/{number}`) has its lifecycle, the operator's reviews and
-  the platform's set apart and linked to their jobs, their threads with what became of each, the
-  diff since their last review, and a button for an agent's review. The routes:
-  `GET /api/v1/inbox`, `GET /api/v1/pulls/{owner}/{name}/{number}` (and `…/changes`, the diff since
-  the operator's last review), and `POST …/refresh`, which reads the pull request now, whether or
+  the platform's set apart and linked to their jobs, their threads with what became of each, what
+  the author changed since their last review, and a button for an agent's review. The routes:
+  `GET /api/v1/inbox`, `GET /api/v1/pulls/{owner}/{name}/{number}` (and `…/changes`, what changed
+  since the operator's last review), and `POST …/refresh`, which reads the pull request now, whether or
   not the inbox has it yet — not again within 30 seconds of the last read, and a number GitHub has
   no pull request for is a `404` and not kept. Drafts are shown as any other pull request, marked
   *draft*: a draft the operator is involved in is theirs to know of.
+- **Changes since the last review.** Not the diff `since...head`: when the author merged the base
+  branch in, or rebased, that holds every change the base had in between. It is the interdiff of
+  the pull request's diff at the commit reviewed (`B₀...since`, `B₀` its merge base with the base
+  branch) and its diff now (`B₁...head`), file by file over the files either touches — a file
+  neither touches changed only on the base. Where the base did not change a file (`B₀ = B₁`), it
+  is the diff of `since` and `head`. Where it did, the author's change at the review is carried
+  onto the new base as a three-way merge carries it, and diffed with `head`; the page names the
+  file. A change of the author's that touches or adjoins one of the base's is not carried: the
+  file is named, with a link to GitHub's comparison, and nothing of it is shown, so that no change
+  of the base is ever shown as the author's. A renamed file is compared with its source at each
+  merge base, the rename one diff shows paired with a deletion and an addition in the other, so a
+  change the base made to the source is the base's; the source is no file of its own. A file
+  moved from different sources at the review and now is named, not shown. A move shown as a
+  deletion and an addition in both diffs is git's judgement that it is no rename: where the base
+  changed the deleted file, an added file like it that the author changed since is named, not
+  shown. A file
+  deleted at the review and still is not named. The page says when the base was merged in or
+  rebased onto, and lists the commits since but the base's, saying so when GitHub listed only the
+  newest. Reads: GitHub's compare of `since...head`
+  (its commits, up to three pages), two compares for the merge bases, one more for the pull
+  request's own commits when the base moved, the two pull request diffs (`.diff` compares, cached
+  as a job's diff is), and at most two files a file (`GET /repos/{owner}/{name}/contents/{path}?ref=`)
+  — none for a file whose two pull request diffs name the same blobs. More than 100 files to read,
+  or a diff past `--max-diff-bytes`, is said as too large, beside the commits. The answer is cached
+  by the base, `since`, `head` and the limit, unless part of it stands in for a read that failed.
 - **Its limits.** The timeline is the last 100 events: an older one is not shown, and a trigger
   whose event is older than that is missed, but for the operator's own reviews, which are read
   apart. A thread with more than 50 comments is read in part, its first and its latest, and the

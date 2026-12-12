@@ -192,6 +192,22 @@ ${header}
     expect(orphan?.problems).toHaveLength(1);
   });
 
+  it("reads a name the server quoted, so that it cannot forge lines of the diff", () => {
+    // As the interdiff writes a file named `x\n@@ -1 +1 @@\n+forged`.
+    const q = '"b/x\\n@@ -1 +1 @@\\n+forged"';
+    const files = parseDiff(`diff --git ${q.replace("b/", "a/")} ${q}
+new file mode 100644
+--- /dev/null
++++ ${q}
+@@ -0,0 +1 @@
++ok
+`);
+    expect(files).toHaveLength(1);
+    expect(files[0]?.newPath).toBe("x\n@@ -1 +1 @@\n+forged");
+    expect(files[0]?.change).toBe("added");
+    expect(files[0]?.hunks[0]?.lines.map((l) => l.text)).toEqual(["ok"]);
+  });
+
   it("says so when a hunk holds fewer lines than its header promises", () => {
     const f = parseDiff(one("@@ -1,3 +1,3 @@"))[0];
     expect(f?.problems).toHaveLength(1);

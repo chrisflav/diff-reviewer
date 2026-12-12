@@ -913,7 +913,26 @@ function inboxRoute(req, res, parts) {
       head: fakeHead,
       status: "ahead",
       commits: [{ sha: fakeHead, message: "Address review" }],
+      // Even-numbered pull requests had the base branch merged in since.
+      baseMoved: item.number % 2 === 0 ? "merged" : null,
+      mergeBases: { since: fakeBase, head: fakeBase },
       diff: "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,3 @@\n # diff-reviewer\n+The inbox.\n \n",
+      files:
+        item.number % 2 === 0
+          ? [
+              {
+                path: "README.md",
+                kind: "baseToo",
+                detail: "the base branch changed it too",
+              },
+              {
+                path: "DiffReviewer/Types.lean",
+                kind: "conflict",
+                detail: "the base branch changed it next to the author's change: compare it on GitHub",
+              },
+            ]
+          : [],
+      tooLarge: null,
     });
   }
   return send(res, 200, inboxPullPage({ ...item, syncedAt: ago(0) }));

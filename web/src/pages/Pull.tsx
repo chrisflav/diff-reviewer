@@ -9,6 +9,13 @@ import {
 } from "../api";
 import { DiffView } from "../components/DiffView";
 import { LabelChips } from "../components/PullRef";
+import {
+  baseMovedText,
+  changesSummary,
+  compareUrl,
+  notesByKind,
+  nothingChanged,
+} from "../changes";
 import { parseDiff } from "../diff";
 import {
   addressedText,
@@ -19,6 +26,7 @@ import {
   threadsByReview,
   type ReviewGroup,
 } from "../inbox";
+import { pullUrl } from "../pull";
 import { placeComments } from "../review";
 import { useLoad } from "../useLoad";
 
@@ -272,7 +280,12 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
           {changesError !== null && <p className="error">{changesError}</p>}
         </>
       ) : (
-        <Changes changes={changes} />
+        <Changes
+          changes={changes}
+          owner={pull.owner}
+          name={pull.name}
+          number={pull.number}
+        />
       )}
 
       <h2 id="timeline-h">Timeline</h2>
@@ -441,21 +454,75 @@ function ThreadGroup({ group: g, now }: { group: ReviewGroup; now: number }) {
   );
 }
 
-function Changes({ changes }: { changes: PullChanges }) {
+function Changes({
+  changes,
+  owner,
+  name,
+  number,
+}: {
+  changes: PullChanges;
+  owner: string;
+  name: string;
+  number: number;
+}) {
+  const pull = pullUrl(owner, name, number);
+  const files_ = pull === null ? null : `${pull}/files`;
   const files = useMemo(() => parseDiff(changes.diff), [changes.diff]);
   const placement = useMemo(() => placeComments(files, []), [files]);
   const noop = () => {};
+  const moved = baseMovedText(changes);
+  const { shown, hidden } = notesByKind(changes);
+  const compare = compareUrl(owner, name, changes.since, changes.head);
+  const onGitHub =
+    compare === null ? null : (
+      <a href={compare} target="_blank" rel="noopener noreferrer">
+        open the comparison on GitHub
+      </a>
+    );
   return (
     <>
       <p className="mute small-text">
         <span className="data">{changes.since.slice(0, 10)}</span> →{" "}
         <span className="data">{changes.head.slice(0, 10)}</span>:{" "}
-        {changes.status === "identical"
-          ? "no change"
-          : changes.status === "diverged"
-            ? "force-pushed; the diff is from their merge base"
-            : `${changes.commits.length} commit${changes.commits.length === 1 ? "" : "s"}`}
+        {changesSummary(changes)}
       </p>
+      {moved !== null && <p className="notice">{moved}</p>}
+      {(changes.tooLarge ?? null) !== null && (
+        <p className="notice warn-notice">
+          Too large to show here: {changes.tooLarge}.{" "}
+          {files_ !== null && (
+            <a href={files_} target="_blank" rel="noopener noreferrer">
+              Open the pull request's changes on GitHub
+            </a>
+          )}
+        </p>
+      )}
+      {hidden.length > 0 && (
+        <div className="notice warn-notice">
+          <p>
+            Not shown here{onGitHub !== null && <> ({onGitHub})</>}:
+          </p>
+          <ul className="plain">
+            {hidden.map((f) => (
+              <li key={f.path}>
+                <span className="data">{f.path}</span>: {f.detail}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {shown.length > 0 && (
+        <ul className="plain mute small-text">
+          {shown.map((f) => (
+            <li key={`${f.kind}:${f.path}`}>
+              <span className="data">{f.path}</span>: {f.detail}
+            </li>
+          ))}
+        </ul>
+      )}
+      {nothingChanged(changes) && changes.status !== "identical" && (
+        <p className="mute">The author changed nothing of the pull request's own since.</p>
+      )}
       {changes.commits.length > 0 && (
         <ul className="plain commits">
           {changes.commits.map((c) => (
@@ -464,6 +531,11 @@ function Changes({ changes }: { changes: PullChanges }) {
             </li>
           ))}
         </ul>
+      )}
+      {changes.commitsCut === true && (
+        <p className="mute small-text">
+          GitHub lists only the newest commits: some of the pull request's are not listed here.
+        </p>
       )}
       {files.length > 0 && (
         <DiffView

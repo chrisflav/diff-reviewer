@@ -8,6 +8,7 @@ import DiffReviewer.Style
 import DiffReviewer.Oidc
 import DiffReviewer.Inbox
 import DiffReviewer.InboxSync
+import DiffReviewer.Interdiff
 
 open Lean (Json)
 open Std.Net
@@ -1011,10 +1012,13 @@ private def pullReply (st : State) (owner name number : String) : IO Reply :=
       |>.setObjVal! "reReviewTriggers"
         (.arr (repo.reReviewTriggers.map (Json.str ·.toString)).toArray))
 
-/-- `GET /api/v1/pulls/{owner}/{name}/{number}/changes`: what changed since the operator's last
-    review — the commit it was of (`since`), the head, how GitHub compares them (`ahead`, or
-    `diverged` after a force-push, when the diff is from their merge base), the commits between
-    and the diff, as GitHub's three-dot compare gives it. `404` when they never reviewed it. -/
+/-- `GET /api/v1/pulls/{owner}/{name}/{number}/changes`: what the author changed since the
+    operator's last review — the commit it was of (`since`), the head, how GitHub compares them
+    (`ahead`, or `diverged` after a force-push), the commits since but the base branch's, whether
+    the base was merged in or rebased onto (`baseMoved`), and the interdiff (`Interdiff`): the
+    pull request's diff now against its diff at `since`, file by file, never a change of the base
+    branch. Too large to show is no error: `tooLarge` says why, beside the commits. The answer is
+    cached by the base, `since` and `head`, which fix it. `404` when they never reviewed it. -/
 private def changesReply (st : State) (owner name number : String) : IO Reply :=
   withTracked owner name number fun repo teams t => do
     let me := (operator st).getD ""
@@ -1023,21 +1027,22 @@ private def changesReply (st : State) (owner name number : String) : IO Reply :=
       | return .error s!"{t.slug} has no review of yours to compare with" .notFound
     let some head := t.headSha
       | return .error s!"{t.slug} has not been read from GitHub yet" .conflict
-    let answer (st_ : String) (commits : Array (String × String)) (diff : String) : Json :=
-      .mkObj [("since", since), ("head", head), ("status", st_),
-              ("commits", .arr (commits.map fun (sha, msg) =>
-                .mkObj [("sha", sha), ("message", msg)])), ("diff", diff)]
-    if since == head then return .json (answer "identical" #[] "")
-    let some gh := st.services.github
-      | return .error Workers.DiffError.unavailable.message .serviceUnavailable
-    let cmp ← match ← gh.compare repo.owner repo.name since head with
-      | .ok c => pure c
-      | .error e =>
-        return .error s!"GitHub could not compare {since} with {head}: {e.message}" .badGateway
-    match ← Workers.fetchDiff st.services repo.owner repo.name since head with
-    | .ok diff => return .json (answer cmp.status cmp.commits diff)
-    | .error (.tooLarge why) => return .error why .payloadTooLarge
-    | .error e => return .error s!"the diff could not be read: {e.message}" .badGateway
+    let some base := t.baseSha
+      | return .error s!"{t.slug} has not been read from GitHub yet" .conflict
+    -- Versioned, so that an answer an earlier build computed is not served; the limit decides
+    -- what is too large.
+    let key := s!"interdiff:v2:{st.services.limits.maxDiffBytes}:{base}:{since}"
+    if let some cached ← Platform.cachedDiff repo.owner repo.name key head then
+      if let .ok j := Json.parse cached then return .json j
+    if since != head && st.services.github.isNone then
+      return .error Workers.DiffError.unavailable.message .serviceUnavailable
+    match ← Interdiff.changes st.services repo.owner repo.name base since head with
+    | .error why => return .error why .badGateway
+    | .ok r =>
+      let j := r.toJson since head
+      if r.keep then
+        Platform.cacheDiff repo.owner repo.name key head j.compress
+      return .json j
 
 /-- `POST /api/v1/pulls/{owner}/{name}/{number}/refresh`: read the pull request from GitHub now,
     whether or not the inbox has it yet, and answer it as `GET` does. -/
