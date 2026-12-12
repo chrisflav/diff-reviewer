@@ -8,12 +8,12 @@ import {
   hunkSides,
   languageOf,
   MAX_FILE_LINES,
-  prelude,
+  RETRY_LINES,
   WorkerPool,
   type Token,
   type WorkerLike,
 } from "./highlight";
-import { handle, type Reply, type Request } from "./highlightCore";
+import { handle, MAX_LINE_LENGTH, prelude, type Reply, type Request } from "./highlightCore";
 
 /** A worker in this thread, answering as `highlight.worker.ts` does; counts what it is asked. */
 function inProcess(asked: Request[] = []): WorkerLike {
@@ -128,6 +128,22 @@ describe("prelude", () => {
     expect(prelude("typescript", ["const end = '*/';", "/* a */"])).toBeNull();
     expect(prelude("lean", ['def s := "-/"'])).toBeNull();
     expect(prelude("typescript", ['const s = "x"; */'])).toBe("/*");
+    expect(prelude("typescript", ['const s = "a\\" */";'])).toBeNull();
+  });
+
+  it("takes one pass, and skips a line the tokenizer skips", () => {
+    // A line of `"` and then `-/` again and again: each `-/` is in the string.
+    const evil = `"${"-/".repeat(500000)}`;
+    let started = performance.now();
+    expect(prelude("lean", [evil])).toBeNull();
+    expect(performance.now() - started).toBeLessThan(50);
+    const lines = Array.from({ length: 10000 }, () =>
+      `"${"-/".repeat((MAX_LINE_LENGTH - 2) / 2)}`.slice(0, MAX_LINE_LENGTH - 1),
+    );
+    started = performance.now();
+    expect(prelude("lean", lines)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(prelude("lean", [`${" ".repeat(MAX_LINE_LENGTH)}-/`, "x"])).toBeNull();
   });
 });
 
@@ -229,6 +245,74 @@ describe("highlightFile", () => {
     expect(cachedHighlight(f)).toBe(first);
   });
 
+  it("does no work per line on this thread: a crafted 1 MB line is the worker's", async () => {
+    const evil = `"${"-/".repeat(500000)}`;
+    const asked: Request[] = [];
+    const w: WorkerLike = {
+      onmessage: null,
+      onerror: null,
+      postMessage(req: Request) {
+        asked.push(req);
+        setTimeout(() => w.onmessage?.({ data: { id: req.id, kind: "failed", error: "" } }));
+      },
+      terminate() {},
+    };
+    const f = added("Evil.lean", [evil]);
+    const started = performance.now();
+    const done = highlightFile(f, "lean", new WorkerPool(() => w));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(performance.now() - started).toBeLessThan(100);
+    await done;
+    // The side is sent as it is: its prelude is read in the worker.
+    expect(asked[0]?.texts).toEqual(["", evil]);
+  });
+
+  it("drops a file no view wants any more, and keeps one another view still wants", async () => {
+    const asked: Request[] = [];
+    const ended = { n: 0 };
+    const make = () => {
+      const w: WorkerLike = {
+        onmessage: null,
+        onerror: null,
+        postMessage(req: Request) {
+          asked.push(req);
+          // Loaded, then stuck: it ends only when it is ended.
+          setTimeout(() => w.onmessage?.({ data: { id: req.id, kind: "loaded" } }));
+        },
+        terminate() {
+          ended.n++;
+        },
+      };
+      return w;
+    };
+    const p = new WorkerPool(make, 60000, 60000);
+    const a = added("a.ts", ["const a = 1;"]);
+    const b = added("b.ts", ["const b = 1;"]);
+    const one = new AbortController();
+    const two = new AbortController();
+    const forA = highlightFile(a, "typescript", p, one.signal);
+    void highlightFile(a, "typescript", p, two.signal);
+    const third = new AbortController();
+    const forB = highlightFile(b, "typescript", p, third.signal);
+    await new Promise((r) => setTimeout(r, 10));
+    // Closed in one view of two: still read.
+    one.abort();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ended.n).toBe(0);
+    // Closed queued: never sent.
+    third.abort();
+    // Closed in the other view too: the worker is ended.
+    two.abort();
+    expect((await forA)[0]?.[0]).toBeNull();
+    expect((await forB)[0]?.[0]).toBeNull();
+    expect(ended.n).toBe(1);
+    expect(asked.map((r) => r.texts[1])).toEqual(["const a = 1;"]);
+    // Neither is given up on.
+    expect(cachedHighlight(a)).toBeNull();
+    expect(cachedHighlight(b)).toBeNull();
+  });
+
   it("leaves a file past the limit plain", async () => {
     const f = added(
       "A.lean",
@@ -271,6 +355,50 @@ describe("WorkerPool", () => {
     // The next file gets a new worker.
     await highlightFile(added("b.md", ["# b"]), "markdown", p);
     expect(made).toEqual({ n: 2, ended: 2 });
+  });
+
+  it("tries a long file past the budget once more when it is opened again", async () => {
+    const made = { n: 0, ended: 0 };
+    const p = new WorkerPool(stuck(made), 30);
+    const f = added(
+      "a.md",
+      Array.from({ length: RETRY_LINES + 1 }, (_, i) => `line ${i}`),
+    );
+    await highlightFile(f, "markdown", p);
+    expect(cachedHighlight(f)).toBeNull();
+    await highlightFile(f, "markdown", p);
+    expect(made.n).toBe(2);
+    expect(cachedHighlight(f)?.[0]?.[0]).toBeNull();
+    await highlightFile(f, "markdown", p);
+    expect(made.n).toBe(2);
+  });
+
+  it("waits for every language when the worker itself failed before it loaded", async () => {
+    let now = 0;
+    let made = 0;
+    const p = new WorkerPool(
+      () => {
+        made++;
+        const w: WorkerLike = {
+          onmessage: null,
+          onerror: null,
+          postMessage() {
+            setTimeout(() => w.onerror?.(new Error("the worker script did not load")));
+          },
+          terminate() {},
+        };
+        return w;
+      },
+      2000,
+      30000,
+      () => now,
+    );
+    expect((await p.run("lean", ["x"])).kind).toBe("failed");
+    expect((await p.run("typescript", ["x"])).kind).toBe("failed");
+    expect(made).toBe(1);
+    now = 2001;
+    await p.run("typescript", ["x"]);
+    expect(made).toBe(2);
   });
 
   it("tries a language that failed to load again, after a wait that doubles", async () => {

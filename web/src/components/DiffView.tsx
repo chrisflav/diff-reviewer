@@ -494,13 +494,17 @@ function useHighlight(file: DiffFile): (Token[] | null)[][] | null {
   useEffect(() => {
     if (lang === null || cachedHighlight(file) !== null) return;
     let live = true;
-    highlightFile(file, lang)
+    // Closed or gone: the file is dropped from the queue, or its worker ended, unless another
+    // view still wants it.
+    const closed = new AbortController();
+    highlightFile(file, lang, undefined, closed.signal)
       .then((lines) => {
         if (live) setTokens({ of: file, lines });
       })
       .catch(() => {});
     return () => {
       live = false;
+      closed.abort();
     };
   }, [file, lang]);
   // Tokens of an earlier version of the file are not this one's.
