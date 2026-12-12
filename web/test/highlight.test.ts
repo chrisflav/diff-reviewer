@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { describe, expect, it } from "vitest";
-import { parseDiff, type DiffFile } from "./diff";
+import { parseDiff, type DiffFile } from "../src/diff";
 import {
   cachedHighlight,
   checked,
@@ -12,7 +12,7 @@ import {
   WorkerPool,
   type Token,
   type WorkerLike,
-} from "./highlight";
+} from "../src/highlight";
 import {
   handle,
   highlighter,
@@ -21,7 +21,7 @@ import {
   tokenizeSide,
   type Reply,
   type Request,
-} from "./highlightCore";
+} from "../src/highlightCore";
 
 /** A worker in this thread, answering as `highlight.worker.ts` does; counts what it is asked. */
 function inProcess(asked: Request[] = []): WorkerLike {
@@ -499,7 +499,7 @@ describe("WorkerPool", () => {
       const line = `x${"`".repeat(998)}`;
       const made: Worker[] = [];
       const p = new WorkerPool(() => {
-        const t = new Worker(new URL("../test/markdownWorker.mjs", import.meta.url));
+        const t = new Worker(new URL("./markdownWorker.mjs", import.meta.url));
         made.push(t);
         const w: WorkerLike = {
           onmessage: null,
