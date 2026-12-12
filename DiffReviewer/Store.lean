@@ -778,6 +778,24 @@ structure EvalResultRow where
   error : Option String
   deriving Repr
 
+/-- The category and severity of one of the person's comments in a frozen version (`0016`): set
+    by the first judge that files it, and given to every later one, so that every run of a version
+    files its comments alike and two rubrics are compared bucket by bucket. -/
+@[model (dbName := "eval_label")
+  (primaryKey := ["owner", "name", "version", "sample_id", "comment_id"]) reviewdb]
+structure EvalLabelRow where
+  owner : String
+  name : String
+  version : Int
+  sample_id : String
+  comment_id : Int
+  category : String
+  severity : String
+  /-- The judge job that set it. -/
+  judge_job : String
+  created_at : String
+  deriving Repr
+
 /-- One eval job's claim on its repository's daily cap of eval jobs (`0016`), apart from
     calibration's: each review and judge job of a run, the curator, a run again, and the
     sub-runs a review fans out to. -/
@@ -1380,7 +1398,19 @@ def migration0016 : Db.Migration.Migration where
            ("name", { type := .text, nullable := false }),
            ("job_id", { type := .text, nullable := false }),
            ("charged_at", { type := .text, nullable := false })],
-        primaryKey := ["id"] }]
+        primaryKey := ["id"] },
+    .createTable "eval_label"
+      { columns := .ofList
+          [("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("version", { type := .int, nullable := false }),
+           ("sample_id", { type := .text, nullable := false }),
+           ("comment_id", { type := .int, nullable := false }),
+           ("category", { type := .text, nullable := false }),
+           ("severity", { type := .text, nullable := false }),
+           ("judge_job", { type := .text, nullable := false }),
+           ("created_at", { type := .text, nullable := false })],
+        primaryKey := ["owner", "name", "version", "sample_id", "comment_id"] }]
 
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=

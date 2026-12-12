@@ -91,6 +91,12 @@ export function flipsBySample(c: EvalCompare): [string, EvalFlip[]][] {
   return [...by.entries()].sort((x, y) => downs(y[1]) - downs(x[1]) || x[0].localeCompare(y[0]));
 }
 
+/** `num` of `den` as a share, `"3 of 4 (75%)"`, or `"none of 0"` when there is nothing. */
+export function shareText(num: number, den: number): string {
+  if (den === 0) return "none of 0";
+  return `${num} of ${den} (${formatRatio(num, den).percent})`;
+}
+
 /** The change in recall from `a` to `b`, in points, or null when either has none. */
 export function recallDelta(a: number | null, b: number | null): number | null {
   if (a === null || b === null) return null;

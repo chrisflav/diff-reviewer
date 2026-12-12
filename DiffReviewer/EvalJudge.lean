@@ -274,6 +274,9 @@ def Extras.toJson (e : Extras) : Json :=
 structure Aggregate where
   samples    : Nat := 0
   overall    : Tally := {}
+  /-- Of the person's comments the pre-filter found substantive (`EvalFilter`): the headline,
+      the same comments whatever the judge files them under. -/
+  substantive : Tally := {}
   byCategory : List (String × Tally) := []
   bySeverity : List (String × Tally) := []
   extras     : Extras := {}
@@ -286,12 +289,16 @@ private def bump (ts : List (String × Tally)) (k : String) (t : Tally) : List (
   if ts.any (·.1 == k) then ts.map fun (k', t') => if k' == k then (k', t'.add t) else (k', t')
   else ts ++ [(k, t)]
 
-/-- The aggregate of one judgement, of a review with `agentComments` inline comments. -/
-def Judgement.aggregate (j : Judgement) (agentComments : Nat) : Aggregate := Id.run do
+/-- The aggregate of one judgement, of a review with `agentComments` inline comments, the person's
+    comments `substantive` the pre-filter's substantive ones. -/
+def Judgement.aggregate (j : Judgement) (agentComments : Nat) (substantive : List Nat := []) :
+    Aggregate := Id.run do
   let mut a : Aggregate := { samples := 1, agentComments }
   for v in j.human do
     let t := Tally.ofVerdict v.verdict
-    a := { a with overall := a.overall.add t, byCategory := bump a.byCategory v.category t
+    let sub := if substantive.contains v.id then a.substantive.add t else a.substantive
+    a := { a with overall := a.overall.add t, substantive := sub
+                  byCategory := bump a.byCategory v.category t
                   bySeverity := bump a.bySeverity v.severity.toString t }
   let matched := (j.human.flatMap (·.agentIds)).eraseDups.length
   let extras := j.extra.foldl (init := ({} : Extras)) fun e v => match v.verdict with
@@ -302,6 +309,7 @@ def Judgement.aggregate (j : Judgement) (agentComments : Nat) : Aggregate := Id.
 
 def Aggregate.add (a b : Aggregate) : Aggregate :=
   { samples := a.samples + b.samples, overall := a.overall.add b.overall
+  , substantive := a.substantive.add b.substantive
   , byCategory := b.byCategory.foldl (fun ts (k, t) => bump ts k t) a.byCategory
   , bySeverity := b.bySeverity.foldl (fun ts (k, t) => bump ts k t) a.bySeverity
   , extras := a.extras.add b.extras, agentComments := a.agentComments + b.agentComments
@@ -316,6 +324,8 @@ private def talliesJson (key : String) (ts : List (String × Tally)) (order : Li
 
 def Aggregate.toJson (a : Aggregate) : Json :=
   .mkObj [("samples", a.samples), ("overall", a.overall.toJson),
+          ("substantive", a.substantive.toJson),
+          ("matchedShare", Score.ratio a.agentMatched a.agentComments),
           ("byCategory", talliesJson "category" a.byCategory []),
           ("bySeverity", talliesJson "severity" a.bySeverity
             ((Severity.all.map (·.toString)).reverse)),
@@ -361,9 +371,11 @@ def ngrams (n : Nat) (ws : List String) : List String := Id.run do
     out := out.push (" ".intercalate (arr.extract i (i + n)).toList)
   return out.toList
 
-/-- The words a comment says, its suggestion among them. -/
-private def commentWords (body : String) (suggestion : Option String := none) : List String :=
-  EvalFilter.words (body ++ "\n" ++ suggestion.getD "")
+/-- The words of a comment's prose: its fenced blocks (code, suggestions) and quoted lines left
+    out, as `EvalFilter.prose` reads it. Code both reviews propose is no leak: the diff, the
+    library and the obvious fix share it. -/
+private def commentWords (body : String) : List String :=
+  EvalFilter.words (EvalFilter.prose body).1
 
 /-- What the leak check found: each agent comment that shares a run of `leakWords` words with one
     of the person's comments that the diff does not have, with the first such run. -/
@@ -387,7 +399,7 @@ def leakOf (diff : String) (human : List HumanComment) (agent : List InlineComme
   let mut out : List Leak := []
   for a in agent do
     let some aid := a.id | continue
-    let grams := ngrams leakWords (commentWords a.body a.suggestion)
+    let grams := ngrams leakWords (commentWords a.body)
     let hit := humanGrams.findSome? fun (hid, hs) =>
       (grams.find? (hs.contains ·)).map (hid, ·)
     if let some (hid, w) := hit then out := out ++ [{ agentId := aid, humanId := hid, words := w }]

@@ -20,6 +20,7 @@ import {
   flipText,
   recallDelta,
   recallOf,
+  shareText,
   verdictClass,
 } from "../eval";
 import { useLoad } from "../useLoad";
@@ -587,6 +588,7 @@ function progressText(p: EvalRun["progress"]): string {
   if (p.failed > 0) parts.push(`${p.failed} failed`);
   if (p.waiting > 0) parts.push(`${p.waiting} waiting for the cap`);
   if (p.suspect > 0) parts.push(`${p.suspect} flagged by the leak check`);
+  if (p.leakUnknown > 0) parts.push(`${p.leakUnknown} not leak-checked (no diff)`);
   return parts.join(", ");
 }
 
@@ -668,10 +670,21 @@ function AggregateView({ a }: { a: EvalAggregate }) {
   return (
     <>
       <dl className="facts">
-        <dt>Recall</dt>
+        <dt>Recall of substantive comments</dt>
+        <dd>
+          <Recall t={a.substantive} />{" "}
+          <span className="mute small-text">
+            the comments the pre-filter reads as substantive, fixed when the version was frozen
+          </span>
+        </dd>
+        <dt>Recall of all comments</dt>
         <dd>
           <Recall t={a.overall} />
         </dd>
+        <dt>Agent comments that caught something</dt>
+        <dd>{shareText(a.agentMatched, a.agentComments)}</dd>
+        <dt>Other agent comments valid</dt>
+        <dd>{shareText(e.valid, e.total)}</dd>
         <dt>Samples judged</dt>
         <dd className="data">{a.samples}</dd>
         <dt>Agent comments</dt>
@@ -688,7 +701,7 @@ function AggregateView({ a }: { a: EvalAggregate }) {
 
 export function EvalRunPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const { owner = "", name = "", id = "" } = useParams();
-  const [suspect, setSuspect] = useState(false);
+  const [suspect, setSuspect] = useState(true);
   const fetch = useCallback(
     () => api.evalRun(owner, name, id, suspect),
     [owner, name, id, suspect],
@@ -725,6 +738,13 @@ export function EvalRunPage({ onUnauthorized }: { onUnauthorized: () => void }) 
               The leak check found the person's words in {run.progress.suspect} review(s): eight or
               more in a row, not in the diff. The agent may have read the person's review; those
               samples are {suspect ? "counted" : "left out of the aggregate"}.
+            </p>
+          )}
+          {run.progress.leakUnknown > 0 && (
+            <p className="notice warn-notice small-text" role="status">
+              {run.progress.leakUnknown} review(s) were judged without their diff, so the leak
+              check could not tell the person's words from the code's: whether they leaked is not
+              known. They are counted.
             </p>
           )}
           <label className="check">
@@ -764,6 +784,7 @@ function ResultView({ r }: { r: EvalResult }) {
         #{r.prNumber} <span className="data">{r.reviewer}</span> {r.title}{" "}
         {t !== undefined ? <Recall t={t} /> : <span className="mute small-text">not judged</span>}
         {r.suspect && <span className="tag flag-stale">leak?</span>}
+        {r.leakUnknown && <span className="tag">not leak-checked</span>}
       </summary>
       <p className="small-text">
         Review{" "}
@@ -837,19 +858,43 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
   const [params] = useSearchParams();
   const a = params.get("a") ?? "";
   const b = params.get("b") ?? "";
-  const fetch = useCallback(() => api.evalCompare(owner, name, a, b), [owner, name, a, b]);
+  const force = params.get("force") === "true";
+  const [suspect, setSuspect] = useState(true);
+  const fetch = useCallback(
+    () => api.evalCompare(owner, name, a, b, suspect, force),
+    [owner, name, a, b, suspect, force],
+  );
   const { data: c, error } = useLoad(fetch, onUnauthorized);
+  const forced = `?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}&force=true`;
   return (
     <>
       <EvalCrumbs owner={owner} name={name} here="Compare" />
       <h1>Two eval runs compared</h1>
-      {error !== null && <p className="error">{error}</p>}
+      {error !== null && (
+        <p className="error">
+          {error}
+          {!force && (
+            <>
+              {" "}
+              <Link to={forced}>Compare them anyway</Link>, over the samples both have.
+            </>
+          )}
+        </p>
+      )}
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={suspect}
+          onChange={(e) => setSuspect(e.target.checked)}
+        />{" "}
+        Count the samples the leak check flagged in either run
+      </label>
       {c !== null && (
         <>
           {!c.sameVersion && (
             <p className="notice warn-notice small-text">
               The runs are of different versions of the set: only the samples both have are
-              compared comment by comment.
+              compared, in the aggregates as comment by comment.
             </p>
           )}
           <div className="table-scroll">
@@ -872,7 +917,25 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
                   <td className="data">{c.b.rubricSha ?? "none"}</td>
                 </tr>
                 <tr>
-                  <th scope="row">Recall</th>
+                  <th scope="row">Recall of substantive comments</th>
+                  <td>
+                    <Recall t={c.a.aggregate.substantive} />
+                  </td>
+                  <td>
+                    <Recall t={c.b.aggregate.substantive} />{" "}
+                    <span className="small-text">
+                      {deltaText(
+                        recallDelta(
+                          c.a.aggregate.substantive.recall,
+                          c.b.aggregate.substantive.recall,
+                        ),
+                      )}{" "}
+                      points
+                    </span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row">Recall of all comments</th>
                   <td>
                     <Recall t={c.a.aggregate.overall} />
                   </td>
@@ -887,13 +950,14 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
                   </td>
                 </tr>
                 <tr>
-                  <th scope="row">Extras valid</th>
-                  <td>
-                    {c.a.aggregate.extras.valid} of {c.a.aggregate.extras.total}
-                  </td>
-                  <td>
-                    {c.b.aggregate.extras.valid} of {c.b.aggregate.extras.total}
-                  </td>
+                  <th scope="row">Agent comments that caught something</th>
+                  <td>{shareText(c.a.aggregate.agentMatched, c.a.aggregate.agentComments)}</td>
+                  <td>{shareText(c.b.aggregate.agentMatched, c.b.aggregate.agentComments)}</td>
+                </tr>
+                <tr>
+                  <th scope="row">Other agent comments valid</th>
+                  <td>{shareText(c.a.aggregate.extras.valid, c.a.aggregate.extras.total)}</td>
+                  <td>{shareText(c.b.aggregate.extras.valid, c.b.aggregate.extras.total)}</td>
                 </tr>
               </tbody>
             </table>

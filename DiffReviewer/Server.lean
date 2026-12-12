@@ -611,9 +611,11 @@ private def jobJson (job : Job) (subs : Array Fanout.SubRun) (runs : Array Job) 
   Rubrics.withLegacySha job (job.toJson.setObjVal! "subRuns" (.arr (subs.map (·.toJson)))
     |>.setObjVal! "agentRuns" (.arr ((runs.extract 0 Runs.maxRunsShown).map Runs.runJson)))
 
-/-- `job` as `GET /api/v1/jobs/{id}` answers it. -/
+/-- `job` as `GET /api/v1/jobs/{id}` answers it, with whether its run is an eval run
+    (`evalRun`): a review of one, or a judge. -/
 private def oneJobJson (job : Job) : IO Json := do
-  jobJson job (← Fanout.current job.id) (← Runs.runsOf job.id)
+  let j ← jobJson job (← Fanout.current job.id) (← Runs.runsOf job.id)
+  return j.setObjVal! "evalRun" (job.kind? == some .judge || (← Eval.isEvalJob job))
 
 /-- A review a person starts without the agent (`"agent": false`): the pull request is read from
     GitHub, which must have it open, at `headSha` when that is named; the review job of its head
@@ -1292,8 +1294,9 @@ private def refreshReply (st : State) (owner name number : String) : IO Reply :=
 
 /-! ## Evaluation -/
 
-/-- The suspect samples' query: `?suspect=include` takes in the samples the leak check flagged. -/
-private def suspectIn (query : String) : Bool := queryParam query "suspect" == some "include"
+/-- Whether the samples the leak check flagged are counted: they are, apart, unless
+    `?suspect=exclude`. -/
+private def suspectIn (query : String) : Bool := queryParam query "suspect" != some "exclude"
 
 /-- The version a query or body names, or the latest; `none` when there is none. -/
 private def versionNamed (repo : Repo) (n : Option Nat) : IO (Option Eval.Version) := do
@@ -1463,7 +1466,11 @@ one first" .notFound
     let (some a, some b) := (queryParam r.query "a", queryParam r.query "b")
       | return .error "'a' and 'b' must both name an eval run" .badRequest
     match ← Eval.findRun repo.owner repo.name a, ← Eval.findRun repo.owner repo.name b with
-    | some ra, some rb => return .json (← Eval.compareJson ra rb (suspectIn r.query))
+    | some ra, some rb =>
+      let force := queryParam r.query "force" == some "true"
+      match ← Eval.compareJson ra rb (suspectIn r.query) force with
+      | .ok j => return .json j
+      | .error why => return .error why .conflict
     | _, _ => return .error "not found" .notFound
   | [], _ | ["candidates"], _ | ["curations"], _ | ["items"], _ | ["items", _], _
   | ["versions"], _ | ["versions", _], _ | ["estimate"], _ | ["runs"], _ | ["runs", _], _
@@ -1750,13 +1757,18 @@ the prompt gives it)" .badRequest)
   let some j := active.find? (·.id == id)
     | return .error (Reply.error s!"job {id} is not a review of {owner}/{name}#{pr} being run"
         .notFound)
-  -- Made later, to the second: two jobs made in one second are both answered. Only within a
-  -- lineage: a person's agent run (`runFor`) of a draft at this head neither supersedes the
-  -- platform's own review of it nor is superseded by one. And only of the same kind: an eval
-  -- judge of the same commit is no newer review of it, and a review is never told a judge's id.
-  if let some newer := active.find? fun k =>
-      k.headSha == j.headSha && k.runFor == j.runFor && k.kindRaw == j.kindRaw &&
-        k.createdAt > j.createdAt
+  -- Made later, to the second: two jobs made in one second are both answered. Only a review is
+  -- superseded by a newer review of its commit, within its lineage: a person's agent run
+  -- (`runFor`) of a draft at this head neither supersedes the platform's own review of it nor is
+  -- superseded by one. A calibration job or an eval judge is of its sample, not of its commit:
+  -- two samples at one commit are two jobs, each run; only a newer job of the same kind, sample
+  -- and run supersedes it. A review is never told a judge's id, nor a judge a review's.
+  let supersedes (k : Job) : Bool :=
+    k.id != j.id && k.headSha == j.headSha && k.kindRaw == j.kindRaw &&
+      k.createdAt > j.createdAt &&
+      if j.isReview then k.runFor == j.runFor
+      else k.sampleId == j.sampleId && k.runId == j.runId
+  if let some newer := active.find? supersedes
   then
     return .error (Reply.error s!"job {id} has been superseded by job {newer.id}, a newer review \
 of the same commit; it is not run" .conflict)
@@ -2214,9 +2226,10 @@ private def judgeSubmit (st : State) (job : Job) (body : String) : IO Reply := d
   let rubric ← match ← jobRubric st job with
     | .ok r => pure r
     | .error reply => return reply
+  -- The diff the leak check reads; none when it cannot be read, and the check's answer unknown.
   let diff := match ← Workers.diffOf st.services job with
-    | .ok (_, d) => d
-    | .error _ => ""
+    | .ok (_, d) => some d
+    | .error _ => none
   match ← Eval.submitJudgement job j rubric.rubric diff with
   | .ok after => return .json (.mkObj (submittedJson after (submittedMessage after)))
   | .error e => return evalError e

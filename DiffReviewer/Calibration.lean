@@ -1086,13 +1086,24 @@ def judgeBusy (j : Job) : String :=
   s!"a judge, job {j.id}, is being run on #{j.prNumber}, and is shown its person's review; \
 the review waits until it is done"
 
+/-- The ids of the eval runs (`DiffReviewer.Eval`): their jobs are calibration jobs, of samples
+    an operator chose, and count in none of calibration's own choices or aggregates. -/
+def evalRunIds : IO (List String) := do
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let r ← from Store.EvalRunRow
+    select r
+  return rows.toList.map (·.id)
+
 /-- `count` samples of `repo` of split `split` for a run: of those no live calibration job is
     reviewing, the ones reviewed by the fewest calibration jobs so far, the most recently reviewed
     first among equals. -/
 def pickSamples (repo : Repo) (count : Nat) (split := "eval") : IO (List String) := do
   assignSplits repo
   let jobs ← calibrationJobs repo.owner repo.name
-  let uses (s : Sample) : Nat := (jobs.filter (·.sampleId == some s.id)).size
+  -- A review of an eval run is no use of a sample by calibration; a live one still holds it.
+  let evalRuns ← evalRunIds
+  let own := jobs.filter fun j => !j.runId.any (evalRuns.contains ·)
+  let uses (s : Sample) : Nat := (own.filter (·.sampleId == some s.id)).size
   let live (s : Sample) : Bool := jobs.any fun j => j.sampleId == some s.id && isLive j
   let samples := (← listSamples repo.owner repo.name).filter fun s =>
     !live s && s.split == some split
@@ -1488,7 +1499,10 @@ def runJson (run : Run) (detail : Bool) (includeStale := false) (includeDerived 
 def summaryJson (owner name : String) (includeStale := false) (includeDerived := false)
     (split := "eval") (includeUnisolated := true) : IO Json := do
   let f ← filterOf owner name includeStale includeDerived split includeUnisolated
-  let scores := (← scoresOf owner name).filter (!f.deleted.contains ·.sample_id)
+  let evalRuns ← evalRunIds
+  -- The scores of eval runs' reviews are the eval run's (`byPlace`), not calibration's.
+  let scores := (← scoresOf owner name).filter fun s =>
+    !f.deleted.contains s.sample_id && !s.run_id.any (evalRuns.contains ·)
   let jobs ← calibrationJobs owner name
   let mapping ← Rubrics.mappingRows owner name
   -- Each score's rubric: its commit, or its old version's, or the old version alone.

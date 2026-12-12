@@ -415,6 +415,8 @@ export interface Job {
   /** The calibration sample and run of a `calibration` job. */
   sampleId?: string | null;
   runId?: string | null;
+  /** On `GET /jobs/{id}`: whether the run is an eval run (a review of one, or a judge). */
+  evalRun?: boolean;
   /** Legacy: the style notes version the agent was given, before the rubrics repository. */
   notesVersion?: number | null;
   /**
@@ -1314,6 +1316,8 @@ export interface EvalTally {
 export interface EvalAggregate {
   samples: number;
   overall: EvalTally;
+  /** Over the comments the pre-filter reads as substantive, fixed when the version was frozen. */
+  substantive: EvalTally;
   byCategory: EvalTally[];
   bySeverity: EvalTally[];
   extras: {
@@ -1325,6 +1329,8 @@ export interface EvalAggregate {
   };
   agentComments: number;
   agentMatched: number;
+  /** agentMatched / agentComments: the share of the agent's comments that caught something. */
+  matchedShare: number | null;
 }
 
 export type EvalVerdict = "caught" | "partial" | "missed";
@@ -1370,6 +1376,8 @@ export interface EvalResult {
   judged: boolean;
   judgedAt: string | null;
   suspect: boolean;
+  /** Judged with no diff to check against: whether it leaked is not known. */
+  leakUnknown: boolean;
   leaks: EvalLeak[];
   aggregate: EvalAggregate | null;
   humanBody?: string | null;
@@ -1393,6 +1401,7 @@ export interface EvalRun {
     failed: number;
     waiting: number;
     suspect: number;
+    leakUnknown: number;
   };
   agentRuns: number;
   aggregate: EvalAggregate;
@@ -1789,25 +1798,34 @@ export const api = {
         rubricSha ? `&rubricSha=${seg(rubricSha)}` : ""
       }`,
     ),
-  evalRuns: (owner: string, name: string, suspect = false) =>
+  evalRuns: (owner: string, name: string, suspect = true) =>
     request<Page<EvalRun>>(
       "GET",
-      `${evalPath(owner, name)}/runs?limit=100${suspect ? "&suspect=include" : ""}`,
+      `${evalPath(owner, name)}/runs?limit=100${suspect ? "" : "&suspect=exclude"}`,
     ),
   createEvalRun: (
     owner: string,
     name: string,
     body: { version: number; rubricSha: string | null; label: string },
   ) => request<EvalRun>("POST", `${evalPath(owner, name)}/runs`, body),
-  evalRun: (owner: string, name: string, id: string, suspect = false) =>
+  evalRun: (owner: string, name: string, id: string, suspect = true) =>
     request<EvalRun>(
       "GET",
-      `${evalPath(owner, name)}/runs/${seg(id)}${suspect ? "?suspect=include" : ""}`,
+      `${evalPath(owner, name)}/runs/${seg(id)}${suspect ? "" : "?suspect=exclude"}`,
     ),
-  evalCompare: (owner: string, name: string, a: string, b: string, suspect = false) =>
+  evalCompare: (
+    owner: string,
+    name: string,
+    a: string,
+    b: string,
+    suspect = true,
+    force = false,
+  ) =>
     request<EvalCompare>(
       "GET",
-      `${evalPath(owner, name)}/compare?a=${seg(a)}&b=${seg(b)}${suspect ? "&suspect=include" : ""}`,
+      `${evalPath(owner, name)}/compare?a=${seg(a)}&b=${seg(b)}${
+        suspect ? "" : "&suspect=exclude"
+      }${force ? "&force=true" : ""}`,
     ),
 };
 

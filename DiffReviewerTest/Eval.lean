@@ -173,6 +173,9 @@ def flipsAndLeaks : Test := do
   let leaked := EvalJudge.leakOf "" person (agent s!"Note: {words}, so drop it.")
   let explained := EvalJudge.leakOf s!"+-- {words}\n" person (agent s!"Note: {words}.")
   let own := EvalJudge.leakOf "" person (agent "The commutativity hypothesis is unused here.")
+  let code := "```suggestion\ntheorem foo_add_zero (x : Nat) : x + 0 = x := by simp only \
+[Nat.add_zero] and nothing else here at all\n```"
+  let viaCode := EvalJudge.leakOf "" [hc 8 s!"Shorter:\n{code}"] (agent s!"Try this:\n{code}")
   return checkEq (fs.map fun f => (f.id, f.before.toString, f.after.toString))
       [(1, "missed", "caught"), (2, "caught", "partial")] "the flips"
     ++ check (fs.head?.any fun f => f.before.better f.after) "the first is up"
@@ -182,6 +185,7 @@ def flipsAndLeaks : Test := do
       "eight words of the person's"
     ++ checkEq explained.length 0 "not when the diff says them"
     ++ checkEq own.length 0 "nor in the agent's own words"
+    ++ checkEq viaCode.length 0 "nor code both propose"
 
 /-! ## The platform -/
 
@@ -192,19 +196,25 @@ private def evalDiff : String :=
 
 /-- The history, with #13's comments made substantive, imported and assessed; answers the
     services, the server and the id of #13's sample. -/
-private def setup (limits : Workers.Limits := {}) :
+private def setup (limits : Workers.Limits := {}) (two := false) :
     IO (FakeHistory × FakeOrchestra × Workers.Services × State × String) := do
   let f ← FakeHistory.new
   f.comments.modify fun cs => cs.map fun (n, c) =>
     if c.id == 9 then (n, { c with body := generality })
     else if c.id == 10 then (n, { c with body := duplicate }) else (n, c)
+  -- bob's review of the same commit: a second sample at one head.
+  if two then
+    f.reviews.modify (·.push (13, review 302 "bob" "COMMENTED" "Two points." jobHead))
+    f.comments.modify fun cs => cs ++ #[
+      (13, comment 11 302 "RIGHT" 2 (commit := jobHead) (body := generality)),
+      (13, comment 12 302 "RIGHT" 6 (commit := jobHead) (body := duplicate))]
   f.gh.diffText.set evalDiff
   let orch ← FakeOrchestra.new
   let svc ← Workers.Services.new (some f.client) (some orch.client) (fun _ => pure ()) limits
     (proposer := some orch.client)
   let st ← State.new cfg svc
   let _ ← imported st svc f
-  let _ ← Eval.assessStep (some f.client) svc.limits.maxDiffBytes
+  let _ ← Eval.assessStep (some f.client) svc.limits.maxDiffBytes 0
   return (f, orch, svc, st, ← sampleId st 301)
 
 private def evalPath : String := s!"{repoPath}/eval"
@@ -351,6 +361,28 @@ def anEvalRunIsReviewedThenJudged : Test := withTempDb do
   let result := resultOf run
   let compare ← route st { req .get s!"{evalPath}/compare" with query := s!"a={runId}&b={runId}" }
   let judges' ← route st { req .get "/api/v1/jobs" with query := "kind=judge" }
+  let summary ← route st (req .get s!"{repoPath}/calibration/summary")
+  -- A second run of the version: its judge is given the first's labels, and keeps to them.
+  let second ← route st (req .post s!"{evalPath}/runs" "{\"label\": \"again\"}")
+  let secondId := (field second "id").getD ""
+  Workers.queuePending svc
+  let _ ← routeAgent st (agentReq .get "" (pr := 13))
+  let _ ← routeAgent st (agentReq .post "/review" (submission jobHead evalReview) (pr := 13))
+  let _ ← Eval.judgeStep 100 (fun _ => pure ())
+  Workers.queuePending svc
+  let shown2 ← routeAgent st (agentReq .get "" (pr := 13))
+  let s2 := bodyJson shown2
+  let fixedCat := (arr (s2.getObjValD "humanReview") "comments").head?.bind (str · ["category"])
+  let ids2 := (arr (s2.getObjValD "agentReview") "comments").filterMap (str · ["id"])
+  let relabelled := s!"\{\"headSha\": \"{jobHead}\", \"review\": \{\"decision\": \
+\"comment\", \"body\": \"Judged.\", \"comments\": []}, \"judgement\": \{\"human\": \
+{hs [v 9 "caught" [ids2[0]?.getD ""] (cat := "api") (sev := "nit"), v 10 "missed" []
+  (cat := "api")]}, \"extra\": [\{\"id\": \"{ids2[1]?.getD ""}\", \"verdict\": \
+\"valid\", \"note\": \"fair\"}], \"summary\": \"Again.\"}}"
+  let judged2 ← routeAgent st (agentReq .post "/review" relabelled (pr := 13))
+  let run2 ← route st (req .get s!"{evalPath}/runs/{secondId}")
+  let cats2 := (arr (resultOf run2) "human").filterMap (str · ["category"])
+  let sevs2 := (arr (resultOf run2) "human").filterMap (str · ["severity"])
   let humanText := [generality, duplicate]
   return checkStatus estimate 200 "the estimate"
     ++ checkEq (num (bodyJson estimate) ["agentRuns"]) (some 2) "a review and a judge"
@@ -378,6 +410,10 @@ def anEvalRunIsReviewedThenJudged : Test := withTempDb do
     ++ checkStatus approve 409 "and approved by nobody"
     ++ checkEq (num rj ["progress", "judged"]) (some 1) "judged"
     ++ checkEq (ratioOf rj ["aggregate", "overall", "recall"]) (some "0.5") "recall: one of two"
+    ++ checkEq (ratioOf rj ["aggregate", "substantive", "recall"]) (some "0.5")
+      "of the substantive ones too: both are"
+    ++ checkEq (ratioOf rj ["aggregate", "matchedShare"]) (some "0.5")
+      "one of the agent's two caught something"
     ++ checkEq (num rj ["aggregate", "extras", "valid"]) (some 1) "a valid extra"
     ++ check (!(rj.getObjValD "byPlace" matches .null)) "the scores by place beside it"
     ++ checkEq (str result ["reviewJob", "id"]) (some reviewId) "the result's review"
@@ -387,6 +423,13 @@ def anEvalRunIsReviewedThenJudged : Test := withTempDb do
     ++ checkStatus compare 200 "a run against itself"
     ++ checkEq (arr (bodyJson compare) "flips").length 0 "flips nothing"
     ++ checkEq (items judges').length 1 "judges are listed when asked"
+    ++ checkEq (num (bodyJson summary) ["overall", "scored"]) (some 0)
+      "calibration's summary counts no eval review"
+    ++ checkStatus second 201 "a second run of the version"
+    ++ checkEq fixedCat (some "generality") "its judge is given the first judge's category"
+    ++ checkStatus judged2 200 "its judgement"
+    ++ checkEq cats2 ["generality", "duplication"] "filed as the first judge filed them"
+    ++ checkEq sevs2 ["major", "major"] "at the first judge's severities"
     ++ checkEq (← f.gh.posted.get).size 0 "nothing reached GitHub"
 
 /-- Eval jobs have a daily cap of their own: a run is refused unless every review and judge fits,
@@ -441,6 +484,104 @@ def aJudgeStandsApart : Test := withTempDb do
     ++ check (!has (String.fromUTF8! asOld.body) judgeId) "a review is never told the judge's id"
     ++ check (asOld.status.toCode.toNat != 409) "nor superseded by it"
 
+/-- `r`, naming job `id` as the agent's `--job` does. -/
+private def named (r : Req) (id : String) : Req :=
+  { r with header := fun k => if k == "x-diff-reviewer-job" then some id else r.header k }
+
+/-- Make job `id` look made later than every other. -/
+private def madeLater (id : String) : IO Unit := do
+  let some j ← Platform.findJob id | return
+  Store.run (HasModel.save { j with createdAt := "2999-01-01T00:00:00Z" }.toRow)
+
+/-- Two samples of one commit are two reviews and two judges, all run: none is superseded by
+    another made later of the same commit, being of another sample. -/
+def twoJudgesAtOneHeadBothRun : Test := withTempDb do
+  let (_, orch, svc, st, sa) ← setup (two := true)
+  let sb ← sampleId st 302
+  let _ ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sa}\"}")
+  let _ ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sb}\"}")
+  let _ ← route st (req .post s!"{evalPath}/versions" "{}")
+  let made ← route st (req .post s!"{evalPath}/runs" "{}")
+  let reviews := (arr (bodyJson made) "results").filterMap (str · ["reviewJob", "id"])
+  Workers.queuePending svc
+  if let some later := reviews[1]? then madeLater later
+  let a := agentReq .get "" (pr := 13)
+  let shownReviews ← reviews.mapM fun id => route st (named a id)
+  let submitted ← reviews.mapM fun id =>
+    route st (named (agentReq .post "/review" (submission jobHead evalReview) (pr := 13)) id)
+  let judges ← Eval.judgeStep 100 (fun _ => pure ())
+  Workers.queuePending svc
+  let judgeIds := (← Eval.jobsOfKind "acme" "widgets" .judge).map (·.id)
+  if let some later := judgeIds[0]? then madeLater later
+  let shownJudges ← judgeIds.toList.mapM fun id => route st (named a id)
+  return checkStatus made 201 "a run of two samples at one head"
+    ++ checkEq (shownReviews.map (·.status.toCode.toNat)) [200, 200] "both reviews are read"
+    ++ checkEq (submitted.map (·.status.toCode.toNat)) [200, 200] "and submitted"
+    ++ checkEq judges 2 "two judges"
+    ++ checkEq ((← orch.queued.get).size) 4 "all four queued"
+    ++ checkEq (shownJudges.map (·.status.toCode.toNat)) [200, 200] "both judges are read"
+    ++ check (shownJudges.all fun r => str (bodyJson r) ["kind"] == some "judge") "as judges"
+
+/-- A sample is in the set once: an item rejected and the sample added again, the old item is
+    not accepted beside the new. -/
+def anItemIsInTheSetOnce : Test := withTempDb do
+  let (_, _, _, st, sid) ← setup
+  let first ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sid}\"}")
+  let id1 := (field first "id").getD ""
+  let rejected ← route st (req .post s!"{evalPath}/items/{id1}" "{\"status\": \"rejected\"}")
+  let again ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sid}\"}")
+  let back ← route st (req .post s!"{evalPath}/items/{id1}" "{\"status\": \"accepted\"}")
+  let frozen ← route st (req .post s!"{evalPath}/versions" "{}")
+  return checkStatus rejected 200 "rejected"
+    ++ checkStatus again 201 "added again by hand"
+    ++ checkStatus back 409 "the old item is not accepted beside it"
+    ++ checkEq (num (bodyJson frozen) ["samples"]) (some 1) "the version holds it once"
+
+/-- A run reserves all of itself when it is made: every review and every judge. Two runs in a
+    row do not both start; a judge its run reserved is charged nothing more. -/
+def aRunReservesAllOfItself : Test := withTempDb do
+  let (_, _, svc, st, sa) ← setup (two := true) (limits := { maxEvalJobsPerDay := 3 })
+  let sb ← sampleId st 302
+  let first ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sa}\"}")
+  let _ ← route st (req .post s!"{evalPath}/versions" "{}")
+  let _ ← route st (req .post s!"{evalPath}/items/{(field first "id").getD ""}"
+    "{\"status\": \"rejected\"}")
+  let _ ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sb}\"}")
+  let _ ← route st (req .post s!"{evalPath}/versions" "{}")
+  let run1 ← route st (req .post s!"{evalPath}/runs" "{\"version\": 1}")
+  let run2 ← route st (req .post s!"{evalPath}/runs" "{\"version\": 2}")
+  let reserved ← Eval.chargesSince "acme" "widgets"
+  Workers.queuePending svc
+  let _ ← routeAgent st (agentReq .get "" (pr := 13))
+  let _ ← routeAgent st (agentReq .post "/review" (submission jobHead evalReview) (pr := 13))
+  let judges ← Eval.judgeStep 3 (fun _ => pure ())
+  let after ← Eval.chargesSince "acme" "widgets"
+  return checkStatus run1 201 "the first run"
+    ++ checkStatus run2 429 "a second does not fit what the first reserved"
+    ++ checkEq reserved 2 "the first reserved its review and its judge"
+    ++ checkEq judges 1 "its judge is made"
+    ++ checkEq after 2 "on what was reserved for it"
+
+/-- Two runs are compared over one version: runs of two versions are refused unless forced. -/
+def compareKeepsToOneVersion : Test := withTempDb do
+  let (_, _, _, st, sa) ← setup (two := true)
+  let sb ← sampleId st 302
+  let first ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sa}\"}")
+  let _ ← route st (req .post s!"{evalPath}/versions" "{}")
+  let _ ← route st (req .post s!"{evalPath}/items/{(field first "id").getD ""}"
+    "{\"status\": \"rejected\"}")
+  let _ ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sb}\"}")
+  let _ ← route st (req .post s!"{evalPath}/versions" "{}")
+  let a := (field (← route st (req .post s!"{evalPath}/runs" "{\"version\": 1}")) "id").getD ""
+  let b := (field (← route st (req .post s!"{evalPath}/runs" "{\"version\": 2}")) "id").getD ""
+  let refused ← route st { req .get s!"{evalPath}/compare" with query := s!"a={a}&b={b}" }
+  let forced ← route st
+    { req .get s!"{evalPath}/compare" with query := s!"a={a}&b={b}&force=true" }
+  return checkStatus refused 409 "runs of two versions"
+    ++ checkStatus forced 200 "unless forced"
+    ++ checkEq (num (bodyJson forced) ["a", "aggregate", "samples"]) (some 0)
+      "over the samples both have: none"
+
 def all : List (String × Test) :=
   [("thePreFilterPrefersSubstance", thePreFilterPrefersSubstance),
    ("judgementsAreChecked", judgementsAreChecked),
@@ -449,6 +590,10 @@ def all : List (String × Test) :=
    ("curationProposesAndAPersonDecides", curationProposesAndAPersonDecides),
    ("anEvalRunIsReviewedThenJudged", anEvalRunIsReviewedThenJudged),
    ("evalJobsHaveACapOfTheirOwn", evalJobsHaveACapOfTheirOwn),
-   ("aJudgeStandsApart", aJudgeStandsApart)]
+   ("aJudgeStandsApart", aJudgeStandsApart),
+   ("twoJudgesAtOneHeadBothRun", twoJudgesAtOneHeadBothRun),
+   ("anItemIsInTheSetOnce", anItemIsInTheSetOnce),
+   ("aRunReservesAllOfItself", aRunReservesAllOfItself),
+   ("compareKeepsToOneVersion", compareKeepsToOneVersion)]
 
 end DiffReviewerTest.Eval

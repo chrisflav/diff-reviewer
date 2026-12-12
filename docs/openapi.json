@@ -4094,7 +4094,7 @@
       "post": {
         "summary": "Accept or reject an item",
         "operationId": "decideEvalItem",
-        "description": "What a frozen version holds does not change.",
+        "description": "What a frozen version holds does not change. `409` when the item is accepted while another item of the same sample is not rejected: a sample is in the set once.",
         "requestBody": {
           "required": true,
           "content": {
@@ -4135,6 +4135,9 @@
             "$ref": "#/components/responses/Error"
           },
           "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
             "$ref": "#/components/responses/Error"
           }
         }
@@ -4440,10 +4443,10 @@
             "schema": {
               "type": "string",
               "enum": [
-                "include"
+                "exclude"
               ]
             },
-            "description": "`include` counts the samples the leak check flagged in the aggregates too. By default they are left out."
+            "description": "`exclude` leaves the samples the leak check flagged out of the aggregates (and, in a comparison, out of the flips). By default they are counted, and counted apart (`progress.suspect`)."
           }
         ],
         "responses": {
@@ -4485,7 +4488,7 @@
       "post": {
         "summary": "Review and judge a version",
         "operationId": "createEvalRun",
-        "description": "One `calibration` job per sample of the version, pinned to `rubricSha` (the rubric in use by default), reviewed exactly as calibration reviews are and never posted; a `judge` job of each once its review is in. `409` when a sample is being reviewed by a live calibration job or a judge is being run on one of its pull requests; `429` unless every review, every sub-run it fans out to and every judge fits what is left of `--max-eval-jobs-per-day`.",
+        "description": "One `calibration` job per sample of the version, pinned to `rubricSha` (the rubric in use by default), reviewed exactly as calibration reviews are and never posted; a `judge` job of each once its review is in. `409` when a sample is being reviewed by a live calibration job or a judge is being run on one of its pull requests; `429` unless every review, every sub-run it fans out to and every judge fits what is left of `--max-eval-jobs-per-day`. All of it is charged when the run is made, so that two runs in a row cannot both start; a fan-out wider than the rubric planned is charged the difference when it fans out.",
         "requestBody": {
           "required": true,
           "content": {
@@ -4581,10 +4584,10 @@
             "schema": {
               "type": "string",
               "enum": [
-                "include"
+                "exclude"
               ]
             },
-            "description": "`include` counts the samples the leak check flagged in the aggregates too. By default they are left out."
+            "description": "`exclude` leaves the samples the leak check flagged out of the aggregates (and, in a comparison, out of the flips). By default they are counted, and counted apart (`progress.suspect`)."
           }
         ],
         "responses": {
@@ -4629,7 +4632,7 @@
       "get": {
         "summary": "Two runs compared",
         "operationId": "compareEvalRuns",
-        "description": "The aggregates side by side and every one of the person's comments whose verdict differs between the runs (`up`: better in `b`).",
+        "description": "The aggregates side by side, over the samples both runs have, and every one of the person's comments whose verdict differs between the runs (`up`: better in `b`). `409` when the runs are of two versions of the set, unless `force=true`.",
         "parameters": [
           {
             "name": "a",
@@ -4654,10 +4657,22 @@
             "schema": {
               "type": "string",
               "enum": [
-                "include"
+                "exclude"
               ]
             },
-            "description": "`include` counts the samples the leak check flagged in the aggregates too. By default they are left out."
+            "description": "`exclude` leaves the samples the leak check flagged out of the aggregates (and, in a comparison, out of the flips). By default they are counted, and counted apart (`progress.suspect`)."
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true"
+              ]
+            },
+            "description": "`true` compares runs of two versions of the set, over the samples both have."
           }
         ],
         "responses": {
@@ -4678,6 +4693,9 @@
             "$ref": "#/components/responses/Error"
           },
           "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
             "$ref": "#/components/responses/Error"
           }
         }
@@ -5128,6 +5146,10 @@
               "null"
             ],
             "description": "The calibration run that asked for a `calibration` job."
+          },
+          "evalRun": {
+            "type": "boolean",
+            "description": "On `GET /api/v1/jobs/{id}` only: whether the job's run is an eval run (a review of one, or a judge), whose `runId` names it."
           },
           "notesVersion": {
             "type": [
@@ -8666,7 +8688,10 @@
         "properties": {
           "version": {},
           "passed": {},
-          "score": {},
+          "score": {
+            "type": "integer",
+            "description": "What ranks candidates: the points for substance less those against; may be negative."
+          },
           "reasons": {},
           "kept": {},
           "substantive": {},
@@ -8713,7 +8738,8 @@
             "type": "boolean"
           },
           "score": {
-            "type": "integer"
+            "type": "integer",
+            "description": "The assessment's score; may be negative."
           },
           "assessment": {
             "$ref": "#/components/schemas/EvalAssessment"
@@ -8839,6 +8865,13 @@
             "items": {
               "$ref": "#/components/schemas/HumanComment"
             }
+          },
+          "substantiveIds": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "The comments the pre-filter read as substantive when the version was frozen."
           },
           "facets": {
             "type": "object"
@@ -9074,6 +9107,10 @@
           "overall": {
             "$ref": "#/components/schemas/EvalTally"
           },
+          "substantive": {
+            "$ref": "#/components/schemas/EvalTally",
+            "description": "The headline: the tally of the comments the pre-filter reads as substantive (`EvalFrozenItem.substantiveIds`), fixed when the version was frozen, so that every run is counted over the same comments."
+          },
           "byCategory": {
             "type": "array",
             "items": {
@@ -9116,6 +9153,13 @@
           },
           "agentMatched": {
             "type": "integer"
+          },
+          "matchedShare": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "`agentMatched / agentComments`: the share of the agent's comments that caught something of the person's."
           }
         }
       },
@@ -9176,11 +9220,16 @@
             "type": "boolean",
             "description": "The leak check found a run of 8 or more words of the person's comments, not in the diff, in the agent's."
           },
+          "leakUnknown": {
+            "type": "boolean",
+            "description": "Judged when the diff could not be read: the leak check could not run, and whether the review leaked is not known. Counted as not suspect."
+          },
           "leaks": {
             "type": "array",
             "items": {
               "type": "object"
-            }
+            },
+            "description": "Runs of eight or more words of a person's comment's prose (code blocks and quotes left out, on both sides) in an agent comment's, not in the diff."
           },
           "aggregate": {
             "oneOf": [
@@ -9264,6 +9313,9 @@
               },
               "suspect": {
                 "type": "integer"
+              },
+              "leakUnknown": {
+                "type": "integer"
               }
             }
           },
@@ -9275,7 +9327,8 @@
             "$ref": "#/components/schemas/EvalAggregate"
           },
           "suspectIncluded": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Whether the samples the leak check flagged are in `aggregate`: true unless `suspect=exclude`."
           },
           "byPlace": {
             "description": "Calibration's location-based aggregate of the same reviews (`CalibrationAggregate`)."

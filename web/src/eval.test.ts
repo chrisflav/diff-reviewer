@@ -7,6 +7,7 @@ import {
   flipsBySample,
   recallDelta,
   recallOf,
+  shareText,
   verdictClass,
 } from "./eval";
 
@@ -108,6 +109,11 @@ describe("comparisons", () => {
       ["b", 1],
       ["a", 2],
     ]);
+  });
+
+  it("say a share with its parts", () => {
+    expect(shareText(3, 4)).toBe("3 of 4 (75%)");
+    expect(shareText(0, 0)).toBe("none of 0");
   });
 
   it("say the change in points", () => {

@@ -644,12 +644,16 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           <Link to="/jobs">Reviews</Link>
         ) : job.kind === "proposal" ? (
           <Link to="/jobs?kind=proposal">Proposal jobs</Link>
+        ) : job.kind === "judge" || job.kind === "curation" ? (
+          <Link to={`/jobs?kind=${job.kind}`}>
+            {job.kind === "judge" ? "Judge jobs" : "Curation jobs"}
+          </Link>
         ) : (
           <Link to="/jobs?kind=calibration">Calibration jobs</Link>
         )}
       </p>
       <h1>
-        {job.kind === "proposal" ? (
+        {job.kind === "proposal" || job.kind === "curation" ? (
           `${job.owner}/${job.name}#${job.prNumber}`
         ) : (
           <PullRef job={job} />
@@ -1072,6 +1076,54 @@ function CalibrationNotice({ job }: { job: Job }) {
         <p>
           <Link to={proposalsPath(job.owner, job.name)}>The repository's rubric proposals</Link>
           {["pending", "queued", "running"].includes(job.status) && " · It can be cancelled there."}
+        </p>
+      </div>
+    );
+  const evalBase = `/repos/${encodeURIComponent(job.owner)}/${encodeURIComponent(job.name)}/eval`;
+  const evalRunLink = job.runId !== null && job.runId !== undefined && (
+    <Link to={`${evalBase}/runs/${encodeURIComponent(job.runId)}`}>Its eval run</Link>
+  );
+  if (job.kind === "curation")
+    return (
+      <div className="notice calibration-notice">
+        <p>
+          <strong>An eval curator job: never posted.</strong> An agent reads the candidates the
+          pre-filter passed and proposes samples for the repository's eval set, each with why; a
+          person accepts or rejects each. It is of the repository, not of a pull request.
+        </p>
+        <p>
+          <Link to={evalBase}>The repository's evaluation</Link>
+        </p>
+      </div>
+    );
+  if (job.kind === "judge")
+    return (
+      <div className="notice calibration-notice">
+        <p>
+          <strong>An eval judge job: never posted.</strong> An agent reads a trusted reviewer's
+          review of a past commit and the agent's review of it, and says of each of the person's
+          comments whether the agent's review caught it. It is the only job shown the person's
+          review, and is never run beside a review of the same pull request.
+        </p>
+        <p>
+          {evalRunLink}
+          {job.status === "failed" &&
+            " · Running it again is charged to the repository's daily cap of eval jobs."}
+        </p>
+      </div>
+    );
+  if (job.kind === "calibration" && job.evalRun === true)
+    return (
+      <div className="notice calibration-notice">
+        <p>
+          <strong>A review of an eval run: never posted.</strong> The agent reviewed a past commit
+          of the repository's frozen eval set, and a judge says what of the trusted reviewer's
+          review it caught. It cannot be approved, edited or posted.
+        </p>
+        <p>
+          {evalRunLink}
+          {job.status === "failed" &&
+            " · Running it again is charged to the repository's daily cap of eval jobs."}
         </p>
       </div>
     );

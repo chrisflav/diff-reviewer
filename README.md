@@ -1103,14 +1103,17 @@ and their history are calibration's. It is made in three steps.
    a pass (`GET …/eval/candidates`, `?passed=include` for those that failed and why). It counts a
    comment substantive when, with its quotes and code blocks taken out, it says enough and names
    a topic — correctness, generality, duplication, API, missing lemmas, proof structure,
-   documentation, organisation — and is not about the surface only (typos, formatting), thanks, a
+   documentation, organisation; matched on word boundaries — and is not about the surface only (typos, formatting), thanks, a
    bors or maintainer command, or a pointer elsewhere (Zulip, another pull request by number). A
    sample passes with at least 2 substantive comments, at most 40 comments in all, no more than
    half of them pointing elsewhere or dropped by the import, and a diff of 5 to 800 changed lines
    in at most 20 files; a decision with no comment never does. Those that pass are ranked:
    substantive comments first, then the distinct topics among them, a change request, a body that
    says something, less what points elsewhere, the surface comments and a large diff. It is a
-   cheap hint, versioned (`filterVersion`): every sample is assessed again when it changes.
+   cheap hint, versioned (`filterVersion`, now 2): every sample is assessed again when it
+   changes, and one whose diff could not be read is tried again after six hours. A diff not in
+   the cache is read from GitHub only while its rate limit leaves more than
+   `--github-reserve` requests.
 2. **The curator**: `POST …/eval/curations` (`{"target": n}`, 30 by default) queues a `curation`
    job through the proposals' orchestra client and routes, narrowed like a calibration job. Its
    agent reads the best-ranked candidates not in the set yet — three times the target, at least
@@ -1120,9 +1123,11 @@ and their history are calibration's. It is made in three steps.
    CLI of 0.2.0 as it is). One live a repository.
 3. **A person decides**: each pick is a `proposed` item, accepted or rejected on the page
    (`POST …/eval/items/{id}`); any `eval` sample may be added by hand, accepted as it is added
-   (`POST …/eval/items`). `POST …/eval/versions` freezes the accepted items as the next version,
-   with what each sample's review says then: a later import that merges a review into a sample
-   moves no version. Only a frozen version is run.
+   (`POST …/eval/items`). A sample is in the set once: an item is not accepted (`409`) while
+   another of its sample is not rejected. `POST …/eval/versions` freezes the accepted items as the
+   next version, with what each sample's review says then and which of its comments the pre-filter
+   reads as substantive: a later import that merges a review into a sample moves no version. Only
+   a frozen version is run.
 
 **How big.** 30 samples by default, at most 60. The mathlib reviews that pass the pre-filter hold
 about 6 comments each, 3 or 4 of them substantive, so 30 samples are some 170 of the person's
@@ -1138,7 +1143,10 @@ with the rubric at `rubricSha`, or the one in use, as a `calibration` job of its
 prompt, checkout isolated at the commit, narrowing and fan-out as calibration, scored by place as
 calibration scores (kept beside the judge's verdicts, `byPlace`), never posted. Every review, every
 sub-run and every judge is charged to `--max-eval-jobs-per-day`, a cap apart from calibration's,
-and a run is refused (`429`) unless the whole of it fits.
+all of it when the run is made: a run is refused (`429`) unless the whole of it fits, and two runs
+in a row cannot both start and leave their judges waiting. A fan-out wider than the rubric planned
+is charged the difference when it fans out. Eval runs' reviews are calibration jobs, but count in
+none of calibration's choices of samples or its summary.
 
 ### Judges
 
@@ -1152,14 +1160,20 @@ placeholder (which the CLI checks for) and a `judgement`: for each of the person
 `caught`, `partial` or `missed`, the agent comments that caught it, a category, a severity and a
 line of why; for each agent comment that caught none `valid`, `doubtful` or `wrong`, with a line of
 why. Each of the person's comments judged once, each other agent comment an extra once, every id
-one it was shown: anything else is refused with what to fix.
+one it was shown: anything else is refused with what to fix. A comment's category and severity are
+fixed by the first judge of its version to file it: later judges are shown them, and what they
+give is replaced by them, so that every run of a version counts each comment in the same bucket.
 
 ### Results
 
-Recall counts a caught comment 1 and a partly caught one ½, over the person's comments: overall,
-by the category and the severity the judge gave each, and per sample, with the extras (valid,
-doubtful, wrong) beside it. `GET …/eval/compare?a=…&b=…` puts two runs side by side and lists
-every comment of the person's whose verdict flipped, up or down.
+Recall counts a caught comment 1 and a partly caught one ½, over the person's comments. The
+headline is the recall of the **substantive** comments — those the pre-filter reads as such,
+fixed when the version was frozen, the same in every run — beside the recall of all of them, the
+share of the agent's comments that caught something (`matchedShare`) and the share of the others
+the judge found valid (`extras.validShare`); then by category and severity, and per sample.
+`GET …/eval/compare?a=…&b=…` puts two runs of one version side by side, over the samples both
+have, and lists every comment of the person's whose verdict flipped, up or down; runs of two
+versions are refused (`409`) unless `force=true`.
 
 ### Contamination
 
@@ -1170,9 +1184,13 @@ policy fences private ranges, not the internet), so an agent that bypasses its p
 pull request's review comments from GitHub's API without a token, or find them with a web search.
 Only the prompt stops it. What this repository does about it:
 
-- **A leak check**: each judged review is compared with the person's comments, and a run of 8 or
-  more words of the person's, not in the diff, in an agent comment flags the sample (`suspect`):
-  left out of every aggregate unless `?suspect=include`, and shown on its run.
+- **A leak check**: each judged review is compared with the person's comments, prose against
+  prose (code blocks and quotes taken out on both sides, so that the same fix proposed twice is no
+  leak), and a run of 8 or more words of the person's, not in the diff, in an agent comment flags
+  the sample (`suspect`). Flagged samples are counted in the aggregates by default and counted
+  apart, with how many shown on the run; `?suspect=exclude` leaves them out (of the flips of a
+  comparison too). When the diff cannot be read, the check cannot tell the person's words from
+  the code's, and the sample says so (`leakUnknown`) instead of passing as clean.
 - **The judge is the only job shown a person's review**, and is never live beside a job that
   reviews its pull request: it is made only once no review or calibration job of that pull request
   is being run, waits when one starts, and a calibration or eval run of a sample whose pull request

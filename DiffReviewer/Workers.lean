@@ -1933,7 +1933,8 @@ def tick (s : Services) : IO Unit := do
   let proposals : IO Unit := do
     if let some (gh, src) := s.rubricsAt then Proposal.followPulls gh src s.logOnce
   let evaluate : IO Unit :=
-    Eval.step s.github s.limits.maxDiffBytes s.limits.maxEvalJobsPerDay s.log
+    Eval.step s.github s.limits.maxDiffBytes s.limits.githubReserve s.limits.maxEvalJobsPerDay
+      s.log
   let inbox : IO Unit := do
     let some gh := s.github | return
     let some login := s.limits.githubLogin

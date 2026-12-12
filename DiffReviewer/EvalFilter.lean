@@ -43,7 +43,7 @@ namespace DiffReviewer.EvalFilter
 open Score (HumanComment)
 
 /-- The version of the rules below: an assessment of another version is made again. -/
-def filterVersion : Nat := 1
+def filterVersion : Nat := 2
 
 /-- The fewest substantive comments a candidate has. -/
 def minSubstantive : Nat := 2
@@ -135,8 +135,25 @@ def words (s : String) : List String :=
   let norm := s.toList.map fun c => if c.isAlphanum || c == '\'' then c.toLower else ' '
   (String.ofList norm).splitOn " " |>.filter (!·.isEmpty)
 
+/-- Whether `needle` is in `hay` at a word's start: not inside a word (`api` is not in `rapid`).
+    A needle of five characters or fewer must end a word too (`bug` is not in `debugging`); a
+    longer one may be a stem (`generali` in `generalise`, `generalize`). -/
+def containsWord (hay needle : String) : Bool := Id.run do
+  let parts := hay.splitOn needle
+  if parts.length ≤ 1 then return false
+  let isWordChar (c : Char) : Bool := c.isAlphanum || c == '_'
+  let startsWord := needle.front |> isWordChar
+  let endsWord := needle.back |> isWordChar
+  let mut before := parts[0]!
+  for after in parts.drop 1 do
+    let okStart := !startsWord || before.isEmpty || !isWordChar before.back
+    let okEnd := !endsWord || needle.length > 5 || after.isEmpty || !isWordChar after.front
+    if okStart && okEnd then return true
+    before := before ++ needle ++ after
+  return false
+
 private def containsAny (hay : String) (needles : List String) : Bool :=
-  needles.any fun n => (hay.splitOn n).length > 1
+  needles.any (containsWord hay ·)
 
 /-- Whether line `t` (lower case, trimmed) is a bors or maintainer command, or a label set by
     hand. -/
@@ -248,7 +265,7 @@ structure Input where
 structure Assessment where
   version     : Nat := filterVersion
   passed      : Bool
-  score       : Nat
+  score       : Int
   reasons     : List String
   kept        : Nat
   substantive : Nat
@@ -319,8 +336,8 @@ commit) against {kept} kept"]
   let minus := 2 * external + trivial + commands + thanks +
     (if lines > comfortableLines then (lines - comfortableLines) / 100 else 0) +
     (if bodyClass.external then 1 else 0)
-  return { passed := reasons.isEmpty, score := plus - minus, reasons, kept, substantive, trivial
-         , external, commands, thanks, suggestions, topics := tops
+  return { passed := reasons.isEmpty, score := (plus : Int) - (minus : Int), reasons, kept
+         , substantive, trivial, external, commands, thanks, suggestions, topics := tops
          , substantiveIds := (i.comments.zip classes).filterMap fun (c, k) =>
              if k.substantive then some c.id else none
          , diff := i.diff }
