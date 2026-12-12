@@ -153,7 +153,8 @@ def concernsRoundTrip : Test := do
       "a document without concerns is written as before"
 
 /-- Files written by hand as chrisflav/review-rubrics#4's are — descriptions double-quoted,
-    notes as `|` blocks, a concern used with no note, names plain — written back byte for byte, so
+    notes as `|` blocks, a concern used with no note, names plain, front matter this build does not
+    know quoted or as a block — written back byte for byte, so
     that an accepted proposal changes only what it changes. (All 29 files of #4 were checked the
     same way when this was written.) -/
 def handWrittenFilesWriteBack : Test := do
@@ -166,9 +167,11 @@ newline.\nreferences:\n  - naming\n---\n\nNew material.\n\n## Definitions\n\nRea
      ("concerns/naming.md", "---\ndescription: \"Against the convention, or claims more.\"\n\
 references:\n  - naming\n---\n\n1. **Neighbours first.** Read the declarations around it.\n2. \
 From the conclusion.\n"),
-     ("concerns/style.md", "---\ndescription: \"Style.\"\n---\n\n1. Layout.\n"),
+     ("concerns/style.md", "---\ndescription: \"Style.\"\nsource: \"Adapted; changed.\"\n---\n\n\
+1. Layout.\n"),
      ("concerns/scope.md", "---\ndescription: \"Too large.\"\n---\n\n1. One topic.\n"),
-     ("references/naming.md", "---\ndescription: \"Mathlib naming conventions: casing.\"\n---\n\
+     ("references/naming.md", "---\ndescription: \"Mathlib naming conventions: casing.\"\n\
+source: |\n  Distilled from naming.md,\n  at a commit.\n---\n\
 \n# Naming\n\n- `snake_case` for theorems.\n")]
   let some p := parsed hand | return #["the directory does not read"]
   let out := RubricFiles.render p.rubric p.styleNotes

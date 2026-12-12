@@ -814,8 +814,12 @@ def renderFile (keys : List String) (body : String) : String :=
     let fm := "---\n" ++ String.join (keys.map (· ++ "\n")) ++ "---\n"
     if body.isEmpty then fm else fm ++ "\n" ++ tail
 
+/-- Front matter this build does not know, as it was: a string as a description is written, a `|`
+    block when it has several lines; anything else as its JSON. -/
 private def extraLines (extra : List (String × Json)) : List String :=
-  extra.map fun (k, v) => s!"{yamlString k}: {yamlValue v}"
+  extra.flatMap fun
+    | (k, .str v) => yamlEntry (yamlString k) 0 v (quote := true)
+    | (k, v) => [s!"{yamlString k}: {yamlValue v}"]
 
 /-- `k:` and its names, one item a line; nothing for none. -/
 private def namesLines (k : String) (ns : List String) : List String :=
