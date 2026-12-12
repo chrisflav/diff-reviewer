@@ -60,16 +60,23 @@ export function formOf(r: Repo): RepoForm {
 const retiredFields = ["styleNotes", "styleNotesVersion", "fromProposal"];
 
 /**
+ * The post-review actions, written only by their own editor (API 1.8.0): a write of the other
+ * settings leaves the stored list as it is, the entries the server does not read among them.
+ */
+const actionFields = ["postActions", "invalidPostActions"];
+
+/**
  * The body of a write of `form` over `read`, the settings at the version last read: every field
  * read that is not about the record, a newer build's settings among them, so that a write from
- * this page leaves them as they were; the form on top; and the version, so that a write over a
+ * this page leaves them as they were, but the post-review actions, which their editor writes; the
+ * form on top; and the version, so that a write over a
  * newer one is a 409. The share held out is sent only when the server has it (API 0.6.0), and
  * `checkSuggestions` only when it has that (API 1.2.0), so that an older one is not sent a field
  * it does not know.
  */
 export function putBody(read: Repo, form: RepoForm): RepoSettings {
   const out: Record<string, unknown> = { ...read };
-  for (const f of [...metaFields, ...retiredFields]) delete out[f];
+  for (const f of [...metaFields, ...retiredFields, ...actionFields]) delete out[f];
   return {
     ...out,
     mode: form.mode,

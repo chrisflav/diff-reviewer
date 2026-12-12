@@ -236,6 +236,23 @@ def ReviewComment.ofJson (j : Json) : Except String ReviewComment := do
          , originalLine := nat? "original_line", originalStartLine := nat? "original_start_line"
          , originalCommitId := ((str? "original_commit_id").getD "").toLower
          , inReplyTo := nat? "in_reply_to_id" }
+
+/-- A comment on a pull request's conversation — GitHub's issue comment — as
+    `GET /repos/{o}/{n}/issues/{number}/comments` gives it. -/
+structure IssueComment where
+  id : Nat
+  body : String := ""
+  author : String := ""
+  url : String := ""
+  deriving Repr, BEq
+
+def IssueComment.ofJson (j : Json) : Except String IssueComment := do
+  let id ← j.getObjValAs? Nat "id"
+  let str? (k : String) : Option String := (j.getObjValAs? String k).toOption
+  let author := ((j.getObjVal? "user").toOption.bind
+    (·.getObjValAs? String "login" |>.toOption)).getD ""
+  return { id, body := (str? "body").getD "", author, url := (str? "html_url").getD "" }
+
 /-- What GitHub says of two commits, `base...head`: how `head` stands to `base` — `ahead` when
     `base` is an ancestor of `head`, otherwise `behind`, `diverged` or `identical` — and the commits
     from their merge base to `head`, each its id and message. -/
@@ -674,13 +691,38 @@ structure Client where
     fun _ _ => return .error (.definite "GraphQL is not supported")
   /-- What GitHub last said of GraphQL's rate limit, if it has said anything. -/
   graphqlRateLimit : IO (Option RateLimit) := pure none
+  /-- Add label `label` to pull request `number` (`POST …/issues/{number}/labels`); a label it has
+      already is no change. -/
+  addLabel : (owner name : String) → (number : Nat) → (label : String) → IO (Except Error Unit) :=
+    fun _ _ _ _ => return .error (.definite "adding labels is not supported")
+  /-- Remove label `label` from pull request `number` (`DELETE …/issues/{number}/labels/{label}`);
+      GitHub answers `404` when it does not have it. -/
+  removeLabel : (owner name : String) → (number : Nat) → (label : String) →
+      IO (Except Error Unit) :=
+    fun _ _ _ _ => return .error (.definite "removing labels is not supported")
+  /-- Comment `body` on pull request `number`'s conversation (`POST …/issues/{number}/comments`). -/
+  postComment : (owner name : String) → (number : Nat) → (body : String) →
+      IO (Except Error IssueComment) :=
+    fun _ _ _ _ => return .error (.definite "commenting is not supported")
+  /-- The comments on pull request `number`'s conversation, every page of them; with `since` (an
+      RFC 3339 instant), only those updated at or after it, as GitHub's `since` says. -/
+  listComments : (owner name : String) → (number : Nat) → (since : Option String) →
+      IO (Except Error (Array IssueComment)) :=
+    fun _ _ _ _ => return .error (.definite "listing comments is not supported")
 
 /-- The API's root, `https://api.github.com` unless `DIFF_REVIEWER_GITHUB_API` names another. -/
 def defaultApi : IO String := do
   let api := (← IO.getEnv "DIFF_REVIEWER_GITHUB_API").getD "https://api.github.com"
   return (api.dropEndWhile (· == '/')).toString
 
-private def errorOf (r : Http.Response) : String :=
+/-- What a refusal says. The GitHub proxy's own (kleis's: plain text starting `kleis:`) is told
+    apart from GitHub's, since the two are fixed in different places: what the proxy refuses, its
+    configuration has to allow. -/
+def errorOf (r : Http.Response) : String :=
+  if r.body.startsWith "kleis:" then
+    let line := ((r.body.splitOn "\n").headD "").trimAscii.toString
+    s!"the GitHub proxy refused the request ({r.status}): {line}"
+  else
   let msg := ((Json.parse r.body).toOption.bind (·.getObjValAs? String "message" |>.toOption))
   s!"GitHub answered {r.status}{(msg.map (": " ++ ·)).getD ""}"
 
@@ -884,7 +926,21 @@ it ({w})")
       return (← call "POST" "/graphql"
           (body := some (.mkObj [("query", q), ("variables", variables)]))).bind
         (fun r => GraphqlAnswer.ofBody r.body)
-    graphqlRateLimit := lastGraphqlRateLimit.get }
+    graphqlRateLimit := lastGraphqlRateLimit.get
+    addLabel := fun owner name number label => do
+      return (← call "POST" s!"/repos/{owner}/{name}/issues/{number}/labels"
+          (body := some (.mkObj [("labels", .arr #[Json.str label])]))).map fun _ => ()
+    -- A label's name is letters, digits, `-`, `_` and `.` (`PostActions.labelChar`): nothing in
+    -- the path to encode.
+    removeLabel := fun owner name number label => do
+      return (← call "DELETE" s!"/repos/{owner}/{name}/issues/{number}/labels/{label}").map
+        fun _ => ()
+    postComment := fun owner name number body => do
+      return (← call "POST" s!"/repos/{owner}/{name}/issues/{number}/comments"
+          (body := some (.mkObj [("body", body)]))).bind (parse IssueComment.ofJson)
+    listComments := fun owner name number since =>
+      let from_ := (since.map fun t => s!"since={t}&").getD ""
+      pages s!"/repos/{owner}/{name}/issues/{number}/comments?{from_}" IssueComment.ofJson }
 
 /-- The client configured by the environment: the token in `DIFF_REVIEWER_GITHUB_TOKEN_FILE`, or
     `none` when it is unset. -/

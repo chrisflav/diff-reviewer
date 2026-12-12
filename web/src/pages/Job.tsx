@@ -23,6 +23,7 @@ import {
   type JobDiff,
   type JobStatus,
   type NoteInput,
+  type Repo,
   type Review,
   type RubricView,
 } from "../api";
@@ -36,6 +37,7 @@ import {
   withoutSummary,
 } from "../agentRuns";
 import { NoteCard, NoteForm, NotesPanel, RunPanel } from "../components/AgentPanel";
+import { ActionResults, ApprovePanel } from "../components/PostActionsPanel";
 import { CommentList } from "../components/CommentList";
 import { LabelChips, PullRef } from "../components/PullRef";
 import {
@@ -343,6 +345,16 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     return api.rubricAt(owner, repoName, rubricWanted);
   }, [owner, repoName, rubricWanted]);
   const { data: rubric, error: rubricError } = useLoad(fetchRubric, onUnauthorized);
+  // The repository, for the post-review actions an approval picks among.
+  const fetchRepo = useCallback(
+    (): Promise<Repo | null> =>
+      owner === undefined || repoName === undefined || proposalJob
+        ? Promise.resolve(null)
+        : api.repo(owner, repoName),
+    [owner, repoName, proposalJob],
+  );
+  const { data: repo } = useLoad(fetchRepo, onUnauthorized);
+  const [approving, setApproving] = useState(false);
   const stored = useMemo(() => storedCategories(job?.review ?? null), [job?.review]);
   const rules = useMemo<CategoryRules>(() => {
     const none = { allowed: [], descriptions: new Map<string, string>(), stored };
@@ -614,6 +626,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   const proposals = proposalCount(current);
   // The agent's summary and decision, offered and neither used nor set aside: approval waits.
   const summaryOffered = agentSummaryOf(current) !== null;
+  const postActionsOf = reviewJob && !agentRun ? (repo?.postActions ?? []) : [];
   const notesOpen = reviewJob && !agentRun;
   const endedRuns = endedRunIds(job.agentRuns ?? []);
   const runScope = job.status !== "posted" && job.status !== "stale";
@@ -840,8 +853,18 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
               key={s}
               type="button"
               className={s === "approved" || s === "pending" ? "" : "ghost"}
-              disabled={busy || dirty || claimed || (s === "approved" && (proposals > 0 || summaryOffered))}
-              onClick={() => run(api.setStatus(job.id, job.version, s))}
+              disabled={
+                busy ||
+                dirty ||
+                claimed ||
+                (s === "approved" && (proposals > 0 || summaryOffered))
+              }
+              onClick={() =>
+                // An approval with actions to pick asks which first.
+                s === "approved" && postActionsOf.length > 0
+                  ? setApproving(true)
+                  : run(api.setStatus(job.id, job.version, s))
+              }
             >
               {actionLabel[s] ?? s}
             </button>
@@ -871,6 +894,24 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           )}
         </div>
       )}
+      {approving && moves.includes("approved") && (
+        <ApprovePanel
+          actions={postActionsOf}
+          decision={current.decision}
+          busy={busy || dirty}
+          onApprove={(picked) =>
+            run(api.setStatus(job.id, job.version, "approved", picked), () => setApproving(false))
+          }
+          onCancel={() => setApproving(false)}
+        />
+      )}
+      <ActionResults
+        runs={job.postActions ?? []}
+        invalid={job.invalidPostActions ?? []}
+        status={job.status}
+        busy={busy}
+        onRetry={() => run(api.runPostActions(job.id, job.version))}
+      />
       {postable && blockers.length > 0 && (
         <ul id="post-blockers" className="mute small-text blockers">
           {blockers.map((b) => (

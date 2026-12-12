@@ -2129,3 +2129,31 @@ tr.anchor.notes > td.thread {
 ul.runs > li {
   margin: 2px 0;
 }
+
+/* Post-review actions: each shown as it is sent. */
+ol.post-actions > li {
+  margin: 4px 0;
+}
+
+ol.post-actions .tools {
+  margin-left: 8px;
+}
+
+pre.sent {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-left: 3px solid var(--rule);
+  padding: 2px 8px;
+  margin: 4px 0;
+  max-width: 80ch;
+}
+
+.post-action-form label {
+  display: block;
+  margin: 4px 0;
+}
+
+.post-action-form textarea {
+  width: 100%;
+  max-width: 80ch;
+}

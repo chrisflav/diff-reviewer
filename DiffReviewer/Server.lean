@@ -27,7 +27,8 @@ open Std.Http.Server (Handler)
   * `POST /api/login`, `POST /api/logout`, `GET /api/session`, and with OpenID Connect
     `GET /api/oidc/login` and `GET /api/oidc/callback` — the authentication surface.
   * `/api/v1/…` — the repositories and review jobs (with the agent runs a person starts,
-    `/api/v1/jobs/{id}/runs`, and notes for the agent, `/api/v1/jobs/{id}/notes`), calibration
+    `/api/v1/jobs/{id}/runs`, notes for the agent, `/api/v1/jobs/{id}/notes`, and the actions
+    run after a post, `/api/v1/jobs/{id}/actions`), calibration
     (`/api/v1/repos/{owner}/{name}/calibration/…`), rubric proposals
     (`/api/v1/repos/{owner}/{name}/proposals/…`) and the inbox (`/api/v1/inbox`,
     `/api/v1/pulls/{owner}/{name}/{number}…`); see `docs/openapi.json`.
@@ -491,8 +492,9 @@ private def parseBody (body : String) : Except String Json :=
     agent's pick), which a fan-out needs (`DiffReviewer.Fanout`), and `maxFanout` bounds the
     sub-runs one review fans out to; `incremental` turns incremental re-review on or off, and
     `checkSuggestions` whether the agent is asked to check its suggestions; `reReviewTriggers`
-    names what puts a pull request back in the inbox's *waiting for me* (`Trigger.ofString?`).
-    All five are kept when left out. `mode` and
+    names what puts a pull request back in the inbox's *waiting for me* (`Trigger.ofString?`);
+    `postActions` lists what may be done on a pull request once its review is posted
+    (`PostActions.listOfJson`). All six are kept when left out. `mode` and
     `autoReview` take their defaults when left out, as they always have; `trustedReviewers` keeps
     what it was, so that a client that does not know it cannot wipe it. The style notes are no
     setting: they are the rubrics repository's `<owner>/<name>/style.md`, and `styleNotes` (or
@@ -586,9 +588,15 @@ labelRemoved:<label>" .badRequest
         unless ts.contains t do ts := ts ++ [t]
       pure (some ts)
     | .ok _ => return .error "'reReviewTriggers' must be an array of trigger names" .badRequest
+  let postActions ← match j.getObjVal? "postActions" with
+    | .error _ | .ok .null => pure none
+    | .ok a => match PostActions.listOfJson a with
+      | .ok as => pure (some as)
+      | .error e => return .error e .badRequest
   match ← Platform.putRepo owner name
       { mode, autoReview, trustedReviewers := trusted, evalShare, prType, maxFanout
-      , incremental, checkSuggestions, reReviewTriggers := triggers, expected } with
+      , incremental, checkSuggestions, reReviewTriggers := triggers, postActions
+      , expected } with
   | .ok (existed, repo) => return .json repo.toJson (if existed then .ok else .created)
   | .error (.invalid why) => return .error why .badRequest
   | .error (.conflict why) => return .error why .conflict
@@ -738,12 +746,14 @@ left as it is")
   let review ← review.assignIds
   updateReply <$> Platform.updateJob id (revision := Job.revisionBy .person) fun job => do
     editable job
-    -- A person's edit ends the platform's own attempts to post.
-    return { job.setReview review with statusRaw := JobStatus.draft.toString, postDirect := false }
+    -- A person's edit ends the platform's own attempts to post, and an approval's actions.
+    return { job.setReview review with statusRaw := JobStatus.draft.toString, postDirect := false
+                                       postActionsRaw := none }
 
-/-- Make a person's decision on a job. The body is `{"status": …, "version": n}`. Running a failed
-    calibration job again charges its repository's daily cap of calibration jobs, as a new one
-    does: `429` past it. -/
+/-- Make a person's decision on a job. The body is `{"status": …, "version": n}` and, approving,
+    the post-review actions picked, whole, as the page showed them (`PostActions.pick`). Running a
+    failed calibration job again charges its repository's daily cap of calibration jobs, as a new
+    one does: `429` past it. -/
 private def setStatus (st : State) (id body : String) : IO Reply := do
   let j ← match parseBody body with
     | .ok j => pure j
@@ -753,6 +763,27 @@ private def setStatus (st : State) (id body : String) : IO Reply := do
     | .error e => return .error e .badRequest
   let some to := (j.getObjValAs? String "status").toOption.bind JobStatus.ofString?
     | return .error "'status' must be approved, rejected, stale, draft or pending" .badRequest
+  -- The post-review actions an approval picks, each as the operator saw it; none when left out.
+  let picked ← match j.getObjVal? "postActions" with
+    | .error _ | .ok .null => pure []
+    | .ok (.arr xs) => match xs.toList.mapM PostActions.Action.ofJson with
+      | .ok as =>
+        if (as.map (·.id)).eraseDups.length != as.length then
+          return .error "'postActions' names an action twice" .badRequest
+        pure as
+      | .error e =>
+        let why := s!"'postActions' must be the actions as the page showed them: {e}"
+        return .error why .badRequest
+    | .ok _ => return .error "'postActions' must be an array of actions" .badRequest
+  unless picked.isEmpty || to == .approved do
+    return .error "'postActions' are picked when a review is approved" .badRequest
+  let actions ← if picked.isEmpty then pure #[] else
+    let some job ← Platform.findJob id | return .error "not found" .notFound
+    let some repo ← Platform.findRepo job.owner job.name
+      | return .error s!"{job.owner}/{job.name} is not registered any more" .conflict
+    match PostActions.pick repo.postActions picked with
+    | .ok rs => pure rs
+    | .error e => return .error e .conflict
   -- A proposal is decided as a proposal, and a failed one asked for again as a new one: its job's
   -- status is the platform's.
   if let some job ← Platform.findJob id then
@@ -795,9 +826,13 @@ proposed; use them or set them aside first")
     -- Another run: the entry of the last one is history, and so is why it failed.
     if to == .pending then
       return { job with statusRaw := to.toString, queueEntry := none, error := none
-                        postDirect := false, fanoutRound := none, incrementalHead := none }
-    -- A person's move ends the platform's own attempts to post.
-    return { job with statusRaw := to.toString, postDirect := false }
+                        postDirect := false, fanoutRound := none, incrementalHead := none
+                        postActionsRaw := none }
+    -- A person's move ends the platform's own attempts to post. The post-review actions are the
+    -- approval's: picked by it, and dropped by any other move.
+    return { job with statusRaw := to.toString, postDirect := false
+                      postActionsRaw :=
+                        if actions.isEmpty then none else some (PostActions.runsToRaw actions) }
 
 /-- Post an approved review to GitHub. The body is `{"version": n}`. `502` when GitHub refuses,
     with the job — still `approved`, the reason in its `error` — beside the message. -/
@@ -817,6 +852,29 @@ private def postJob (st : State) (id body : String) : IO Reply := do
   | .error (.github why job) =>
     return .json (.mkObj [("error", s!"GitHub refused the review: {why}"), ("job", job.toJson)])
       .badGateway
+
+/-- Run the post-review actions of a posted job that are not done: a person's retry
+    (`Workers.runPostActions`), the only way an action left `pending` by a crash after the post is
+    run. An action the job keeps that this build does not read is never run. The body is
+    `{"version": n}`. Answers the job, each action with what became of it. -/
+private def runActions (st : State) (id body : String) : IO Reply := do
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let version ← match versionOf j with
+    | .ok v => pure v
+    | .error e => return .error e .badRequest
+  let some job ← Platform.findJob id | return .error "not found" .notFound
+  unless job.version == version do
+    return .error s!"job {id} has changed since it was read (version {version}, now \
+{job.version}); reload it" .conflict
+  match ← Workers.runPostActions st.services id with
+  | .ok job => return .json (← oneJobJson job)
+  | .error .notFound => return .error "not found" .notFound
+  | .error (.conflict why) => return .error why .conflict
+  | .error .unavailable =>
+    return .error "GitHub is not configured (DIFF_REVIEWER_GITHUB_TOKEN_FILE)" .serviceUnavailable
+  | .error (.github why _) => return .error why .badGateway
 
 /-- Settle a claimed job without posting. The body is `{"version": n}`. -/
 private def reconcileJob (st : State) (id body : String) : IO Reply := do
@@ -1226,6 +1284,7 @@ def apiRoutes : Array (String × Array String) :=
     ("jobs/{id}/diff",           #["get"]),
     ("jobs/{id}/revisions",      #["get"]),
     ("jobs/{id}/runs",           #["post"]),
+    ("jobs/{id}/actions",        #["post"]),
     ("jobs/{id}/notes",          #["get", "post"]),
     ("jobs/{id}/notes/{noteId}", #["delete"]),
     ("repos/{owner}/{name}/rubrics",         #["get"]),
@@ -1279,6 +1338,7 @@ private def apiRoute (st : State) (r : Req) (segs : List String) : IO Reply := d
     | some j => return .json (← oneJobJson j)
     | none   => return .error "not found" .notFound
   | ["jobs", id, "runs"], .post => startRun id r.body
+  | ["jobs", id, "actions"], .post => runActions st id r.body
   | ["jobs", id, "notes"], .get => notesReply st id
   | ["jobs", id, "notes"], .post => createNote st id r.body
   | ["jobs", id, "notes", noteId], .delete => deleteNote id noteId
@@ -1411,6 +1471,7 @@ import is cancelled"), ("import", i.toJson)]) .conflict
   | ["jobs", _, "review"], _ | ["jobs", _, "status"], _ | ["jobs", _, "post"], _
   | ["jobs", _, "reconcile"], _ | ["jobs", _, "revisions"], _
   | ["jobs", _, "diff"], _ | ["jobs", _, "runs"], _ | ["jobs", _, "notes"], _
+  | ["jobs", _, "actions"], _
   | ["jobs", _, "notes", _], _ =>
     return .error "method not allowed" .methodNotAllowed
   | _, _ => return .error "not found" .notFound

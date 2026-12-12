@@ -79,6 +79,10 @@ export interface Repo {
    * `mention`, `reRequest`, `newCommits`, `labelRemoved:<label>`. Absent before API 1.5.0.
    */
   reReviewTriggers?: string[];
+  /** What may be done on a pull request once its review is posted, in order (API 1.8.0). */
+  postActions?: PostAction[];
+  /** Stored actions this build does not read: kept, never offered (API 1.8.0). */
+  invalidPostActions?: InvalidPostAction[];
   /** Incremented by every write of the settings; sent back to have a stale write refused (409). */
   version: number;
   createdAt: string;
@@ -108,6 +112,8 @@ export interface RepoSettings {
   checkSuggestions?: boolean;
   /** The re-review triggers, once each (at most 10); kept when left out. */
   reReviewTriggers?: string[];
+  /** The whole list of post-review actions (at most 10, ids unique); kept when left out. */
+  postActions?: PostAction[];
   version?: number;
   [field: string]: unknown;
 }
@@ -381,6 +387,50 @@ export interface Job {
   startedBy?: string | null;
   /** The agent runs a person started on the job, newest first, at most 20 (API 1.7.0). */
   agentRuns?: AgentRun[];
+  /** The post-review actions its approval picked, in the order they run (API 1.8.0). */
+  postActions?: PostActionRun[];
+  /** Picked actions this build does not read: kept, never run (API 1.8.0). */
+  invalidPostActions?: InvalidPostAction[];
+}
+
+/**
+ * What a repository may do on a pull request once its review is posted, picked at approval
+ * (API 1.8.0). A comment is posted with the job's hidden marker after its text.
+ */
+export interface PostAction {
+  /** Unique in the list, `[a-z0-9-]{1,40}`: what an approval picks it by. */
+  id: string;
+  name: string;
+  kind: "addLabel" | "removeLabel" | "comment";
+  /** A label's name, for a label's kinds. */
+  label?: string | null;
+  /** A comment's whole text. */
+  body?: string | null;
+  /** The decision that preselects it at approval: a label's only; a comment is ticked by hand. */
+  trigger?: Decision | null;
+}
+
+/**
+ * A stored post-review action the server does not read, written by another build or under rules
+ * since tightened: kept as it is, shown, and never offered, picked or run (API 1.8.0).
+ */
+export interface InvalidPostAction {
+  /** Its place in the stored list. */
+  index: number;
+  raw: unknown;
+  why: string;
+}
+
+/** A post-review action an approval picked, as it was then, and what became of it. */
+export interface PostActionRun extends PostAction {
+  state: "pending" | "done" | "failed" | string;
+  /** GitHub's answer, or the proxy's. */
+  error: string | null;
+  /** Sent, its outcome not known: looked for on GitHub before it is sent again. */
+  startedAt: string | null;
+  doneAt: string | null;
+  /** A comment's, on GitHub. */
+  url: string | null;
 }
 
 /** An agent run of a job, as the job lists it (API 1.7.0). */
@@ -1156,8 +1206,30 @@ export const api = {
     ),
   putReview: (id: string, version: number, review: Review) =>
     request<Job>("PUT", `/api/v1/jobs/${seg(id)}/review`, { version, review }),
-  setStatus: (id: string, version: number, status: JobStatus) =>
-    request<Job>("POST", `/api/v1/jobs/${seg(id)}/status`, { status, version }),
+  /**
+   * With `approved`, `postActions` picks the repository's actions run once it is posted, sent as
+   * the page showed them: one changed on the server since is a 409.
+   */
+  setStatus: (id: string, version: number, status: JobStatus, postActions: PostAction[] = []) =>
+    request<Job>("POST", `/api/v1/jobs/${seg(id)}/status`, {
+      status,
+      version,
+      ...(postActions.length === 0
+        ? {}
+        : {
+            postActions: postActions.map((a) => ({
+              id: a.id,
+              name: a.name,
+              kind: a.kind,
+              label: a.label ?? null,
+              body: a.body ?? null,
+              trigger: a.trigger ?? null,
+            })),
+          }),
+    }),
+  /** Run a posted job's post-review actions that are not done (API 1.8.0). */
+  runPostActions: (id: string, version: number) =>
+    request<Job>("POST", `/api/v1/jobs/${seg(id)}/actions`, { version }),
   /** Settle a post whose outcome is unknown, without posting (`POST /api/v1/jobs/{id}/reconcile`). */
   reconcileJob: (id: string, version: number) =>
     request<Job>("POST", `/api/v1/jobs/${seg(id)}/reconcile`, { version }),
