@@ -548,6 +548,26 @@ table.lines .sign {
   user-select: none;
 }
 
+/* A highlighted token: its theme's colours are custom properties, light (`--tl`) and dark
+   (`--td`), so that the scheme picks one and the text's own colour stays where a theme has none. */
+table.lines .tok {
+  color: var(--tl, inherit);
+}
+
+table.lines .tok-i {
+  font-style: italic;
+}
+
+table.lines .tok-b {
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  table.lines .tok {
+    color: var(--td, inherit);
+  }
+}
+
 tr.add td.text {
   background: var(--add-bg);
 }

@@ -4,7 +4,14 @@ import { parseDiff } from "../diff";
 import type { InlineComment, SuggestionWarning } from "../api";
 import { KEY, placeComments, toLocal } from "../review";
 import { SuggestionWarningsContext, type CommentActions } from "./Comments";
-import { DiffView, FOLD_LINES, foldedPerFile, keptFolds, type Selection } from "./DiffView";
+import {
+  DiffView,
+  FOLD_LINES,
+  foldedPerFile,
+  Highlighted,
+  keptFolds,
+  type Selection,
+} from "./DiffView";
 
 const actions: CommentActions = {
   add: () => {},
@@ -231,5 +238,28 @@ diff --git a/b.ts b/b.ts
       const gone = placeComments(files, comments.slice(1));
       expect([...keptFolds(kept, gone)]).toEqual([outside]);
     });
+  });
+});
+
+describe("Highlighted", () => {
+  it("draws each token as an element whose text is escaped, its colours as properties", () => {
+    const html = renderToStaticMarkup(
+      <Highlighted
+        tokens={[
+          {
+            content: "<img src=x onerror=alert(1)>",
+            light: "#cf222e",
+            dark: "#ff7b72",
+            italic: true,
+            bold: false,
+          },
+          { content: " plain", italic: false, bold: false },
+        ]}
+      />,
+    );
+    expect(html).not.toContain("<img");
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).toContain('class="tok tok-i" style="--tl:#cf222e;--td:#ff7b72"');
+    expect(html).toContain('<span class="tok"> plain</span>');
   });
 });
