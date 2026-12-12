@@ -243,6 +243,29 @@ def Rubric.ofJson (j : Json) (ignore : List String := []) : Except String Rubric
          , extra := unknownFields j (["defaultRubric", "prTypes", "fanout", "concerns",
                                       "references", "defaultReferences"] ++ ignore) }
 
+/-- `j` without the fields `ks`, and those fields: what is not an object has none. -/
+private def splitFields (j : Json) (ks : List String) : Json × List (String × Json) :=
+  match j.getObj? with
+  | .ok kvs =>
+    let all := kvs.toList
+    (Json.mkObj (all.filter (!ks.contains ·.1)), all.filter (ks.contains ·.1))
+  | .error _ => (j, [])
+
+/-- The document in `j` as a reader before concerns and references kept it: such a reader knew
+    none of `concerns`, `references` and `defaultReferences`, so whatever it kept under them is a
+    field it did not know — front matter of a directory in the later layout — and is kept as one,
+    unread, rather than refusing the document. -/
+def Rubric.ofOlderJson (j : Json) (ignore : List String := []) : Except String Rubric := do
+  let (top, later) := splitFields j ["concerns", "references", "defaultReferences"]
+  let types : Array (Json × List (String × Json)) := match top.getObjVal? "prTypes" with
+    | .ok (.arr ts) => ts.map (splitFields · ["concerns", "references"])
+    | _ => #[]
+  let top := if types.isEmpty then top else top.setObjVal! "prTypes" (.arr (types.map (·.1)))
+  let r ← Rubric.ofJson top ignore
+  let prTypes := r.prTypes.zipIdx.map fun (t, i) =>
+    { t with extra := t.extra ++ ((types[i]?.map (·.2)).getD []) }
+  return { r with prTypes, extra := r.extra ++ later }
+
 /-- The most pull request types a document may name, and categories a type may. -/
 def maxPrTypes : Nat := 50
 
@@ -290,73 +313,107 @@ def Rubric.findConcern? (r : Rubric) (name : String) : Option Concern :=
 def Rubric.findReference? (r : Rubric) (name : String) : Option Reference :=
   r.references.find? (·.name == name)
 
-/-- Why `r` is not a document to store, if it is not: a type, category, concern or reference
+/-- The longest description of a concern or a reference, in bytes: a line of what it is for, which
+    every run is given. -/
+def maxDescriptionBytes : Nat := 1024
+
+/-- What is wrong with a document, and the file of a rubrics directory it is in (`""`: none in
+    particular). -/
+structure RubricProblem where
+  file    : String := ""
+  message : String
+  deriving Repr, BEq
+
+/-- Everything that makes `r` not a document to store: a type, category, concern or reference
     without a name, or with one another has; a concern or reference named that the document does
-    not hold, or a concern with a category's name; or past the bounds above. -/
-def Rubric.validate (r : Rubric) : Except String Unit := do
-  let name (what n : String) : Except String Unit := do
-    if n.trimAscii.isEmpty then throw s!"{what} has an empty name"
-    if n.length > maxRubricNameLength then
-      throw s!"{what}'s name is longer than {maxRubricNameLength} characters"
-  let sizeOf (bound : Nat) (what s : String) : Except String Unit := do
-    if s.utf8ByteSize > bound then
-      throw s!"{what} is longer than {bound} bytes"
-  let size := sizeOf maxRubricBytes
-  let refs (what : String) (ns : List String) : Except String Unit := do
-    for n in ns do
+    not hold; a plain category with the name of a concern, in any type; or past the bounds above.
+    Each is placed in the file of a rubrics directory it would be in. -/
+def Rubric.problems (r : Rubric) : Array RubricProblem := Id.run do
+  let mut out : Array RubricProblem := #[]
+  let name (what n : String) : Option String :=
+    if n.trimAscii.isEmpty then some s!"{what} has an empty name"
+    else if n.length > maxRubricNameLength then
+      some s!"{what}'s name is longer than {maxRubricNameLength} characters"
+    else none
+  let sizeOf (bound : Nat) (what s : String) : Option String :=
+    if s.utf8ByteSize > bound then some s!"{what} is longer than {bound} bytes" else none
+  let refs (what : String) (ns : List String) : List String :=
+    (ns.eraseDups.filterMap fun n =>
       if (r.findReference? n).isNone then
-        throw s!"{what} points to the reference '{n}', which the document does not hold"
-      if (ns.filter (· == n)).length > 1 then throw s!"{what} names the reference '{n}' twice"
-  size "the default rubric" r.defaultRubric
-  refs "the default rubric" r.defaultReferences
+        some s!"{what} points to the reference '{n}', which the document does not hold"
+      else none) ++
+    (ns.eraseDups.filterMap fun n =>
+      if (ns.filter (· == n)).length > 1 then some s!"{what} names the reference '{n}' twice"
+      else none)
+  let add (out : Array RubricProblem) (file : String) (ms : List String) :=
+    out ++ (ms.map fun message => { file, message : RubricProblem }).toArray
+  out := add out "rubric.md" ((sizeOf maxRubricBytes "the default rubric" r.defaultRubric).toList
+    ++ refs "the default rubric" r.defaultReferences)
   if r.concerns.length > maxConcerns then
-    throw s!"the document holds {r.concerns.length} concerns; at most {maxConcerns}"
+    out := add out "" [s!"the document holds {r.concerns.length} concerns; at most {maxConcerns}"]
   for (c, i) in r.concerns.zipIdx do
-    name s!"concern {i + 1}" c.name
-    if (r.concerns.filter (·.name == c.name)).length > 1 then
-      throw s!"two concerns are called '{c.name}'"
-    sizeOf maxConcernBytes s!"the rubric of the concern '{c.name}'" c.rubric
-    refs s!"the concern '{c.name}'" c.references
+    out := add out s!"concerns/{c.name}.md" ((name s!"concern {i + 1}" c.name).toList
+      ++ (if (r.concerns.filter (·.name == c.name)).length > 1 then
+          [s!"two concerns are called '{c.name}'"] else [])
+      ++ (sizeOf maxDescriptionBytes s!"the description of the concern '{c.name}'"
+          c.description).toList
+      ++ (sizeOf maxConcernBytes s!"the rubric of the concern '{c.name}'" c.rubric).toList
+      ++ refs s!"the concern '{c.name}'" c.references)
   let concernBytes := r.concerns.foldl (· + ·.rubric.utf8ByteSize) 0
   if concernBytes > maxConcernsTotalBytes then
-    throw s!"the concerns' rubrics hold {concernBytes} bytes together; at most \
-{maxConcernsTotalBytes}"
+    out := add out "" [s!"the concerns' rubrics hold {concernBytes} bytes together; at most \
+{maxConcernsTotalBytes}"]
   if r.references.length > maxReferences then
-    throw s!"the document holds {r.references.length} references; at most {maxReferences}"
+    out := add out ""
+      [s!"the document holds {r.references.length} references; at most {maxReferences}"]
   for (x, i) in r.references.zipIdx do
-    name s!"reference {i + 1}" x.name
-    if (r.references.filter (·.name == x.name)).length > 1 then
-      throw s!"two references are called '{x.name}'"
-    sizeOf maxReferenceBytes s!"the reference '{x.name}'" x.text
+    out := add out s!"references/{x.name}.md" ((name s!"reference {i + 1}" x.name).toList
+      ++ (if (r.references.filter (·.name == x.name)).length > 1 then
+          [s!"two references are called '{x.name}'"] else [])
+      ++ (sizeOf maxDescriptionBytes s!"the description of the reference '{x.name}'"
+          x.description).toList
+      ++ (sizeOf maxReferenceBytes s!"the reference '{x.name}'" x.text).toList)
   let referenceBytes := r.references.foldl (· + ·.text.utf8ByteSize) 0
   if referenceBytes > maxReferencesTotalBytes then
-    throw s!"the references hold {referenceBytes} bytes together; at most \
-{maxReferencesTotalBytes}"
+    out := add out "" [s!"the references hold {referenceBytes} bytes together; at most \
+{maxReferencesTotalBytes}"]
   if r.prTypes.length > maxPrTypes then
-    throw s!"the document names {r.prTypes.length} pull request types; at most {maxPrTypes}"
+    out := add out ""
+      [s!"the document names {r.prTypes.length} pull request types; at most {maxPrTypes}"]
   for (t, i) in r.prTypes.zipIdx do
-    let what := s!"pull request type {i + 1}"
-    name what t.name
-    if (r.prTypes.filter (·.name == t.name)).length > 1 then
-      throw s!"two pull request types are called '{t.name}'"
-    size s!"the rubric of '{t.name}'" t.rubric
-    refs s!"'{t.name}'" t.references
     let n := t.categories.length + t.concerns.length
-    if n > maxCategories then
-      throw s!"'{t.name}' names {n} categories and concerns; at most {maxCategories}"
+    let mut ms := (name s!"pull request type {i + 1}" t.name).toList
+      ++ (if (r.prTypes.filter (·.name == t.name)).length > 1 then
+          [s!"two pull request types are called '{t.name}'"] else [])
+      ++ (sizeOf maxRubricBytes s!"the rubric of '{t.name}'" t.rubric).toList
+      ++ refs s!"'{t.name}'" t.references
+      ++ (if n > maxCategories then
+          [s!"'{t.name}' names {n} categories and concerns; at most {maxCategories}"] else [])
     for (c, j) in t.categories.zipIdx do
-      name s!"category {j + 1} of '{t.name}'" c.name
-      if (t.categories.filter (·.name == c.name)).length > 1 then
-        throw s!"'{t.name}' has two categories called '{c.name}'"
-    for u in t.concerns do
+      ms := ms ++ (name s!"category {j + 1} of '{t.name}'" c.name).toList
+      if (t.categories.filter (·.name == c.name)).length > 1 &&
+          t.categories.findIdx? (·.name == c.name) == some j then
+        ms := ms ++ [s!"'{t.name}' has two categories called '{c.name}'"]
+      if (r.findConcern? c.name).isSome then
+        ms := ms ++ [s!"'{t.name}' has a category called '{c.name}', the name of a concern: a \
+concern is a category of the types that use it already, and comments under the two could not be \
+told apart; rename the category"]
+    for (u, j) in t.concerns.zipIdx do
       if (r.findConcern? u.name).isNone then
-        throw s!"'{t.name}' uses the concern '{u.name}', which the document does not hold"
-      if (t.concerns.filter (·.name == u.name)).length > 1 then
-        throw s!"'{t.name}' uses the concern '{u.name}' twice"
-      if t.categories.any (·.name == u.name) then
-        throw s!"'{t.name}' has a category and a concern called '{u.name}': a concern is a \
-category already; drop one"
-      sizeOf maxConcernNoteBytes s!"what '{t.name}' adds to the concern '{u.name}'" u.note
+        ms := ms ++ [s!"'{t.name}' uses the concern '{u.name}', which the document does not hold"]
+      if (t.concerns.filter (·.name == u.name)).length > 1 &&
+          t.concerns.findIdx? (·.name == u.name) == some j then
+        ms := ms ++ [s!"'{t.name}' uses the concern '{u.name}' twice"]
+      ms := ms ++ (sizeOf maxConcernNoteBytes s!"what '{t.name}' adds to the concern '{u.name}'"
+        u.note).toList
+    out := add out s!"types/{t.name}.md" ms
+  return out
+
+/-- Why `r` is not a document to store, if it is not: every one of its `problems`, together. -/
+def Rubric.validate (r : Rubric) : Except String Unit :=
+  match (r.problems.map (·.message)).toList with
+  | [] => .ok ()
+  | ms => .error ("; ".intercalate ms)
 
 def Rubric.findType? (r : Rubric) (name : String) : Option PrType :=
   r.prTypes.find? (·.name == name)

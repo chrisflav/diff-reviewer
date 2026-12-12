@@ -138,7 +138,10 @@ def printDiff (slug pr : String) (job : Option String := none) (since : Option S
 
 /-- Print reference `name` of the rubric the review is by, as markdown. -/
 def printReference (slug pr name : String) (job : Option String := none) : IO UInt32 := do
-  unless !name.isEmpty && name.all (fun c => c.isAlphanum || c == '-' || c == '_' || c == '.') do
+  -- Never `.` or `..`, which would leave the route, nor anything else a file name of the rubrics
+  -- directory cannot start with.
+  unless !name.isEmpty && !name.startsWith "." &&
+      name.all (fun c => c.isAlphanum || c == '-' || c == '_' || c == '.') do
     return ← fail s!"'{name}' is not a reference's name"
   call "GET" slug pr s!"/references/{name}" none false job
 

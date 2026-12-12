@@ -7,7 +7,13 @@ import type {
   RubricProposalDiff,
   TextChange,
 } from "../api";
-import { parseRationale, rubricUnchanged, type Block, type Inline } from "../proposals";
+import {
+  noteChanges,
+  parseRationale,
+  rubricUnchanged,
+  type Block,
+  type Inline,
+} from "../proposals";
 import { TextDiff } from "./History";
 
 /**
@@ -154,6 +160,22 @@ function concernLabel(u: ConcernUse): string {
   return u.note === "" ? u.name : `${u.name} (with a note)`;
 }
 
+/** What a type adds to the concerns it uses, as the type is shown whole. */
+function ConcernNotes({ us }: { us: ConcernUse[] }) {
+  const noted = us.filter((u) => u.note !== "");
+  if (noted.length === 0) return null;
+  return (
+    <dl className="cats-shown">
+      {noted.map((u, j) => (
+        <div key={j}>
+          <dt className="data">For {u.name}</dt>
+          <dd className="body">{u.note}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 /** Names removed, as chips. */
 function Removed({ names }: { names: string[] }) {
   return (
@@ -184,6 +206,10 @@ function ShownType({ t, added }: { t: PrType; added: boolean }) {
         <p className="small-text">
           Concerns: {(t.concerns ?? []).map((u) => u.name).join(", ")}
         </p>
+      )}
+      <ConcernNotes us={t.concerns ?? []} />
+      {(t.references ?? []).length > 0 && (
+        <p className="small-text">References: {(t.references ?? []).join(", ")}</p>
       )}
     </article>
   );
@@ -279,6 +305,15 @@ export function ProposalDiffView({
                       }
                 }
               />
+              {t.concerns !== null &&
+                t.concerns !== undefined &&
+                noteChanges(t.concerns.before, t.concerns.after).map((c, j) => (
+                  <Change
+                    key={`n${j}`}
+                    label={`What ${t.name} adds to ${c.name}`}
+                    change={{ before: c.before, after: c.after }}
+                  />
+                ))}
               <ListChangeView label={`References of ${t.name}`} change={t.references} />
             </article>
           ))}

@@ -316,8 +316,9 @@ repository's trusted reviewers wrote on other pull requests — but do not copy 
     s!"3. Pick the pull request type, of the `prTypes` it printed, whose description fits the \
 change, and review the change by that type's `rubric` together with the `instructions` (with no \
 `prTypes`, by the `instructions` alone), and by each of the type's `concerns`, when it lists \
-any, in order, as the instructions' section on them says. Give every inline comment {severity} and a `category`: \
-one of that type's `categories`, or, when it lists none, a word or two of your own. {style}"
+any, in order, as the instructions' section on them says. Give every inline comment {severity} \
+and a `category`: one of that type's `categories`, or, when it lists none, a word or two of your \
+own. {style}"
   | some sc =>
     let n := sc.others.length + 1
     let side := if n == 1 then "This review is run on its own, as a fan-out review of no \

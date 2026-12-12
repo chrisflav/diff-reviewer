@@ -662,8 +662,8 @@ the API a user needs.
 - **How agents use them.** `agent show` gives the agent the default rubric at the end of its
   `instructions`, then the concerns of the review, then the style notes; the types in `prTypes`,
   each with its rubric and categories (its concerns among them), the references the review may
-  read (`references`), and the commit they are of (`rubricSha`). It also says what all of that
-  weighs (`promptBytes`), and the log says it too. The agent picks the type that fits,
+  read (`references`), and the commit they are of (`rubricSha`). The log says what all of that
+  weighs, each time it is read; the agent is not told. The agent picks the type that fits,
   reviews by its rubric, and gives every comment a `severity` — `nit`, `minor`, `major` or
   `blocker` — and a `category`. Its submission must name one of the types as `prType` (or `null`
   when there are none), and each category must be one of that type's — or is free text when that
@@ -711,11 +711,13 @@ most of them are the same for several types. So a rubrics directory may hold:
 
   A concern a type uses is one of its categories, after its own `categories`, described by the
   concern's `description`: a comment is filed under it, calibration counts by it, filters show
-  it, and a fan-out runs a sub-run of it. A category and a concern of one name are refused.
+  it, and a fan-out runs a sub-run of it. A plain category with the name of a concern, in any
+  type, is refused: comments under the two could not be told apart.
 - **References**, `references/<reference>.md`: in its front matter a `description`; in its body
   the text — a naming convention, a style guide, a deprecation policy, distilled from the
   repository's own documentation. `rubric.md`, a type and a concern point to the ones they rely on
-  by `references`, a list of names; a name that is not there is an error in the file naming it.
+  by `references`, a list of names; a name that is not there is an error in the file naming it,
+  at its line.
 - **What a run is given.** A review of no fan-out is one run: its `instructions` hold every
   concern of its type, in the type's order, as an ordered checklist — a section a concern, its
   rubric, then what the type adds — told to go through them one at a time and to read its
@@ -735,17 +737,24 @@ most of them are the same for several types. So a rubrics directory may hold:
   to. Rubrics change nothing for it.
 - **Bounds.** A concern's rubric is at most 32 KiB, all concerns' 128 KiB together, at most 30
   of them; a reference at most 32 KiB, all 128 KiB together, at most 30; a type's note on a
-  concern at most 16 KiB; a type's categories and concerns together at most 50.
+  concern at most 16 KiB; a concern's or a reference's description at most 1 KiB; a type's
+  categories and concerns together at most 50. Every problem of a directory is said at once, in
+  the file it is in.
 - **Size.** `diff-reviewer rubrics check` prints, for each type and for a review of no type, what
   a run is given — the rubric, its concerns, its references, in bytes — and how many runs a type
-  that fans out makes. The rubric page and `GET …/rubrics` (`runSizes`) show the same.
+  that fans out makes. The rubric page and `GET …/rubrics` (`runSizes`) show the same, and the
+  log says what each `agent show` weighs.
 - **An older platform.** A platform without them (0.4.1, and any release before the one that
   adds them) leaves `concerns/` and `references/` unread and
   keeps a type's `concerns` and `references` as front matter it does not know: the reviews would
   run without them, and a comment filed under a concern would be refused, unless the type lists
   no categories at all. **Merge a rubric that uses them into the rubrics branch only once a
-  platform that reads them is deployed.** A snapshot an older platform kept of a commit is read
-  again by a newer one when it is wanted.
+  platform that reads them is deployed.** A snapshot an older platform kept of a commit still
+  reads — what it did not know kept unread — and is read again from GitHub by a job pinned to it
+  and by the next pass over the branch, when the commit is its head.
+- **Written back as written.** A proposal accepted writes descriptions double-quoted and a note
+  of several lines as a `|` block, as they are written by hand, so that it changes only the
+  files it changes.
 
 **Merge rights on the rubrics repository are control over reviews.** Everything in it goes into
 the agents' prompts: whoever can merge to its branch decides what every review looks at, and what

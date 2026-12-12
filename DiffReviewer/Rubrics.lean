@@ -146,10 +146,17 @@ private def staleRow (r : Store.SnapshotRow) : Bool :=
     | .ok j => (j.getObjValAs? Nat readerKey).toOption.all (· < readerVersion)
     | .error _ => true
 
+/-- A kept document, by the reader that kept it: one of an older reader has what it did not know
+    kept unread (`Rubric.ofOlderJson`), so that it still reads where it is not read again. -/
+private def readDocument (j : Json) : Except String Rubric :=
+  if (j.getObjValAs? Nat readerKey).toOption.all (· < readerVersion) then
+    Rubric.ofOlderJson j [readerKey]
+  else Rubric.ofJson j [readerKey]
+
 private def Snapshot.ofRow (r : Store.SnapshotRow) : Snapshot :=
   let parsed : Except (Array FileError) Parsed := match r.errors, r.document with
     | some es, _ => .error (errorsOfRaw es)
-    | none, some doc => match (Json.parse doc).bind (Rubric.ofJson · [readerKey]) with
+    | none, some doc => match (Json.parse doc).bind (readDocument ·) with
       | .ok d => .ok { rubric := d, styleNotes := r.style_notes.getD "" }
       | .error e => .error #[{ file := "", message := s!"the document kept does not read: {e}" }]
     | none, none => .ok {}
@@ -185,6 +192,10 @@ def cached (commit owner name : String) : IO (Option Snapshot) :=
 private def cachedCurrent (commit owner name : String) : IO (Option Snapshot) := do
   let row ← Store.run (fetchSnapshotRow commit owner name)
   return (row.filter (!staleRow ·)).map Snapshot.ofRow
+
+/-- Whether what commit `commit` holds for `owner/name` was kept by an older reader. -/
+private def keptByOlder (commit owner name : String) : IO Bool := do
+  return ((← Store.run (fetchSnapshotRow commit owner name)).map staleRow).getD false
 
 /-- The snapshots of `owner/name` this reader read so far. -/
 private def snapshotsOf (owner name : String) : IO (Array Snapshot) := do
@@ -390,7 +401,9 @@ def refresh (gh : GitHub.Client) (src : Source) (note : String → String → IO
   | .ok (some h) =>
     for r in repos do
       let cur := (← headOf r.owner r.name).getD {}
-      if cur.headSha == some h && cur.readAt.isSome && cur.errors.all (!·.file.isEmpty) then
+      -- A head read already is read again only when an older reader kept it.
+      if cur.headSha == some h && cur.readAt.isSome && cur.errors.all (!·.file.isEmpty) &&
+          !(← keptByOlder h r.owner r.name) then
         continue
       let snap ← match ← snapshot gh src h r.owner r.name with
         | .ok s => pure s
@@ -434,10 +447,13 @@ structure JobRubric where
 def ofJob (gh : Option (GitHub.Client × Source)) (job : Job) : IO (Except String JobRubric) := do
   match job.rubricSha with
   | some sha =>
-    let snap ← match ← cached sha job.owner job.name, gh with
-      | some s, _ => pure (Except.ok s)
-      | none, some (c, src) => snapshot c src sha job.owner job.name
-      | none, none => pure (.error s!"commit {sha} of the rubrics repository has not been read, \
+    -- One an older reader kept is read again when GitHub can be asked (`snapshot` keeps it when
+    -- GitHub does not answer), and used as it is when it cannot.
+    let snap ← match gh with
+      | some (c, src) => snapshot c src sha job.owner job.name
+      | none => match ← cached sha job.owner job.name with
+        | some s => pure (Except.ok s)
+        | none => pure (.error s!"commit {sha} of the rubrics repository has not been read, \
 and GitHub is not configured to read it")
     match snap with
     | .error e => return .error e

@@ -4630,34 +4630,6 @@
                 }
               }
             }
-          },
-          "promptBytes": {
-            "type": "object",
-            "description": "What the answer weighs, in bytes of JSON: what the agent reads of it (API 1.9.0).",
-            "required": [
-              "instructions",
-              "prTypes",
-              "references",
-              "examples",
-              "total"
-            ],
-            "properties": {
-              "instructions": {
-                "type": "integer"
-              },
-              "prTypes": {
-                "type": "integer"
-              },
-              "references": {
-                "type": "integer"
-              },
-              "examples": {
-                "type": "integer"
-              },
-              "total": {
-                "type": "integer"
-              }
-            }
           }
         }
       },

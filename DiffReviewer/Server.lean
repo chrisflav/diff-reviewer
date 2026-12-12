@@ -1697,16 +1697,14 @@ private def runRubric (st : State) (job : Job) (doc : Option Rubric)
     let concernsMd := if concernsMd.isEmpty then "" else "\n\n" ++ concernsMd
     { extra := concernsMd ++ refs, references, onRequest }
 
-/-- `answer` with what it weighs (`promptBytes`): its instructions, its types, its references, its
-    examples, and the whole, in bytes of JSON — what the agent reads of it. -/
-def withPromptBytes (answer : Json) : Json :=
-  let size (k : String) : Nat := match answer.getObjVal? k with
-    | .ok v => v.compress.utf8ByteSize
-    | .error _ => 0
-  let total := answer.compress.utf8ByteSize
-  answer.setObjVal! "promptBytes" (.mkObj [("instructions", (size "instructions" : Json)),
-    ("prTypes", size "prTypes"), ("references", size "references"),
-    ("examples", size "examples"), ("total", total)])
+/-- What `answer` weighs, in bytes of JSON — the whole, then its instructions, its types, its
+    references and its examples — for the log: what the agent reads of it, which it is not told. -/
+def promptSizeText (answer : Json) : String :=
+  let size (k : String) : String := match answer.getObjVal? k with
+    | .ok v => bytesText v.compress.utf8ByteSize
+    | .error _ => bytesText 0
+  s!"{bytesText answer.compress.utf8ByteSize}: instructions {size "instructions"}, types \
+{size "prTypes"}, references {size "references"}, examples {size "examples"}"
 
 /-- The type `repo` fixes for its reviews (`Repo.prType`), when `doc` still names it: a type the
     rubric has dropped since is no longer fixed, and the agent picks again. -/
@@ -1779,10 +1777,11 @@ submit with `prType` `{t}`.")
     if notes.isEmpty then a else
     let instructions := (a.getObjValAs? String "instructions").toOption.getD ""
     a.setObjVal! "instructions" (instructions ++ Notes.instructions)
-  let answer (j : Job) : Json := withPromptBytes (answer j)
-  if let .ok total := ((answer job).getObjVal? "promptBytes").bind (·.getObjValAs? Nat "total") then
-    st.services.log s!"agent show of job {(scope.map (·.ref)).getD job.id}: \
-{bytesText total} of instructions, types, references and examples"
+  -- Built once a reply, and weighed for the log.
+  let respond (j : Job) : IO Reply := do
+    let a := answer j
+    st.services.log s!"agent show of job {(scope.map (·.ref)).getD job.id}: {promptSizeText a}"
+    return .json a
   if let some (s, n) := named then
     if s.status == "queued" && n == s.attempts then
       let _ ← Fanout.update s.id fun _ cur => do
@@ -1790,12 +1789,12 @@ submit with `prType` `{t}`.")
         return { cur with status := "running" }
   -- The notes are of the commit the job is pinned to, as the rubric is: what its score is judged
   -- derived by. The first read starts the job.
-  if job.status? != some .queued then return .json (answer job)
+  if job.status? != some .queued then return ← respond job
   match ← Platform.updateJob job.id fun j => do
       unless j.status? == some .queued do return j
       return { j with statusRaw := JobStatus.running.toString }
   with
-  | .ok j => return .json (answer j)
+  | .ok j => respond j
   | .error _ => return .error "not found" .notFound
 
 /-- The rubric proposal job `id` of `owner/name` an agent is running: a `proposal` job of that

@@ -650,6 +650,20 @@ differs from '{n}' only in case: names must differ in more, for every file syste
     lower := lower.insert n.toLower
   return errors
 
+/-- The line of `file`'s front matter at which `key` names `n`: the item's line in a block list
+    or mapping, and otherwise the key's (a flow list). -/
+private def nameLine (files : List File) (file key n : String) : Option Nat := do
+  let f ← files.find? (·.path == file)
+  let ls := (lineSplit f.content).toArray
+  let k ← (List.range ls.size).find? fun i => ls[i]!.startsWith s!"{key}:"
+  let under := ((List.range ls.size).filter (· > k)).takeWhile fun i =>
+    ls[i]!.startsWith " " || ls[i]!.startsWith "-" || ls[i]!.trimAscii.isEmpty
+  let names := [s!"- {n}", s!"- \"{n}\"", s!"{n}:", s!"\"{n}\":"]
+  let item := under.find? fun i =>
+    let t := ls[i]!.trimAscii.toString
+    names.any fun m => t == m || (m.endsWith ":" && t.startsWith (m ++ " "))
+  some (item.getD k + 1)
+
 /-- The rubric directory of `files` (paths within the directory), or everything wrong with it,
     each placed in the file it is in. Files other than `rubric.md`, `style.md`, `types/*.md`,
     `concerns/*.md` and `references/*.md` are left alone, but those three directories hold nothing
@@ -692,14 +706,16 @@ request types; at most {maxPrTypes}" }
   -- What a file names that is not there, said in that file.
   let refsIn (file : String) (ns : List String) : Array FileError :=
     (ns.filter fun n => !references.any (·.name == n)).toArray.map fun n =>
-      { file, message := s!"'references' names '{n}', but there is no references/{n}.md" }
+      { file, line := nameLine files file "references" n
+        message := s!"'references' names '{n}', but there is no references/{n}.md" }
   errors := errors ++ refsIn "rubric.md" md.references
   for t in types do
     let file := s!"types/{t.name}.md"
     errors := errors ++ refsIn file t.references
     for u in t.concerns do
       unless concerns.any (·.name == u.name) do
-        errors := errors.push { file, message := s!"'concerns' names '{u.name}', but there is \
+        errors := errors.push { file, line := nameLine files file "concerns" u.name
+                                message := s!"'concerns' names '{u.name}', but there is \
 no concerns/{u.name}.md" }
   for c in concerns do
     errors := errors ++ refsIn s!"concerns/{c.name}.md" c.references
@@ -731,7 +747,9 @@ types/{n}.md" }
       notes := text
     | .error e => errors := errors.push e
   unless errors.isEmpty do throw errors
-  if let .error e := rubric.validate then throw #[{ file := "", message := e }]
+  let problems := rubric.problems
+  unless problems.isEmpty do
+    throw (problems.map fun p => { file := p.file, message := p.message : FileError })
   return { rubric, styleNotes := notes }
 
 /-! ## Writing -/
@@ -750,6 +768,36 @@ private def plainSafe (s : String) : Bool :=
     escapes JSON's are. -/
 def yamlString (s : String) : String :=
   if plainSafe s then s else (Json.str s).compress
+
+/-- `s` double-quoted, whatever it holds: how a description is written, so that it is written the
+    same whether or not it would read back unquoted. -/
+def yamlQuoted (s : String) : String := (Json.str s).compress
+
+/-- The lines of `s` as a `|` block scalar of the entry `key`, indented `ind`, with its content
+    indented two more — the chomping indicator keeping its trailing newlines — or `none` when one
+    would not read back as `s`: a single line, a first line that starts with a space, a carriage
+    return, or a line of nothing but spaces. -/
+def yamlBlock (key : String) (ind : Nat) (s : String) : Option (List String) := do
+  unless s.contains '\n' do none
+  let body := s.dropEndWhile (· == '\n') |>.toString
+  let trailing := s.length - body.length
+  let lines := body.splitOn "\n"
+  if body.isEmpty || body.startsWith " " || s.contains '\r' ||
+      lines.any (fun l => !l.isEmpty && l.trimAscii.isEmpty) then none
+  let chomp := if trailing == 0 then "-" else if trailing == 1 then "" else "+"
+  let pad := String.ofList (List.replicate ind ' ')
+  let inner := String.ofList (List.replicate (ind + 2) ' ')
+  some (s!"{pad}{key}: |{chomp}" :: lines.map (fun l => if l.isEmpty then "" else inner ++ l)
+    ++ List.replicate (trailing - min trailing 1) "")
+
+/-- The entry `key` of string `s`, indented `ind`: a block scalar when `s` has more than one line,
+    and otherwise double-quoted when `quote`, as a description is, or as `yamlString`. -/
+def yamlEntry (key : String) (ind : Nat) (s : String) (quote := false) : List String :=
+  match yamlBlock key ind s with
+  | some ls => ls
+  | none =>
+    let pad := String.ofList (List.replicate ind ' ')
+    [s!"{pad}{key}: {if quote then yamlQuoted s else yamlString s}"]
 
 /-- `j` as a YAML value on one line: a string as `yamlString`, anything else as its JSON. -/
 def yamlValue : Json → String
@@ -779,19 +827,19 @@ private def concernLines (us : List ConcernUse) : List String :=
   if us.isEmpty then []
   else if us.all (fun u => u.note.isEmpty && u.extra.isEmpty) then
     namesLines "concerns" (us.map (·.name))
-  else "concerns:" :: us.map fun u =>
+  else "concerns:" :: us.flatMap fun u =>
     if !u.extra.isEmpty then
-      s!"  {yamlString u.name}: {(Json.mkObj ([("note", (u.note : Json))] ++ u.extra)).compress}"
-    else if u.note.isEmpty then s!"  {yamlString u.name}:"
-    else s!"  {yamlString u.name}: {yamlString u.note}"
+      [s!"  {yamlString u.name}: {(Json.mkObj ([("note", (u.note : Json))] ++ u.extra)).compress}"]
+    else if u.note.isEmpty then [s!"  {yamlString u.name}:"]
+    else yamlEntry (yamlString u.name) 2 u.note
 
 /-- `types/<t>.md` of type `t`. -/
 def renderType (t : PrType) : String :=
-  let cats := t.categories.map fun c =>
-    if c.extra.isEmpty then s!"  {yamlString c.name}: {yamlString c.description}"
-    else s!"  {yamlString c.name}: \
-{(Json.mkObj ([("description", (c.description : Json))] ++ c.extra)).compress}"
-  let keys := (if t.description.isEmpty then [] else [s!"description: {yamlString t.description}"])
+  let cats := t.categories.flatMap fun c =>
+    if c.extra.isEmpty then yamlEntry (yamlString c.name) 2 c.description (quote := true)
+    else [s!"  {yamlString c.name}: \
+{(Json.mkObj ([("description", (c.description : Json))] ++ c.extra)).compress}"]
+  let keys := (if t.description.isEmpty then [] else yamlEntry "description" 0 t.description true)
     ++ (if t.fanout then ["fanout: true"] else [])
     ++ (if cats.isEmpty then [] else "categories:" :: cats)
     ++ concernLines t.concerns
@@ -801,13 +849,13 @@ def renderType (t : PrType) : String :=
 
 /-- `concerns/<c>.md` of concern `c`. -/
 def renderConcern (c : Concern) : String :=
-  let keys := (if c.description.isEmpty then [] else [s!"description: {yamlString c.description}"])
+  let keys := (if c.description.isEmpty then [] else yamlEntry "description" 0 c.description true)
     ++ namesLines "references" c.references ++ extraLines c.extra
   renderFile keys c.rubric
 
 /-- `references/<x>.md` of reference `x`. -/
 def renderReference (x : Reference) : String :=
-  let keys := (if x.description.isEmpty then [] else [s!"description: {yamlString x.description}"])
+  let keys := (if x.description.isEmpty then [] else yamlEntry "description" 0 x.description true)
     ++ extraLines x.extra
   renderFile keys x.text
 

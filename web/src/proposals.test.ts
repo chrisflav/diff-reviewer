@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { RubricProposal } from "./api";
 import {
   diffCounts,
+  noteChanges,
   parseInline,
   parseRationale,
   proposalPath,
@@ -190,4 +191,26 @@ describe("parseRationale on hostile input", () => {
       parseRationale(s);
       expect(performance.now() - t).toBeLessThan(250);
     });
+});
+describe("noteChanges", () => {
+  it("names each concern whose note differs, one started or stopped against nothing", () => {
+    expect(
+      noteChanges(
+        [
+          { name: "a", note: "x" },
+          { name: "b", note: "same" },
+          { name: "c", note: "gone" },
+        ],
+        [
+          { name: "a", note: "y" },
+          { name: "b", note: "same" },
+          { name: "d", note: "new" },
+        ],
+      ),
+    ).toEqual([
+      { name: "a", before: "x", after: "y" },
+      { name: "c", before: "gone", after: "" },
+      { name: "d", before: "", after: "new" },
+    ]);
+  });
 });

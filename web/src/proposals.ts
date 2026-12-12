@@ -6,7 +6,7 @@
  * Pure functions only, so that what the pages do can be checked without a browser.
  */
 
-import type { RubricProposal, RubricProposalDiff } from "./api";
+import type { ConcernUse, RubricProposal, RubricProposalDiff } from "./api";
 
 /** The statuses of a proposal job still to write its proposal; mirrors `liveStatuses` in Lean. */
 export const LIVE_PROPOSAL_JOB = ["pending", "queued", "running"];
@@ -315,4 +315,19 @@ export function parseRationale(md: string): Block[] {
   }
   flush();
   return out;
+}
+
+/**
+ * What a type adds to each concern, changed: a note before and after, for each concern whose note
+ * differs (one the type starts or stops using shows its note against nothing).
+ */
+export function noteChanges(
+  before: ConcernUse[],
+  after: ConcernUse[],
+): { name: string; before: string; after: string }[] {
+  const names = [...new Set([...before, ...after].map((u) => u.name))];
+  const noteIn = (us: ConcernUse[], n: string) => us.find((u) => u.name === n)?.note ?? "";
+  return names
+    .map((name) => ({ name, before: noteIn(before, name), after: noteIn(after, name) }))
+    .filter((c) => c.before !== c.after);
 }
