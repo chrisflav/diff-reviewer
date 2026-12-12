@@ -514,6 +514,19 @@ def twoJudgesAtOneHeadBothRun : Test := withTempDb do
   let judgeIds := (← Eval.jobsOfKind "acme" "widgets" .judge).map (·.id)
   if let some later := judgeIds[0]? then madeLater later
   let shownJudges ← judgeIds.toList.mapM fun id => route st (named a id)
+  -- No rubric: each judge files in its own words, and one's words bind none of the other's.
+  let verdicts (r : Reply) (cat : String) : String :=
+    let sj := bodyJson r
+    let hids := (arr (sj.getObjValD "humanReview") "comments").filterMap (num · ["id"])
+    let aids := (arr (sj.getObjValD "agentReview") "comments").filterMap (str · ["id"])
+    s!"\{\"headSha\": \"{jobHead}\", \"review\": \{\"decision\": \"comment\", \
+\"body\": \"Judged.\", \"comments\": []}, \"judgement\": \{\"human\": \
+{hs (hids.map fun i => v i "missed" [] (cat := cat))}, \"extra\": \
+{hs (aids.map fun i => s!"\{\"id\": \"{i}\", \"verdict\": \"valid\", \"note\": \"ok\"}")}, \
+\"summary\": \"None.\"}}"
+  let filed ← (judgeIds.toList.zip (shownJudges.zip ["naming", "tests"])).mapM
+    fun (id, r, cat) => route st (named (agentReq .post "/review" (verdicts r cat) (pr := 13)) id)
+  let labels := (← Eval.labelsOf "acme" "widgets" 1).toList.map (·.category) |>.eraseDups
   return checkStatus made 201 "a run of two samples at one head"
     ++ checkEq (shownReviews.map (·.status.toCode.toNat)) [200, 200] "both reviews are read"
     ++ checkEq (submitted.map (·.status.toCode.toNat)) [200, 200] "and submitted"
@@ -521,6 +534,9 @@ def twoJudgesAtOneHeadBothRun : Test := withTempDb do
     ++ checkEq ((← orch.queued.get).size) 4 "all four queued"
     ++ checkEq (shownJudges.map (·.status.toCode.toNat)) [200, 200] "both judges are read"
     ++ check (shownJudges.all fun r => str (bodyJson r) ["kind"] == some "judge") "as judges"
+    ++ checkEq (filed.map (·.status.toCode.toNat)) [200, 200]
+      "both file in their own words, with no rubric"
+    ++ checkEq (labels.mergeSort (· ≤ ·)) ["naming", "tests"] "each sample's labels its own"
 
 /-- A sample is in the set once: an item rejected and the sample added again, the old item is
     not accepted beside the new. -/
@@ -531,10 +547,13 @@ def anItemIsInTheSetOnce : Test := withTempDb do
   let rejected ← route st (req .post s!"{evalPath}/items/{id1}" "{\"status\": \"rejected\"}")
   let again ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sid}\"}")
   let back ← route st (req .post s!"{evalPath}/items/{id1}" "{\"status\": \"accepted\"}")
+  let id2 := (field again "id").getD ""
+  let reaccepted ← route st (req .post s!"{evalPath}/items/{id2}" "{\"status\": \"accepted\"}")
   let frozen ← route st (req .post s!"{evalPath}/versions" "{}")
   return checkStatus rejected 200 "rejected"
     ++ checkStatus again 201 "added again by hand"
     ++ checkStatus back 409 "the old item is not accepted beside it"
+    ++ checkStatus reaccepted 200 "accepting the accepted one again is no conflict"
     ++ checkEq (num (bodyJson frozen) ["samples"]) (some 1) "the version holds it once"
 
 /-- A run reserves all of itself when it is made: every review and every judge. Two runs in a
@@ -561,6 +580,26 @@ def aRunReservesAllOfItself : Test := withTempDb do
     ++ checkEq reserved 2 "the first reserved its review and its judge"
     ++ checkEq judges 1 "its judge is made"
     ++ checkEq after 2 "on what was reserved for it"
+
+/-- A fan-out uses what was reserved for it once: a retry's fan-out is charged in full but for the
+    one charge the retry made. -/
+def aFanoutUsesItsReservationOnce : Test := withTempDb do
+  let (_, _, _, st, sa) ← setup
+  let _ ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sa}\"}")
+  let _ ← route st (req .post s!"{evalPath}/versions" "{}")
+  let some v ← Eval.findVersion "acme" "widgets" 1 | return #["no version"]
+  let some repo ← Platform.findRepo "acme" "widgets" | return #["no repository"]
+  -- No rubric: 1 reserved for the review and 1 for the judge.
+  let run ← Eval.createRun repo v none none "" 100
+  let .ok run := run | return #["the run was refused"]
+  let some review := (← Eval.resultsOf run.id)[0]? | return #["no result"]
+  let some job ← Platform.findJob review.review_job | return #["no review job"]
+  let _ ← Store.transact (Eval.chargeFanoutIn job 4 100)
+  let first ← Eval.chargesSince "acme" "widgets"
+  let _ ← Store.transact (Eval.chargeFanoutIn job 4 100)
+  let again ← Eval.chargesSince "acme" "widgets"
+  return checkEq first 5 "the first fan-out of 4: 1 reserved, 3 more, and the judge's 1"
+    ++ checkEq again 9 "a second fan-out of 4, nothing left reserved: 4 more"
 
 /-- Two runs are compared over one version: runs of two versions are refused unless forced. -/
 def compareKeepsToOneVersion : Test := withTempDb do
@@ -594,6 +633,7 @@ def all : List (String × Test) :=
    ("twoJudgesAtOneHeadBothRun", twoJudgesAtOneHeadBothRun),
    ("anItemIsInTheSetOnce", anItemIsInTheSetOnce),
    ("aRunReservesAllOfItself", aRunReservesAllOfItself),
-   ("compareKeepsToOneVersion", compareKeepsToOneVersion)]
+   ("compareKeepsToOneVersion", compareKeepsToOneVersion),
+   ("aFanoutUsesItsReservationOnce", aFanoutUsesItsReservationOnce)]
 
 end DiffReviewerTest.Eval

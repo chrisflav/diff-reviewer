@@ -860,8 +860,20 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
   const b = params.get("b") ?? "";
   const force = params.get("force") === "true";
   const [suspect, setSuspect] = useState(true);
+  // The one 409 of a comparison: runs of two versions, which may be compared anyway.
+  const [mismatch, setMismatch] = useState(false);
   const fetch = useCallback(
-    () => api.evalCompare(owner, name, a, b, suspect, force),
+    () =>
+      api.evalCompare(owner, name, a, b, suspect, force).then(
+        (c) => {
+          setMismatch(false);
+          return c;
+        },
+        (err: unknown) => {
+          setMismatch(err instanceof ApiError && err.status === 409);
+          throw err;
+        },
+      ),
     [owner, name, a, b, suspect, force],
   );
   const { data: c, error } = useLoad(fetch, onUnauthorized);
@@ -873,7 +885,7 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
       {error !== null && (
         <p className="error">
           {error}
-          {!force && (
+          {mismatch && !force && (
             <>
               {" "}
               <Link to={forced}>Compare them anyway</Link>, over the samples both have.

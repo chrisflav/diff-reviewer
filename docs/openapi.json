@@ -4446,7 +4446,7 @@
                 "exclude"
               ]
             },
-            "description": "`exclude` leaves the samples the leak check flagged out of the aggregates (and, in a comparison, out of the flips). By default they are counted, and counted apart (`progress.suspect`)."
+            "description": "`exclude` leaves out of the aggregates (and, in a comparison, out of the flips) the samples the leak check flagged and those it could not check (`leakUnknown`). By default they are counted, and counted apart (`progress.suspect`, `progress.leakUnknown`)."
           }
         ],
         "responses": {
@@ -4488,7 +4488,7 @@
       "post": {
         "summary": "Review and judge a version",
         "operationId": "createEvalRun",
-        "description": "One `calibration` job per sample of the version, pinned to `rubricSha` (the rubric in use by default), reviewed exactly as calibration reviews are and never posted; a `judge` job of each once its review is in. `409` when a sample is being reviewed by a live calibration job or a judge is being run on one of its pull requests; `429` unless every review, every sub-run it fans out to and every judge fits what is left of `--max-eval-jobs-per-day`. All of it is charged when the run is made, so that two runs in a row cannot both start; a fan-out wider than the rubric planned is charged the difference when it fans out.",
+        "description": "One `calibration` job per sample of the version, pinned to `rubricSha` (the rubric in use by default), reviewed exactly as calibration reviews are and never posted; a `judge` job of each once its review is in. `409` when a sample is being reviewed by a live calibration job or a judge is being run on one of its pull requests; `429` unless every review, every sub-run it fans out to and every judge fits what is left of `--max-eval-jobs-per-day`. All of it is charged when the run is made, so that two runs in a row cannot both start; a review's first fan-out uses what was reserved for it, once, and a retry reserves one charge more. Reservations are never refunded: a review that fails, a judge never made and a run abandoned keep their charges until they leave the 24-hour window.",
         "requestBody": {
           "required": true,
           "content": {
@@ -4587,7 +4587,7 @@
                 "exclude"
               ]
             },
-            "description": "`exclude` leaves the samples the leak check flagged out of the aggregates (and, in a comparison, out of the flips). By default they are counted, and counted apart (`progress.suspect`)."
+            "description": "`exclude` leaves out of the aggregates (and, in a comparison, out of the flips) the samples the leak check flagged and those it could not check (`leakUnknown`). By default they are counted, and counted apart (`progress.suspect`, `progress.leakUnknown`)."
           }
         ],
         "responses": {
@@ -4632,7 +4632,7 @@
       "get": {
         "summary": "Two runs compared",
         "operationId": "compareEvalRuns",
-        "description": "The aggregates side by side, over the samples both runs have, and every one of the person's comments whose verdict differs between the runs (`up`: better in `b`). `409` when the runs are of two versions of the set, unless `force=true`.",
+        "description": "The aggregates side by side, over the samples both runs have judged, and every one of the person's comments whose verdict differs between the runs (`up`: better in `b`). `409` when the runs are of two versions of the set, unless `force=true`.",
         "parameters": [
           {
             "name": "a",
@@ -4660,7 +4660,7 @@
                 "exclude"
               ]
             },
-            "description": "`exclude` leaves the samples the leak check flagged out of the aggregates (and, in a comparison, out of the flips). By default they are counted, and counted apart (`progress.suspect`)."
+            "description": "`exclude` leaves out of the aggregates (and, in a comparison, out of the flips) the samples the leak check flagged and those it could not check (`leakUnknown`). By default they are counted, and counted apart (`progress.suspect`, `progress.leakUnknown`)."
           },
           {
             "name": "force",
@@ -9328,7 +9328,7 @@
           },
           "suspectIncluded": {
             "type": "boolean",
-            "description": "Whether the samples the leak check flagged are in `aggregate`: true unless `suspect=exclude`."
+            "description": "Whether the samples the leak check flagged or could not check are in `aggregate`: true unless `suspect=exclude`."
           },
           "byPlace": {
             "description": "Calibration's location-based aggregate of the same reviews (`CalibrationAggregate`)."

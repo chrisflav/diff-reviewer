@@ -255,24 +255,34 @@ def reviewReservation (id : String) : String := s!"{id}.review"
 /-- What a run reserves for the judge of review job `id`. -/
 def judgeReservation (id : String) : String := s!"{id}.judge"
 
-/-- The charges ever made under `jobId`, whenever. -/
-def chargesOfIn (jobId : String) : Sqlite.M Nat := do
-  let rows ← HasModel.fetch <| query% do
+/-- What a reservation of review job `id` is once a fan-out has used it: still charged, never
+    used again. -/
+def usedReservation (id : String) : String := s!"{id}.review.used"
+
+/-- The charges made under `jobId`, whenever. -/
+def chargeRowsOfIn (jobId : String) : Sqlite.M (Array Store.EvalChargeRow) :=
+  HasModel.fetch <| query% do
     let c ← from Store.EvalChargeRow
     guard c.job_id = jobId
     select c
-  return rows.size
 
-/-- The charges an eval review fanned out to `size` sub-runs costs beyond what its run reserved
-    for it when it was made, inside the transaction that fans it out: why not past `cap`. -/
+def chargesOfIn (jobId : String) : Sqlite.M Nat := return (← chargeRowsOfIn jobId).size
+
+/-- The charges an eval review fanned out to `size` sub-runs costs beyond what is reserved for it
+    and not used yet — by its run when it was made, by a person's retry — inside the transaction
+    that fans it out: why not past `cap`. What it uses is marked used, so that a retry's fan-out is
+    charged in full but for what the retry reserved; a reservation older than the day's window
+    counts for nothing, being off the cap already. -/
 def chargeFanoutIn (job : Job) (size cap : Nat) : Sqlite.M (Except String Unit) := do
   let now ← nowIso
-  let made ← chargesSinceIn job.owner job.name (isoOfEpoch ((← nowEpoch) - 86400))
-  let reserved ← chargesOfIn (reviewReservation job.id)
-  let more := size - max 1 reserved
+  let since := isoOfEpoch ((← nowEpoch) - 86400)
+  let made ← chargesSinceIn job.owner job.name since
+  let open_ := (← chargeRowsOfIn (reviewReservation job.id)).filter (·.charged_at ≥ since)
+  let more := size - open_.size
   if made + more > cap then
     return .error s!"{capMessage s!"{job.owner}/{job.name}" made more cap}; its {size} sub-runs \
 wait"
+  for r in open_ do HasModel.save { r with job_id := usedReservation job.id }
   for _ in [0:more] do chargeIn job.owner job.name job.id now
   return .ok ()
 
@@ -390,7 +400,7 @@ def decide (repo : Repo) (id status : String) : IO (Except Error Item) := do
   Store.transact do
     let items ← fetchItems repo.owner repo.name
     let some i := items.find? (·.id == id) | return .error .notFound
-    if status == "accepted" then
+    if status == "accepted" && i.status != "accepted" then
       if let some other := items.find? fun o =>
           o.id != id && o.sampleId == i.sampleId && o.status != "rejected" then
         return .error (.conflict s!"sample {i.sampleId} is in the set already, as item \
@@ -908,7 +918,9 @@ job {id} is not run again")
                            error := none, postDirect := false, version := job.version + 1
                            updatedAt := now, fanoutRound := none }
     HasModel.save next.toRow
-    chargeIn job.owner job.name id now
+    -- A review's retry is a reservation its fan-out, if any, uses; a judge's is spent at once.
+    let under := if job.kind? == some .calibration then reviewReservation id else id
+    chargeIn job.owner job.name under now
     return .ok next
 
 /-! ## Judges -/
@@ -1069,13 +1081,15 @@ def categoriesOf (doc : Option Rubric) (prType : Option String) : List String :=
     if !own.isEmpty || prType.isSome then own
     else (d.prTypes.flatMap fun t => t.categories.map (·.name)).eraseDups
 
-/-- The categories a version's comments are filed under: those its judges have fixed already,
-    with — for the comments not filed yet — those of the rubric (`categoriesOf`). One vocabulary
-    a version, whichever rubric its runs review by, so that two runs compare bucket by bucket. -/
-def versionCategories (run : Run) (doc : Option Rubric) (prType : Option String) :
-    IO (List String) := do
-  let fixed := (← labelsOf run.owner run.name run.setVersion).toList.map (·.category)
-  return (fixed ++ categoriesOf doc prType).eraseDups
+/-- The categories a judge may file a comment not filed yet under, given `fixed`, the labels of
+    its version: the rubric's (`categoriesOf`) and those its judges have fixed already — or, when
+    the rubric has none, any, in the judge's own words. A comment filed already is given its fixed
+    label whatever this says. -/
+def versionCategoriesOf (fixed : Array Store.EvalLabelRow) (doc : Option Rubric)
+    (prType : Option String) : List String :=
+  match categoriesOf doc prType with
+  | [] => []
+  | own => (own ++ fixed.toList.map (·.category)).eraseDups
 
 /-- What judge job `job` reads, or why it cannot: the pull request, the person's review as frozen,
     the agent's review, the categories and the instructions. `stripBody` takes what a reader would
@@ -1093,8 +1107,7 @@ def judgeJson (job : Job) (doc : Option Rubric) (stripBody : String → String) 
     | return .error s!"the review job {row.review_job} is gone"
   let some r ← agentReview review | return .error s!"job {review.id} has no review of the agent's"
   let labels := (← labelsOf run.owner run.name run.setVersion).filter (·.sample_id == sampleId)
-  let vocabulary ← versionCategories run doc review.prType
-  let cats := vocabulary
+  let cats := categoriesOf doc review.prType
   let catJson : List Json := match doc with
     | some d =>
       let all : List Category := d.prTypes.flatMap fun (t : PrType) => t.categories
@@ -1144,20 +1157,6 @@ def submitJudgement (job : Job) (j : Json) (doc : Option Rubric) (diff : Option 
   let some review ← Platform.findJob row.review_job | return .error .notFound
   let some r ← agentReview review | return .error .notFound
   let agentIds := r.comments.filterMap (·.id)
-  -- A comment's category and severity are the first judge's: a later one's are replaced by
-  -- them before the judgement is checked.
-  let fixed := (← labelsOf run.owner run.name run.setVersion).filter (·.sample_id == sampleId)
-  let relabel (e : Json) : Json :=
-    match (e.getObjValAs? Int "id").toOption.bind fun id => fixed.find? (·.comment_id == id) with
-    | some l => (e.setObjVal! "category" l.category).setObjVal! "severity" l.severity
-    | none => e
-  let jj := match jj.getObjVal? "human" with
-    | .ok (.arr hs) => jj.setObjVal! "human" (.arr (hs.map relabel))
-    | _ => jj
-  let judgement ← match EvalJudge.Judgement.ofJson jj item.comments agentIds
-      (← versionCategories run doc review.prType) with
-    | .ok v => pure v
-    | .error e => return .error (.invalid e)
   -- No diff to read, no check: what the leak check says is then unknown, not clean.
   let leak : String := match diff with
     | some d => (Json.arr ((EvalJudge.leakOf d item.comments r.comments).map
@@ -1171,11 +1170,25 @@ def submitJudgement (job : Job) (j : Json) (doc : Option Rubric) (diff : Option 
 `diff-reviewer agent show` first, and a judgement is submitted once")
     let rows ← fetchResults runId
     let some res := rows.find? (·.sample_id == sampleId) | return .error .notFound
+    -- A comment's category and severity are the first judge's: a later one's are replaced by
+    -- them before the judgement is checked, in the transaction that fixes the new ones.
+    let have_ ← labelsIn run.owner run.name run.setVersion
+    let fixed := have_.filter (·.sample_id == sampleId)
+    let relabel (e : Json) : Json :=
+      match (e.getObjValAs? Int "id").toOption.bind fun id => fixed.find? (·.comment_id == id) with
+      | some l => (e.setObjVal! "category" l.category).setObjVal! "severity" l.severity
+      | none => e
+    let jj := match jj.getObjVal? "human" with
+      | .ok (.arr hs) => jj.setObjVal! "human" (.arr (hs.map relabel))
+      | _ => jj
+    let judgement ← match EvalJudge.Judgement.ofJson jj item.comments agentIds
+        (versionCategoriesOf have_ doc review.prType) with
+      | .ok v => pure v
+      | .error e => return .error (.invalid e)
     HasModel.save { res with judgement := some judgement.toJson.compress, leak := some leak
                              judged_at := some now }
-    let have_ ← labelsIn run.owner run.name run.setVersion
     for v in judgement.human do
-      unless have_.any fun l => l.sample_id == sampleId && l.comment_id == (v.id : Int) do
+      unless fixed.any fun l => l.comment_id == (v.id : Int) do
         HasModel.save ({ owner := run.owner, name := run.name, version := run.setVersion
                        , sample_id := sampleId, comment_id := v.id, category := v.category
                        , severity := v.severity.toString, judge_job := job.id, created_at := now }
@@ -1200,6 +1213,10 @@ structure Result where
   leakUnknown : Bool
 
 def Result.suspect (r : Result) : Bool := !r.leaks.isEmpty
+
+/-- What `suspect=exclude` leaves out: the samples the leak check flagged, and those it could not
+    check. -/
+def Result.doubtful (r : Result) : Bool := r.suspect || r.leakUnknown
 
 def Result.aggregate (r : Result) : Option EvalJudge.Aggregate :=
   r.judgement.map fun j => j.aggregate ((r.agent.map (·.comments.length)).getD 0)
@@ -1230,11 +1247,11 @@ def resultsOfRun (run : Run) : IO (Array Result) := do
                     , item := version.bind fun v => v.items.find? (·.sampleId == sid) }
   return out
 
-/-- The aggregate of `results`: of those judged, those the leak check flagged among them unless
-    `includeSuspect` is off. -/
+/-- The aggregate of `results`: of those judged, those the leak check flagged or could not check
+    among them unless `includeSuspect` is off. -/
 def aggregateOf (results : Array Result) (includeSuspect : Bool) : EvalJudge.Aggregate :=
   results.foldl (init := {}) fun a r =>
-    if r.suspect && !includeSuspect then a else
+    if r.doubtful && !includeSuspect then a else
     match r.aggregate with
     | some x => a.add x
     | none => a
@@ -1305,8 +1322,8 @@ def runJson (run : Run) (detail : Bool) (includeSuspect := true) : IO Json := do
     , createdAt := run.createdAt, split := some "eval", rubricSha := run.rubricSha }
   let place ← Calibration.runJson cal (detail := false)
   let jobIds := results.toList.flatMap fun r =>
-    [r.row.review_job, reviewReservation r.row.review_job, judgeReservation r.row.review_job] ++
-      r.row.judge_job.toList
+    [r.row.review_job, reviewReservation r.row.review_job, usedReservation r.row.review_job,
+      judgeReservation r.row.review_job] ++ r.row.judge_job.toList
   let charges ← Store.run <| HasModel.fetch <| query% do
     let c ← from Store.EvalChargeRow
     guard c.owner = run.owner
@@ -1335,15 +1352,17 @@ def compareJson (a b : Run) (includeSuspect := true) (force := false) :
 {b.setVersion}: their samples differ; compare runs of one version, or ask with force"
   let ra ← resultsOfRun a
   let rb ← resultsOfRun b
+  -- The samples both runs have judged, and — unless `includeSuspect` — neither doubts.
   let shared (xs ys : Array Result) : Array Result :=
-    xs.filter fun x => ys.any (·.row.sample_id == x.row.sample_id) &&
-      (includeSuspect || !(x.suspect || (ys.find? (·.row.sample_id == x.row.sample_id)).any
-        (·.suspect)))
+    xs.filter fun x => x.judgement.isSome &&
+      match ys.find? (·.row.sample_id == x.row.sample_id) with
+      | some y => y.judgement.isSome && (includeSuspect || !(x.doubtful || y.doubtful))
+      | none => false
   let mut flips : Array EvalJudge.Flip := #[]
   let mut samples : Array Json := #[]
   for x in ra do
     let some y := rb.find? (·.row.sample_id == x.row.sample_id) | continue
-    if !includeSuspect && (x.suspect || y.suspect) then continue
+    if !includeSuspect && (x.doubtful || y.doubtful) then continue
     let fs := match x.judgement, y.judgement with
       | some ja, some jb => EvalJudge.flips x.row.sample_id ja jb
       | _, _ => []

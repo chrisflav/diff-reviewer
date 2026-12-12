@@ -1144,8 +1144,10 @@ prompt, checkout isolated at the commit, narrowing and fan-out as calibration, s
 calibration scores (kept beside the judge's verdicts, `byPlace`), never posted. Every review, every
 sub-run and every judge is charged to `--max-eval-jobs-per-day`, a cap apart from calibration's,
 all of it when the run is made: a run is refused (`429`) unless the whole of it fits, and two runs
-in a row cannot both start and leave their judges waiting. A fan-out wider than the rubric planned
-is charged the difference when it fans out. Eval runs' reviews are calibration jobs, but count in
+in a row cannot both start and leave their judges waiting. A review's first fan-out uses what was
+reserved for it, once (a retry reserves one charge more, and its fan-out is charged the rest); a
+reservation is never refunded, so a review that fails, a judge never made and a run abandoned keep
+their charges until they leave the 24-hour window. Eval runs' reviews are calibration jobs, but count in
 none of calibration's choices of samples or its summary.
 
 ### Judges
@@ -1172,7 +1174,7 @@ fixed when the version was frozen, the same in every run — beside the recall o
 share of the agent's comments that caught something (`matchedShare`) and the share of the others
 the judge found valid (`extras.validShare`); then by category and severity, and per sample.
 `GET …/eval/compare?a=…&b=…` puts two runs of one version side by side, over the samples both
-have, and lists every comment of the person's whose verdict flipped, up or down; runs of two
+have judged, and lists every comment of the person's whose verdict flipped, up or down; runs of two
 versions are refused (`409`) unless `force=true`.
 
 ### Contamination
@@ -1188,9 +1190,10 @@ Only the prompt stops it. What this repository does about it:
   prose (code blocks and quotes taken out on both sides, so that the same fix proposed twice is no
   leak), and a run of 8 or more words of the person's, not in the diff, in an agent comment flags
   the sample (`suspect`). Flagged samples are counted in the aggregates by default and counted
-  apart, with how many shown on the run; `?suspect=exclude` leaves them out (of the flips of a
-  comparison too). When the diff cannot be read, the check cannot tell the person's words from
-  the code's, and the sample says so (`leakUnknown`) instead of passing as clean.
+  apart, with how many shown on the run. When the diff cannot be read, the check cannot tell the
+  person's words from the code's, and the sample says so (`leakUnknown`) instead of passing as
+  clean. `?suspect=exclude` leaves both out: the flagged samples and those not checked, of the
+  aggregates and of a comparison's flips.
 - **The judge is the only job shown a person's review**, and is never live beside a job that
   reviews its pull request: it is made only once no review or calibration job of that pull request
   is being run, waits when one starts, and a calibration or eval run of a sample whose pull request
