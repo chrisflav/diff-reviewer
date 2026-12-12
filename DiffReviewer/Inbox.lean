@@ -213,6 +213,9 @@ structure Tracked where
   events      : Array Event := #[]
   threads     : Array Thread := #[]
   truncated   : Bool := false
+  /-- When the timeline was read in part: the time of the oldest of its events that was read.
+      What happened before it is not known, but for the operator's own reviews. -/
+  timelineFrom : Option String := none
   /-- `reviewed`, `assigned`, `requested`, `mentioned`: what the last searches found. -/
   involvement : List String := []
   searchUpdatedAt  : Option String := none
@@ -252,7 +255,8 @@ def Tracked.ofRow (r : Store.InboxPullRow) (threads := true) : Tracked :=
   , updatedAt := r.updated_at, closedAt := r.closed_at
   , events := arrOf r.events Event.ofJson?
   , threads := if threads then arrOf r.threads Thread.ofJson? else #[]
-  , truncated := r.truncated, involvement := stringsOfRaw (some r.involvement)
+  , truncated := r.truncated, timelineFrom := r.timeline_from
+  , involvement := stringsOfRaw (some r.involvement)
   , searchUpdatedAt := r.search_updated_at, seenAt := r.seen_at
   , fetchedUpdatedAt := r.fetched_updated_at, syncedAt := r.synced_at, dirty := r.dirty
   , error := r.error, countsRaw := r.thread_counts, failures := (r.failures.getD 0).toNat
@@ -267,6 +271,7 @@ def Tracked.toRow (t : Tracked) : Store.InboxPullRow :=
   , opened_at := t.openedAt, updated_at := t.updatedAt, closed_at := t.closedAt
   , events := (Json.arr (t.events.map (·.toJson))).compress
   , threads := (Json.arr (t.threads.map (·.toJson))).compress, truncated := t.truncated
+  , timeline_from := t.timelineFrom
   , involvement := rawOfStrings t.involvement, search_updated_at := t.searchUpdatedAt
   , seen_at := t.seenAt, fetched_updated_at := t.fetchedUpdatedAt, synced_at := t.syncedAt
   , dirty := t.dirty, error := t.error, thread_counts := t.countsRaw
@@ -513,10 +518,12 @@ def Tracked.withLifecycle (t : Tracked) (login : String) (j : Json) : Except Str
   let author := (login? j "author").getD ""
   let openedAt := str? j "createdAt"
   let body := (str? j "body").getD ""
-  -- A mention in the description dates from its last edit, which may be what added it.
+  -- A mention in the description dates from when the pull request was opened: an edit would
+  -- re-date one that was there from the start, which is worse than missing one an edit added.
+  -- (`lastEditedAt` is read, and not used for this.)
   let description : Array Event :=
     if author != me && mentions login body then
-      #[{ kind := "mention", time := (str? j "lastEditedAt" <|> openedAt).getD ""
+      #[{ kind := "mention", time := openedAt.getD ""
         , actor := author, place := some "description", url := some t.url
         , body := some (cut body 300) }]
     else #[]
@@ -563,6 +570,7 @@ def Tracked.withLifecycle (t : Tracked) (login : String) (j : Json) : Except Str
   let events := events.map fun e =>
     if e.kind == "review" && e.id.any replies.contains then { e with reply := true } else e
   let total (x : Json) := (nat? x "totalCount").getD 0
+  let timelineCut := (nat? timeline "filteredCount").getD 0 > (nodes j "timelineItems").size
   let ci := (nodes j "commits")[0]?.bind fun n =>
     (n.getObjVal? "commit" >>= (·.getObjVal? "statusCheckRollup")).toOption.bind (str? · "state")
   return { t with
@@ -575,8 +583,13 @@ def Tracked.withLifecycle (t : Tracked) (login : String) (j : Json) : Except Str
     requests := (nodes j "reviewRequests").filterMap requestedOf?
     ci, openedAt, updatedAt := str? j "updatedAt", closedAt := str? j "closedAt"
     events, threads
-    truncated := (nat? timeline "filteredCount").getD 0 > (nodes j "timelineItems").size ||
-      total threadsJ > threads.size }
+    truncated := timelineCut || total threadsJ > threads.size
+    timelineFrom := if timelineCut then
+        (fromTimeline.map (·.time)).foldl (init := none) fun m x =>
+          if x.isEmpty then m else some (match m with
+            | some y => if x < y then x else y
+            | none => x)
+      else none }
 
 /-! ## Whose move it is -/
 
@@ -619,9 +632,13 @@ structure Status where
 def myReviews (me : String) (t : Tracked) : Array Event :=
   t.events.filter fun e => e.kind == "review" && !e.reply && e.actor == me.toLower
 
-/-- The review request standing now that is the operator's: of them, or of a team of theirs. -/
+/-- The review requests standing now that are the operator's: of them, or of a team of theirs. -/
+def requestsOf (me : String) (teams : List String) (t : Tracked) : Array Requested :=
+  t.requests.filter fun r => if r.team then teams.contains r.who else r.who == me.toLower
+
+/-- The first of `requestsOf`. -/
 def requestedOf (me : String) (teams : List String) (t : Tracked) : Option Requested :=
-  t.requests.find? fun r => if r.team then teams.contains r.who else r.who == me.toLower
+  (requestsOf me teams t)[0]?
 
 private def short (sha : String) : String := (sha.take 7).toString
 
@@ -658,16 +675,18 @@ def fired (me : String) (teams : List String) (t : Tracked) (last : Event) (trig
       { kind := "mention", time := some e.time, actor := e.actor, url := e.url
       , text := s!"mentioned{by_ e.actor} in {place}" }
   | .reRequest =>
-    -- A request standing now that was made after the review. GitHub drops a request when its
-    -- reviewer reviews, but not for a reply in a thread, nor a team's for a member's review.
-    -- Only when the timeline read holds no request of it at all, and is not all of it, is one
-    -- standing taken to be since.
-    match requestedOf me teams t with
-    | none => #[]
-    | some r =>
+    -- A request standing now, of the operator or of any team of theirs, that was made after the
+    -- review. GitHub drops a request when its reviewer reviews, but not for a reply in a thread,
+    -- nor a team's for a member's review. One the timeline read holds no making of is taken to
+    -- be since only when the timeline was read in part and the review is older than all of what
+    -- was read: when the review is inside what was read, so would a request since be.
+    let since (r : Requested) : Bool :=
       match latest t fun e => e.kind == "reviewRequested" && e.subject == some r.who with
-      | some e => if after e then #[requestReason t r "reRequest" true] else #[]
-      | none => if t.truncated then #[requestReason t r "reRequest" true] else #[]
+      | some e => after e
+      | none => t.timelineFrom.any (last.time < ·)
+    match (requestsOf me teams t).find? since with
+    | some r => #[requestReason t r "reRequest" true]
+    | none => #[]
   | .newCommits =>
     match last.commit, t.headSha with
     | some c, some h =>

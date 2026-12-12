@@ -581,6 +581,8 @@ structure InboxPullRow where
   /-- Whether GitHub had more of the timeline, or of the review threads, than was read: the
       oldest are not kept. -/
   truncated : Bool
+  /-- When the timeline was read in part, the time of the oldest of its events read. -/
+  timeline_from : Option String
   /-- What the searches last found the operator involved as, a JSON array of `reviewed`,
       `assigned`, `requested` and `mentioned`; empty once none finds the pull request. -/
   involvement : String
@@ -1060,6 +1062,7 @@ def migration0013 : Db.Migration.Migration where
            ("events", { type := .text, nullable := false }),
            ("threads", { type := .text, nullable := false }),
            ("truncated", { type := .bool, nullable := false }),
+           ("timeline_from", { type := .text, nullable := true }),
            ("involvement", { type := .text, nullable := false }),
            ("search_updated_at", { type := .text, nullable := true }),
            ("seen_at", { type := .text, nullable := true }),

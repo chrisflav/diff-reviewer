@@ -40,7 +40,8 @@ def team (slug : String) : Json := .mkObj [("__typename", "Team"), ("combinedSlu
 
 /-- A review; with `comments`, its inline comments as `mine` reads them, each a reply or not. -/
 def reviewNode (id : Nat) (at_ who : String) (state := "COMMENTED") (commit := headA)
-    (body := "") (comments : Option (List Bool) := none) : Json :=
+    (body := "") (comments : Option (List Bool) := none) (commentsTotal : Option Nat := none) :
+    Json :=
   let base : List (String × Json) :=
     [("__typename", "PullRequestReview"), ("databaseId", id), ("state", state),
      ("submittedAt", at_), ("body", body),
@@ -48,7 +49,8 @@ def reviewNode (id : Nat) (at_ who : String) (state := "COMMENTED") (commit := h
      ("commit", .mkObj [("oid", commit)]), ("author", login who)]
   .mkObj <| base ++ match comments with
     | none => []
-    | some cs => [("comments", .mkObj [("totalCount", cs.length), ("nodes", .arr (cs.map
+    | some cs => [("comments", .mkObj [("totalCount", commentsTotal.getD cs.length),
+        ("nodes", .arr (cs.map
         fun reply => Json.mkObj [("replyTo",
           if reply then Json.mkObj [("databaseId", (1 : Nat))] else .null)]).toArray)])]
 
@@ -221,10 +223,12 @@ def theLastReviewCounts : Test := do
 
 /-- A reply in a thread is no review: GitHub makes a review of it, which neither answers a
     trigger, nor drops a request, nor says which commit was reviewed (mathlib4#38223: requested,
-    reviewed, then only replied, and shown as re-requested). A request fires only when made after
-    the last review, or, with a timeline read in part that holds none, when standing; what
-    someone else did in the same second as the review counts; a label's latest removal is the one
-    that counts; a mention in the description dates from its last edit. -/
+    reviewed, then only replied, and shown as re-requested); one with a thread of its own, or
+    whose comments were not all read, is a review. A request, of the operator or of any team of
+    theirs, fires only when made after the last review, or, with a timeline read in part that
+    holds none, when the review is older than all of what was read; what someone else did in the
+    same second as the review counts; a label's latest removal is the one that counts; a mention
+    in the description dates from the pull request's opening. -/
 def repliesAreNotReviews : Test := do
   let review := reviewNode 1 tReview me "CHANGES_REQUESTED" (comments := some [false])
   let reply := reviewNode 2 tLater me (commit := headB) (comments := some [true])
@@ -238,8 +242,19 @@ def repliesAreNotReviews : Test := do
     (mine := [review, reply])
   let viaTeam := prNode (requests := [team "acme/reviewers"])
     (timeline := [requestNode tBefore "alice" (team "acme/reviewers"), review]) (mine := [review])
-  let readInPart := prNode (requests := [user me]) (timeline := [review]) (mine := [review])
+  -- The timeline read in part, holding no request of the team's.
+  let inWindow := prNode (requests := [team "acme/reviewers"])
+    (timeline := [commentNode 5 tBefore "bob" "x", review]) (mine := [review])
     (timelineTotal := some 300)
+  let beforeWindow := prNode (requests := [team "acme/reviewers"])
+    (timeline := [commentNode 5 tAfter "bob" "x"]) (mine := [review]) (timelineTotal := some 300)
+  let userBehindTeam := prNode (requests := [team "acme/reviewers", user me])
+    (timeline := [requestNode tBefore "alice" (team "acme/reviewers"), review,
+                  requestNode tAfter "alice" (user me)]) (mine := [review])
+  let newThreadAndReplies := reviewNode 2 tLater me (commit := headB)
+    (comments := some [false, true, true])
+  let pageCut := reviewNode 2 tLater me (commit := headB) (comments := some [true])
+    (commentsTotal := some 20)
   let mentioned (r : Json) := prNode (mine := [review, r])
     (timeline := [review, commentNode 5 tAfter "bob" "@chrisflav ?", r])
   let pushed := prNode (head := headB) (timeline := [review, commitNode tAfter headB, reply])
@@ -256,7 +271,16 @@ def repliesAreNotReviews : Test := do
         "the reply is not the last review"
     ++ checkEq (stateOf askedAgain) "waitingForMe" "a request made after the review"
     ++ checkEq (stateOf viaTeam) "waitingOnAuthor" "a team's request from before the review"
-    ++ checkEq (stateOf readInPart) "waitingForMe" "standing, no request read, read in part"
+    ++ checkEq (stateOf inWindow) "waitingOnAuthor"
+        "read in part, the review inside what was read, an old team request"
+    ++ checkEq (stateOf beforeWindow) "waitingForMe"
+        "read in part, the review before what was read"
+    ++ checkEq (stateOf userBehindTeam) "waitingForMe"
+        "a new request of the operator behind an old one of their team"
+    ++ checkEq (stateOf (mentioned newThreadAndReplies)) "waitingOnAuthor"
+        "a review with a thread of its own beside replies is a review"
+    ++ checkEq (stateOf (mentioned pageCut)) "waitingOnAuthor"
+        "a review whose comments were not all read is a review"
     ++ checkEq (stateOf (mentioned reply)) "waitingForMe" "a reply answers no mention"
     ++ checkEq (stateOf (mentioned replyWithBody)) "waitingOnAuthor"
         "a reply with a body of its own is a review"
@@ -267,8 +291,8 @@ def repliesAreNotReviews : Test := do
     ++ checkEq (stateOf sameSecond awaiting) "waitingForMe" "the same second as the review"
     ++ checkEq (stateOf removedLastByMe awaiting) "waitingOnAuthor"
         "the latest removal, the operator's"
-    ++ checkEq (stateOf (edited (some tAfter)) [.mention]) "waitingForMe"
-        "a description edited after the review"
+    ++ checkEq (stateOf (edited (some tAfter)) [.mention]) "waitingOnAuthor"
+        "a description edited after the review: dated from its opening"
     ++ checkEq (stateOf (edited none) [.mention]) "waitingOnAuthor"
         "a description never edited"
 

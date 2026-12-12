@@ -198,7 +198,8 @@ def read (gh : GitHub.Client) (login owner name : String) (batch : Array Inbox.T
         else
           let why := s!"GitHub has no pull request {t.slug} the token can read\
 {if mine.isEmpty then "" else s!" ({"; ".intercalate (mine.map (·.2.2)).toList})"}"
-          Inbox.save { t with error := some why, dirty := false, syncedAt := some now }
+          Inbox.save { t with error := some why, dirty := false, syncedAt := some now
+                              failures := 0, retryAt := none }
       | .ok node =>
         if !mine.isEmpty then
           failed t s!"GitHub answered {t.slug} in part: \
@@ -259,13 +260,19 @@ def step (gh : GitHub.Client) (log : String → IO Unit) (settings : Settings) :
     let due := toRead (← Inbox.ofRepo repo.owner repo.name (threads := false))
       (isoOfEpoch (now - settings.refreshSeconds)) nowS
     let due := due.extract 0 budget
+    -- One whose last read failed is read alone: a query that fails as a whole fails each of its
+    -- pull requests, and one GitHub will not answer for must not keep the others waiting.
+    let healthy := due.filter (·.failures == 0)
+    let batches := (List.range ((healthy.size + settings.batch - 1) / max settings.batch 1)).map
+        (fun i => healthy.extract (i * settings.batch) ((i + 1) * settings.batch)) ++
+      (due.filter (·.failures > 0)).toList.map (#[·])
     let mut read_ := 0
     let mut cost := 0
-    for i in [0:(due.size + settings.batch - 1) / max settings.batch 1] do
+    let mut failed := false
+    for batch in batches do
       if let some s ← graphqlPaused gh settings.reserve then
         stop sync s
         return
-      let batch := due.extract (i * settings.batch) ((i + 1) * settings.batch)
       -- The batch is read with its threads: a failure keeps them as they were.
       let batch ← batch.filterMapM fun t => Inbox.find t.owner t.name t.number
       match ← read gh settings.login repo.owner repo.name batch now with
@@ -277,7 +284,11 @@ def step (gh : GitHub.Client) (log : String → IO Unit) (settings : Settings) :
         return
       | .error (.failed why) =>
         sync := { sync with error := some why }
+        failed := true
         break
+    -- Reads that all went through clear a read's failure of before; a search's, still waiting
+    -- out its backoff, stays.
+    if !failed && sync.failures == 0 then sync := { sync with error := none }
     budget := budget - read_
     if read_ > 0 then
       log s!"inbox: read {read_} pull request(s) of {repo.slug} (GraphQL cost {cost})"

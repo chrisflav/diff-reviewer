@@ -1193,10 +1193,12 @@ to them or asking for their review, on every registered repository, and whose mo
 - **Read through GraphQL.** A pull request found is read with one GraphQL query per 10 of them:
   its title, author, state, labels, heads, assignees and requested reviewers (people and teams),
   the state of its head's checks, its latest 100 review threads (each with its first comment and
-  its latest 49, and GitHub's `isResolved` and `isOutdated`), the last 100 events of its timeline — commits and
-  force-pushes, reviews by anyone, comments, review requests and their removal, labels added and
-  removed, assignments, merging and closing — and every review of the operator's apart from those.
-  A query of 10 pull requests costs GitHub about 10 points of the 5000 an hour. The operator's
+  its latest 49, and GitHub's `isResolved` and `isOutdated`), the last 100 events of its
+  timeline — commits and force-pushes, reviews by anyone, comments, review requests and their
+  removal, labels added and removed, assignments, merging and closing — and every review of the
+  operator's apart from those.
+  A query costs GitHub about 2.6 points a pull request of the 5000 an hour: measured, 3 for one
+  pull request, 8 for three, 26 for ten; a backfill of 60 costs about 160. The operator's
   teams are read once a day, with a query of their own: a token without `read:org` sees none, and
   then a review requested of a team is not taken for the operator's.
 - **Incremental.** A pull request is read again only when a search gives it a later `updated_at`
@@ -1218,13 +1220,15 @@ to them or asking for their review, on every registered repository, and whose mo
   when one of the repository's **re-review triggers** fired after their last review, each on what
   somebody else did: `mention` (they are mentioned, in a comment, a review or the description),
   `reRequest` (their review is requested, of them or of a team of theirs, and the latest such
-  request was made after their last review), `newCommits` (the head is not the commit they last
-  reviewed) and `labelRemoved:<label>` (the label's latest removal, and it is not back). What
-  somebody else did in the same second as the review counts as after it. A review that is only
-  replies in threads — no body, no decision, no thread of its own; GitHub makes one of each reply
-  — is not a review here: it answers no trigger, and the commit last reviewed stays the one
-  before. A mention in the description dates from its last edit. Otherwise it is
-  *approved* when their last review approved, and *waiting on author* when it did not. Each state
+  request was made after their last review; when the timeline was read in part and holds no such
+  request, only if their last review is older than all of what was read), `newCommits` (the
+  head is not the commit they last reviewed) and `labelRemoved:<label>` (the label's latest
+  removal, and it is not back). What somebody else did in the same second as the review counts as
+  after it. A review that is only replies in threads — no body, no decision, no thread of its
+  own; GitHub makes one of each reply — is not a review here: it answers no trigger, and the
+  commit last reviewed stays the one before. A mention in the description dates from when the
+  pull request was opened, so one added later by editing the description is not caught.
+  Otherwise it is *approved* when their last review approved, and *waiting on author* when it did not. Each state
   says why: "label awaiting-author removed by X", "review re-requested by X", "mentioned by X in a
   comment", with when.
 - **Per repository.** `reReviewTriggers` in the repository's settings (`PUT
