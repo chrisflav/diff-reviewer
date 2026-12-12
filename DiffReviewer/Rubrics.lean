@@ -146,8 +146,9 @@ private def staleRow (r : Store.SnapshotRow) : Bool :=
     | .ok j => (j.getObjValAs? Nat readerKey).toOption.all (· < readerVersion)
     | .error _ => true
 
-/-- A kept document, by the reader that kept it: one of an older reader has what it did not know
-    kept unread (`Rubric.ofOlderJson`), so that it still reads where it is not read again. -/
+/-- A kept document, by the reader that kept it: one of an older reader is read without what it
+    kept of concerns and references (`Rubric.ofOlderJson`), so that it still reads where it is not
+    read again. -/
 private def readDocument (j : Json) : Except String Rubric :=
   if (j.getObjValAs? Nat readerKey).toOption.all (· < readerVersion) then
     Rubric.ofOlderJson j [readerKey]
@@ -401,6 +402,12 @@ def refresh (gh : GitHub.Client) (src : Source) (note : String → String → IO
   | .ok (some h) =>
     for r in repos do
       let cur := (← headOf r.owner r.name).getD {}
+      -- The last commit that read, in use while the head does not, is read again when an older
+      -- reader kept it, as the head is: `current` serves it.
+      if let some g := cur.goodSha then
+        if cur.headSha != some g && (← keptByOlder g r.owner r.name) then
+          if let .error why ← snapshot gh src g r.owner r.name then
+            note s!"rubrics-{r.slug}-{g}-{why}" s!"reading the rubric of {r.slug} at {g}: {why}"
       -- A head read already is read again only when an older reader kept it.
       if cur.headSha == some h && cur.readAt.isSome && cur.errors.all (!·.file.isEmpty) &&
           !(← keptByOlder h r.owner r.name) then

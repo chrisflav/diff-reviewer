@@ -180,6 +180,19 @@ source: |\n  Distilled from naming.md,\n  at a commit.\n---\n\
     | none => #[s!"{path} is not written"]
     | some f => checkEq f.content content s!"{path} is written back as it was"
 
+/-- Strings a `|` block would not read back as — a first line with text that is indented, after
+    an empty one; a tab in a line's indentation — are written quoted, and read back as they were. -/
+def awkwardNotesReadBack : Test := do
+  let some p := parsed files | return #["the directory does not read"]
+  let notes := ["\n  foo\nbar", "  indented\nfirst", "a\n\tb\n", "a\n  \tb", "plain\nlines\n"]
+  return notes.toArray.flatMap fun n =>
+    let r := { p.rubric with prTypes := p.rubric.prTypes.map fun t =>
+      { t with concerns := t.concerns.map fun u =>
+        if u.name == "naming" then { u with note := n } else u } }
+    match RubricFiles.parseDir (RubricFiles.render r p.styleNotes) with
+    | .error es => #[s!"{n.quote} does not read back: {es.toList.map RubricFiles.FileError.render}"]
+    | .ok q => check (q.rubric == r) s!"{n.quote} reads back as itself"
+
 /-- What a run is given: an ordered section per concern of its type, with the type's notes; for
     no type, each concern once with the types it is for; and its size. -/
 def theConcernsAreAChecklist : Test := do
@@ -242,7 +255,20 @@ def aRunIsGivenItsConcerns : Test := withTempDb do
   let listedText := (listed.getObjValAs? String "instructions").toOption.getD ""
   let view := bodyJson (← route st (req .get "/api/v1/repos/acme/widgets/rubrics"))
   let runSizes := ((view.getObjVal? "runSizes").toOption.bind (·.getArr?.toOption)).getD #[]
+  -- What `rubrics check` and `runSizes` say a run of the fixed type is given, against what it is.
+  let some pd := parsed files | return #["the directory does not read"]
+  let rs := pd.rubric.runSize pd.styleNotes (some "feature")
+  let textBytes := refs.foldl (fun n x =>
+    n + ((x.getObjValAs? String "text").toOption.getD "").utf8ByteSize) 0
+  let typeBytes := types.foldl (· + ·.compress.utf8ByteSize) 0
+  let given := pd.rubric.defaultRubric.utf8ByteSize + pd.styleNotes.utf8ByteSize + typeBytes +
+    (pd.rubric.concernsMarkdown (some "feature")).utf8ByteSize
   return checkStatus shown 200 "agent show"
+    ++ checkEq refs.size rs.references "the size: the references a run is given"
+    ++ checkEq textBytes rs.referenceBytes "their text"
+    ++ checkEq given rs.rubricBytes "the types, the rubric and the concerns"
+    ++ check (has instructions (pd.rubric.concernsMarkdown (some "feature")))
+      "the concerns as counted"
     ++ check (has instructions "# The concerns") "the concerns, in the instructions"
     ++ check (has instructions "## 2. `naming`") "every concern of the type"
     ++ check (has instructions "Check every new name.") "with the type's note"
@@ -348,8 +374,10 @@ def a050SnapshotReads : Test := withTempDb do
   let lenient := match ← Rubrics.cached sha "acme" "widgets" with
     | some s => match s.rubric? with
       | .ok (some r) =>
-        r.concerns.isEmpty && r.extra.any (·.1 == "references") &&
-          r.prTypes.any (fun t => t.extra.any (·.1 == "concerns"))
+        -- Written back well-formed: no type's `concerns` an object, which the web and a
+        -- proposal's echo would refuse.
+        r.concerns.isEmpty && r.extra.isEmpty && r.prTypes.all (·.extra.isEmpty) &&
+          r.prTypes.length == 1 && (Rubric.ofJson r.toJson).toOption == some r
       | _ => false
     | none => false
   let inUse := (← Rubrics.current "acme" "widgets").isSome
@@ -365,16 +393,29 @@ def a050SnapshotReads : Test := withTempDb do
   Store.run (HasModel.save { row with document := some keptBy050 })
   DiffReviewerTest.FakeGit.refresh svc
   let healed := ((← Rubrics.current "acme" "widgets").map (·.concerns.length)) == some 2
-  return check lenient "it reads, what 0.5.0 did not know kept unread"
+  -- A head that does not read leaves the last that did in use: kept as 0.5.0 kept it, it is read
+  -- again too.
+  let broken : Rubric := { p.rubric with
+    prTypes := p.rubric.prTypes.map fun t =>
+      { t with concerns := t.concerns ++ [{ name := "gone" }] } }
+  let _ ← DiffReviewerTest.FakeGit.commitRubric "acme" "widgets" broken.toJson.compress
+  Store.run (HasModel.save { row with document := some keptBy050 })
+  let staleGood := ((← Rubrics.current "acme" "widgets").map (·.concerns.length)) == some 0
+  DiffReviewerTest.FakeGit.refresh svc
+  let goodHealed := ((← Rubrics.current "acme" "widgets").map (·.concerns.length)) == some 2
+  return check lenient "it reads, what 0.5.0 kept of concerns and references left out"
     ++ check inUse "the rubric in use reads"
     ++ check offline "a job pinned to it reads it without GitHub"
     ++ check online "and reads it again with GitHub, with its concerns"
     ++ check healed "the pass over the branch reads the head again"
+    ++ check staleGood "the last that read, kept as 0.5.0 kept it, is in use"
+    ++ check goodHealed "and is read again by the next pass"
 
 def all : List (String × Test) :=
   [("concernsAreRead", concernsAreRead),
    ("concernsRoundTrip", concernsRoundTrip),
    ("handWrittenFilesWriteBack", handWrittenFilesWriteBack),
+   ("awkwardNotesReadBack", awkwardNotesReadBack),
    ("theConcernsAreAChecklist", theConcernsAreAChecklist),
    ("aRunIsGivenItsConcerns", aRunIsGivenItsConcerns),
    ("aSubRunIsGivenItsConcern", aSubRunIsGivenItsConcern),

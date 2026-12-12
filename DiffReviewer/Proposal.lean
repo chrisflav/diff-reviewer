@@ -260,6 +260,11 @@ def Submission.ofJson (j : Json) : Except String Submission := do
     if let some why := RubricFiles.typeNameProblem x.name then
       throw s!"'rubric': reference '{x.name}': {why}"
     unknown s!"reference '{x.name}'" x.extra
+  -- The files it would be written as must read: a pull request is never opened that the
+  -- platform could not read back.
+  if let .error es := RubricFiles.parseDir (RubricFiles.render doc "") then
+    throw s!"'rubric': written as files, it would not read: \
+{"; ".intercalate (es.toList.map RubricFiles.FileError.render)}"
   let styleNotes ← match j.getObjVal? "styleNotes" with
     | .error _ | .ok .null => pure none
     | .ok (.str s) =>

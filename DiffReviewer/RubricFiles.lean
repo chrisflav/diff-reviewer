@@ -775,14 +775,18 @@ def yamlQuoted (s : String) : String := (Json.str s).compress
 
 /-- The lines of `s` as a `|` block scalar of the entry `key`, indented `ind`, with its content
     indented two more — the chomping indicator keeping its trailing newlines — or `none` when one
-    would not read back as `s`: a single line, a first line that starts with a space, a carriage
-    return, or a line of nothing but spaces. -/
+    would not read back as `s`: a single line; a first line with text that starts with a space or
+    a tab, which would set the block's indentation; a tab in a line's indentation, which the
+    reader refuses; a carriage return; or a line of nothing but spaces. -/
 def yamlBlock (key : String) (ind : Nat) (s : String) : Option (List String) := do
   unless s.contains '\n' do none
   let body := s.dropEndWhile (· == '\n') |>.toString
   let trailing := s.length - body.length
   let lines := body.splitOn "\n"
-  if body.isEmpty || body.startsWith " " || s.contains '\r' ||
+  let leading (l : String) : List Char := l.toList.takeWhile fun c => c == ' ' || c == '\t'
+  let firstText := (lines.find? (!·.isEmpty)).getD ""
+  if body.isEmpty || !(leading firstText).isEmpty || s.contains '\r' ||
+      lines.any (fun l => (leading l).contains '\t') ||
       lines.any (fun l => !l.isEmpty && l.trimAscii.isEmpty) then none
   let chomp := if trailing == 0 then "-" else if trailing == 1 then "" else "+"
   let pad := String.ofList (List.replicate ind ' ')

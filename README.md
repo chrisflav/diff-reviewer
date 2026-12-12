@@ -750,8 +750,8 @@ most of them are the same for several types. So a rubrics directory may hold:
   run without them, and a comment filed under a concern would be refused, unless the type lists
   no categories at all. **Merge a rubric that uses them into the rubrics branch only once a
   platform that reads them is deployed.** A snapshot an older platform kept of a commit still
-  reads — what it did not know kept unread — and is read again from GitHub by a job pinned to it
-  and by the next pass over the branch, when the commit is its head.
+  reads, without its concerns and references, and is read again from GitHub by a job pinned to it
+  and by the next pass over the branch, when the commit is its head or the last that read.
 - **Written back as written.** A proposal accepted writes descriptions double-quoted and a note
   of several lines as a `|` block, as they are written by hand, so that it changes only the
   files it changes.

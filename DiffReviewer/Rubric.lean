@@ -252,19 +252,18 @@ private def splitFields (j : Json) (ks : List String) : Json × List (String × 
   | .error _ => (j, [])
 
 /-- The document in `j` as a reader before concerns and references kept it: such a reader knew
-    none of `concerns`, `references` and `defaultReferences`, so whatever it kept under them is a
-    field it did not know — front matter of a directory in the later layout — and is kept as one,
-    unread, rather than refusing the document. -/
+    none of `concerns`, `references` and `defaultReferences`, so whatever it kept under them is
+    front matter of a directory in the later layout, in a shape this reader does not read (a
+    type's `concerns` an object, the document's `references` names). It is left out, rather than
+    refusing the document or keeping it where it would be written back in that shape: what is read
+    is the document without its concerns and references, until the commit is read again. -/
 def Rubric.ofOlderJson (j : Json) (ignore : List String := []) : Except String Rubric := do
-  let (top, later) := splitFields j ["concerns", "references", "defaultReferences"]
-  let types : Array (Json × List (String × Json)) := match top.getObjVal? "prTypes" with
-    | .ok (.arr ts) => ts.map (splitFields · ["concerns", "references"])
-    | _ => #[]
-  let top := if types.isEmpty then top else top.setObjVal! "prTypes" (.arr (types.map (·.1)))
-  let r ← Rubric.ofJson top ignore
-  let prTypes := r.prTypes.zipIdx.map fun (t, i) =>
-    { t with extra := t.extra ++ ((types[i]?.map (·.2)).getD []) }
-  return { r with prTypes, extra := r.extra ++ later }
+  let (top, _) := splitFields j ["concerns", "references", "defaultReferences"]
+  let top := match top.getObjVal? "prTypes" with
+    | .ok (.arr ts) => top.setObjVal! "prTypes"
+        (.arr (ts.map fun t => (splitFields t ["concerns", "references"]).1))
+    | _ => top
+  Rubric.ofJson top ignore
 
 /-- The most pull request types a document may name, and categories a type may. -/
 def maxPrTypes : Nat := 50
@@ -649,15 +648,17 @@ def diffJson (before after : Rubric) (notes : Option (String × String) := none)
   let added := after.prTypes.filter fun t => (before.findType? t.name).isNone
   let removed := before.prTypes.filter fun t => (after.findType? t.name).isNone
   let changed := after.prTypes.filterMap fun t => do typeChange (← before.findType? t.name) t
+  -- Changed in what is shown of it: front matter this build does not know is not.
   let concernsChanged := after.concerns.filterMap fun c => do
     let o ← before.findConcern? c.name
-    if o == c then none
+    if o.description == c.description && o.rubric == c.rubric && o.references == c.references then
+      none
     else some (Json.mkObj [("name", c.name), ("description", change o.description c.description),
                            ("rubric", change o.rubric c.rubric),
                            ("references", namesChange o.references c.references)])
   let referencesChanged := after.references.filterMap fun x => do
     let o ← before.findReference? x.name
-    if o == x then none
+    if o.description == x.description && o.text == x.text then none
     else some (Json.mkObj [("name", x.name), ("description", change o.description x.description),
                            ("text", change o.text x.text)])
   .mkObj [("defaultRubric", change before.defaultRubric after.defaultRubric),
