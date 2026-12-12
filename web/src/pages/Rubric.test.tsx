@@ -27,10 +27,41 @@ const view: RubricView = {
       rubric: "Check names.",
       categories: [{ name: "naming", description: "Against the convention." }],
       fanout: true,
+      concerns: [{ name: "naming", note: "Names of new definitions." }],
       colour: "green",
     },
   ],
   fanout: false,
+  concerns: [
+    {
+      name: "naming",
+      description: "Against the naming convention.",
+      rubric: "1. Read the conclusion.",
+      references: ["naming-guide"],
+    },
+  ],
+  references: [
+    { name: "naming-guide", description: "The naming convention.", text: "`of_` for hypotheses." },
+  ],
+  defaultReferences: [],
+  runSizes: [
+    {
+      prType: "feature",
+      rubricBytes: 2048,
+      concerns: 1,
+      references: 1,
+      referenceBytes: 21,
+      totalBytes: 2069,
+    },
+    {
+      prType: null,
+      rubricBytes: 2048,
+      concerns: 1,
+      references: 1,
+      referenceBytes: 21,
+      totalBytes: 2069,
+    },
+  ],
   styleNotes: "One sentence a comment.",
   files: [
     {
@@ -75,6 +106,18 @@ describe("ShownRubric", () => {
     expect(html).toContain("reviewers");
     expect(html).toContain("[&quot;kim&quot;]");
     expect(html).toContain("colour");
+  });
+
+  it("shows the concerns, the references and what a run is given", () => {
+    expect(html).toContain("Concerns, in order: naming");
+    expect(html).toContain("Names of new definitions.");
+    expect(html).toContain("1. Read the conclusion.");
+    expect(html).toContain("Used by feature.");
+    expect(html).toContain("naming-guide");
+    expect(html).toContain("`of_` for hypotheses.");
+    expect(html).toContain("What a run is given");
+    expect(html).toContain("2.0 KiB");
+    expect(html).toContain("(no type: the agent picks)");
   });
 
   it("says when there is no rubric at the commit", () => {

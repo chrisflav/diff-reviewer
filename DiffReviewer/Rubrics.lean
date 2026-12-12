@@ -32,7 +32,8 @@ commit it is read at.
   * **What a commit holds** is read from the git data API — the commit, its trees down to the
     directory, and the directory's blobs — and kept per commit and repository
     (`Store.SnapshotRow`). A directory whose tree was read already, at another commit, is not
-    read again.
+    read again. A document kept by an older reader (`readerVersion`), which did not read
+    `concerns/` and `references/`, is read again when it is wanted.
   * **Provenance** (`provenanceOf`). A rubric proposal's pull request, merged, records what the
     proposal drew on on its merge commit and on its own commit (`DiffReviewer.Proposal`); so does
     each version the export of the old database made (`importMapping`). A commit carries the
@@ -128,10 +129,27 @@ private def errorsOfRaw (raw : String) : Array FileError :=
   | .ok (.arr xs) => xs.filterMap FileError.ofJson?
   | _ => #[{ file := "", message := "the errors recorded do not read" }]
 
+/-- Which reader a kept document was read by: a document of a reader before `concerns/` and
+    `references/` were read has no `$reader`, and may lack what those hold. -/
+def readerVersion : Nat := 2
+
+private def readerKey : String := "$reader"
+
+/-- Whether row `r` was read by a reader older than this one: a document kept without
+    `readerVersion`. Such a snapshot is read again when it is wanted, and kept only when GitHub
+    cannot answer. An error kept is not: a directory that did not read did not for what this
+    reader reads too. -/
+private def staleRow (r : Store.SnapshotRow) : Bool :=
+  match r.document with
+  | none => false
+  | some doc => match Json.parse doc with
+    | .ok j => (j.getObjValAs? Nat readerKey).toOption.all (· < readerVersion)
+    | .error _ => true
+
 private def Snapshot.ofRow (r : Store.SnapshotRow) : Snapshot :=
   let parsed : Except (Array FileError) Parsed := match r.errors, r.document with
     | some es, _ => .error (errorsOfRaw es)
-    | none, some doc => match (Json.parse doc).bind Rubric.ofJson with
+    | none, some doc => match (Json.parse doc).bind (Rubric.ofJson · [readerKey]) with
       | .ok d => .ok { rubric := d, styleNotes := r.style_notes.getD "" }
       | .error e => .error #[{ file := "", message := s!"the document kept does not read: {e}" }]
     | none, none => .ok {}
@@ -140,32 +158,42 @@ private def Snapshot.ofRow (r : Store.SnapshotRow) : Snapshot :=
 private def Snapshot.toRow (s : Snapshot) (now : String) : Store.SnapshotRow :=
   let (document, notes, errors) : Option String × Option String × Option String :=
     match s.parsed with
-    | .ok p => (some p.rubric.toJson.compress, some p.styleNotes, none)
+    | .ok p =>
+      (some (p.rubric.toJson.setObjVal! readerKey readerVersion).compress, some p.styleNotes, none)
     | .error es => (none, none, some (errorsJson es))
   { commit_sha := s.commit, owner := s.owner, name := s.name, tree_sha := s.tree, document
   , style_notes := notes, errors, fetched_at := now }
 
-def fetchSnapshot (commit owner name : String) : Sqlite.M (Option Snapshot) := do
+def fetchSnapshotRow (commit owner name : String) :
+    Sqlite.M (Option Store.SnapshotRow) := do
   let rows ← HasModel.fetch <| query% do
     let r ← from Store.SnapshotRow
     guard r.commit_sha = commit
     guard r.owner = owner
     guard r.name = name
     select r
-  return rows[0]?.map Snapshot.ofRow
+  return rows[0]?
+
+def fetchSnapshot (commit owner name : String) : Sqlite.M (Option Snapshot) := do
+  return (← fetchSnapshotRow commit owner name).map Snapshot.ofRow
 
 /-- What commit `commit` holds for `owner/name`, if it has been read. -/
 def cached (commit owner name : String) : IO (Option Snapshot) :=
   Store.run (fetchSnapshot commit owner name)
 
-/-- The snapshots of `owner/name` read so far. -/
+/-- What commit `commit` holds for `owner/name`, if it has been read by this reader. -/
+private def cachedCurrent (commit owner name : String) : IO (Option Snapshot) := do
+  let row ← Store.run (fetchSnapshotRow commit owner name)
+  return (row.filter (!staleRow ·)).map Snapshot.ofRow
+
+/-- The snapshots of `owner/name` this reader read so far. -/
 private def snapshotsOf (owner name : String) : IO (Array Snapshot) := do
   let rows ← Store.run <| HasModel.fetch <| query% do
     let r ← from Store.SnapshotRow
     guard r.owner = owner
     guard r.name = name
     select r
-  return rows.map Snapshot.ofRow
+  return (rows.filter (!staleRow ·)).map Snapshot.ofRow
 
 private def ghError (what : String) (e : GitHub.Error) : String := s!"{what}: {e.message}"
 
@@ -180,40 +208,48 @@ private def subtree (gh : GitHub.Client) (src : Source) (sha name : String) :
     error is GitHub not answering as it should, which is not kept: it is tried again. -/
 def snapshot (gh : GitHub.Client) (src : Source) (commit owner name : String) :
     IO (Except String Snapshot) := do
-  if let some s ← cached commit owner name then return .ok s
+  if let some s ← cachedCurrent commit owner name then return .ok s
+  -- One an older reader kept stands in when GitHub does not answer.
+  let older ← cached commit owner name
+  let fallback (e : String) : IO (Except String Snapshot) :=
+    return match older with
+      | some s => .ok s
+      | none => .error e
   let save (s : Snapshot) : IO (Except String Snapshot) := do
     let now ← nowIso
     Store.run (HasModel.save (s.toRow now))
     return .ok s
   let c ← match ← gh.getCommit src.owner src.name commit with
     | .ok c => pure c
-    | .error e => return .error (ghError s!"reading commit {commit} of {src.slug}" e)
+    | .error e => return ← fallback (ghError s!"reading commit {commit} of {src.slug}" e)
   let none' : Snapshot := { commit, owner, name, tree := none, parsed := .ok {} }
   let ownerTree ← match ← subtree gh src c.tree owner with
     | .ok t => pure t
-    | .error e => return .error e
+    | .error e => return ← fallback e
   let some ownerTree := ownerTree | save none'
   let dirTree ← match ← subtree gh src ownerTree name with
     | .ok t => pure t
-    | .error e => return .error e
+    | .error e => return ← fallback e
   let some dirTree := dirTree | save none'
   -- The same directory read at another commit reads the same.
   if let some s := (← snapshotsOf owner name).find? (·.tree == some dirTree) then
     return ← save { s with commit }
   let entries ← match ← gh.getTree src.owner src.name dirTree true with
     | .ok es => pure es
-    | .error e => return .error (ghError s!"reading {directory owner name} at {commit}" e)
+    | .error e => return ← fallback (ghError s!"reading {directory owner name} at {commit}" e)
   let wanted := entries.filter fun e =>
     e.type == "blob" &&
-      (e.path == "rubric.md" || e.path == "style.md" || e.path.startsWith "types/")
+      (e.path == "rubric.md" || e.path == "style.md" ||
+        RubricFiles.namedDirs.any fun d => e.path.startsWith (d ++ "/"))
   let mut files : Array RubricFiles.File := #[]
   for e in wanted do
-    -- Only what is read is fetched: anything else under `types/` is an error by its name.
+    -- Only what is read is fetched: anything else under `types/`, `concerns/` or `references/`
+    -- is an error by its name.
     let content ← if e.path.endsWith ".md" then
         match ← gh.getBlob src.owner src.name e.sha with
         | .ok t => pure t
         | .error err =>
-          return .error (ghError s!"reading {directory owner name}/{e.path} at {commit}" err)
+          return ← fallback (ghError s!"reading {directory owner name}/{e.path} at {commit}" err)
       else pure ""
     files := files.push { path := e.path, content }
   let parsed := (RubricFiles.parseDir files.toList).mapError
@@ -550,6 +586,8 @@ def provenanceOf (owner name : String) (shas : List String) :
 private def filesOf (owner name : String) (p : Parsed) : List String :=
   let dir := directory owner name
   [s!"{dir}/rubric.md"] ++ p.rubric.prTypes.map (fun t => s!"{dir}/types/{t.name}.md") ++
+    p.rubric.concerns.map (fun c => s!"{dir}/concerns/{c.name}.md") ++
+    p.rubric.references.map (fun x => s!"{dir}/references/{x.name}.md") ++
     (if p.styleNotes.isEmpty then [] else [s!"{dir}/style.md"])
 
 /-- The fields of a rubric as the API shows it that are not the document's: a client — a proposal
@@ -558,7 +596,7 @@ private def filesOf (owner name : String) (p : Parsed) : List String :=
 def viewFields : List String :=
   ["owner", "name", "repository", "branch", "directory", "sha", "headSha", "checkedAt", "error",
    "errors", "exists", "files", "treeUrl", "legacyVersion", "derivedFrom", "derivedFromPulls",
-   "styleNotes", "version", "createdAt", "documentError", "fromProposal"]
+   "styleNotes", "version", "createdAt", "documentError", "fromProposal", "runSizes"]
 
 /-- A repository's rubric as the API shows it, at `snap` (none: none read): the document's fields
     — those this build does not know among them — beside where it is, the files to edit it by, and
@@ -587,9 +625,14 @@ def viewJson (src : Option Source) (owner name : String) (snap : Option Snapshot
     ("legacyVersion", (legacy.map fun v => (v : Json)).getD .null),
     ("derivedFrom", .arr (prov.samples.map Json.str).toArray),
     ("derivedFromPulls", .arr (prov.prs.map Json.str).toArray)]
+  let notes := (parsed.map (·.styleNotes)).getD ""
   let known : List (String × Json) := [
     ("defaultRubric", doc.defaultRubric), ("prTypes", .arr (doc.prTypes.map PrType.toJson).toArray),
-    ("fanout", doc.fanout), ("styleNotes", (parsed.map (·.styleNotes)).getD "")]
+    ("fanout", doc.fanout), ("concerns", .arr (doc.concerns.map Concern.toJson).toArray),
+    ("references", .arr (doc.references.map Reference.toJson).toArray),
+    ("defaultReferences", .arr (doc.defaultReferences.map Json.str).toArray),
+    ("styleNotes", notes),
+    ("runSizes", .arr ((doc.runSizes notes).map RunSize.toJson).toArray)]
   .mkObj (doc.extra ++ fields ++ known)
 
 /-- `owner/name`'s rubric in use, as the API shows it: see `viewJson`. -/

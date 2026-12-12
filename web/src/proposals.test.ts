@@ -52,6 +52,23 @@ describe("a proposal that only flips fan-out", () => {
     ],
   };
 
+  it("counts concerns and references", () => {
+    const concerns = {
+      ...none,
+      concernsAdded: [{ name: "naming", description: "", rubric: "" }],
+      concernsRemoved: [],
+      concernsChanged: [],
+      referencesAdded: [],
+      referencesRemoved: ["style-guide", "naming"],
+      referencesChanged: [],
+    };
+    expect(rubricUnchanged(concerns)).toBe(false);
+    expect(diffCounts(concerns)).toBe("1 concern added, 2 references removed");
+    expect(
+      rubricUnchanged({ ...none, defaultReferences: { before: [], after: ["naming"] } }),
+    ).toBe(false);
+  });
+
   it("changes the rubric", () => {
     expect(rubricUnchanged(none)).toBe(true);
     expect(rubricUnchanged(docOnly)).toBe(false);

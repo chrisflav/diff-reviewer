@@ -5,7 +5,7 @@ import Lean.Data.Json
 open Lean (Json)
 
 /-!
-# The agent's side: `diff-reviewer agent show|diff|submit|proposal|try-suggestion`
+# The agent's side: `diff-reviewer agent show|diff|reference|submit|proposal|try-suggestion`
 
 What a reviewing agent runs inside its orchestra sandbox. `agent try-suggestion` checks a
 suggestion where the agent runs (see its section); each other subcommand is one request to the
@@ -135,6 +135,12 @@ def printDiff (slug pr : String) (job : Option String := none) (since : Option S
     unless !sha.isEmpty && sha.all (fun c => c.isDigit || ('a' ≤ c.toLower && c.toLower ≤ 'f')) do
       return ← fail s!"'{sha}' is not a commit id"
     call "GET" slug pr s!"/diff?since={sha.toLower}" none false job
+
+/-- Print reference `name` of the rubric the review is by, as markdown. -/
+def printReference (slug pr name : String) (job : Option String := none) : IO UInt32 := do
+  unless !name.isEmpty && name.all (fun c => c.isAlphanum || c == '-' || c == '_' || c == '.') do
+    return ← fail s!"'{name}' is not a reference's name"
+  call "GET" slug pr s!"/references/{name}" none false job
 
 /-- Submit the review in `path` (`-` for standard input). -/
 def submit (slug pr path : String) (job : Option String := none) : IO UInt32 := do

@@ -34,9 +34,11 @@ USAGE:
 
   diff-reviewer agent show   <owner/repo> <pr-number> --job <id>
   diff-reviewer agent diff   <owner/repo> <pr-number> [--since <sha>] --job <id>
+  diff-reviewer agent reference <owner/repo> <pr-number> <name> --job <id>
   diff-reviewer agent submit <owner/repo> <pr-number> <submission.json | -> --job <id>
       What a reviewing agent runs: the review it is to write, the diff under
-      review, and submitting the review. The platform's URL and token are in
+      review, a reference the rubric points to (of an image that has it), and
+      submitting the review. The platform's URL and token are in
       ~/.config/diff-reviewer/agent.json ({\"url\": …, \"token\": …}), and
       $DIFF_REVIEWER_URL and $DIFF_REVIEWER_TOKEN override them. --job names
       the job the agent's prompt gave it, and is required. --since prints an
@@ -250,6 +252,14 @@ proposals"
     if github.isNone then
       log s!"no DIFF_REVIEWER_GITHUB_TOKEN_FILE: the rubrics repository, {src.slug}, is not read"
   let services ← Workers.Services.new github orchestra log cfg.limits proposer rubrics
+  let referencesOnRequest ← match (← IO.getEnv "DIFF_REVIEWER_AGENT_REFERENCES").map
+      (·.trimAscii.toString) with
+    | none | some "" | some "inline" => pure false
+    | some "on-request" => pure true
+    | some v =>
+      IO.eprintln s!"error: DIFF_REVIEWER_AGENT_REFERENCES is '{v}', not inline or on-request"
+      IO.Process.exit 1
+  let services := { services with referencesOnRequest }
   Store.setPath cfg.dbPath
   -- Open (and migrate) the database before listening, so a bad path fails at start-up.
   let _ ← Platform.listRepos
@@ -303,6 +313,9 @@ def main (args : List String) : IO Unit := do
   | "agent" :: "diff" :: repo :: pr :: rest =>
     let some (since, job) := Agent.diffFlags rest | IO.print usage; IO.Process.exit 1
     IO.Process.exit (← Agent.printDiff repo pr job since).toUInt8
+  | "agent" :: "reference" :: repo :: pr :: name :: rest =>
+    let some job := Agent.jobFlag rest | IO.print usage; IO.Process.exit 1
+    IO.Process.exit (← Agent.printReference repo pr name job).toUInt8
   | ["agent", "proposal", "show", repo, "--job", job] =>
     IO.Process.exit (← Agent.showProposal repo job).toUInt8
   | ["agent", "proposal", "submit", repo, path, "--job", job] =>

@@ -4,7 +4,9 @@ import {
   api,
   githubLink,
   UnauthorizedError,
+  type Concern,
   type PrType,
+  type Reference,
   type RubricCommit,
   type RubricCompare,
   type RubricView,
@@ -12,7 +14,9 @@ import {
 import { ProposalDiffView, StyleNotesDiff } from "../components/Proposal";
 import { diffCounts } from "../proposals";
 import {
+  bytesText,
   commitTitle,
+  concernUsers,
   comparePair,
   errorWhere,
   extraFields,
@@ -329,8 +333,28 @@ function ShownType({ t }: { t: PrType }) {
       <div className="preview body">
         {t.rubric === "" ? <span className="mute">(no rubric of its own)</span> : t.rubric}
       </div>
+      {(t.concerns ?? []).length > 0 && (
+        <>
+          <p className="small-text">
+            Concerns, in order: {(t.concerns ?? []).map((u) => u.name).join(", ")}
+          </p>
+          {(t.concerns ?? [])
+            .filter((u) => u.note !== "")
+            .map((u, j) => (
+              <div key={j}>
+                <h5 className="data">Adds to {u.name}</h5>
+                <div className="preview body">{u.note}</div>
+              </div>
+            ))}
+        </>
+      )}
+      {(t.references ?? []).length > 0 && (
+        <p className="small-text">References: {(t.references ?? []).join(", ")}</p>
+      )}
       {(t.categories ?? []).length === 0 ? (
-        <p className="mute small-text">No categories: free text.</p>
+        (t.concerns ?? []).length === 0 && (
+          <p className="mute small-text">No categories: free text.</p>
+        )
       ) : (
         <dl className="cats-shown">
           {t.categories.map((c, j) => (
@@ -343,6 +367,80 @@ function ShownType({ t }: { t: PrType }) {
       )}
       {extras.length > 0 && <Extras fields={extras} />}
     </div>
+  );
+}
+
+/** A concern: its description, the types that use it, its references and its rubric. */
+function ShownConcern({ c, users }: { c: Concern; users: string[] }) {
+  return (
+    <div className="shown-type">
+      <h4 className="data">{c.name}</h4>
+      {c.description !== "" && <p className="body">{c.description}</p>}
+      <p className="mute small-text">
+        {users.length === 0 ? "Used by no type." : `Used by ${users.join(", ")}.`}
+        {(c.references ?? []).length > 0 && ` References: ${(c.references ?? []).join(", ")}.`}
+      </p>
+      <div className="preview body">
+        {c.rubric === "" ? <span className="mute">(empty)</span> : c.rubric}
+      </div>
+    </div>
+  );
+}
+
+/** A reference, folded: its text is long, and read only when wanted. */
+function ShownReference({ x }: { x: Reference }) {
+  return (
+    <details className="shown-type">
+      <summary>
+        <span className="data">{x.name}</span>{" "}
+        <span className="mute small-text">
+          ({bytesText(new TextEncoder().encode(x.text).length)})
+        </span>
+        {x.description !== "" && <span className="body"> {x.description}</span>}
+      </summary>
+      <div className="preview body">{x.text}</div>
+    </details>
+  );
+}
+
+/** What a run of each type is given of the rubric, in bytes. */
+function RunSizes({ v }: { v: RubricView }) {
+  const sizes = v.runSizes ?? [];
+  if (sizes.length === 0) return null;
+  return (
+    <>
+      <h2>What a run is given</h2>
+      <p className="mute small-text">
+        The rubric a single run of each type reads — the default rubric, the style notes, the
+        types, its concerns — and the references beside it, in bytes. The fixed instructions, the
+        pull request and the examples come on top. A type that fans out runs once per category and
+        concern, plus once by the default rubric, each run charged as one.
+      </p>
+      <table className="sizes">
+        <thead>
+          <tr>
+            <th>Type</th>
+            <th>Rubric</th>
+            <th>Concerns</th>
+            <th>References</th>
+            <th>Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          {sizes.map((r, i) => (
+            <tr key={i}>
+              <td className="data">{r.prType ?? "(no type: the agent picks)"}</td>
+              <td>{bytesText(r.rubricBytes)}</td>
+              <td>{r.concerns}</td>
+              <td>
+                {r.references === 0 ? "none" : `${r.references}, ${bytesText(r.referenceBytes)}`}
+              </td>
+              <td>{bytesText(r.totalBytes)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
   );
 }
 
@@ -389,6 +487,32 @@ export function ShownRubric({ v }: { v: RubricView }) {
       ) : (
         v.prTypes.map((t, i) => <ShownType key={i} t={t} />)
       )}
+      {(v.concerns ?? []).length > 0 && (
+        <>
+          <h2>Concerns</h2>
+          <p className="mute small-text">
+            Rubrics of their own, shared by the types that use them: each is a category of those
+            types.
+          </p>
+          {(v.concerns ?? []).map((c, i) => (
+            <ShownConcern key={i} c={c} users={concernUsers(v, c.name)} />
+          ))}
+        </>
+      )}
+      {(v.references ?? []).length > 0 && (
+        <>
+          <h2>References</h2>
+          {(v.defaultReferences ?? []).length > 0 && (
+            <p className="small-text">
+              The default rubric points to {(v.defaultReferences ?? []).join(", ")}.
+            </p>
+          )}
+          {(v.references ?? []).map((x, i) => (
+            <ShownReference key={i} x={x} />
+          ))}
+        </>
+      )}
+      <RunSizes v={v} />
       <h2>Style notes</h2>
       <div className="preview body">
         {v.styleNotes === "" ? <span className="mute">(none)</span> : v.styleNotes}

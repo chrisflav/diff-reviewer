@@ -166,7 +166,59 @@ export interface PrType {
    * only when the repository fixes this type. Absent is false (API 0.7.0).
    */
   fanout?: boolean;
+  /**
+   * The concerns of the document it uses, in order, each with what the type adds to its rubric:
+   * categories of the type with a rubric of their own. Absent is none (API 1.9.0).
+   */
+  concerns?: ConcernUse[];
+  /** The references its rubric points to, by name. Absent is none (API 1.9.0). */
+  references?: string[];
   [field: string]: unknown;
+}
+
+/** A concern a type uses, with what the type adds to its rubric (API 1.9.0). */
+export interface ConcernUse {
+  name: string;
+  /** Markdown; empty for nothing. */
+  note: string;
+  [field: string]: unknown;
+}
+
+/**
+ * A rubric of one concern, `concerns/<name>.md`, shared by the types that use it: a category with
+ * a rubric body (API 1.9.0).
+ */
+export interface Concern {
+  name: string;
+  /** What belongs in it, in a line: its description as a category. */
+  description: string;
+  /** How to review for it, in markdown. */
+  rubric: string;
+  /** The references it points to, by name. Absent is none. */
+  references?: string[];
+  [field: string]: unknown;
+}
+
+/** A document the rubric points to by name, `references/<name>.md` (API 1.9.0). */
+export interface Reference {
+  name: string;
+  description: string;
+  text: string;
+  [field: string]: unknown;
+}
+
+/**
+ * What a run of one type (`prType`; null: of no type, the agent picking) is given of the rubric,
+ * in bytes: the default rubric, the style notes, the types and its concerns (`rubricBytes`), and
+ * the references it is given (API 1.9.0).
+ */
+export interface RunSize {
+  prType: string | null;
+  rubricBytes: number;
+  concerns: number;
+  references: number;
+  referenceBytes: number;
+  totalBytes: number;
 }
 
 /** Where a rubric commit does not parse: the file and line, when known, and why. */
@@ -217,6 +269,14 @@ export interface RubricView {
   prTypes: PrType[];
   /** Whether every review fans out, over the fixed type's categories. */
   fanout: boolean;
+  /** The concerns the types may use (API 1.9.0; absent from an older server). */
+  concerns?: Concern[];
+  /** The references (API 1.9.0). */
+  references?: Reference[];
+  /** The references the default rubric points to (API 1.9.0). */
+  defaultReferences?: string[];
+  /** What a run of each type, and of none, is given (API 1.9.0). */
+  runSizes?: RunSize[];
   /** How the repository's reviews are written, in markdown (`style.md`); empty for none. */
   styleNotes: string;
   files: RubricFile[];
@@ -1034,10 +1094,30 @@ export interface RubricProposalDiff {
     categoriesRemoved: string[];
     /** Categories whose description changed. */
     categoriesChanged: { name: string; before: string; after: string }[];
+    /** The concerns it uses, with their notes, when they change (API 1.9.0). */
+    concerns?: ListChange<ConcernUse>;
+    /** The references it points to, when they change (API 1.9.0). */
+    references?: ListChange<string>;
   }[];
+  /** The references the default rubric points to, when they change (API 1.9.0). */
+  defaultReferences?: ListChange<string>;
+  concernsAdded?: Concern[];
+  concernsRemoved?: string[];
+  concernsChanged?: {
+    name: string;
+    description: TextChange;
+    rubric: TextChange;
+    references: ListChange<string>;
+  }[];
+  referencesAdded?: Reference[];
+  referencesRemoved?: string[];
+  referencesChanged?: { name: string; description: TextChange; text: TextChange }[];
   /** Null when the proposal proposes no style notes, or the same. */
   styleNotes: TextChange;
 }
+
+/** A list before and after, or null when it is the same. */
+export type ListChange<T> = { before: T[]; after: T[] } | null;
 
 /** The pull request a proposal is, on the rubrics repository. */
 export interface ProposalPull {

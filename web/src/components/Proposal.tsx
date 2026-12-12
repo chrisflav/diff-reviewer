@@ -1,5 +1,12 @@
 import type { ReactNode } from "react";
-import type { Category, FlagChange, PrType, RubricProposalDiff, TextChange } from "../api";
+import type {
+  Category,
+  ConcernUse,
+  FlagChange,
+  PrType,
+  RubricProposalDiff,
+  TextChange,
+} from "../api";
 import { parseRationale, rubricUnchanged, type Block, type Inline } from "../proposals";
 import { TextDiff } from "./History";
 
@@ -121,6 +128,46 @@ function Categories({ cs }: { cs: Category[] }) {
   );
 }
 
+/** A list before and after, or nothing when it is the same. */
+function ListChangeView({
+  label,
+  change,
+}: {
+  label: string;
+  change: { before: string[]; after: string[] } | null | undefined;
+}) {
+  if (change === null || change === undefined) return null;
+  const list = (xs: string[]) => (xs.length === 0 ? "(none)" : xs.join(", "));
+  return (
+    <div className="change">
+      <h5>{label}</h5>
+      <p className="body">
+        <span className="diff-removed">{list(change.before)}</span> →{" "}
+        <span className="diff-added">{list(change.after)}</span>
+      </p>
+    </div>
+  );
+}
+
+/** A concern a type uses, as a list of them shows it. */
+function concernLabel(u: ConcernUse): string {
+  return u.note === "" ? u.name : `${u.name} (with a note)`;
+}
+
+/** Names removed, as chips. */
+function Removed({ names }: { names: string[] }) {
+  return (
+    <ul className="chips removed">
+      {names.map((n, i) => (
+        <li key={i} className="data">
+          <span className="sr-only">Removed: </span>
+          {n}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function ShownType({ t, added }: { t: PrType; added: boolean }) {
   return (
     <article className={added ? "shown-type diff-added" : "shown-type"}>
@@ -133,15 +180,21 @@ function ShownType({ t, added }: { t: PrType; added: boolean }) {
         {t.rubric === "" ? <span className="mute">(no rubric of its own)</span> : t.rubric}
       </div>
       <Categories cs={t.categories ?? []} />
+      {(t.concerns ?? []).length > 0 && (
+        <p className="small-text">
+          Concerns: {(t.concerns ?? []).map((u) => u.name).join(", ")}
+        </p>
+      )}
     </article>
   );
 }
 
 /**
  * What a proposal changes of the rubric it was written from, or one commit of the rubric of
- * another, as the server worked it out: the default rubric's text and fan-out, the types added
- * and removed, and each type changed — its description, its rubric, its fan-out and its
- * categories. All of it text. `subject` names what changes, for when nothing does.
+ * another, as the server worked it out: the default rubric's text, references and fan-out, the
+ * types added and removed, and each type changed — its description, its rubric, its fan-out, its
+ * categories, its concerns and references — and the concerns and references added, removed and
+ * changed. All of it text. `subject` names what changes, for when nothing does.
  */
 export function ProposalDiffView({
   diff,
@@ -215,6 +268,89 @@ export function ProposalDiffView({
                   change={{ before: c.before, after: c.after }}
                 />
               ))}
+              <ListChangeView
+                label={`Concerns of ${t.name}`}
+                change={
+                  t.concerns === null || t.concerns === undefined
+                    ? null
+                    : {
+                        before: t.concerns.before.map(concernLabel),
+                        after: t.concerns.after.map(concernLabel),
+                      }
+                }
+              />
+              <ListChangeView label={`References of ${t.name}`} change={t.references} />
+            </article>
+          ))}
+        </section>
+      )}
+      <ListChangeView label="References of the default rubric" change={diff.defaultReferences} />
+      {(diff.concernsAdded ?? []).length > 0 && (
+        <section aria-labelledby="concerns-added-h">
+          <h4 id="concerns-added-h">Concerns added ({(diff.concernsAdded ?? []).length})</h4>
+          {(diff.concernsAdded ?? []).map((c, i) => (
+            <article key={i} className="shown-type diff-added">
+              <h5 className="data">
+                <span className="sr-only">Added: </span>
+                {c.name}
+              </h5>
+              {c.description !== "" && <p className="body">{c.description}</p>}
+              <div className="preview body">{c.rubric}</div>
+            </article>
+          ))}
+        </section>
+      )}
+      {(diff.concernsRemoved ?? []).length > 0 && (
+        <section aria-labelledby="concerns-removed-h">
+          <h4 id="concerns-removed-h">Concerns removed ({(diff.concernsRemoved ?? []).length})</h4>
+          <Removed names={diff.concernsRemoved ?? []} />
+        </section>
+      )}
+      {(diff.concernsChanged ?? []).length > 0 && (
+        <section aria-labelledby="concerns-changed-h">
+          <h4 id="concerns-changed-h">Concerns changed ({(diff.concernsChanged ?? []).length})</h4>
+          {(diff.concernsChanged ?? []).map((c, i) => (
+            <article key={i} className="shown-type diff-changed">
+              <h5 className="data">{c.name}</h5>
+              <Change label={`Description of ${c.name}`} change={c.description} />
+              <Change label={`Rubric of ${c.name}`} change={c.rubric} />
+              <ListChangeView label={`References of ${c.name}`} change={c.references} />
+            </article>
+          ))}
+        </section>
+      )}
+      {(diff.referencesAdded ?? []).length > 0 && (
+        <section aria-labelledby="references-added-h">
+          <h4 id="references-added-h">References added ({(diff.referencesAdded ?? []).length})</h4>
+          {(diff.referencesAdded ?? []).map((x, i) => (
+            <details key={i} className="shown-type diff-added">
+              <summary className="data">
+                <span className="sr-only">Added: </span>
+                {x.name}
+              </summary>
+              <div className="preview body">{x.text}</div>
+            </details>
+          ))}
+        </section>
+      )}
+      {(diff.referencesRemoved ?? []).length > 0 && (
+        <section aria-labelledby="references-removed-h">
+          <h4 id="references-removed-h">
+            References removed ({(diff.referencesRemoved ?? []).length})
+          </h4>
+          <Removed names={diff.referencesRemoved ?? []} />
+        </section>
+      )}
+      {(diff.referencesChanged ?? []).length > 0 && (
+        <section aria-labelledby="references-changed-h">
+          <h4 id="references-changed-h">
+            References changed ({(diff.referencesChanged ?? []).length})
+          </h4>
+          {(diff.referencesChanged ?? []).map((x, i) => (
+            <article key={i} className="shown-type diff-changed">
+              <h5 className="data">{x.name}</h5>
+              <Change label={`Description of ${x.name}`} change={x.description} />
+              <Change label={`Text of ${x.name}`} change={x.text} />
             </article>
           ))}
         </section>

@@ -8,6 +8,7 @@
  */
 
 import type {
+  Concern,
   InlineComment,
   PrType,
   Review,
@@ -22,22 +23,45 @@ import { blankAscii, charLength } from "./text";
 export interface RubricDoc {
   defaultRubric: string;
   prTypes: PrType[];
+  concerns?: Concern[];
   [field: string]: unknown;
 }
 
 /**
+ * The categories of type `t`, in order: its own, then one per concern it uses; mirrors
+ * `Rubric.allCategories`.
+ */
+export function typeCategories(t: PrType): string[] {
+  return [...(t.categories ?? []).map((c) => c.name), ...(t.concerns ?? []).map((u) => u.name)];
+}
+
+/**
  * The categories a comment of a review of type `prType` may be filed under; mirrors
- * `Rubric.categoriesFor`. The type's, when the rubric names it — none, for a type that lists
- * none, and then a category is free text. A review of no type the rubric names (a job reviewed by
- * hand) may use any category of the rubric, or free text if it names none. Empty means free text.
+ * `Rubric.categoriesFor`. The type's, its concerns included, when the rubric names it — none, for
+ * a type that lists none, and then a category is free text. A review of no type the rubric names
+ * (a job reviewed by hand) may use any category of the rubric, or free text if it names none.
+ * Empty means free text.
  */
 export function categoriesFor(d: Pick<RubricDoc, "prTypes">, prType: string | null): string[] {
   const t = prType === null ? undefined : d.prTypes.find((x) => x.name === prType);
-  if (t !== undefined) return (t.categories ?? []).map((c) => c.name);
+  if (t !== undefined) return typeCategories(t);
   const out: string[] = [];
-  for (const x of d.prTypes)
-    for (const c of x.categories ?? []) if (!out.includes(c.name)) out.push(c.name);
+  for (const x of d.prTypes) for (const c of typeCategories(x)) if (!out.includes(c)) out.push(c);
   return out;
+}
+
+/** A size in bytes as a person reads it; mirrors `bytesText`: `812 B`, `14.2 KiB`. */
+export function bytesText(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const tenths = Math.floor((n * 10 + 512) / 1024);
+  return `${Math.floor(tenths / 10)}.${tenths % 10} KiB`;
+}
+
+/** The types that use concern `name`, in the rubric's order. */
+export function concernUsers(d: Pick<RubricDoc, "prTypes">, name: string): string[] {
+  return d.prTypes
+    .filter((t) => (t.concerns ?? []).some((u) => u.name === name))
+    .map((t) => t.name);
 }
 
 /** Which rubric a job's comments are checked against. */
@@ -120,6 +144,10 @@ const viewFields = new Set([
   "defaultRubric",
   "prTypes",
   "fanout",
+  "concerns",
+  "references",
+  "defaultReferences",
+  "runSizes",
   "styleNotes",
   "files",
   "treeUrl",
@@ -128,7 +156,15 @@ const viewFields = new Set([
   "derivedFromPulls",
 ]);
 
-const typeFields = new Set(["name", "description", "rubric", "categories", "fanout"]);
+const typeFields = new Set([
+  "name",
+  "description",
+  "rubric",
+  "categories",
+  "fanout",
+  "concerns",
+  "references",
+]);
 
 /** The front-matter keys of `rubric.md` this build does not know, in the order the server sent. */
 export function extraFields(v: RubricView): [string, unknown][] {

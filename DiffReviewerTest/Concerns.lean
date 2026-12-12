@@ -1,0 +1,290 @@
+import DiffReviewer
+import DiffReviewerTest.Basic
+import DiffReviewerTest.Server
+import DiffReviewerTest.Workers
+import DiffReviewerTest.FakeGit
+import DiffReviewerTest.Fanout
+
+open Lean (Json)
+open DiffReviewer
+open DiffReviewer.Server
+open DiffReviewerTest.Server
+open DiffReviewerTest.Workers
+open DiffReviewerTest.Fanout (asJob has)
+
+/-!
+# Concerns and references
+
+A rubric directory's `concerns/` and `references/`: read, checked and written back; a concern a
+category of the types that use it; what a run is given of them — one run every concern of its
+type in order, a fan-out's sub-run its own concern's rubric — the references beside, whole or on
+request, and the size of it all; and a snapshot an older reader kept, read again.
+-/
+
+namespace DiffReviewerTest.Concerns
+
+open RubricFiles in
+private def errorsOf (files : List (String × String)) : List String :=
+  match parseDir (files.map fun (path, content) => { path, content }) with
+  | .ok _ => []
+  | .error es => es.toList.map FileError.render
+
+open RubricFiles in
+private def parsed (files : List (String × String)) : Option Parsed :=
+  (parseDir (files.map fun (path, content) => { path, content })).toOption
+
+/-- A directory with two concerns, two references and two types using them. -/
+def files : List (String × String) :=
+  [("rubric.md", "---\ntypes: [feature, rename]\nreferences: [style]\n---\nBe careful.\n"),
+   ("types/feature.md", "---\ndescription: New things.\ncategories:\n  style: Layout.\n\
+concerns:\n  correctness:\n  naming: |\n    Check every new name.\nreferences: [style]\n---\n\
+Feature rubric.\n"),
+   ("types/rename.md", "---\ndescription: Renames.\nconcerns: [naming]\n---\nRename rubric.\n"),
+   ("concerns/naming.md", "---\ndescription: Against the naming convention.\n\
+references:\n  - naming\n---\n1. Read the conclusion.\n2. Check `of_`.\n"),
+   ("concerns/correctness.md", "---\ndescription: Wrong, or proves the wrong thing.\n---\n\
+1. Try to break each statement.\n"),
+   ("references/naming.md", "---\ndescription: The naming convention.\n---\n\
+`C_of_A_of_B`.\n"),
+   ("references/style.md", "The style guide.\n")]
+
+/-- The files read: concerns and references by their files' names, a type's concerns as a list
+    or as a mapping of notes, and what each points to; a concern is a category of the types that
+    use it; fan-out runs one sub-run per concern; and what is wrong, each in its file. -/
+def concernsAreRead : Test := do
+  let some p := parsed files | return #[s!"the directory does not read: {errorsOf files}"]
+  let r := p.rubric
+  let f := (r.findType? "feature").getD { name := "" }
+  let big := String.ofList (List.replicate 40000 'x')
+  let wide : Rubric := { r with fanout := true }
+  return checkEq (r.concerns.map (·.name)) ["correctness", "naming"] "the concerns, by name"
+    ++ checkEq (r.references.map (·.name)) ["naming", "style"] "the references, by name"
+    ++ checkEq r.defaultReferences ["style"] "the default rubric's references"
+    ++ checkEq (f.concerns.map (·.name)) ["correctness", "naming"] "a type's concerns, in order"
+    ++ checkEq (f.concerns.map (·.note)) ["", "Check every new name.\n"] "with their notes"
+    ++ checkEq ((r.findConcern? "naming").map (·.references)) (some ["naming"])
+      "a concern's references"
+    ++ checkEq ((r.findReference? "style").map (·.text)) (some "The style guide.")
+      "a reference without front matter"
+    ++ checkEq (r.categoriesFor (some "feature")) ["style", "correctness", "naming"]
+      "a concern is a category of the type, after its own"
+    ++ checkEq (r.categoriesFor (some "rename")) ["naming"] "of every type that uses it"
+    ++ checkEq (r.categoriesFor none) ["style", "correctness", "naming"] "and of no type, once"
+    ++ checkEq (((r.fanoutPlan (some "feature")).map (·.categories.map (·.name))))
+      none "no fan-out unless asked for"
+    ++ checkEq ((wide.fanoutPlan (some "feature")).map FanoutPlan.size) (some 4)
+      "a fan-out runs one sub-run per category and concern, and the default"
+    ++ checkEq ((r.concernOf (some "rename") "naming").map (·.2)) (some "")
+      "a concern without a note"
+    ++ checkEq ((r.concernOf (some "rename") "correctness").map (·.2)) none
+      "a concern the type does not use is not its"
+    ++ checkEq ((r.referencesFor (some "rename") ((r.concernsFor (some "rename")).map (·.1))).map
+        (·.name)) ["naming", "style"] "the references of the default rubric and of its concerns"
+    ++ checkEq (errorsOf (files ++ [("types/x.md", "---\nconcerns: [gone]\n---\n")]))
+      ["types/x.md: 'concerns' names 'gone', but there is no concerns/gone.md"]
+      "a concern that is not there, in the type's file"
+    ++ checkEq (errorsOf (files ++ [("concerns/x.md", "---\nreferences: [gone]\n---\n")]))
+      ["concerns/x.md: 'references' names 'gone', but there is no references/gone.md"]
+      "a reference that is not there, in the concern's file"
+    ++ checkEq (errorsOf (files ++ [("types/x.md", "---\ncategories:\n  naming: x\n\
+concerns: [naming]\n---\n")]))
+      ["'x' has a category and a concern called 'naming': a concern is a category already; \
+drop one"] "a concern and a category of one name"
+    ++ checkEq (errorsOf (files ++ [("concerns/sub/x.md", "")]))
+      ["concerns/sub/x.md: concerns/ holds one file per concern, concerns/<concern>.md, and no \
+directories"] "a directory under concerns/"
+    ++ checkEq (errorsOf (files ++ [("references/x.txt", "")]))
+      ["references/x.txt: references/ holds one file per reference, references/<reference>.md"]
+      "a file not a reference's"
+    ++ checkEq (errorsOf (files ++ [("references/big.md", big)]))
+      ["references/big.md:1: the reference 'big' is longer than 32768 bytes"]
+      "a reference past its bound"
+    ++ checkEq (errorsOf (files ++ (List.range 5).map fun i =>
+        (s!"references/r{i}.md", String.ofList (List.replicate 30000 'y'))))
+      ["the references hold 150030 bytes together; at most 131072"]
+      "the references past their bound together"
+    ++ checkEq (errorsOf (files ++ [("concerns/x.md", "---\nname: y\n---\n")]))
+      ["concerns/x.md:2: a concern's name is its file's; drop 'name'"] "a name beside the file's"
+
+/-- A document with concerns and references reads back as itself from the files it renders, and
+    a change of them is shown in a diff. -/
+def concernsRoundTrip : Test := do
+  let some p := parsed files | return #["the directory does not read"]
+  let r := p.rubric
+  let again := RubricFiles.parseDir (RubricFiles.render r)
+  let viaJson := (Rubric.ofJson r.toJson).toOption
+  let changed := { r with
+    concerns := r.concerns.map fun c =>
+      if c.name == "naming" then { c with rubric := "1. Other." } else c
+    references := r.references.filter (·.name != "style")
+    defaultReferences := [] }
+  let d := diffJson r changed
+  let bare : Rubric := { r with concerns := [], references := [], defaultReferences := []
+                                prTypes := [] }
+  return check ((again.toOption.map (·.rubric == r)).getD false) "the files read back the same"
+    ++ check (viaJson == some r) "and the JSON"
+    ++ checkEq (DiffReviewerTest.Fanout.str? d ["concernsChanged"])
+      (some "[{\"description\":null,\"name\":\"naming\",\"references\":null,\"rubric\":\
+{\"after\":\"1. Other.\",\"before\":\"1. Read the conclusion.\\n2. Check `of_`.\"}}]")
+      "a concern changed"
+    ++ checkEq (DiffReviewerTest.Fanout.str? d ["referencesRemoved"]) (some "[\"style\"]")
+      "a reference removed"
+    ++ checkEq (DiffReviewerTest.Fanout.str? d ["defaultReferences", "after"]) (some "[]")
+      "the default rubric's references"
+    ++ check (!has bare.toJson.compress "concerns")
+      "a document without concerns is written as before"
+
+/-- What a run is given: an ordered section per concern of its type, with the type's notes; for
+    no type, each concern once with the types it is for; and its size. -/
+def theConcernsAreAChecklist : Test := do
+  let some p := parsed files | return #["the directory does not read"]
+  let r := p.rubric
+  let md := r.concernsMarkdown (some "feature")
+  let all := r.concernsMarkdown none
+  let pos (s t : String) : Nat := ((s.splitOn t).headD s).length
+  let sizes := r.runSizes p.styleNotes
+  let none' : Rubric := { r with concerns := [], prTypes := [] }
+  return check (has md "## 1. `correctness`: Wrong, or proves the wrong thing.")
+      "the first concern, numbered"
+    ++ check (has md "## 2. `naming`: Against the naming convention.") "the second"
+    ++ check (pos md "## 1." < pos md "## 2.") "in the type's order"
+    ++ check (has md "### For `feature`\n\nCheck every new name.") "with the type's note"
+    ++ check (has md "References: `naming`.") "and the references it points to"
+    ++ check (has md "When you have been through all of them") "then the pass over them all"
+    ++ check (has all "For the types `feature`, `rename`.") "for no type: the types of each"
+    ++ checkEq (r.concernsMarkdown (some "nope")) all "a type not there is no type"
+    ++ checkEq (none'.concernsMarkdown none) ""
+      "nothing without concerns"
+    ++ checkEq (sizes.map (·.prType)) [some "feature", some "rename", none]
+      "a size for each type, and for none"
+    ++ checkEq (sizes.map (·.concerns)) [2, 1, 2] "with their concerns"
+    ++ checkEq (sizes.map (·.references)) [2, 2, 2] "and references"
+    ++ check (sizes.all fun s => s.rubricBytes > r.defaultRubric.utf8ByteSize) "in bytes"
+
+/-- A repository with the concerns' rubric, its type `feature` fixed: the run of no fan-out is
+    given every concern of its type in its instructions, the references beside them whole — or,
+    served on request, listed — and the size of what it reads; `agent reference` reads one. -/
+def aRunIsGivenItsConcerns : Test := withTempDb do
+  let gh ← FakeGitHub.new #[pull7 jobHead]
+  let orch ← FakeOrchestra.new
+  let logs ← IO.mkRef #[]
+  let svc ← DiffReviewerTest.FakeGit.withGit (← services gh orch logs)
+  let st ← State.new cfg svc
+  let some p := parsed files | return #["the directory does not read"]
+  let doc := p.rubric.toJson.compress
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets" "{\"mode\": \"staged\"}")
+  let _ ← DiffReviewerTest.FakeGit.commitRubric "acme" "widgets" doc
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets" "{\"prType\": \"feature\"}")
+  let job ← route st (req .post "/api/v1/jobs"
+    s!"\{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7, \"headSha\": \"{jobHead}\"}")
+  let id := (field job "id").getD ""
+  Workers.queuePending svc
+  let a (r : Req) := route st (asJob r id)
+  let shown ← a (agentReq .get "")
+  let j := bodyJson shown
+  let instructions := (j.getObjValAs? String "instructions").toOption.getD ""
+  let refs := ((j.getObjVal? "references").toOption.bind (·.getArr?.toOption)).getD #[]
+  let total := ((j.getObjVal? "promptBytes").toOption.bind
+    (·.getObjValAs? Nat "total" |>.toOption)).getD 0
+  let reference ← a (agentReq .get "/references/naming")
+  let missing ← a (agentReq .get "/references/gone")
+  let types := ((j.getObjVal? "prTypes").toOption.bind (·.getArr?.toOption)).getD #[]
+  let featureCats := (types[0]?.bind fun t => (t.getObjVal? "categories").toOption.bind
+    (·.getArr?.toOption)).getD #[]
+  let svc' : Workers.Services := { svc with referencesOnRequest := true }
+  let onRequest ← State.new cfg svc'
+  let listed := bodyJson (← route onRequest (asJob (agentReq .get "") id))
+  let listedRefs := ((listed.getObjVal? "references").toOption.bind (·.getArr?.toOption)).getD #[]
+  let listedText := (listed.getObjValAs? String "instructions").toOption.getD ""
+  let view := bodyJson (← route st (req .get "/api/v1/repos/acme/widgets/rubrics"))
+  let runSizes := ((view.getObjVal? "runSizes").toOption.bind (·.getArr?.toOption)).getD #[]
+  return checkStatus shown 200 "agent show"
+    ++ check (has instructions "# The concerns") "the concerns, in the instructions"
+    ++ check (has instructions "## 2. `naming`") "every concern of the type"
+    ++ check (has instructions "Check every new name.") "with the type's note"
+    ++ check (DiffReviewerTest.Fanout.has instructions "# References") "and the references"
+    ++ checkEq (refs.toList.filterMap (·.getObjValAs? String "name" |>.toOption))
+      ["naming", "style"] "the references the run is given"
+    ++ check (refs.all fun x => (x.getObjValAs? String "text").toOption.isSome)
+      "whole, by default"
+    ++ checkEq (featureCats.toList.filterMap (·.getObjValAs? String "name" |>.toOption))
+      ["style", "correctness", "naming"] "the type's categories, its concerns among them"
+    ++ check (total > instructions.utf8ByteSize) "the size of what the agent reads"
+    ++ check ((← logs.get).any (has · "agent show of job")) "said in the log"
+    ++ checkStatus reference 200 "agent reference"
+    ++ check (has (String.fromUTF8! reference.body) "`C_of_A_of_B`.") "the reference's text"
+    ++ check (has reference.contentType "text/markdown") "as markdown"
+    ++ checkStatus missing 404 "a reference the rubric does not have"
+    ++ check (listedRefs.all fun x => (x.getObjValAs? String "text").toOption.isNone)
+      "listed without their text, served on request"
+    ++ check (has listedText "diff-reviewer agent reference acme/widgets 7 <name>")
+      "and how to read one"
+    ++ checkEq runSizes.size 3 "the rubric's API says what a run of each type is given"
+
+/-- A fan-out's sub-run of a concern is told the concern's whole rubric and the type's note, and
+    given only its references; the general one, no concern. -/
+def aSubRunIsGivenItsConcern : Test := withTempDb do
+  let gh ← FakeGitHub.new #[pull7 jobHead]
+  let orch ← FakeOrchestra.new
+  let logs ← IO.mkRef #[]
+  let svc ← DiffReviewerTest.FakeGit.withGit (← services gh orch logs)
+  let st ← State.new cfg svc
+  let some p := parsed files | return #["the directory does not read"]
+  let r := p.rubric
+  let doc : Rubric :=
+    { r with prTypes := r.prTypes.map fun (t : PrType) => { t with fanout := t.name == "feature" } }
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets" "{\"mode\": \"staged\"}")
+  let _ ← DiffReviewerTest.FakeGit.commitRubric "acme" "widgets" doc.toJson.compress
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets" "{\"prType\": \"feature\"}")
+  let job ← route st (req .post "/api/v1/jobs"
+    s!"\{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7, \"headSha\": \"{jobHead}\"}")
+  let id := (field job "id").getD ""
+  Workers.queuePending svc
+  let naming := bodyJson (← route st (asJob (agentReq .get "") s!"{id}.naming"))
+  let general := bodyJson (← route st (asJob (agentReq .get "") s!"{id}.default"))
+  let text (j : Json) := (j.getObjValAs? String "instructions").toOption.getD ""
+  let refNames (j : Json) := (((j.getObjVal? "references").toOption.bind
+    (·.getArr?.toOption)).getD #[]).toList.filterMap (·.getObjValAs? String "name" |>.toOption)
+  let some queued ← Platform.findJob id | return #["the job is gone"]
+  return checkEq (queued.statusRaw) "running" "fanned out, its sub-runs started"
+    ++ check (has (text naming) "## The rubric of `naming`") "the sub-run's concern"
+    ++ check (has (text naming) "2. Check `of_`.") "its whole rubric"
+    ++ check (has (text naming) "Check every new name.") "with the type's note"
+    ++ check (!has (text naming) "Try to break each statement.") "not another concern's"
+    ++ checkEq (refNames naming) ["naming", "style"] "its references, and the type's"
+    ++ check (!has (text general) "# The concerns") "the general review, no concern"
+    ++ checkEq (refNames general) ["style"] "and the references of the type alone"
+
+/-- A document an older reader kept, without what `concerns/` and `references/` hold, is read
+    again when it is wanted, and kept as this reader reads it. -/
+def anOlderSnapshotIsReadAgain : Test := withTempDb do
+  let svc ← DiffReviewerTest.FakeGit.withGit (← services none none (← IO.mkRef #[]))
+  let st ← State.new cfg svc
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets" "{\"mode\": \"staged\"}")
+  let some p := parsed files | return #["the directory does not read"]
+  let sha ← DiffReviewerTest.FakeGit.commitRubric "acme" "widgets" p.rubric.toJson.compress
+  let some row ← Store.run (Rubrics.fetchSnapshotRow sha "acme" "widgets")
+    | return #["no snapshot kept"]
+  let old := { p.rubric with concerns := [], references := [] }
+  let stale : Store.SnapshotRow := { row with document := some old.toJson.compress }
+  Store.run (HasModel.save stale)
+  let some (gh, src) := svc.rubricsAt | return #["no rubrics repository"]
+  let again ← Rubrics.snapshot gh src sha "acme" "widgets"
+  let concerns := match again with
+    | .ok s => (s.rubric?.toOption.join.map (·.concerns.length)).getD 0
+    | .error _ => 0
+  let some row' ← Store.run (Rubrics.fetchSnapshotRow sha "acme" "widgets")
+    | return #["no snapshot kept"]
+  return checkEq concerns 2 "read again, with its concerns"
+    ++ check ((row'.document.getD "").splitOn "\"$reader\":2" |>.length |> (· > 1))
+      "and kept as this reader read it"
+
+def all : List (String × Test) :=
+  [("concernsAreRead", concernsAreRead),
+   ("concernsRoundTrip", concernsRoundTrip),
+   ("theConcernsAreAChecklist", theConcernsAreAChecklist),
+   ("aRunIsGivenItsConcerns", aRunIsGivenItsConcerns),
+   ("aSubRunIsGivenItsConcern", aSubRunIsGivenItsConcern),
+   ("anOlderSnapshotIsReadAgain", anOlderSnapshotIsReadAgain)]
+
+end DiffReviewerTest.Concerns

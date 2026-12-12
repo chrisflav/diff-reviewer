@@ -15,6 +15,14 @@ markdown files, `<owner>/<name>/`:
   * `types/<type>.md` — one pull request type, named by its file: in its front matter its
     `description`, `fanout` and `categories`, a mapping of each category's name to its description
     in the order they are listed; in its body its rubric.
+  * `concerns/<concern>.md` — a concern, named by its file, which types share: in its front matter
+    its `description` (what belongs in it, in a line: its description as a category) and
+    `references`; in its body its rubric. A type uses it by naming it in its `concerns`, a list of
+    names or a mapping of each name to what the type adds to the concern's rubric; it is then one
+    of the type's categories.
+  * `references/<reference>.md` — a reference, named by its file: in its front matter its
+    `description`; in its body its text. `rubric.md`, a type and a concern point to the ones they
+    use by their `references`, a list of names.
   * `style.md` — the style notes, the whole file.
 
 Any other front-matter key is kept, as an unknown field of the document, the type or (when a
@@ -453,18 +461,37 @@ private def bodySize (file : String) (sp : Split) (what : String) : Except FileE
 private def splitOf (file content : String) : Except FileError Split :=
   (splitFile content).mapError fun (line, message) => { file, line := some line, message }
 
-/-- `rubric.md`: the default rubric, `fanout`, the order of the types (each with its line), and
-    the keys this build does not know. -/
-private def readRubricMd (file content : String) :
-    Except FileError (String × Bool × Option (List (String × Nat)) × List (String × Json)) := do
+/-- A list of names, `k`: a YAML list, or a flow list. -/
+private def asNames (file : String) (k : String) (line : Nat) : Yaml →
+    Except FileError (List String)
+  | .null => .ok []
+  | .seq xs => xs.toList.mapM fun (l, x) => asString file k l x
+  | .json (.arr xs) => xs.toList.mapM fun x => match x with
+    | .str s => pure s
+    | _ => fail file line s!"'{k}' must list names"
+  | _ => fail file line s!"'{k}' must be a list of names"
+
+/-- What `rubric.md` holds. -/
+private structure RubricMd where
+  body       : String := ""
+  fanout     : Bool := false
+  order      : Option (List (String × Nat)) := none
+  references : List String := []
+  extra      : List (String × Json) := []
+
+/-- `rubric.md`: the default rubric, `fanout`, the order of the types (each with its line), the
+    references, and the keys this build does not know. -/
+private def readRubricMd (file content : String) : Except FileError RubricMd := do
   let sp ← splitOf file content
   bodySize file sp "the default rubric"
   let mut fanout := false
   let mut order := none
+  let mut references := []
   let mut extra := #[]
   for (k, line, v) in sp.keys do
     match k with
     | "fanout" => fanout ← asBool file k line v
+    | "references" => references ← asNames file k line v
     | "types" =>
       let items ← match v with
         | .null => pure #[]
@@ -475,7 +502,7 @@ private def readRubricMd (file content : String) :
         | _ => fail file line "'types' must be a list of the types' names, in order"
       order := some items.toList
     | _ => extra := extra.push (k, v.toJson)
-  return (sp.body, fanout, order, extra.toList)
+  return { body := sp.body, fanout, order, references, extra := extra.toList }
 
 /-- A category, `name: description` — or `name: {description: …, …}`, which keeps the rest. -/
 private def readCategory (file : String) (name : String) (line : Nat) (v : Yaml) :
@@ -503,6 +530,24 @@ private def readCategory (file : String) (name : String) (line : Nat) (v : Yaml)
     return { name, description, extra := unknownFields j ["description"] }
   | _ => fail file line s!"category '{name}' must be its description, or a mapping"
 
+/-- A concern a type uses, `name: note` — or `name: {note: …, …}`, which keeps the rest. -/
+private def readConcernUse (file : String) (name : String) (line : Nat) (v : Yaml) :
+    Except FileError ConcernUse := do
+  if let some why := nameProblem name then fail file line s!"concern '{name}': {why}"
+  match v with
+  | .null => return { name }
+  | .str s | .json (.str s) => return { name, note := s }
+  | .map kvs =>
+    let mut u : ConcernUse := { name }
+    let mut extra := #[]
+    for (k, l, x) in kvs do
+      match k with
+      | "note" => u := { u with note := ← asString file k l x }
+      | "name" => fail file l "a concern's name is its key; drop 'name'"
+      | _ => extra := extra.push (k, x.toJson)
+    return { u with extra := extra.toList }
+  | _ => fail file line s!"concern '{name}' must be what the type adds to it, or a mapping"
+
 /-- `types/<name>.md`. -/
 private def readType (file name content : String) : Except FileError PrType := do
   let sp ← splitOf file content
@@ -521,60 +566,146 @@ private def readType (file name content : String) : Except FileError PrType := d
       if cats.size > maxCategories then
         fail file line s!"'{name}' names {cats.size} categories; at most {maxCategories}"
       t := { t with categories := cats.toList }
+    | "concerns" =>
+      let uses ← match v with
+        | .map kvs => kvs.toList.mapM fun (n, l, x) => readConcernUse file n l x
+        | _ => (·.map ({ name := · })) <$> asNames file k line v
+      t := { t with concerns := uses }
+    | "references" => t := { t with references := ← asNames file k line v }
     | "name" => fail file line "a type's name is its file's; drop 'name'"
     | _ => extra := extra.push (k, v.toJson)
   return { t with extra := extra.toList }
 
-/-- The rubric directory of `files` (paths within the directory), or everything wrong with it,
-    each placed in the file it is in. Files other than `rubric.md`, `style.md` and `types/*.md`
-    are left alone, but `types/` holds nothing else (a dotfile apart). -/
-def parseDir (files : List File) (maxNotesBytes : Nat := maxStyleNotesBytes) :
-    Except (Array FileError) Parsed := do
-  let mut errors : Array FileError := #[]
-  let mut defaultRubric := ""
-  let mut fanout := false
-  let mut order : Option (List (String × Nat)) := none
-  let mut extra := []
-  if let some f := files.find? (·.path == "rubric.md") then
-    match readRubricMd f.path f.content with
-    | .ok (b, fo, o, x) => defaultRubric := b; fanout := fo; order := o; extra := x
-    | .error e => errors := errors.push e
-  let mut types : Array PrType := #[]
+/-- `concerns/<name>.md`. -/
+private def readConcern (file name content : String) : Except FileError Concern := do
+  let sp ← splitOf file content
+  if sp.body.utf8ByteSize > maxConcernBytes then
+    fail file sp.bodyLine s!"the rubric of the concern '{name}' is longer than \
+{maxConcernBytes} bytes"
+  let mut c : Concern := { name, rubric := sp.body }
+  let mut extra := #[]
+  for (k, line, v) in sp.keys do
+    match k with
+    | "description" => c := { c with description := ← asString file k line v }
+    | "references" => c := { c with references := ← asNames file k line v }
+    | "name" => fail file line "a concern's name is its file's; drop 'name'"
+    | _ => extra := extra.push (k, v.toJson)
+  return { c with extra := extra.toList }
+
+/-- `references/<name>.md`. -/
+private def readReference (file name content : String) : Except FileError Reference := do
+  let sp ← splitOf file content
+  if sp.body.utf8ByteSize > maxReferenceBytes then
+    fail file sp.bodyLine s!"the reference '{name}' is longer than {maxReferenceBytes} bytes"
+  let mut x : Reference := { name, text := sp.body }
+  let mut extra := #[]
+  for (k, line, v) in sp.keys do
+    match k with
+    | "description" => x := { x with description := ← asString file k line v }
+    | "name" => fail file line "a reference's name is its file's; drop 'name'"
+    | _ => extra := extra.push (k, v.toJson)
+  return { x with extra := extra.toList }
+
+/-- The directories of a rubric directory that hold one `<name>.md` file each, and nothing else. -/
+def namedDirs : List String := ["types", "concerns", "references"]
+
+/-- The files under `dir/` of `files`, each with its name, or the errors of those that cannot be
+    one: `dir/<name>.md` and nothing else (no dotfile, no directory). -/
+private def namedFiles (dir : String) (what : String) (files : List File) :
+    Array (File × String) × Array FileError := Id.run do
+  let mut out := #[]
+  let mut errors := #[]
+  let pre := dir ++ "/"
   for f in files do
-    unless f.path.startsWith "types/" do continue
-    let base := (f.path.drop 6).toString
+    unless f.path.startsWith pre do continue
+    let base := (f.path.drop pre.length).toString
+    let one := s!"{dir}/ holds one file per {what}, {dir}/<{what}>.md"
     if base.startsWith "." then
-      errors := errors.push { file := f.path, message := "types/ holds one file per type, \
-types/<type>.md, and nothing else: drop this one" }
+      errors := errors.push
+        { file := f.path, message := s!"{one}, and nothing else: drop this one" }
       continue
     if base.contains '/' then
-      errors := errors.push { file := f.path, message := "types/ holds one file per type, \
-types/<type>.md, and no directories" }
+      errors := errors.push { file := f.path, message := s!"{one}, and no directories" }
       continue
     unless base.endsWith ".md" do
-      errors := errors.push { file := f.path, message := "types/ holds one file per type, \
-types/<type>.md" }
+      errors := errors.push { file := f.path, message := one }
       continue
     let name := (base.dropEnd 3).toString
     if let some why := typeNameProblem name then
       errors := errors.push { file := f.path, message := why }
       continue
+    out := out.push (f, name)
+  return (out, errors)
+
+/-- Two of `names` one case-insensitive file system would take for one file, as errors of
+    `dir/<name>.md`. -/
+private def caseClashes (dir : String) (what : String) (names : Array String) :
+    Array FileError := Id.run do
+  let mut lower : Std.HashSet String := {}
+  let mut errors := #[]
+  for n in names do
+    if lower.contains n.toLower then
+      errors := errors.push { file := s!"{dir}/{n}.md", message := s!"another {what}'s name \
+differs from '{n}' only in case: names must differ in more, for every file system" }
+    lower := lower.insert n.toLower
+  return errors
+
+/-- The rubric directory of `files` (paths within the directory), or everything wrong with it,
+    each placed in the file it is in. Files other than `rubric.md`, `style.md`, `types/*.md`,
+    `concerns/*.md` and `references/*.md` are left alone, but those three directories hold nothing
+    else (a dotfile apart). -/
+def parseDir (files : List File) (maxNotesBytes : Nat := maxStyleNotesBytes) :
+    Except (Array FileError) Parsed := do
+  let mut errors : Array FileError := #[]
+  let mut md : RubricMd := {}
+  if let some f := files.find? (·.path == "rubric.md") then
+    match readRubricMd f.path f.content with
+    | .ok m => md := m
+    | .error e => errors := errors.push e
+  let mut types : Array PrType := #[]
+  let (typeFiles, es) := namedFiles "types" "type" files
+  errors := errors ++ es
+  for (f, name) in typeFiles do
     match readType f.path name f.content with
     | .ok t => types := types.push t
     | .error e => errors := errors.push e
-  -- Two names one case-insensitive file system would take for one file.
-  let mut lower : Std.HashSet String := {}
-  for t in types do
-    if lower.contains t.name.toLower then
-      errors := errors.push { file := s!"types/{t.name}.md", message := s!"another type's name \
-differs from '{t.name}' only in case: names must differ in more, for every file system" }
-    lower := lower.insert t.name.toLower
+  errors := errors ++ caseClashes "types" "type" (types.map (·.name))
   if types.size > maxPrTypes then
     errors := errors.push { file := "types", message := s!"the rubric names {types.size} pull \
 request types; at most {maxPrTypes}" }
+  let mut concerns : Array Concern := #[]
+  let (concernFiles, es) := namedFiles "concerns" "concern" files
+  errors := errors ++ es
+  for (f, name) in concernFiles do
+    match readConcern f.path name f.content with
+    | .ok c => concerns := concerns.push c
+    | .error e => errors := errors.push e
+  errors := errors ++ caseClashes "concerns" "concern" (concerns.map (·.name))
+  let mut references : Array Reference := #[]
+  let (referenceFiles, es) := namedFiles "references" "reference" files
+  errors := errors ++ es
+  for (f, name) in referenceFiles do
+    match readReference f.path name f.content with
+    | .ok x => references := references.push x
+    | .error e => errors := errors.push e
+  errors := errors ++ caseClashes "references" "reference" (references.map (·.name))
+  -- What a file names that is not there, said in that file.
+  let refsIn (file : String) (ns : List String) : Array FileError :=
+    (ns.filter fun n => !references.any (·.name == n)).toArray.map fun n =>
+      { file, message := s!"'references' names '{n}', but there is no references/{n}.md" }
+  errors := errors ++ refsIn "rubric.md" md.references
+  for t in types do
+    let file := s!"types/{t.name}.md"
+    errors := errors ++ refsIn file t.references
+    for u in t.concerns do
+      unless concerns.any (·.name == u.name) do
+        errors := errors.push { file, message := s!"'concerns' names '{u.name}', but there is \
+no concerns/{u.name}.md" }
+  for c in concerns do
+    errors := errors ++ refsIn s!"concerns/{c.name}.md" c.references
   -- The order `rubric.md` gives, then the rest by name.
   let mut ordered : Array PrType := #[]
-  for (n, line) in order.getD [] do
+  for (n, line) in md.order.getD [] do
     if ordered.any (·.name == n) then
       errors := errors.push { file := "rubric.md", line := some line
                             , message := s!"'types' lists '{n}' twice" }
@@ -584,7 +715,11 @@ request types; at most {maxPrTypes}" }
                                       , message := s!"'types' lists '{n}', but there is no \
 types/{n}.md" }
   let rest := (types.filter fun t => !ordered.any (·.name == t.name)).qsort (·.name < ·.name)
-  let rubric : Rubric := { defaultRubric, prTypes := (ordered ++ rest).toList, fanout, extra }
+  let rubric : Rubric :=
+    { defaultRubric := md.body, prTypes := (ordered ++ rest).toList, fanout := md.fanout
+    , concerns := (concerns.qsort (·.name < ·.name)).toList
+    , references := (references.qsort (·.name < ·.name)).toList
+    , defaultReferences := md.references, extra := md.extra }
   let mut notes := ""
   if let some f := files.find? (·.path == "style.md") then
     match splitOf f.path f.content with
@@ -634,6 +769,22 @@ def renderFile (keys : List String) (body : String) : String :=
 private def extraLines (extra : List (String × Json)) : List String :=
   extra.map fun (k, v) => s!"{yamlString k}: {yamlValue v}"
 
+/-- `k:` and its names, one item a line; nothing for none. -/
+private def namesLines (k : String) (ns : List String) : List String :=
+  if ns.isEmpty then [] else s!"{k}:" :: ns.map (s!"  - {yamlString ·}")
+
+/-- A type's `concerns`: a list of names, or, when one of them has a note or a field this build
+    does not know, a mapping of each to its note. -/
+private def concernLines (us : List ConcernUse) : List String :=
+  if us.isEmpty then []
+  else if us.all (fun u => u.note.isEmpty && u.extra.isEmpty) then
+    namesLines "concerns" (us.map (·.name))
+  else "concerns:" :: us.map fun u =>
+    if !u.extra.isEmpty then
+      s!"  {yamlString u.name}: {(Json.mkObj ([("note", (u.note : Json))] ++ u.extra)).compress}"
+    else if u.note.isEmpty then s!"  {yamlString u.name}:"
+    else s!"  {yamlString u.name}: {yamlString u.note}"
+
 /-- `types/<t>.md` of type `t`. -/
 def renderType (t : PrType) : String :=
   let cats := t.categories.map fun c =>
@@ -643,21 +794,39 @@ def renderType (t : PrType) : String :=
   let keys := (if t.description.isEmpty then [] else [s!"description: {yamlString t.description}"])
     ++ (if t.fanout then ["fanout: true"] else [])
     ++ (if cats.isEmpty then [] else "categories:" :: cats)
+    ++ concernLines t.concerns
+    ++ namesLines "references" t.references
     ++ extraLines t.extra
   renderFile keys t.rubric
+
+/-- `concerns/<c>.md` of concern `c`. -/
+def renderConcern (c : Concern) : String :=
+  let keys := (if c.description.isEmpty then [] else [s!"description: {yamlString c.description}"])
+    ++ namesLines "references" c.references ++ extraLines c.extra
+  renderFile keys c.rubric
+
+/-- `references/<x>.md` of reference `x`. -/
+def renderReference (x : Reference) : String :=
+  let keys := (if x.description.isEmpty then [] else [s!"description: {yamlString x.description}"])
+    ++ extraLines x.extra
+  renderFile keys x.text
 
 /-- `rubric.md` of `r`: its `types` list every type, so that the order is the document's. -/
 def renderRubricMd (r : Rubric) : String :=
   let keys := (if r.fanout then ["fanout: true"] else [])
     ++ (if r.prTypes.isEmpty then [] else "types:" :: r.prTypes.map (s!"  - {yamlString ·.name}"))
+    ++ namesLines "references" r.defaultReferences
     ++ extraLines r.extra
   renderFile keys r.defaultRubric
 
-/-- The directory of `r` and `styleNotes`: `rubric.md`, a file per type, and `style.md` when there
-    are notes. -/
+/-- The directory of `r` and `styleNotes`: `rubric.md`, a file per type, concern and reference,
+    and `style.md` when there are notes. -/
 def render (r : Rubric) (styleNotes : String := "") : List File :=
   [{ path := "rubric.md", content := renderRubricMd r }] ++
     r.prTypes.map (fun t => { path := s!"types/{t.name}.md", content := renderType t }) ++
+    r.concerns.map (fun c => { path := s!"concerns/{c.name}.md", content := renderConcern c }) ++
+    r.references.map (fun x =>
+      { path := s!"references/{x.name}.md", content := renderReference x }) ++
     (if (normalizeBody styleNotes).isEmpty then []
      else [{ path := "style.md", content := normalizeBody styleNotes ++ "\n" }])
 

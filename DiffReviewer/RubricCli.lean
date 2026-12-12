@@ -43,11 +43,14 @@ partial def filesUnder (dir : System.FilePath) (prefix_ : String := "") :
     else out := out.push (rel, e.path)
   return out
 
-/-- What is wrong with the rubric directories of the checkout at `root`, and how many there are:
-    see the module's description. A directory's name must be a repository's, in lower case — the
-    platform names every repository so. -/
-def checkDir (root : System.FilePath) : IO (Nat × Array FileError) := do
+/-- What is wrong with the rubric directories of the checkout at `root`, how many there are, and
+    what a run of each type of each directory that reads is given (`Rubric.runSizes`): see the
+    module's description. A directory's name must be a repository's, in lower case — the platform
+    names every repository so. -/
+def checkDirSized (root : System.FilePath) :
+    IO (Nat × Array FileError × Array (String × Rubric × List RunSize)) := do
   let mut errors : Array FileError := #[]
+  let mut sizes := #[]
   let mut count := 0
   let owners := (← root.readDir).qsort (·.fileName < ·.fileName)
   for o in owners do
@@ -66,23 +69,50 @@ lower case: rename it {dir.toLower}" }
       let mut files := #[]
       for (rel, path) in ← filesUnder n.path do
         let wanted := rel == "rubric.md" || rel == "style.md" ||
-          (rel.startsWith "types/" && rel.endsWith ".md")
+          (RubricFiles.namedDirs.any fun d => rel.startsWith (d ++ "/")) && rel.endsWith ".md"
         files := files.push ({ path := rel, content := ← if wanted then IO.FS.readFile path
                                                         else pure "" } : RubricFiles.File)
       match RubricFiles.parseDir files.toList with
-      | .ok _ => pure ()
+      | .ok p => sizes := sizes.push (dir, p.rubric, p.rubric.runSizes p.styleNotes)
       | .error es => errors := errors ++ es.map (·.under dir)
+  return (count, errors, sizes)
+
+/-- What is wrong with the rubric directories of the checkout at `root`, and how many there are:
+    see the module's description. A directory's name must be a repository's, in lower case — the
+    platform names every repository so. -/
+def checkDir (root : System.FilePath) : IO (Nat × Array FileError) := do
+  let (count, errors, _) ← checkDirSized root
   return (count, errors)
+
+/-- What a run of each type of `doc`, the rubric of `dir`, is given, a line each: the rubric and the
+    concerns, the references, and the sub-runs a fan-out makes of it, each a run charged as one. -/
+def sizeLines (dir : String) (doc : Rubric) (rs : List RunSize) : List String :=
+  rs.filterMap fun r =>
+    let name := r.prType.getD "(no type)"
+    if r.prType.isNone && doc.prTypes.isEmpty && r.concerns == 0 && r.references == 0 then none
+    else
+      let refs := if r.references == 0 then "" else
+        s!", {r.references} reference{if r.references == 1 then "" else "s"} \
+{bytesText r.referenceBytes}"
+      let concerns := if r.concerns == 0 then "" else
+        s!" with {r.concerns} concern{if r.concerns == 1 then "" else "s"}"
+      let fan := match doc.fanoutPlan r.prType with
+        | some p => if r.prType.isNone then "" else s!"; fans out to {p.size} runs"
+        | none => ""
+      some s!"{dir}: {name}: {bytesText (r.rubricBytes + r.referenceBytes)} a run \
+(rubric {bytesText r.rubricBytes}{concerns}{refs}){fan}"
 
 /-- `diff-reviewer rubrics check <dir>`: the errors, one a line, and the exit code. -/
 def check (root : System.FilePath) : IO UInt32 := do
   unless ← root.isDir do
     IO.eprintln s!"error: {root} is not a directory"
     return 1
-  let (count, errors) ← checkDir root
+  let (count, errors, sizes) ← checkDirSized root
   for e in errors do IO.eprintln e.render
   if errors.isEmpty then
     IO.println s!"{count} rubric director{if count == 1 then "y" else "ies"}, all of them read"
+    for (dir, doc, rs) in sizes do
+      for line in sizeLines dir doc rs do IO.println line
     return 0
   IO.eprintln s!"{errors.size} error(s) in {count} rubric director{if count == 1 then "y" else
     "ies"}"
