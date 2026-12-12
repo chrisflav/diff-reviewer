@@ -1,0 +1,907 @@
+import Lean.Data.Json
+import DiffReviewer.Platform
+import DiffReviewer.GitHub
+
+open Lean (Json)
+
+/-!
+# The inbox
+
+Every review posted under the operator's name (`DIFF_REVIEWER_GITHUB_LOGIN`) is a round of a
+conversation: the author answers, pushes, asks again, and the pull request is the operator's to
+look at once more. The inbox keeps, for each registered repository, the open pull requests the
+operator is involved in — reviewed, assigned, asked to review, directly or through a team, or
+mentioned — with their lifecycle as GitHub tells it, and says of each whose move it is.
+
+  * **What is kept** (`Tracked`). The pull request's title, author, state, labels, heads,
+    assignees and the reviews requested; its timeline (`Event`: commits and force-pushes, reviews
+    by anyone, comments, requests of reviews and their removal, labels added and removed,
+    assignments, merging and closing, and the mentions of the operator found in what was written);
+    and its review threads (`Thread`), with whether GitHub calls each resolved or outdated. It is
+    read by `DiffReviewer.InboxSync`, through GraphQL, and kept as read: once merged or closed it
+    stays, marked so.
+  * **Whose move** (`status`), computed when read, under the repository's re-review triggers as
+    they are then (`Repo.reReviewTriggers`):
+      - *merged* or *closed*;
+      - never reviewed by the operator: *requested*, when their review is requested now, of them
+        or of a team of theirs; else *assigned*; else *mentioned*; else nothing to show;
+      - reviewed: *waiting for me* when a trigger fired after their last review — each fires on
+        what someone else did after it; else *approved*, when that review approved; else
+        *waiting on author*.
+    Each state carries its reasons: who did what, when.
+  * **Was it addressed?** (`threadStatus`). Each review thread the operator started is `resolved`
+    (GitHub's `isResolved`), `outdated` (the lines it was on changed), `replied` (the last word in
+    it is somebody else's) or `open`. An agent re-reviewing the pull request is shown those not
+    resolved (`previousComments`), and says of each whether the code it reviews addresses it,
+    which its job keeps (`Job.previousCommentsRaw`).
+
+Logins are kept in lower case, as GitHub compares them.
+-/
+
+namespace DiffReviewer.Inbox
+
+/-! ## What is kept of a pull request -/
+
+/-- The longest body kept of a comment or a review in the timeline, in characters. -/
+def maxEventBodyChars : Nat := 1000
+
+/-- The longest body kept of a comment in a review thread: what an agent is shown of it. -/
+def maxThreadBodyChars : Nat := 4000
+
+/-- `s`, cut to `n` characters, with an ellipsis when it was cut. -/
+def cut (s : String) (n : Nat) : String :=
+  if s.length ≤ n then s else (s.take n).toString ++ "…"
+
+/-- One thing that happened to a pull request. `kind` is one of `commit`, `forcePush`, `review`,
+    `comment`, `reviewRequested`, `reviewRequestRemoved`, `labeled`, `unlabeled`, `assigned`,
+    `unassigned`, `merged`, `closed`, `reopened`, `readyForReview`, `convertToDraft` and
+    `mention`; a kind this build does not know is kept and shown as it is. -/
+structure Event where
+  kind    : String
+  /-- When, RFC 3339; for a commit, when it was committed, which may be before it was pushed. -/
+  time    : String
+  /-- Who did it, in lower case; empty when GitHub does not say (a deleted account). -/
+  actor   : String := ""
+  /-- GitHub's id of a review or a comment. -/
+  id      : Option Nat := none
+  /-- A review's state: `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`. -/
+  state   : Option String := none
+  /-- A review's commit, a commit's own id, a force-push's new head, a merge's commit. -/
+  commit  : Option String := none
+  label   : Option String := none
+  /-- Whom a request or an assignment is of: a login, or `org/slug` for a team (`team`). -/
+  subject : Option String := none
+  team    : Bool := false
+  /-- A review's or a comment's body, cut to `maxEventBodyChars`; a commit's headline. -/
+  body    : Option String := none
+  url     : Option String := none
+  /-- Where a mention is: `description`, `comment`, `review` or `reviewComment`. -/
+  place   : Option String := none
+  /-- The job whose review this is, by the marker its body carries. -/
+  jobId   : Option String := none
+  deriving Repr, BEq, Inhabited
+
+private def optJson {α : Type} (f : α → Json) : Option α → Json
+  | some a => f a
+  | none => .null
+
+def Event.toJson (e : Event) : Json :=
+  .mkObj [("kind", e.kind), ("at", e.time), ("actor", e.actor),
+          ("id", optJson (fun (n : Nat) => (n : Json)) e.id), ("state", optJson Json.str e.state),
+          ("commit", optJson Json.str e.commit), ("label", optJson Json.str e.label),
+          ("subject", optJson Json.str e.subject), ("team", e.team),
+          ("body", optJson Json.str e.body), ("url", optJson Json.str e.url),
+          ("place", optJson Json.str e.place), ("jobId", optJson Json.str e.jobId)]
+
+private def str? (j : Json) (k : String) : Option String := (j.getObjValAs? String k).toOption
+
+private def nat? (j : Json) (k : String) : Option Nat := (j.getObjValAs? Nat k).toOption
+
+/-- The login of the object under `k` (`{"login": …}`), in lower case. -/
+private def login? (j : Json) (k : String) : Option String :=
+  ((j.getObjVal? k).bind (·.getObjValAs? String "login")).toOption.map String.toLower
+
+def Event.ofJson? (j : Json) : Option Event := do
+  let kind ← str? j "kind"
+  let time ← str? j "at"
+  return { kind, time, actor := (str? j "actor").getD "", id := nat? j "id"
+         , state := str? j "state", commit := str? j "commit", label := str? j "label"
+         , subject := str? j "subject", team := (j.getObjValAs? Bool "team").toOption.getD false
+         , body := str? j "body", url := str? j "url", place := str? j "place"
+         , jobId := str? j "jobId" }
+
+/-- A review of a person's or a team's that is requested. -/
+structure Requested where
+  /-- A login, or `org/slug` for a team; in lower case. -/
+  who  : String
+  team : Bool := false
+  deriving Repr, BEq, Inhabited
+
+def Requested.toJson (r : Requested) : Json :=
+  if r.team then .mkObj [("team", r.who)] else .mkObj [("login", r.who)]
+
+def Requested.ofJson? (j : Json) : Option Requested :=
+  match str? j "team", str? j "login" with
+  | some t, _ => some { who := t.toLower, team := true }
+  | none, some l => some { who := l.toLower }
+  | none, none => none
+
+/-- One comment of a review thread. -/
+structure ThreadComment where
+  id       : Nat
+  author   : String
+  body     : String
+  time     : String
+  url      : String := ""
+  /-- The review it was submitted with. -/
+  reviewId : Option Nat := none
+  deriving Repr, BEq, Inhabited
+
+def ThreadComment.toJson (c : ThreadComment) : Json :=
+  .mkObj [("id", c.id), ("author", c.author), ("body", c.body), ("at", c.time), ("url", c.url),
+          ("reviewId", optJson (fun (n : Nat) => (n : Json)) c.reviewId)]
+
+def ThreadComment.ofJson? (j : Json) : Option ThreadComment := do
+  return { id := ← nat? j "id", author := (str? j "author").getD "", body := (str? j "body").getD ""
+         , time := (str? j "at").getD "", url := (str? j "url").getD "", reviewId := nat? j "reviewId" }
+
+/-- A review thread: inline comments on one place of the diff, the first one starting it. -/
+structure Thread where
+  /-- GitHub's node id of the thread. -/
+  id           : String
+  path         : String
+  /-- The line it is on at the head now, none once outdated; and the line it was written on. -/
+  line         : Option Nat := none
+  originalLine : Option Nat := none
+  resolved     : Bool := false
+  outdated     : Bool := false
+  resolvedBy   : Option String := none
+  comments     : Array ThreadComment := #[]
+  /-- Whether it has more comments than were read. -/
+  truncated    : Bool := false
+  deriving Repr, BEq, Inhabited
+
+def Thread.toJson (t : Thread) : Json :=
+  .mkObj [("id", t.id), ("path", t.path),
+          ("line", optJson (fun (n : Nat) => (n : Json)) t.line),
+          ("originalLine", optJson (fun (n : Nat) => (n : Json)) t.originalLine),
+          ("resolved", t.resolved), ("outdated", t.outdated),
+          ("resolvedBy", optJson Json.str t.resolvedBy),
+          ("comments", .arr (t.comments.map (·.toJson))), ("truncated", t.truncated)]
+
+def Thread.ofJson? (j : Json) : Option Thread := do
+  let comments := match j.getObjVal? "comments" >>= (·.getArr?) with
+    | .ok cs => cs.filterMap ThreadComment.ofJson?
+    | .error _ => #[]
+  let bool (k : String) := (j.getObjValAs? Bool k).toOption.getD false
+  return { id := ← str? j "id", path := (str? j "path").getD "", line := nat? j "line"
+         , originalLine := nat? j "originalLine", resolved := bool "resolved"
+         , outdated := bool "outdated", resolvedBy := str? j "resolvedBy", comments
+         , truncated := bool "truncated" }
+
+/-- A pull request in the inbox. -/
+structure Tracked where
+  owner       : String
+  name        : String
+  number      : Nat
+  title       : String := ""
+  author      : String := ""
+  /-- `open`, `merged` or `closed`. -/
+  state       : String := "open"
+  draft       : Bool := false
+  headSha     : Option String := none
+  baseSha     : Option String := none
+  labels      : Array GitHub.Label := #[]
+  assignees   : Array String := #[]
+  requests    : Array Requested := #[]
+  /-- The head commit's checks, rolled up: `SUCCESS`, `FAILURE`, `PENDING`, `ERROR`, … -/
+  ci          : Option String := none
+  openedAt    : Option String := none
+  updatedAt   : Option String := none
+  closedAt    : Option String := none
+  /-- Oldest first. -/
+  events      : Array Event := #[]
+  threads     : Array Thread := #[]
+  truncated   : Bool := false
+  /-- `reviewed`, `assigned`, `requested`, `mentioned`: what the last searches found. -/
+  involvement : List String := []
+  searchUpdatedAt  : Option String := none
+  seenAt           : Option String := none
+  fetchedUpdatedAt : Option String := none
+  syncedAt         : Option String := none
+  dirty       : Bool := true
+  error       : Option String := none
+  deriving Repr, Inhabited
+
+def Tracked.slug (t : Tracked) : String := s!"{t.owner}/{t.name}#{t.number}"
+
+/-- The pull request on github.com. -/
+def Tracked.url (t : Tracked) : String := s!"https://github.com/{t.owner}/{t.name}/pull/{t.number}"
+
+private def arrOf {α : Type} (raw : String) (f : Json → Option α) : Array α :=
+  match Json.parse raw >>= (·.getArr?) with
+  | .ok xs => xs.filterMap f
+  | .error _ => #[]
+
+def Tracked.ofRow (r : Store.InboxPullRow) : Tracked :=
+  { owner := r.owner, name := r.name, number := r.number.toNat, title := r.title
+  , author := r.author, state := r.state, draft := r.draft, headSha := r.head_sha
+  , baseSha := r.base_sha
+  , labels := (match Json.parse r.labels with
+      | .ok j => GitHub.labelsOfJson j
+      | .error _ => #[])
+  , assignees := arrOf r.assignees (·.getStr?.toOption)
+  , requests := arrOf r.requests Requested.ofJson?, ci := r.ci_state, openedAt := r.opened_at
+  , updatedAt := r.updated_at, closedAt := r.closed_at
+  , events := arrOf r.events Event.ofJson?, threads := arrOf r.threads Thread.ofJson?
+  , truncated := r.truncated, involvement := stringsOfRaw (some r.involvement)
+  , searchUpdatedAt := r.search_updated_at, seenAt := r.seen_at
+  , fetchedUpdatedAt := r.fetched_updated_at, syncedAt := r.synced_at, dirty := r.dirty
+  , error := r.error }
+
+def Tracked.toRow (t : Tracked) : Store.InboxPullRow :=
+  { owner := t.owner, name := t.name, number := t.number, title := t.title, author := t.author
+  , state := t.state, draft := t.draft, head_sha := t.headSha, base_sha := t.baseSha
+  , labels := Platform.labelsString t.labels
+  , assignees := rawOfStrings t.assignees.toList
+  , requests := (Json.arr (t.requests.map (·.toJson))).compress, ci_state := t.ci
+  , opened_at := t.openedAt, updated_at := t.updatedAt, closed_at := t.closedAt
+  , events := (Json.arr (t.events.map (·.toJson))).compress
+  , threads := (Json.arr (t.threads.map (·.toJson))).compress, truncated := t.truncated
+  , involvement := rawOfStrings t.involvement, search_updated_at := t.searchUpdatedAt
+  , seen_at := t.seenAt, fetched_updated_at := t.fetchedUpdatedAt, synced_at := t.syncedAt
+  , dirty := t.dirty, error := t.error }
+
+/-! ## Reading GitHub's answer -/
+
+/-- Whether `body` mentions `login`: `@login`, in any case, not inside a word or an address before
+    it (`me@login.org`), nor followed by more of a login (`@login-bot`). -/
+def mentions (login body : String) : Bool :=
+  let parts := body.toLower.splitOn ("@" ++ login.toLower)
+  let rec go : List String → Bool
+    | a :: b :: rest =>
+      let before := a.toList.getLast?
+      let after := b.toList.head?
+      let startOk := before.all fun c => !(c.isAlphanum || c == '-' || c == '_' || c == '/' ||
+        c == '.' || c == '`')
+      let endOk := after.all fun c => !(c.isAlphanum || c == '-' || c == '_')
+      (startOk && endOk) || go (b :: rest)
+    | _ => false
+  go parts
+
+/-- The id of the job whose marker (`<!-- diff-reviewer job <id> -->`) `body` carries, if it
+    carries one: what links a review the platform posted to its job. -/
+def jobOfBody (body : String) : Option String := do
+  let rest ← (body.splitOn "<!-- diff-reviewer job ").getLast?
+  guard ((body.splitOn "<!-- diff-reviewer job ").length > 1)
+  let id := String.ofList (rest.toList.takeWhile (·.isAlphanum))
+  guard (!id.isEmpty && (rest.drop id.length).toString.startsWith " -->")
+  return id
+
+/-- `body` without the platform's marker at its end, and cut to `n` characters. -/
+def shownBody (body : String) (n : Nat := maxEventBodyChars) : String :=
+  let b := match jobOfBody body with
+    | some id =>
+      let m := s!"<!-- diff-reviewer job {id} -->"
+      ((body.splitOn m).headD body).trimAsciiEnd.toString
+    | none => body
+  cut b n
+
+/-- The most commits of a pull request's timeline, reviews by anyone, and so on, read: GitHub's
+    largest page. Older events are not read; the operator's own reviews are read apart from the
+    rest (`mine`), so that their last review is always known. -/
+def timelinePage : Nat := 100
+
+/-- The fields read of each pull request (`pullsQuery`). -/
+def pullFragment : String :=
+"fragment pr on PullRequest {
+  number title state isDraft createdAt updatedAt closedAt body
+  author { login }
+  headRefOid baseRefOid
+  labels(first: 30) { nodes { name color description } }
+  assignees(first: 20) { nodes { login } }
+  reviewRequests(first: 30) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { combinedSlug } } } }
+  commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+  mine: reviews(last: 50, author: $login) { nodes { databaseId state submittedAt body url commit { oid } author { login } } }
+  reviewThreads(first: 100) { totalCount nodes { id isResolved isOutdated path line originalLine resolvedBy { login }
+    comments(first: 50) { totalCount nodes { databaseId author { login } body createdAt url pullRequestReview { databaseId } } } } }
+  timelineItems(last: 100, itemTypes: [PULL_REQUEST_COMMIT, PULL_REQUEST_REVIEW, ISSUE_COMMENT, REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT, LABELED_EVENT, UNLABELED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+    totalCount
+    nodes {
+      __typename
+      ... on PullRequestCommit { commit { oid messageHeadline committedDate author { user { login } } } }
+      ... on PullRequestReview { databaseId state submittedAt body url commit { oid } author { login } }
+      ... on IssueComment { databaseId body createdAt url author { login } }
+      ... on ReviewRequestedEvent { createdAt actor { login } requestedReviewer { __typename ... on User { login } ... on Team { combinedSlug } } }
+      ... on ReviewRequestRemovedEvent { createdAt actor { login } requestedReviewer { __typename ... on User { login } ... on Team { combinedSlug } } }
+      ... on LabeledEvent { createdAt actor { login } label { name } }
+      ... on UnlabeledEvent { createdAt actor { login } label { name } }
+      ... on AssignedEvent { createdAt actor { login } assignee { __typename ... on User { login } } }
+      ... on UnassignedEvent { createdAt actor { login } assignee { __typename ... on User { login } } }
+      ... on MergedEvent { createdAt actor { login } commit { oid } }
+      ... on ClosedEvent { createdAt actor { login } }
+      ... on ReopenedEvent { createdAt actor { login } }
+      ... on HeadRefForcePushedEvent { createdAt actor { login } afterCommit { oid } }
+      ... on ReadyForReviewEvent { createdAt actor { login } }
+      ... on ConvertToDraftEvent { createdAt actor { login } }
+    }
+  }
+}"
+
+/-- The query of pull requests `numbers` of a repository, one alias each (`p0`, `p1`, …), and of
+    what the query cost; its variables are `pullsVariables`. -/
+def pullsQuery (count : Nat) : String :=
+  let vars := ", ".intercalate ((List.range count).map (s!"$n{·}: Int!"))
+  let aliases := "\n".intercalate ((List.range count).map fun i =>
+    s!"    p{i}: pullRequest(number: $n{i}) \{ ...pr }")
+  s!"query($owner: String!, $name: String!, $login: String!, {vars}) \{
+  rateLimit \{ cost remaining resetAt }
+  repository(owner: $owner, name: $name) \{
+{aliases}
+  }
+}
+{pullFragment}"
+
+def pullsVariables (owner name login : String) (numbers : Array Nat) : Json :=
+  .mkObj ([("owner", (owner : Json)), ("name", name), ("login", login)] ++
+    (numbers.toList.zipIdx.map fun (n, i) => (s!"n{i}", (n : Json))))
+
+/-- The query of the teams of organization `$org` that `$login` is a member of. A token that may
+    not read them (no `read:org`), or an owner that is a person, answers none. -/
+def teamsQuery : String :=
+"query($org: String!, $login: String!) {
+  organization(login: $org) { teams(first: 100, userLogins: [$login]) { nodes { combinedSlug } } }
+}"
+
+/-- The teams `data` of `teamsQuery` names, in lower case. -/
+def teamsOfAnswer (data : Json) : List String :=
+  match (data.getObjVal? "organization" >>= (·.getObjVal? "teams") >>= (·.getObjVal? "nodes") >>=
+      (·.getArr?)) with
+  | .ok ns => ns.toList.filterMap fun n => (str? n "combinedSlug").map String.toLower
+  | .error _ => []
+
+private def nodes (j : Json) (k : String) : Array Json :=
+  match j.getObjVal? k >>= (·.getObjVal? "nodes") >>= (·.getArr?) with
+  | .ok ns => ns
+  | .error _ => #[]
+
+private def requestedOf? (j : Json) : Option Requested :=
+  match (j.getObjVal? "requestedReviewer").toOption with
+  | some r => match str? r "__typename" with
+    | some "Team" => (str? r "combinedSlug").map fun s => { who := s.toLower, team := true }
+    | _ => (str? r "login").map fun l => { who := l.toLower }
+  | none => none
+
+/-- A review as an event, from a `PullRequestReview` node; none for one still pending, which only
+    its author sees. -/
+private def reviewEvent? (n : Json) : Option Event := do
+  let time ← str? n "submittedAt"
+  let state := str? n "state"
+  guard (state != some "PENDING")
+  let body := (str? n "body").getD ""
+  return { kind := "review", time, actor := (login? n "author").getD "", id := nat? n "databaseId"
+         , state, commit := ((n.getObjVal? "commit").toOption.bind (str? · "oid")).map String.toLower
+         , body := shownBody body, url := str? n "url", jobId := jobOfBody body }
+
+/-- The events of a timeline node, as `pullFragment` reads it: the event itself, and a mention of
+    `login` when what it wrote mentions them. -/
+private def eventsOfNode (login : String) (n : Json) : Array Event :=
+  let actor := (login? n "actor").getD ""
+  let at_ := (str? n "createdAt").getD ""
+  let one (e : Event) : Array Event := #[e]
+  match str? n "__typename" with
+  | some "PullRequestCommit" =>
+    match (n.getObjVal? "commit").toOption with
+    | some c =>
+      let author := ((c.getObjVal? "author" >>= (·.getObjVal? "user")).toOption.bind
+        (str? · "login")).map String.toLower
+      one { kind := "commit", time := (str? c "committedDate").getD "", actor := author.getD ""
+          , commit := (str? c "oid").map String.toLower, body := str? c "messageHeadline" }
+    | none => #[]
+  | some "PullRequestReview" =>
+    match reviewEvent? n with
+    | some e =>
+      let raw := (str? n "body").getD ""
+      if e.actor != login.toLower && mentions login raw then
+        #[e, { kind := "mention", time := e.time, actor := e.actor, place := some "review"
+             , url := e.url, body := some (cut raw 300), id := e.id }]
+      else #[e]
+    | none => #[]
+  | some "IssueComment" =>
+    let raw := (str? n "body").getD ""
+    let author := (login? n "author").getD ""
+    let e : Event := { kind := "comment", time := at_, actor := author, id := nat? n "databaseId"
+                     , body := shownBody raw, url := str? n "url", jobId := jobOfBody raw }
+    if author != login.toLower && mentions login raw then
+      #[e, { kind := "mention", time := at_, actor := author, place := some "comment"
+           , url := e.url, body := some (cut raw 300), id := e.id }]
+    else #[e]
+  | some "ReviewRequestedEvent" | some "ReviewRequestRemovedEvent" =>
+    let kind := if str? n "__typename" == some "ReviewRequestedEvent" then "reviewRequested"
+      else "reviewRequestRemoved"
+    let r := requestedOf? n
+    one { kind, time := at_, actor, subject := r.map (·.who), team := r.any (·.team) }
+  | some "LabeledEvent" | some "UnlabeledEvent" =>
+    let kind := if str? n "__typename" == some "LabeledEvent" then "labeled" else "unlabeled"
+    one { kind, time := at_, actor
+        , label := (n.getObjVal? "label").toOption.bind (str? · "name") }
+  | some "AssignedEvent" | some "UnassignedEvent" =>
+    let kind := if str? n "__typename" == some "AssignedEvent" then "assigned" else "unassigned"
+    one { kind, time := at_, actor, subject := login? n "assignee" }
+  | some "MergedEvent" =>
+    one { kind := "merged", time := at_, actor
+        , commit := ((n.getObjVal? "commit").toOption.bind (str? · "oid")).map String.toLower }
+  | some "ClosedEvent" => one { kind := "closed", time := at_, actor }
+  | some "ReopenedEvent" => one { kind := "reopened", time := at_, actor }
+  | some "HeadRefForcePushedEvent" =>
+    one { kind := "forcePush", time := at_, actor
+        , commit := ((n.getObjVal? "afterCommit").toOption.bind (str? · "oid")).map String.toLower }
+  | some "ReadyForReviewEvent" => one { kind := "readyForReview", time := at_, actor }
+  | some "ConvertToDraftEvent" => one { kind := "convertToDraft", time := at_, actor }
+  | _ => #[]
+
+/-- `t` as GitHub's `PullRequest` node `j` (`pullFragment`) says it is now, read for `login`:
+    everything but the sync's own bookkeeping, which is left as it was. -/
+def Tracked.withLifecycle (t : Tracked) (login : String) (j : Json) : Except String Tracked := do
+  let number ← j.getObjValAs? Nat "number"
+  unless number == t.number do throw s!"GitHub answered #{number} for #{t.number}"
+  let me := login.toLower
+  let state := match str? j "state" with
+    | some "MERGED" => "merged"
+    | some "CLOSED" => "closed"
+    | _ => "open"
+  let author := (login? j "author").getD ""
+  let openedAt := str? j "createdAt"
+  let body := (str? j "body").getD ""
+  let description : Array Event :=
+    if author != me && mentions login body then
+      #[{ kind := "mention", time := openedAt.getD "", actor := author, place := some "description"
+        , url := some t.url, body := some (cut body 300) }]
+    else #[]
+  let timeline := (j.getObjVal? "timelineItems").toOption.getD .null
+  let fromTimeline := (nodes j "timelineItems").flatMap (eventsOfNode login)
+  -- The operator's reviews, read apart: every one of them, whatever the timeline's page holds.
+  let seen := fromTimeline.filterMap fun e => if e.kind == "review" then e.id else none
+  let mine := (nodes j "mine").filterMap reviewEvent? |>.filter fun e =>
+    !(e.id.any seen.contains)
+  let threadsJ := (j.getObjVal? "reviewThreads").toOption.getD .null
+  let threads := (nodes j "reviewThreads").map fun th =>
+    let cs := (nodes th "comments").map fun c =>
+      ({ id := (nat? c "databaseId").getD 0, author := (login? c "author").getD ""
+       , body := shownBody ((str? c "body").getD "") maxThreadBodyChars
+       , time := (str? c "createdAt").getD "", url := (str? c "url").getD ""
+       , reviewId := (c.getObjVal? "pullRequestReview").toOption.bind (nat? · "databaseId") }
+        : ThreadComment)
+    let total := ((th.getObjVal? "comments").toOption.bind (nat? · "totalCount")).getD cs.size
+    ({ id := (str? th "id").getD "", path := (str? th "path").getD "", line := nat? th "line"
+     , originalLine := nat? th "originalLine"
+     , resolved := (th.getObjValAs? Bool "isResolved").toOption.getD false
+     , outdated := (th.getObjValAs? Bool "isOutdated").toOption.getD false
+     , resolvedBy := login? th "resolvedBy", comments := cs, truncated := total > cs.size }
+      : Thread)
+  -- A mention in a review thread's comment, as one in the timeline.
+  let inThreads := threads.flatMap fun th => th.comments.filterMap fun c =>
+    if c.author != me && mentions login c.body then
+      some { kind := "mention", time := c.time, actor := c.author, place := some "reviewComment"
+           , url := some c.url, body := some (cut c.body 300), id := some c.id }
+    else none
+  let events := (description ++ fromTimeline ++ mine ++ inThreads).toList.mergeSort
+    (fun a b => a.time ≤ b.time) |>.toArray
+  let total (x : Json) := (nat? x "totalCount").getD 0
+  let ci := (nodes j "commits")[0]?.bind fun n =>
+    (n.getObjVal? "commit" >>= (·.getObjVal? "statusCheckRollup")).toOption.bind (str? · "state")
+  return { t with
+    title := (str? j "title").getD t.title, author, state
+    draft := (j.getObjValAs? Bool "isDraft").toOption.getD false
+    headSha := (str? j "headRefOid").map String.toLower
+    baseSha := (str? j "baseRefOid").map String.toLower
+    labels := (GitHub.labelsOfJson (.arr (nodes j "labels")))
+    assignees := (nodes j "assignees").filterMap fun a => (str? a "login").map String.toLower
+    requests := (nodes j "reviewRequests").filterMap requestedOf?
+    ci, openedAt, updatedAt := str? j "updatedAt", closedAt := str? j "closedAt"
+    events, threads
+    truncated := total timeline > (nodes j "timelineItems").size ||
+      total threadsJ > threads.size }
+
+/-! ## Whose move it is -/
+
+/-- Why a pull request is in the state it is: what happened, who did it, and when. -/
+structure Reason where
+  /-- What fired: a trigger's name (`mention`, `reRequest`, `newCommits`, `labelRemoved`), or the
+      state's own (`requested`, `assigned`, `mentioned`, `reviewed`, `approved`, `merged`,
+      `closed`). -/
+  kind  : String
+  /-- When; none when what fired is a state of now with no event read for it. -/
+  time  : Option String := none
+  actor : String := ""
+  /-- In a sentence. -/
+  text  : String
+  url   : Option String := none
+  deriving Repr, BEq, Inhabited
+
+def Reason.toJson (r : Reason) : Json :=
+  .mkObj [("kind", r.kind), ("at", optJson Json.str r.time), ("actor", r.actor), ("text", r.text),
+          ("url", optJson Json.str r.url)]
+
+/-- Whose move a pull request is, for the operator. `state` is `waitingForMe`, `requested`,
+    `assigned`, `mentioned`, `waitingOnAuthor`, `approved`, `merged`, `closed`, or `none` when
+    none of them holds (a review request was withdrawn before they reviewed). -/
+structure Status where
+  state     : String
+  /-- When it became so: what fired first, the request, the review. -/
+  since     : Option String := none
+  /-- The first says most; a pull request waiting for the operator has one per trigger fired. -/
+  reasons   : Array Reason := #[]
+  /-- The operator's last review. -/
+  lastReview : Option Event := none
+  /-- Of whom a review is requested now that is the operator's: `login`, or a team's `org/slug`. -/
+  requested : Option Requested := none
+  assigned  : Bool := false
+  deriving Repr, Inhabited
+
+/-- The operator's reviews of `t`, oldest first. -/
+def myReviews (me : String) (t : Tracked) : Array Event :=
+  t.events.filter fun e => e.kind == "review" && e.actor == me.toLower
+
+/-- The review request standing now that is the operator's: of them, or of a team of theirs. -/
+def requestedOf (me : String) (teams : List String) (t : Tracked) : Option Requested :=
+  t.requests.find? fun r => if r.team then teams.contains r.who else r.who == me.toLower
+
+private def short (sha : String) : String := (sha.take 7).toString
+
+private def by_ (actor : String) : String := if actor.isEmpty then "" else s!" by {actor}"
+
+/-- The latest event of `t` with `p`, if there is one. -/
+private def latest (t : Tracked) (p : Event → Bool) : Option Event :=
+  t.events.reverse.find? p
+
+/-- Why a review is requested of `r` now: the latest request of it that `t`'s timeline holds. -/
+private def requestReason (t : Tracked) (r : Requested) (kind : String) (again : Bool) : Reason :=
+  let ev := latest t fun e => e.kind == "reviewRequested" && e.subject == some r.who
+  let what := if again then "review re-requested" else "review requested"
+  let via := if r.team then s!" of {r.who}" else ""
+  { kind, time := ev.map (·.time), actor := (ev.map (·.actor)).getD ""
+  , text := s!"{what}{via}{by_ ((ev.map (·.actor)).getD "")}" }
+
+/-- What fired of `trigger` after the operator's last review `last`: each on what someone other
+    than the operator did after it. -/
+def fired (me : String) (teams : List String) (t : Tracked) (last : Event) (trigger : Trigger) :
+    Array Reason :=
+  let me := me.toLower
+  let after (e : Event) : Bool := e.time > last.time && e.actor != me
+  match trigger with
+  | .mention =>
+    (t.events.filter fun e => e.kind == "mention" && after e).map fun e =>
+      let place := match e.place with
+        | some "description" => "the description"
+        | some "review" => "a review"
+        | some "reviewComment" => "a review comment"
+        | _ => "a comment"
+      { kind := "mention", time := some e.time, actor := e.actor, url := e.url
+      , text := s!"mentioned{by_ e.actor} in {place}" }
+  | .reRequest =>
+    -- GitHub drops a request once its reviewer reviews: one standing now was made since.
+    match requestedOf me teams t with
+    | some r => #[requestReason t r "reRequest" true]
+    | none => #[]
+  | .newCommits =>
+    match last.commit, t.headSha with
+    | some c, some h =>
+      if c == h then #[] else
+      let ev := latest t fun e => (e.kind == "commit" || e.kind == "forcePush") && after e
+      let ev := ev <|> latest t fun e => e.kind == "commit" || e.kind == "forcePush"
+      #[{ kind := "newCommits", time := ev.map (·.time), actor := (ev.map (·.actor)).getD ""
+        , text := s!"new commits since your review of {short c} (head {short h})" }]
+    | _, _ => #[]
+  | .labelRemoved name =>
+    let same (l : String) := l.toLower == name.toLower
+    if t.labels.any (same ·.name) then #[] else
+    match latest t fun e => e.kind == "unlabeled" && e.label.any same && after e with
+    | some e =>
+      #[{ kind := "labelRemoved", time := some e.time, actor := e.actor
+        , text := s!"label {name} removed{by_ e.actor}" }]
+    | none => #[]
+
+/-- Whose move `t` is, for the operator `me`, who is a member of `teams`, under `triggers`. -/
+def status (me : String) (teams : List String) (triggers : List Trigger) (t : Tracked) : Status :=
+  let me := me.toLower
+  let requested := requestedOf me teams t
+  let assigned := t.assignees.contains me
+  let last := (myReviews me t).back?
+  let base : Status := { state := "none", lastReview := last, requested, assigned }
+  if t.state == "merged" || t.state == "closed" then
+    let ev := latest t (·.kind == t.state)
+    { base with state := t.state, since := t.closedAt <|> ev.map (·.time)
+                reasons := #[{ kind := t.state, time := t.closedAt <|> ev.map (·.time)
+                             , actor := (ev.map (·.actor)).getD ""
+                             , text := s!"{t.state}{by_ ((ev.map (·.actor)).getD "")}" }] }
+  else match last with
+  | none =>
+    if let some r := requested then
+      let reason := requestReason t r "requested" false
+      { base with state := "requested", since := reason.time, reasons := #[reason] }
+    else if assigned then
+      let ev := latest t fun e => e.kind == "assigned" && e.subject == some me
+      { base with state := "assigned", since := ev.map (·.time)
+                  reasons := #[{ kind := "assigned", time := ev.map (·.time)
+                               , actor := (ev.map (·.actor)).getD ""
+                               , text := s!"assigned{by_ ((ev.map (·.actor)).getD "")}" }] }
+    else match latest t (·.kind == "mention") with
+      | some e =>
+        { base with state := "mentioned", since := some e.time
+                    reasons := #[{ kind := "mentioned", time := some e.time, actor := e.actor
+                                 , url := e.url, text := s!"mentioned{by_ e.actor}" }] }
+      | none => base
+  | some r =>
+    let all := triggers.toArray.flatMap (fired me teams t r)
+    -- Earliest first: the first is how long the pull request has waited.
+    let all := all.toList.mergeSort (fun a b => (a.time.getD "~") ≤ (b.time.getD "~")) |>.toArray
+    let what := match r.state with
+      | some "APPROVED" => "approved"
+      | some "CHANGES_REQUESTED" => "requested changes"
+      | _ => "reviewed"
+    if !all.isEmpty then
+      { base with state := "waitingForMe", since := all[0]!.time <|> some r.time, reasons := all }
+    else if r.state == some "APPROVED" then
+      { base with state := "approved", since := some r.time
+                  reasons := #[{ kind := "approved", time := some r.time, url := r.url
+                               , text := "you approved" }] }
+    else
+      { base with state := "waitingOnAuthor", since := some r.time
+                  reasons := #[{ kind := "reviewed", time := some r.time, url := r.url
+                               , text := s!"you {what}; no trigger since" }] }
+
+/-! ## Was it addressed? -/
+
+/-- What became of a review thread the operator started: `resolved`, `outdated`, `replied` (the
+    last comment is somebody else's: who, beside it) or `open`; none for a thread somebody else
+    started. -/
+def threadStatus (me : String) (th : Thread) : Option (String × Option String) := do
+  let first ← th.comments[0]?
+  guard (first.author == me.toLower)
+  if th.resolved then return ("resolved", th.resolvedBy)
+  if th.outdated then return ("outdated", none)
+  let last := th.comments.back?.getD first
+  if last.author != me.toLower then return ("replied", some last.author)
+  return ("open", none)
+
+/-- How many of the threads the operator started are in each status. -/
+structure ThreadCounts where
+  open_    : Nat := 0
+  replied  : Nat := 0
+  outdated : Nat := 0
+  resolved : Nat := 0
+  deriving Repr, BEq
+
+def ThreadCounts.toJson (c : ThreadCounts) : Json :=
+  .mkObj [("open", c.open_), ("replied", c.replied), ("outdated", c.outdated),
+          ("resolved", c.resolved)]
+
+def threadCounts (me : String) (t : Tracked) : ThreadCounts :=
+  t.threads.foldl (init := {}) fun c th =>
+    match threadStatus me th with
+    | some ("open", _) => { c with open_ := c.open_ + 1 }
+    | some ("replied", _) => { c with replied := c.replied + 1 }
+    | some ("outdated", _) => { c with outdated := c.outdated + 1 }
+    | some ("resolved", _) => { c with resolved := c.resolved + 1 }
+    | _ => c
+
+/-- What the agent said of one of the operator's earlier comments: whether the code it reviewed
+    addresses it — `true`, `false` or `partial` — and why, briefly. -/
+structure Assessment where
+  /-- GitHub's id of the comment that starts the thread. -/
+  id        : Nat
+  addressed : String
+  note      : String := ""
+  deriving Repr, BEq
+
+/-- The longest note kept of an assessment, in characters. -/
+def maxNoteChars : Nat := 2000
+
+/-- The most assessments one submission carries. -/
+def maxAssessments : Nat := 200
+
+def Assessment.toJson (a : Assessment) : Json :=
+  let addressed : Json := match a.addressed with
+    | "true" => true
+    | "false" => false
+    | s => s
+  .mkObj [("id", a.id), ("addressed", addressed), ("note", a.note)]
+
+/-- The assessments of a submission's `previousComments`, checked: each an object with the `id`
+    of a comment in `offered` (what `agent show` printed), once, `addressed` `true`, `false` or
+    `"partial"`, and a `note` of at most `maxNoteChars` characters. -/
+def assessmentsOfJson (j : Json) (offered : List Nat) : Except String (Array Assessment) := do
+  let xs ← match j with
+    | .arr xs => pure xs
+    | _ => throw "'previousComments' must be an array"
+  if xs.size > maxAssessments then
+    throw s!"'previousComments' holds {xs.size} entries; at most {maxAssessments}"
+  let mut out : Array Assessment := #[]
+  for (x, i) in xs.zipIdx do
+    let at_ := s!"'previousComments' entry {i + 1}"
+    let some id := (x.getObjValAs? Nat "id").toOption
+      | throw s!"{at_}: 'id' must be the id of a comment `agent show` printed"
+    unless offered.contains id do
+      throw s!"{at_}: comment {id} is not one of the earlier comments `agent show` printed"
+    if out.any (·.id == id) then throw s!"{at_}: comment {id} is reported twice"
+    let addressed ← match x.getObjVal? "addressed" with
+      | .ok (.bool true) => pure "true"
+      | .ok (.bool false) => pure "false"
+      | .ok (.str "partial") => pure "partial"
+      | _ => throw s!"{at_}: 'addressed' must be true, false or \"partial\""
+    let note ← match x.getObjVal? "note" with
+      | .error _ | .ok .null => pure ""
+      | .ok (.str s) =>
+        if s.length > maxNoteChars then
+          throw s!"{at_}: 'note' is {s.length} characters; at most {maxNoteChars}"
+        pure s
+      | .ok _ => throw s!"{at_}: 'note' must be a string"
+    out := out.push { id, addressed, note }
+  return out
+
+def assessmentsOfRaw (raw : Option String) : Array Assessment :=
+  match raw.map Json.parse with
+  | some (.ok (.arr xs)) => xs.filterMap fun x => do
+    let id ← (x.getObjValAs? Nat "id").toOption
+    let addressed ← match x.getObjVal? "addressed" with
+      | .ok (.bool b) => some (if b then "true" else "false")
+      | .ok (.str s) => some s
+      | _ => none
+    return { id, addressed, note := (x.getObjValAs? String "note").toOption.getD "" }
+  | _ => #[]
+
+/-- The threads the operator started that are not resolved, as an agent re-reviewing `t` is shown
+    them: the comment that starts each — whose id the agent reports on — where it is, its status,
+    and the replies. -/
+def previousComments (me : String) (t : Tracked) : Array Json :=
+  t.threads.filterMap fun th => do
+    let (st, who) ← threadStatus me th
+    guard (st != "resolved")
+    let first ← th.comments[0]?
+    let replies := (th.comments.extract 1 th.comments.size).map fun c =>
+      Json.mkObj [("author", c.author), ("body", c.body), ("at", c.time)]
+    return .mkObj [("id", first.id), ("path", th.path),
+                   ("line", optJson (fun (n : Nat) => (n : Json)) th.line),
+                   ("originalLine", optJson (fun (n : Nat) => (n : Json)) th.originalLine),
+                   ("status", st), ("repliedBy", optJson Json.str who), ("body", first.body),
+                   ("at", first.time), ("url", first.url), ("replies", .arr replies)]
+
+/-- The ids `previousComments` offers. -/
+def offeredIds (me : String) (t : Tracked) : List Nat :=
+  (t.threads.filterMap fun th => do
+    let (st, _) ← threadStatus me th
+    guard (st != "resolved")
+    return (← th.comments[0]?).id).toList
+
+/-! ## The store -/
+
+open Db.Query.DSL
+
+def find (owner name : String) (number : Nat) : IO (Option Tracked) := do
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let p ← from Store.InboxPullRow
+    guard p.owner = owner
+    guard p.name = name
+    guard p.number = (number : Int)
+    select p
+  return rows[0]?.map Tracked.ofRow
+
+def save (t : Tracked) : IO Unit :=
+  Store.run <| HasModel.save t.toRow
+
+/-- The pull requests of `owner/name` in the inbox. -/
+def ofRepo (owner name : String) : IO (Array Tracked) := do
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let p ← from Store.InboxPullRow
+    guard p.owner = owner
+    guard p.name = name
+    select p
+    order_by_desc p.number
+  return rows.map Tracked.ofRow
+
+/-- How far the sync has got with one repository. -/
+structure SyncState where
+  owner      : String
+  name       : String
+  searchedAt : Option String := none
+  teams      : List String := []
+  teamsAt    : Option String := none
+  error      : Option String := none
+  resetAt    : Option String := none
+  deriving Repr, Inhabited
+
+def SyncState.toJson (s : SyncState) : Json :=
+  .mkObj [("owner", s.owner), ("name", s.name), ("searchedAt", optJson Json.str s.searchedAt),
+          ("teams", .arr (s.teams.map Json.str).toArray),
+          ("teamsAt", optJson Json.str s.teamsAt), ("error", optJson Json.str s.error),
+          ("resetAt", optJson Json.str s.resetAt)]
+
+def findSync (owner name : String) : IO SyncState := do
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let s ← from Store.InboxSyncRow
+    guard s.owner = owner
+    guard s.name = name
+    select s
+  return match rows[0]? with
+    | some r => { owner, name, searchedAt := r.searched_at, teams := stringsOfRaw r.teams
+                , teamsAt := r.teams_at, error := r.error, resetAt := r.reset_at }
+    | none => { owner, name }
+
+def saveSync (s : SyncState) : IO Unit := do
+  let now ← nowIso
+  Store.run <| HasModel.save
+    ({ owner := s.owner, name := s.name, searched_at := s.searchedAt
+     , teams := some (rawOfStrings s.teams), teams_at := s.teamsAt, error := s.error
+     , reset_at := s.resetAt, updated_at := now } : Store.InboxSyncRow)
+
+/-! ## As the API answers -/
+
+/-- How long a merged or closed pull request stays in the inbox's *recently closed*, in days. -/
+def recentDays : Nat := 14
+
+/-- The job a review of the timeline is: by the marker its body carries, or by GitHub's id of the
+    review a job recorded as posted. -/
+def jobOfReview (jobs : Array Job) (e : Event) : Option String :=
+  e.jobId <|> (e.id.bind fun id => (jobs.find? fun j =>
+    (j.postedReview.bind (Json.parse · |>.toOption)).bind (·.getObjValAs? Nat "id" |>.toOption)
+      == some id).map (·.id))
+
+private def jobJson (j : Job) : Json :=
+  .mkObj [("id", j.id), ("status", j.statusRaw), ("kind", j.kindRaw.getD "review"),
+          ("headSha", optJson Json.str j.headSha), ("createdAt", j.createdAt),
+          ("updatedAt", j.updatedAt), ("postedUrl", optJson Json.str j.postedUrl)]
+
+/-- A pull request as a row of the inbox: what it is, whose move, why, and how many of the
+    operator's threads are open. `jobs` are its review jobs, newest first. -/
+def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs : Array Job)
+    (t : Tracked) : Json :=
+  let st := status me teams triggers t
+  let last : Json := match st.lastReview with
+    | some e => .mkObj [("at", e.time), ("state", optJson Json.str e.state),
+                        ("commit", optJson Json.str e.commit), ("url", optJson Json.str e.url)]
+    | none => .null
+  .mkObj [("owner", t.owner), ("name", t.name), ("number", t.number), ("title", t.title),
+          ("author", t.author), ("prState", t.state), ("draft", t.draft), ("url", t.url),
+          ("headSha", optJson Json.str t.headSha),
+          ("labels", .arr (t.labels.map (·.toJson))), ("ci", optJson Json.str t.ci),
+          ("openedAt", optJson Json.str t.openedAt), ("updatedAt", optJson Json.str t.updatedAt),
+          ("closedAt", optJson Json.str t.closedAt),
+          ("state", st.state), ("since", optJson Json.str st.since),
+          ("reasons", .arr (st.reasons.map (·.toJson))),
+          ("requested", optJson Requested.toJson st.requested), ("assigned", st.assigned),
+          ("lastReview", last), ("threads", (threadCounts me t).toJson),
+          ("involvement", .arr (t.involvement.map Json.str).toArray),
+          ("latestJob", optJson jobJson jobs[0]?),
+          ("syncedAt", optJson Json.str t.syncedAt), ("dirty", t.dirty),
+          ("error", optJson Json.str t.error)]
+
+/-- A pull request as its page shows it: its row, its timeline — each review of the operator's
+    marked, each review the platform posted linked to its job — its review threads with what
+    became of each the operator started and what the agent last said of it, and its jobs. -/
+def pullJson (me : String) (teams : List String) (triggers : List Trigger) (jobs : Array Job)
+    (t : Tracked) : Json :=
+  let me := me.toLower
+  let events := t.events.map fun e =>
+    let j := e.toJson.setObjVal! "mine" (e.actor == me && e.kind == "review")
+    if e.kind == "review" then j.setObjVal! "jobId" (optJson Json.str (jobOfReview jobs e)) else j
+  -- What the agent said last of each comment: the newest job that said anything of it.
+  let assessed := jobs.foldl (init := (#[] : Array (Nat × String × Assessment))) fun acc job =>
+    (assessmentsOfRaw job.previousCommentsRaw).foldl (init := acc) fun acc a =>
+      if acc.any (·.1 == a.id) then acc else acc.push (a.id, job.id, a)
+  let threads := t.threads.map fun th =>
+    let first := th.comments[0]?
+    let (st, who) := match threadStatus me th with
+      | some (s, b) => (Json.str s, optJson Json.str b)
+      | none => (Json.null, Json.null)
+    let assessment : Json := match first.bind fun c => assessed.find? (·.1 == c.id) with
+      | some (_, jobId, a) => a.toJson.setObjVal! "jobId" jobId
+      | none => .null
+    th.toJson.setObjVal! "mine" (first.any (·.author == me))
+      |>.setObjVal! "status" st |>.setObjVal! "repliedBy" who
+      |>.setObjVal! "assessment" assessment
+  (rowJson me teams triggers jobs t).setObjVal! "events" (.arr events)
+    |>.setObjVal! "threads" (.arr threads) |>.setObjVal! "truncated" t.truncated
+    |>.setObjVal! "jobs" (.arr (jobs.map jobJson))
+
+end DiffReviewer.Inbox

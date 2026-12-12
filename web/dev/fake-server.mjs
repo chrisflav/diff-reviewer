@@ -577,6 +577,7 @@ const repos = new Map([
       trustedReviewers: ["alice", "bob"],
       evalShare: 50,
       checkSuggestions: false,
+      reReviewTriggers: ["mention", "reRequest"],
       version: 3,
       createdAt: now(),
     },
@@ -591,6 +592,7 @@ const repos = new Map([
       trustedReviewers: [],
       evalShare: 50,
       checkSuggestions: false,
+      reReviewTriggers: ["mention", "reRequest"],
       version: 1,
       createdAt: now(),
     },
@@ -646,6 +648,15 @@ function putRepo(owner, name, body) {
       return [400, { error: "'checkSuggestions' must be true or false" }];
     checkSuggestions = body.checkSuggestions;
   }
+  let reReviewTriggers = old?.reReviewTriggers ?? ["mention", "reRequest"];
+  if (body.reReviewTriggers !== undefined && body.reReviewTriggers !== null) {
+    const ok = (t) =>
+      ["mention", "reRequest", "newCommits"].includes(t) ||
+      (typeof t === "string" && /^labelRemoved:\S/.test(t));
+    if (!Array.isArray(body.reReviewTriggers) || !body.reReviewTriggers.every(ok))
+      return [400, { error: "'reReviewTriggers' must name known triggers" }];
+    reReviewTriggers = [...new Set(body.reReviewTriggers)];
+  }
   if (body.version !== undefined && body.version !== null && body.version !== current)
     return [
       409,
@@ -661,11 +672,251 @@ function putRepo(owner, name, body) {
     trustedReviewers: trusted,
     evalShare,
     checkSuggestions,
+    reReviewTriggers,
     version: current + 1,
     createdAt: old?.createdAt ?? now(),
   };
   repos.set(key, repo);
   return [old === undefined ? 201 : 200, repo];
+}
+
+// The inbox (API 1.5.0): a few pull requests of chrisflav/diff-reviewer the operator is in.
+const hoursAgo = (h) =>
+  new Date(Date.now() - h * 3600 * 1000).toISOString().replace(/\.\d+Z$/, "Z");
+const fakeHead = "4f1c2b9e8d7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c";
+const fakeBase = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
+function inboxPull(number, over) {
+  return {
+    owner: "chrisflav",
+    name: "diff-reviewer",
+    number,
+    title: `Pull request ${number}`,
+    author: "alice",
+    prState: "open",
+    draft: false,
+    url: `https://github.com/chrisflav/diff-reviewer/pull/${number}`,
+    headSha: fakeHead,
+    labels: [],
+    ci: "SUCCESS",
+    openedAt: hoursAgo(200),
+    updatedAt: hoursAgo(3),
+    closedAt: null,
+    state: "waitingOnAuthor",
+    since: hoursAgo(48),
+    reasons: [],
+    requested: null,
+    assigned: false,
+    lastReview: null,
+    threads: { open: 0, replied: 0, outdated: 0, resolved: 0 },
+    involvement: ["reviewed"],
+    latestJob: null,
+    syncedAt: hoursAgo(0.1),
+    dirty: false,
+    error: null,
+    ...over,
+  };
+}
+const myReview = { at: hoursAgo(48), state: "CHANGES_REQUESTED", commit: fakeBase, url: null };
+const inboxItems = [
+  inboxPull(41, {
+    title: "Read the timeline through GraphQL",
+    state: "waitingForMe",
+    since: hoursAgo(5),
+    labels: [{ name: "awaiting-review", color: "0e8a16", description: null }],
+    reasons: [
+      {
+        kind: "labelRemoved",
+        at: hoursAgo(5),
+        actor: "alice",
+        text: "label awaiting-author removed by alice",
+        url: null,
+      },
+    ],
+    lastReview: myReview,
+    threads: { open: 1, replied: 1, outdated: 0, resolved: 1 },
+  }),
+  inboxPull(42, {
+    title: "Count open threads",
+    author: "bob",
+    state: "requested",
+    since: hoursAgo(20),
+    ci: "PENDING",
+    reasons: [
+      {
+        kind: "requested",
+        at: hoursAgo(20),
+        actor: "bob",
+        text: "review requested by bob",
+        url: null,
+      },
+    ],
+    requested: { login: "chrisflav" },
+    involvement: ["requested"],
+  }),
+  inboxPull(43, {
+    title: "Tidy the settings page",
+    state: "waitingOnAuthor",
+    lastReview: myReview,
+    ci: "FAILURE",
+    reasons: [
+      {
+        kind: "reviewed",
+        at: hoursAgo(48),
+        actor: "chrisflav",
+        text: "you requested changes",
+        url: null,
+      },
+    ],
+    threads: { open: 2, replied: 0, outdated: 0, resolved: 0 },
+  }),
+  inboxPull(40, {
+    title: "Fix the merge of reviews",
+    prState: "merged",
+    state: "merged",
+    closedAt: hoursAgo(30),
+    reasons: [{ kind: "merged", at: hoursAgo(30), actor: "bob", text: "merged by bob", url: null }],
+  }),
+];
+function thread(id, status, comments, extra = {}) {
+  return {
+    id,
+    path: "DiffReviewer/Inbox.lean",
+    line: status === "outdated" ? null : 120,
+    originalLine: 118,
+    resolved: status === "resolved",
+    outdated: status === "outdated",
+    resolvedBy: status === "resolved" ? "alice" : null,
+    comments,
+    truncated: false,
+    mine: true,
+    status,
+    repliedBy: status === "replied" ? "alice" : null,
+    assessment: null,
+    ...extra,
+  };
+}
+const c = (id, author, body, h) => ({
+  id,
+  author,
+  body,
+  at: hoursAgo(h),
+  url: `https://github.com/chrisflav/diff-reviewer/pull/41#discussion_r${id}`,
+  reviewId: 900,
+});
+function inboxPullPage(item) {
+  const reviewed = item.lastReview !== null;
+  const events = [
+    { kind: "commit", at: hoursAgo(60), actor: item.author, commit: fakeBase, body: "First go" },
+    ...(reviewed
+      ? [
+          {
+            kind: "review",
+            at: hoursAgo(48),
+            actor: "chrisflav",
+            id: 900,
+            state: "CHANGES_REQUESTED",
+            body: "A few things.",
+            mine: true,
+          },
+          {
+            kind: "review",
+            at: hoursAgo(47),
+            actor: "chrisflav",
+            id: 901,
+            state: "COMMENTED",
+            body: "The agent's review.",
+            jobId: [...jobs.keys()][0] ?? null,
+            mine: true,
+          },
+        ]
+      : []),
+    {
+      kind: "commit",
+      at: hoursAgo(10),
+      actor: item.author,
+      commit: fakeHead,
+      body: "Address review",
+    },
+    { kind: "unlabeled", at: hoursAgo(5), actor: item.author, label: "awaiting-author" },
+    { kind: "comment", at: hoursAgo(4), actor: "bob", body: "Looks better now, @chrisflav?" },
+    { kind: "mention", at: hoursAgo(4), actor: "bob", place: "comment" },
+  ].map((e) => ({
+    id: null,
+    state: null,
+    commit: null,
+    label: null,
+    subject: null,
+    team: false,
+    body: null,
+    url: null,
+    place: null,
+    jobId: null,
+    mine: false,
+    ...e,
+  }));
+  const threads = reviewed
+    ? [
+        thread("t1", "replied", [
+          c(1, "chrisflav", "This should read the reviews apart.", 48),
+          c(2, "alice", "Done, see the new query.", 6),
+        ], {
+          assessment: {
+            id: 1,
+            addressed: "partial",
+            note: "The query reads them, but the merge still drops the oldest.",
+            jobId: [...jobs.keys()][0] ?? "job",
+          },
+        }),
+        thread("t2", "open", [c(3, "chrisflav", "Name this after what it counts.", 48)]),
+        thread("t3", "resolved", [c(4, "chrisflav", "Typo.", 48)]),
+      ]
+    : [];
+  return {
+    ...item,
+    events,
+    threads,
+    jobs: [],
+    truncated: false,
+    login: "chrisflav",
+    reReviewTriggers: repos.get("chrisflav/diff-reviewer")?.reReviewTriggers ?? [],
+  };
+}
+function inboxRoute(req, res, parts) {
+  if (parts.length === 3 && req.method === "GET")
+    return send(res, 200, {
+      login: "chrisflav",
+      items: inboxItems,
+      repos: [...repos.values()].map((r) => ({
+        owner: r.owner,
+        name: r.name,
+        searchedAt: hoursAgo(0.05),
+        teams: [],
+        teamsAt: hoursAgo(2),
+        error: null,
+        resetAt: null,
+        reReviewTriggers: r.reReviewTriggers ?? [],
+      })),
+    });
+  const item = inboxItems.find(
+    (i) =>
+      `${i.owner}/${i.name}` === `${parts[3]}/${parts[4]}`.toLowerCase() &&
+      i.number === Number(parts[5]),
+  );
+  if (item === undefined)
+    return send(res, 404, {
+      error: `${parts[3]}/${parts[4]}#${parts[5]} is not in the inbox; refresh it to read it from GitHub`,
+    });
+  if (parts[6] === "changes") {
+    if (item.lastReview === null) return send(res, 404, { error: "you have not reviewed it" });
+    return send(res, 200, {
+      since: fakeBase,
+      head: fakeHead,
+      status: "ahead",
+      commits: [{ sha: fakeHead, message: "Address review" }],
+      diff: "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,2 +1,3 @@\n # diff-reviewer\n+The inbox.\n \n",
+    });
+  }
+  return send(res, 200, inboxPullPage({ ...item, syncedAt: ago(0) }));
 }
 
 // Calibration: samples, imports, runs and their calibration jobs, of chrisflav/diff-reviewer.
@@ -1870,6 +2121,7 @@ createServer(async (req, res) => {
   if (!signedIn) return send(res, 401, { error: "unauthorized" });
   if (req.method !== "GET" && delay > 0) await new Promise((r) => setTimeout(r, delay));
   if (url.pathname === "/api/v1/repos") return send(res, 200, { items: [...repos.values()] });
+  if (parts[2] === "inbox" || parts[2] === "pulls") return inboxRoute(req, res, parts);
   if (parts[2] === "repos" && parts.length === 5 && req.method === "GET") {
     const r = repos.get(`${parts[3]}/${parts[4]}`.toLowerCase());
     return r === undefined ? send(res, 404, { error: "not found" }) : send(res, 200, r);

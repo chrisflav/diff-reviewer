@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "diff-reviewer platform API",
-    "version": "1.4.0",
-    "description": "The review platform: the repositories whose pull requests it reviews, and one review job per review. A job moves `pending → queued → running → draft → approved → posted`; `rejected` is a discarded draft, `stale` a draft whose pull request has moved on, and `failed` a run that ended without a review.\n\nThree credentials, none standing in for another. The password (`$DIFF_REVIEWER_PASSWORD`, optional when OpenID Connect is configured) is accepted only by `POST /api/login`, which sets the session cookie; with OpenID Connect (`$DIFF_REVIEWER_OIDC_ISSUER`), `GET /api/oidc/login` and `GET /api/oidc/callback` sign a person in at the provider and end in the same session cookie; failed password logins are rate-limited (an immediate `429` with `Retry-After`), and the API token signs in there too, unlimited. Every route under `/api/v1/` needs the session cookie or the API token (`$DIFF_REVIEWER_API_TOKEN_FILE`) as `Authorization: Bearer <token>`. Every route under `/api/agent/v1/` needs the agent token (`$DIFF_REVIEWER_AGENT_TOKEN_FILE`) as a bearer, and nothing else reaches it; an agent's requests go through kleis, which supplies it.\n\nEvery write must be `application/json` (`415` otherwise). Every write to a job under `/api/v1/` names the job's `version` as last read, and is a `409` if the job has changed since. A request the server fails on is a `500` whose reason goes to the server log; a method a route does not answer is a `405`. Collections answer `{\"items\": [...]}`. Instants are RFC 3339 in UTC; an absent value is `null`.\n\nRubrics live in one GitHub repository, the rubrics repository (`$DIFF_REVIEWER_RUBRICS_REPO`, `owner/name`, on the branch `$DIFF_REVIEWER_RUBRICS_BRANCH`, `main` by default), one directory per reviewed repository: `<owner>/<name>/rubric.md` (YAML front matter `fanout` and, optionally, `types`, the order of the types; its body is the default rubric), `<owner>/<name>/types/<type>.md` (front matter `description`, `fanout` and `categories`, an ordered map of category name to description; its body is the type's rubric) and `<owner>/<name>/style.md` (the style notes). Git is the source of truth: the platform only reads it, and people change rubrics by commits and pull requests on GitHub. A head that does not parse leaves the last good commit in use, and says why (`error`). The rubric as read, its history and the diff between two commits are under `/api/v1/repos/{owner}/{name}/rubrics`; every job records the commit it was reviewed against (`rubricSha`). Every write of a job's review, by the agent, a person or (once posted) GitHub, is kept as a revision (`/api/v1/jobs/{id}/revisions`).\n\nCalibration (`/api/v1/repos/{owner}/{name}/calibration/…`) compares the agent's reviews with the reviews the repository's `trustedReviewers` wrote on its closed pull requests: an import stores each such review as a sample, a run makes one `calibration` job per sample at the sample's commit, and each job's draft is scored against its sample. A `calibration` job is queued and run like any other, but is never approved, claimed or posted.\n\nLearned review style: the agent's `examples` are inline comments the repository's trusted reviewers wrote, picked from its calibration samples — never of the pull request under review — and its instructions end with the repository's style notes, `<owner>/<name>/style.md` in the rubrics repository. A rubric proposal (`/api/v1/repos/{owner}/{name}/proposals`) is a `proposal` job of the repository, of no pull request: an agent reads the rubric and the style notes at the commit the job is pinned to, calibration's results and people's edits of the agent's drafts (`/api/agent/v1/repos/{owner}/{name}/proposals/{jobId}`), and proposes a rubric, which the platform opens as a pull request on the rubrics repository. Its status follows the pull request: merged is `accepted`, closed unmerged is `rejected`. A `proposal` job is never approved, claimed or posted.\n\nFan-out: a pull request type, or the rubric (`rubric.md`) for every review, may set `fanout`: a review under it is run as sub-runs side by side, one per category and one by the default rubric, each an orchestra task of its own that submits a partial review through the agent API naming itself `X-Diff-Reviewer-Job: <job>.<key>`; the platform merges them into the job's draft. The type must be known before anything is queued, so it is the repository's fixed `prType`. A job is `running` until merged, and shows its sub-runs (`subRuns`).\n\nIncremental re-review: a review job of a pull request whose review was posted, at a new head descending from the posted one, reviews the changes since. The job records what it follows (`previousJob`, `incrementalSince`, `incrementalCommits`); its agent is given the posted review and reads the diff since (`…/diff?since=<sha>`), every comment must be on that diff, and the draft ends with a line linking the earlier review, which a person reads and approves with it. A force-push falls back to a full review, with why in `fullReviewReason`. Per repository, `incremental` (on by default)."
+    "version": "1.5.0",
+    "description": "The review platform: the repositories whose pull requests it reviews, and one review job per review. A job moves `pending → queued → running → draft → approved → posted`; `rejected` is a discarded draft, `stale` a draft whose pull request has moved on, and `failed` a run that ended without a review.\n\nThree credentials, none standing in for another. The password (`$DIFF_REVIEWER_PASSWORD`, optional when OpenID Connect is configured) is accepted only by `POST /api/login`, which sets the session cookie; with OpenID Connect (`$DIFF_REVIEWER_OIDC_ISSUER`), `GET /api/oidc/login` and `GET /api/oidc/callback` sign a person in at the provider and end in the same session cookie; failed password logins are rate-limited (an immediate `429` with `Retry-After`), and the API token signs in there too, unlimited. Every route under `/api/v1/` needs the session cookie or the API token (`$DIFF_REVIEWER_API_TOKEN_FILE`) as `Authorization: Bearer <token>`. Every route under `/api/agent/v1/` needs the agent token (`$DIFF_REVIEWER_AGENT_TOKEN_FILE`) as a bearer, and nothing else reaches it; an agent's requests go through kleis, which supplies it.\n\nEvery write must be `application/json` (`415` otherwise). Every write to a job under `/api/v1/` names the job's `version` as last read, and is a `409` if the job has changed since. A request the server fails on is a `500` whose reason goes to the server log; a method a route does not answer is a `405`. Collections answer `{\"items\": [...]}`. Instants are RFC 3339 in UTC; an absent value is `null`.\n\nRubrics live in one GitHub repository, the rubrics repository (`$DIFF_REVIEWER_RUBRICS_REPO`, `owner/name`, on the branch `$DIFF_REVIEWER_RUBRICS_BRANCH`, `main` by default), one directory per reviewed repository: `<owner>/<name>/rubric.md` (YAML front matter `fanout` and, optionally, `types`, the order of the types; its body is the default rubric), `<owner>/<name>/types/<type>.md` (front matter `description`, `fanout` and `categories`, an ordered map of category name to description; its body is the type's rubric) and `<owner>/<name>/style.md` (the style notes). Git is the source of truth: the platform only reads it, and people change rubrics by commits and pull requests on GitHub. A head that does not parse leaves the last good commit in use, and says why (`error`). The rubric as read, its history and the diff between two commits are under `/api/v1/repos/{owner}/{name}/rubrics`; every job records the commit it was reviewed against (`rubricSha`). Every write of a job's review, by the agent, a person or (once posted) GitHub, is kept as a revision (`/api/v1/jobs/{id}/revisions`).\n\nCalibration (`/api/v1/repos/{owner}/{name}/calibration/…`) compares the agent's reviews with the reviews the repository's `trustedReviewers` wrote on its closed pull requests: an import stores each such review as a sample, a run makes one `calibration` job per sample at the sample's commit, and each job's draft is scored against its sample. A `calibration` job is queued and run like any other, but is never approved, claimed or posted.\n\nLearned review style: the agent's `examples` are inline comments the repository's trusted reviewers wrote, picked from its calibration samples — never of the pull request under review — and its instructions end with the repository's style notes, `<owner>/<name>/style.md` in the rubrics repository. A rubric proposal (`/api/v1/repos/{owner}/{name}/proposals`) is a `proposal` job of the repository, of no pull request: an agent reads the rubric and the style notes at the commit the job is pinned to, calibration's results and people's edits of the agent's drafts (`/api/agent/v1/repos/{owner}/{name}/proposals/{jobId}`), and proposes a rubric, which the platform opens as a pull request on the rubrics repository. Its status follows the pull request: merged is `accepted`, closed unmerged is `rejected`. A `proposal` job is never approved, claimed or posted.\n\nFan-out: a pull request type, or the rubric (`rubric.md`) for every review, may set `fanout`: a review under it is run as sub-runs side by side, one per category and one by the default rubric, each an orchestra task of its own that submits a partial review through the agent API naming itself `X-Diff-Reviewer-Job: <job>.<key>`; the platform merges them into the job's draft. The type must be known before anything is queued, so it is the repository's fixed `prType`. A job is `running` until merged, and shows its sub-runs (`subRuns`).\n\nIncremental re-review: a review job of a pull request whose review was posted, at a new head descending from the posted one, reviews the changes since. The job records what it follows (`previousJob`, `incrementalSince`, `incrementalCommits`); its agent is given the posted review and reads the diff since (`…/diff?since=<sha>`), every comment must be on that diff, and the draft ends with a line linking the earlier review, which a person reads and approves with it. A force-push falls back to a full review, with why in `fullReviewReason`. Per repository, `incremental` (on by default).\n\nThe inbox (`/api/v1/inbox`, API 1.5.0): every open pull request of a registered repository the operator (`$DIFF_REVIEWER_GITHUB_LOGIN`) is involved in — reviewed, assigned, asked to review, directly or through a team, or mentioned — found by GitHub's search and its lifecycle read through GraphQL, with whose move it is (`state`) and why (`reasons`). A pull request the operator reviewed is `waitingForMe` once a re-review trigger of its repository fired after their last review (`reReviewTriggers`: `mention`, `reRequest`, `newCommits`, `labelRemoved:<label>`; by default `mention` and `reRequest`), `approved` when that review approved, and `waitingOnAuthor` otherwise. A pull request's page (`/api/v1/pulls/{owner}/{name}/{number}`) has its timeline and its review threads, each the operator started with what became of it (`resolved`, `outdated`, `replied`, `open`) and what the agent last said of it; an agent re-reviewing it is shown those not resolved (`previousComments`) and reports on each in its submission."
   },
   "security": [
     {
@@ -337,6 +337,14 @@
                     "type": "integer",
                     "minimum": 0,
                     "description": "The version of the settings last read, 0 for a repository not registered (now). Given, the write is a `409` if the settings have changed since; left out, it is not checked. A repository registered again after being deleted goes on from the version it had, so no version is given twice to one name."
+                  },
+                  "reReviewTriggers": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 10,
+                    "description": "The re-review triggers (`Repo.reReviewTriggers`), once each; an unknown one is a `400`. Kept when left out (API 1.5.0)."
                   }
                 }
               }
@@ -1070,6 +1078,14 @@
                   },
                   "review": {
                     "$ref": "#/components/schemas/Review"
+                  },
+                  "previousComments": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/CommentAssessment"
+                    },
+                    "maxItems": 200,
+                    "description": "What the code at the head does of each of `previousComments` `agent show` printed: each id once, one of them (`400` otherwise). Refused from a category's sub-run, which is shown none (API 1.5.0)."
                   }
                 }
               }
@@ -2742,6 +2758,368 @@
           }
         }
       }
+    },
+    "/api/v1/inbox": {
+      "get": {
+        "summary": "The operator's inbox",
+        "description": "Every pull request of a registered repository the operator is involved in that is open, or was merged or closed in the last 14 days, with whose move it is (none of whose is left out), and how far the sync has got with each repository. Empty, with a `note`, when `$DIFF_REVIEWER_GITHUB_LOGIN` is not set.",
+        "operationId": "getInbox",
+        "responses": {
+          "200": {
+            "description": "The inbox.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "login",
+                    "items",
+                    "repos"
+                  ],
+                  "properties": {
+                    "login": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/InboxPull"
+                      }
+                    },
+                    "repos": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "owner": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "searchedAt": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "teams": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "teamsAt": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "error": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "resetAt": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "reReviewTriggers": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "note": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/pulls/{owner}/{name}/{number}": {
+      "parameters": [
+        {
+          "name": "owner",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "number",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "get": {
+        "summary": "A pull request's lifecycle",
+        "description": "The pull request as the inbox has it: its row, its timeline (oldest first; the operator's reviews `mine`, a review the platform posted with its `jobId`), its review threads (each the operator started with its `status` and what the agent last said of it, `assessment`) and its review jobs. `truncated` says GitHub had more of the timeline, or of the threads, than was read. `404` when the inbox does not have it.",
+        "operationId": "getPull",
+        "responses": {
+          "200": {
+            "description": "The pull request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/InboxPull"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "events": {
+                          "type": "array",
+                          "items": {
+                            "type": "object"
+                          }
+                        },
+                        "threads": {
+                          "type": "array",
+                          "items": {
+                            "type": "object"
+                          }
+                        },
+                        "jobs": {
+                          "type": "array",
+                          "items": {
+                            "type": "object"
+                          }
+                        },
+                        "truncated": {
+                          "type": "boolean"
+                        },
+                        "login": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "reReviewTriggers": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/pulls/{owner}/{name}/{number}/changes": {
+      "parameters": [
+        {
+          "name": "owner",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "number",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "get": {
+        "summary": "What changed since the operator's last review",
+        "description": "The commit the operator last reviewed (`since`), the head, how GitHub compares them (`ahead`; `diverged` after a force-push, when the diff is from their merge base), the commits between, and the diff of `since...head`. `404` when they never reviewed it; `413` for a diff past `--max-diff-bytes`; `502` when GitHub cannot be read; `503` without a GitHub token.",
+        "operationId": "getPullChanges",
+        "responses": {
+          "200": {
+            "description": "The changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "since",
+                    "head",
+                    "status",
+                    "commits",
+                    "diff"
+                  ],
+                  "properties": {
+                    "since": {
+                      "type": "string"
+                    },
+                    "head": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "commits": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "diff": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/pulls/{owner}/{name}/{number}/refresh": {
+      "parameters": [
+        {
+          "name": "owner",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "number",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Read a pull request from GitHub now",
+        "description": "Its lifecycle read now, through GraphQL, whether or not the inbox has it yet; answers it as `GET` does. `409` without `$DIFF_REVIEWER_GITHUB_LOGIN`; `502` when GitHub cannot be read, or its rate limit is under the reserve.",
+        "operationId": "refreshPull",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The pull request, as `GET` answers it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxPull"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2868,6 +3246,13 @@
           "createdAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "reReviewTriggers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What puts a pull request the operator reviewed back in the inbox's *waiting for me*, each on what someone other than the operator did after their last review: `mention` (they are mentioned), `reRequest` (their review is requested again), `newCommits` (the head is not the commit they reviewed) and `labelRemoved:<label>` (the label was removed, and is not back; compared without case). `[\"mention\", \"reRequest\"]` by default (API 1.5.0)."
           }
         }
       },
@@ -3241,6 +3626,16 @@
               "null"
             ],
             "description": "Why a review that would have been incremental is a full one: the head the last posted review was of is not an ancestor of this one (a force-push), GitHub refused to compare them, or the diff since is too large."
+          },
+          "previousComments": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/CommentAssessment"
+            },
+            "description": "What the agent said of the operator's earlier comments it was shown; null when it was shown none or said nothing (API 1.5.0)."
           }
         }
       },
@@ -3535,6 +3930,13 @@
                 "description": "The command that prints the diff since: `diff-reviewer agent diff … --since <sinceSha> --job <id>`."
               }
             }
+          },
+          "previousComments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreviousComment"
+            },
+            "description": "The inline comments the operator made in earlier reviews of the pull request that are not resolved on GitHub, as the inbox last read them; empty for a first review, a calibration job and a category's sub-run. When not empty, the instructions ask for `previousComments` in the submission (API 1.5.0)."
           }
         }
       },
@@ -5525,6 +5927,348 @@
           "updatedAt": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "CommentAssessment": {
+        "type": "object",
+        "required": [
+          "id",
+          "addressed"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "GitHub's id of the comment that starts the thread, as `previousComments` gave it."
+          },
+          "addressed": {
+            "oneOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "partial"
+                ]
+              }
+            ]
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 2000
+          }
+        },
+        "description": "What the agent said of one of the operator's earlier inline comments: whether the code it reviewed addresses it, and why."
+      },
+      "PreviousComment": {
+        "type": "object",
+        "required": [
+          "id",
+          "path",
+          "status",
+          "body",
+          "replies"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "originalLine": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "replied",
+              "outdated"
+            ]
+          },
+          "repliedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "body": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "url": {
+            "type": "string"
+          },
+          "replies": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "author": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
+          }
+        }
+      },
+      "InboxReason": {
+        "type": "object",
+        "required": [
+          "kind",
+          "text"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "What fired: `mention`, `reRequest`, `newCommits`, `labelRemoved`; or the state's own: `requested`, `assigned`, `mentioned`, `reviewed`, `approved`, `merged`, `closed`."
+          },
+          "at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "InboxPull": {
+        "type": "object",
+        "description": "A pull request in the inbox, and whose move it is for the operator.",
+        "required": [
+          "owner",
+          "name",
+          "number",
+          "title",
+          "author",
+          "prState",
+          "state",
+          "reasons",
+          "threads"
+        ],
+        "properties": {
+          "owner": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "prState": {
+            "type": "string",
+            "enum": [
+              "open",
+              "merged",
+              "closed"
+            ]
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "url": {
+            "type": "string"
+          },
+          "headSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Label"
+            }
+          },
+          "ci": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The head's checks, rolled up as GitHub does: `SUCCESS`, `FAILURE`, `PENDING`, `ERROR`, `EXPECTED`."
+          },
+          "openedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "closedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "waitingForMe",
+              "requested",
+              "assigned",
+              "mentioned",
+              "waitingOnAuthor",
+              "approved",
+              "merged",
+              "closed",
+              "none"
+            ]
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it became so: what fired first, the request, the review."
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxReason"
+            }
+          },
+          "requested": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The review request standing now that is the operator's: `{\"login\"}`, or `{\"team\": \"org/slug\"}` of a team of theirs."
+          },
+          "assigned": {
+            "type": "boolean"
+          },
+          "lastReview": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "commit": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "threads": {
+            "type": "object",
+            "description": "How many of the review threads the operator started are in each status.",
+            "properties": {
+              "open": {
+                "type": "integer"
+              },
+              "replied": {
+                "type": "integer"
+              },
+              "outdated": {
+                "type": "integer"
+              },
+              "resolved": {
+                "type": "integer"
+              }
+            }
+          },
+          "involvement": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "reviewed",
+                "assigned",
+                "requested",
+                "mentioned"
+              ]
+            }
+          },
+          "latestJob": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "syncedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "dirty": {
+            "type": "boolean",
+            "description": "GitHub has changed it since it was last read; it is read again on a later pass."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

@@ -57,6 +57,9 @@ structure RepoRow where
   /-- Whether the agent is asked to check its code suggestions with `agent try-suggestion`
       (`0011`); none is `false`. -/
   check_suggestions : Option Bool
+  /-- What puts a pull request the operator reviewed back in the inbox's *waiting for me*, as a
+      JSON array of `Platform.Trigger` names (`0013`); none is `mention` and `reRequest`. -/
+  re_review_triggers : Option String
   deriving Repr
 
 /-- One review of one pull request at one head commit: queued, run, drafted, approved, posted. -/
@@ -148,6 +151,10 @@ structure JobRow where
   /-- The pull request's labels, as a JSON array of `{"name", "color", "description"}`, as GitHub
       gave them when the platform last read the pull request (`0012`). None until it has. -/
   labels : Option String
+  /-- What the agent said of each of the operator's earlier inline comments it was shown, as a
+      JSON array of `{"id", "addressed", "note"}` — whether the code it reviewed addresses it
+      (`0013`). None when it was shown none, or said nothing of them. -/
+  previous_comments : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -535,6 +542,72 @@ structure ProvenanceRow where
   samples : String
   prs : String
   created_at : String
+  deriving Repr
+
+/-- A pull request of a registered repository in the operator's inbox (`DiffReviewer.Inbox`): one
+    a search found them involved in, as its lifecycle was last read through GraphQL (`0013`). Kept
+    once merged or closed, marked so. What was read is kept as GitHub gave it, cut down —
+    `events` and `threads` are JSON arrays (`Inbox.Event`, `Inbox.Thread`) — and the inbox's
+    states are computed from it when read, under the repository's re-review triggers as they are
+    then. Before its first read it holds only what the search gave. -/
+@[model (dbName := "inbox_pull") (primaryKey := ["owner", "name", "number"]) reviewdb]
+structure InboxPullRow where
+  owner : String
+  name : String
+  number : Int
+  title : String
+  author : String
+  /-- `open`, `merged` or `closed`. -/
+  state : String
+  draft : Bool
+  head_sha : Option String
+  base_sha : Option String
+  /-- JSON arrays: of labels (`GitHub.Label.toJson`), of the assignees' logins, and of the reviews
+      requested, `{"login"}` of a person or `{"team": "org/slug"}` of a team. -/
+  labels : String
+  assignees : String
+  requests : String
+  /-- The state of the head commit's checks, as GitHub rolls them up (`SUCCESS`, `FAILURE`, …). -/
+  ci_state : Option String
+  opened_at : Option String
+  /-- GitHub's `updatedAt` as last read, and when it was closed or merged. -/
+  updated_at : Option String
+  closed_at : Option String
+  events : String
+  threads : String
+  /-- Whether GitHub had more of the timeline, or of the review threads, than was read: the
+      oldest are not kept. -/
+  truncated : Bool
+  /-- What the searches last found the operator involved as, a JSON array of `reviewed`,
+      `assigned`, `requested` and `mentioned`; empty once none finds the pull request. -/
+  involvement : String
+  /-- The `updated_at` the last search that found it gave, and when that search was. -/
+  search_updated_at : Option String
+  seen_at : Option String
+  /-- The `updatedAt` its lifecycle was last read at, and when: it is read again once a search
+      gives a later one (`dirty`), or once it is older than the refresh period. -/
+  fetched_updated_at : Option String
+  synced_at : Option String
+  dirty : Bool
+  /-- Why the last read of it failed, until one succeeds. -/
+  error : Option String
+  deriving Repr
+
+/-- How far the inbox's sync has got with one registered repository (`0013`): when its searches
+    last ran, the operator's teams in its owner — a review requested of one is requested of them —
+    and when those were read, and why the last pass stopped, with when GitHub's limit it waits for
+    resets. -/
+@[model (dbName := "inbox_sync") (primaryKey := ["owner", "name"]) reviewdb]
+structure InboxSyncRow where
+  owner : String
+  name : String
+  searched_at : Option String
+  /-- A JSON array of `org/slug`, in lower case. -/
+  teams : Option String
+  teams_at : Option String
+  error : Option String
+  reset_at : Option String
+  updated_at : String
   deriving Repr
 
 /-- Calibration's jobs are found by their kind, among every review the platform has made. -/
@@ -941,10 +1014,62 @@ def migration0012 : Db.Migration.Migration where
   name := "0012_pull_labels"
   steps := [.addColumn "review_job" "labels" { type := .text, nullable := true }]
 
+/-- `0013_inbox`: the operator's inbox — a repository's re-review triggers, what the agent said of
+    the operator's earlier comments on a job, the pull requests the operator is involved in with
+    their lifecycle, and how far the sync has got with each repository. The columns are nullable:
+    a repository written before has the default triggers, and a job written before said nothing of
+    earlier comments. -/
+def migration0013 : Db.Migration.Migration where
+  name := "0013_inbox"
+  steps := [
+    .addColumn "repo" "re_review_triggers" { type := .text, nullable := true },
+    .addColumn "review_job" "previous_comments" { type := .text, nullable := true },
+    .createTable "inbox_pull"
+      { columns := .ofList
+          [("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("number", { type := .int, nullable := false }),
+           ("title", { type := .text, nullable := false }),
+           ("author", { type := .text, nullable := false }),
+           ("state", { type := .text, nullable := false }),
+           ("draft", { type := .bool, nullable := false }),
+           ("head_sha", { type := .text, nullable := true }),
+           ("base_sha", { type := .text, nullable := true }),
+           ("labels", { type := .text, nullable := false }),
+           ("assignees", { type := .text, nullable := false }),
+           ("requests", { type := .text, nullable := false }),
+           ("ci_state", { type := .text, nullable := true }),
+           ("opened_at", { type := .text, nullable := true }),
+           ("updated_at", { type := .text, nullable := true }),
+           ("closed_at", { type := .text, nullable := true }),
+           ("events", { type := .text, nullable := false }),
+           ("threads", { type := .text, nullable := false }),
+           ("truncated", { type := .bool, nullable := false }),
+           ("involvement", { type := .text, nullable := false }),
+           ("search_updated_at", { type := .text, nullable := true }),
+           ("seen_at", { type := .text, nullable := true }),
+           ("fetched_updated_at", { type := .text, nullable := true }),
+           ("synced_at", { type := .text, nullable := true }),
+           ("dirty", { type := .bool, nullable := false }),
+           ("error", { type := .text, nullable := true })],
+        primaryKey := ["owner", "name", "number"] },
+    .createTable "inbox_sync"
+      { columns := .ofList
+          [("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("searched_at", { type := .text, nullable := true }),
+           ("teams", { type := .text, nullable := true }),
+           ("teams_at", { type := .text, nullable := true }),
+           ("error", { type := .text, nullable := true }),
+           ("reset_at", { type := .text, nullable := true }),
+           ("updated_at", { type := .text, nullable := false })],
+        primaryKey := ["owner", "name"] }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
-   migration0007, migration0008, migration0009, migration0010, migration0011, migration0012]
+   migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
+   migration0013]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

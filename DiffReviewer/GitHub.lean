@@ -15,9 +15,13 @@ their reviews and inline review comments, and the merge base a commit of one had
 repository (`DiffReviewer.Rubrics`): its branch's head, commits, trees and blobs, the commits that
 change a directory, and — for a rubric proposal only — a tree, a commit, a branch and a pull request
 of its own, and reading that pull request.
-Every path but the search is under `/repos/{owner}/{name}/`, which is what kleis's
-`diff-reviewer-poster` grant allows; the search (`GET /search/issues`) names its repository in its
-query instead, `repo:{owner}/{name}`, and is always of one reviewed repository.
+For the inbox (`DiffReviewer.InboxSync`): a search of the open pull requests of a repository the
+operator is involved in, and GraphQL queries of their lifecycle — never a mutation, which the client
+refuses before anything is sent (`graphqlQuery?`).
+Every path but the searches and GraphQL is under `/repos/{owner}/{name}/`, which is what kleis's
+`diff-reviewer-poster` grant allows; a search (`GET /search/issues`) names its repository in its
+query instead, `repo:{owner}/{name}`, and is always of one reviewed repository; a GraphQL query
+(`POST /graphql`) is a read, and kleis refuses a mutation.
 
 `Client` is a record of functions rather than a module of them, so that the workers and the
 server can be run against a fake in the suite; `Client.curl` is the real one. It sends
@@ -391,6 +395,14 @@ initialize lastRateLimit : IO.Ref (Option RateLimit) ← IO.mkRef none
     the rest (`X-RateLimit-Resource: search`). -/
 initialize lastSearchRateLimit : IO.Ref (Option RateLimit) ← IO.mkRef none
 
+/-- Whether `r`'s rate limit is GraphQL's, a budget of points of its own. -/
+def RateLimit.ofGraphql (r : Http.Response) : Bool :=
+  r.header? "x-ratelimit-resource" == some "graphql"
+
+/-- The rate limit of GitHub's GraphQL API the curl client last saw: points, 5000 an hour, apart
+    from REST's requests (`X-RateLimit-Resource: graphql`). -/
+initialize lastGraphqlRateLimit : IO.Ref (Option RateLimit) ← IO.mkRef none
+
 /-- A closed pull request a search found: what an import keeps of it before reading it. The
     search gives no base: reading it asks for the pull request. -/
 structure SearchHit where
@@ -399,12 +411,15 @@ structure SearchHit where
   body      : String
   /-- When it was last updated, as GitHub gives it (`2026-10-01T12:00:00Z`). -/
   updatedAt : String
+  /-- The login of its author. -/
+  author    : String := ""
   deriving Repr, BEq
 
 def SearchHit.ofJson (j : Json) : Except String SearchHit := do
   return { number := ← j.getObjValAs? Nat "number", title := ← j.getObjValAs? String "title"
          , body := (j.getObjValAs? String "body").toOption.getD ""
-         , updatedAt := ← j.getObjValAs? String "updated_at" }
+         , updatedAt := ← j.getObjValAs? String "updated_at"
+         , author := ((j.getObjVal? "user").bind (·.getObjValAs? String "login")).toOption.getD "" }
 
 /-- A page of a search: what it found, and whether GitHub says the search ran out of time before
     it had looked everywhere (`incomplete_results`) — then a short page is not the end. -/
@@ -446,6 +461,64 @@ def searchReviewedPath (owner name login : String) (before : Option String) (pag
     String :=
   s!"/search/issues?q={encodeQuery (reviewedQuery owner name login before)}&sort=updated\
 &order=desc&per_page=100&page={page}"
+
+/-- The search of the open pull requests of `owner/name` in which `qualifier` (`reviewed-by`,
+    `assignee`, `review-requested`, `mentions`) names `login`: how the inbox finds the pull
+    requests the operator is involved in. -/
+def involvedQuery (owner name qualifier login : String) : String :=
+  s!"repo:{owner}/{name} is:pr is:open {qualifier}:{login}"
+
+/-- The path of page `page` of the search `query` of pull requests, most recently updated first,
+    100 a page. -/
+def searchPullsPath (query : String) (page : Nat) : String :=
+  s!"/search/issues?q={encodeQuery query}&sort=updated&order=desc&per_page=100&page={page}"
+
+/-- What a GraphQL query answered: its `data`, and the messages of the errors it answered beside
+    them — a field the token may not read is `null` in `data`, with an error, and the rest is
+    answered. -/
+structure GraphqlAnswer where
+  data   : Json
+  errors : Array String := #[]
+
+/-- `q` without its leading white space, commas and `#` comments: what says which operation it
+    is. -/
+private def graphqlBody (q : String) : List Char := Id.run do
+  let mut cs := q.toList
+  repeat
+    match cs with
+    | c :: rest =>
+      if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == ',' then cs := rest
+      else if c == '#' then cs := rest.dropWhile (· != '\n')
+      else break
+    | [] => break
+  return cs
+
+/-- `q` if it is a GraphQL query, and so a read: its operation starts with the keyword `query`. A
+    mutation or a subscription is refused before anything is sent, and so is the shorthand
+    `{ … }`, which GraphQL takes as a query but kleis's grant does not. -/
+def graphqlQuery? (q : String) : Option String :=
+  match graphqlBody q with
+  | 'q' :: 'u' :: 'e' :: 'r' :: 'y' :: rest =>
+    if rest.head?.any (fun c => c.isAlphanum || c == '_') then none else some q
+  | _ => none
+
+/-- The answer of `POST /graphql`, `body` as GitHub gave it: its data, with the messages of its
+    errors; an answer with errors and no data is an error, and one that says the rate limit is
+    reached is `rateLimited`. -/
+def GraphqlAnswer.ofBody (body : String) : Except Error GraphqlAnswer := do
+  let j ← match Json.parse body with
+    | .ok j => pure j
+    | .error e => throw (.indefinite s!"GitHub's answer is not what was expected: {e}")
+  let errs := match j.getObjVal? "errors" >>= (·.getArr?) with
+    | .ok es => es
+    | .error _ => #[]
+  let messages := errs.map fun e => (e.getObjValAs? String "message").toOption.getD e.compress
+  if errs.any (fun e => (e.getObjValAs? String "type").toOption == some "RATE_LIMITED") then
+    throw (.rateLimited s!"GitHub's GraphQL rate limit: {"; ".intercalate messages.toList}")
+  match j.getObjVal? "data" with
+  | .ok .null | .error _ =>
+    throw (.definite s!"GitHub refused the query: {"; ".intercalate messages.toList}")
+  | .ok d => return { data := d, errors := messages }
 
 /-- What the platform does on GitHub. Every operation answers an error rather than throwing:
     GitHub being unreachable is a state a worker records and retries, not a crash. -/
@@ -524,6 +597,16 @@ structure Client where
   /-- The pull request from branch `head` of `owner/name`, open or closed, if there is one. -/
   findPull : (owner name head : String) → IO (Except Error (Option Pull)) :=
     fun _ _ _ => return .error (.definite "listing pull requests is not supported")
+  /-- Page `page`, of 100, of the search `query` of pull requests (`searchPullsPath`), most
+      recently updated first. -/
+  searchPulls : (query : String) → (page : Nat) → IO (Except Error SearchPage) :=
+    fun _ _ => return .error (.definite "searching pull requests is not supported")
+  /-- GraphQL query `query` with `variables`. Never a mutation: one is refused unsent
+      (`graphqlQuery?`). -/
+  graphql : (query : String) → (variables : Json) → IO (Except Error GraphqlAnswer) :=
+    fun _ _ => return .error (.definite "GraphQL is not supported")
+  /-- What GitHub last said of GraphQL's rate limit, if it has said anything. -/
+  graphqlRateLimit : IO (Option RateLimit) := pure none
 
 /-- The API's root, `https://api.github.com` unless `DIFF_REVIEWER_GITHUB_API` names another. -/
 def defaultApi : IO String := do
@@ -577,6 +660,7 @@ def Client.curl (token : String) (api : String) (maxDiffBytes : Nat := defaultMa
     | .ok r =>
       if let some l := RateLimit.ofResponse? r then
         if RateLimit.ofSearch r then lastSearchRateLimit.set (some l)
+        else if RateLimit.ofGraphql r then lastGraphqlRateLimit.set (some l)
         else lastRateLimit.set (some l)
       if 200 ≤ r.status && r.status < 300 then return .ok r
       else if rateLimited r then
@@ -710,7 +794,16 @@ it ({w})")
         (parse Pull.ofJson)
     findPull := fun owner name head => do
       return (← call "GET" s!"/repos/{owner}/{name}/pulls?head={owner}:{head}&state=all").bind
-        (parse fun j => do return (← (← j.getArr?).mapM Pull.ofJson)[0]?) }
+        (parse fun j => do return (← (← j.getArr?).mapM Pull.ofJson)[0]?)
+    searchPulls := fun query page => do
+      return (← call "GET" (searchPullsPath query page)).bind (parse SearchPage.ofJson)
+    graphql := fun query variables => do
+      let some q := graphqlQuery? query
+        | return .error (.definite "only a GraphQL query is sent, never a mutation")
+      return (← call "POST" "/graphql"
+          (body := some (.mkObj [("query", q), ("variables", variables)]))).bind
+        (fun r => GraphqlAnswer.ofBody r.body)
+    graphqlRateLimit := lastGraphqlRateLimit.get }
 
 /-- The client configured by the environment: the token in `DIFF_REVIEWER_GITHUB_TOKEN_FILE`, or
     `none` when it is unset. -/

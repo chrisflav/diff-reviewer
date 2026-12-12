@@ -73,6 +73,11 @@ export interface Repo {
    * sandbox (default false). Absent before API 1.2.0.
    */
   checkSuggestions?: boolean;
+  /**
+   * What puts a pull request the operator reviewed back in the inbox's "waiting for me":
+   * `mention`, `reRequest`, `newCommits`, `labelRemoved:<label>`. Absent before API 1.5.0.
+   */
+  reReviewTriggers?: string[];
   /** Incremented by every write of the settings; sent back to have a stale write refused (409). */
   version: number;
   createdAt: string;
@@ -100,6 +105,8 @@ export interface RepoSettings {
   incremental?: boolean;
   /** Checking suggestions on or off; kept when left out. */
   checkSuggestions?: boolean;
+  /** The re-review triggers, once each (at most 10); kept when left out. */
+  reReviewTriggers?: string[];
   version?: number;
   [field: string]: unknown;
 }
@@ -362,6 +369,186 @@ export interface Job {
   incrementalCommits?: { sha: string; message: string }[] | null;
   /** Why a review that would have been incremental is a full one (a force-push, …). */
   fullReviewReason?: string | null;
+  /** What the agent said of the operator's earlier comments it was shown (API 1.5.0). */
+  previousComments?: CommentAssessment[] | null;
+}
+
+/** What the agent said of one of the operator's earlier inline comments (API 1.5.0). */
+export interface CommentAssessment {
+  /** GitHub's id of the comment that starts the thread. */
+  id: number;
+  addressed: boolean | "partial";
+  note: string;
+}
+
+/** Whose move a pull request in the inbox is, for the operator (API 1.5.0). */
+export type InboxState =
+  | "waitingForMe"
+  | "requested"
+  | "assigned"
+  | "mentioned"
+  | "waitingOnAuthor"
+  | "approved"
+  | "merged"
+  | "closed"
+  | "none";
+
+/** Why a pull request is in the state it is: what fired, who did it, and when. */
+export interface InboxReason {
+  kind: string;
+  at: string | null;
+  actor: string;
+  text: string;
+  url: string | null;
+}
+
+/** How many of the threads the operator started are in each status. */
+export interface ThreadCounts {
+  open: number;
+  replied: number;
+  outdated: number;
+  resolved: number;
+}
+
+/** A pull request in the inbox. */
+export interface InboxItem {
+  owner: string;
+  name: string;
+  number: number;
+  title: string;
+  author: string;
+  prState: "open" | "merged" | "closed" | string;
+  draft: boolean;
+  url: string;
+  headSha: string | null;
+  labels: PullLabel[];
+  /** The head's checks rolled up: `SUCCESS`, `FAILURE`, `PENDING`, `ERROR`, `EXPECTED`. */
+  ci: string | null;
+  openedAt: string | null;
+  updatedAt: string | null;
+  closedAt: string | null;
+  state: InboxState | string;
+  since: string | null;
+  reasons: InboxReason[];
+  requested: { login?: string; team?: string } | null;
+  assigned: boolean;
+  /** The operator's last review. */
+  lastReview: LastReview | null;
+  threads: ThreadCounts;
+  involvement: string[];
+  latestJob: InboxJob | null;
+  syncedAt: string | null;
+  dirty: boolean;
+  error: string | null;
+}
+
+export interface LastReview {
+  at: string;
+  state: string | null;
+  commit: string | null;
+  url: string | null;
+}
+
+/** A review job of a pull request, as the inbox names it. */
+export interface InboxJob {
+  id: string;
+  status: JobStatus | string;
+  kind: string;
+  headSha: string | null;
+  createdAt: string;
+  updatedAt: string;
+  postedUrl: string | null;
+}
+
+/** How far the inbox's sync has got with one repository. */
+export interface InboxRepo {
+  owner: string;
+  name: string;
+  searchedAt: string | null;
+  teams: string[];
+  teamsAt: string | null;
+  error: string | null;
+  resetAt: string | null;
+  reReviewTriggers: string[];
+}
+
+export interface Inbox {
+  /** The operator, or null when `DIFF_REVIEWER_GITHUB_LOGIN` is not set (and `note` says so). */
+  login: string | null;
+  items: InboxItem[];
+  repos: InboxRepo[];
+  note?: string;
+}
+
+/** One event of a pull request's timeline. */
+export interface TimelineEvent {
+  kind: string;
+  at: string;
+  actor: string;
+  id: number | null;
+  state: string | null;
+  commit: string | null;
+  label: string | null;
+  /** Whose review was requested or removed, or who was assigned. */
+  subject: string | null;
+  team: boolean;
+  body: string | null;
+  url: string | null;
+  /** Where a mention was: `description`, `comment`, `review`. */
+  place: string | null;
+  /** The job a review or comment the platform posted was. */
+  jobId: string | null;
+  /** A review of the operator's. */
+  mine: boolean;
+}
+
+export interface ThreadComment {
+  id: number;
+  author: string;
+  body: string;
+  at: string;
+  url: string;
+  /** GitHub's id of the review it was posted with. */
+  reviewId: number | null;
+}
+
+export type ThreadStatus = "open" | "replied" | "outdated" | "resolved";
+
+export interface ReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  originalLine: number | null;
+  resolved: boolean;
+  outdated: boolean;
+  resolvedBy: string | null;
+  comments: ThreadComment[];
+  truncated: boolean;
+  /** Started by the operator: only then are `status` and `assessment` set. */
+  mine: boolean;
+  status: ThreadStatus | null;
+  repliedBy: string | null;
+  assessment: (CommentAssessment & { jobId: string }) | null;
+}
+
+/** A pull request as its page shows it. */
+export interface InboxPull extends Omit<InboxItem, "threads"> {
+  events: TimelineEvent[];
+  threads: ReviewThread[];
+  jobs: InboxJob[];
+  truncated: boolean;
+  login: string | null;
+  reReviewTriggers: string[];
+}
+
+/** What changed since the operator's last review. */
+export interface PullChanges {
+  since: string;
+  head: string;
+  /** GitHub's comparison: `ahead`, or `diverged` after a force-push. */
+  status: string;
+  commits: { sha: string; message: string }[];
+  diff: string;
 }
 
 /** One sub-run of a fan-out review (API 0.7.0). */
@@ -948,6 +1135,17 @@ export const api = {
   /** One proposal, with its document, style notes and diff against its base. */
   proposal: (owner: string, name: string, id: string) =>
     request<RubricProposal>("GET", `${proposals(owner, name)}/${seg(id)}`),
+  /** The operator's inbox (API 1.5.0). */
+  inbox: () => request<Inbox>("GET", "/api/v1/inbox"),
+  /** A pull request of the inbox, with its timeline and threads. */
+  pull: (owner: string, name: string, number: number) =>
+    request<InboxPull>("GET", pulls(owner, name, number)),
+  /** The diff since the operator's last review of it. */
+  pullChanges: (owner: string, name: string, number: number) =>
+    request<PullChanges>("GET", `${pulls(owner, name, number)}/changes`),
+  /** Read the pull request from GitHub now. */
+  refreshPull: (owner: string, name: string, number: number) =>
+    request<InboxPull>("POST", `${pulls(owner, name, number)}/refresh`, {}),
   /** Cancel a pending, queued or running proposal job: it fails, and its run is cancelled. */
   cancelProposalJob: (owner: string, name: string, jobId: string) =>
     request<Job>("POST", `${proposals(owner, name)}/jobs/${seg(jobId)}/cancel`, {}),
@@ -959,6 +1157,10 @@ function rubrics(owner: string, name: string): string {
 
 function proposals(owner: string, name: string): string {
   return `/api/v1/repos/${seg(owner)}/${seg(name)}/proposals`;
+}
+
+function pulls(owner: string, name: string, number: number): string {
+  return `/api/v1/pulls/${seg(owner)}/${seg(name)}/${Math.trunc(number)}`;
 }
 
 function calibration(owner: string, name: string): string {

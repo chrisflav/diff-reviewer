@@ -77,6 +77,10 @@ It is built in milestones. The first six are here:
 - **Incremental re-review**: a new head of a pull request whose review was posted is reviewed for
   the changes since, with the posted review in the agent's context. See
   [Incremental re-review](#incremental-re-review).
+- **The inbox** (`/api/v1/inbox`, the front-end's landing page): every open pull request of a
+  registered repository the operator is involved in — whatever wrote their reviews — with its
+  lifecycle, whose move it is and why, and whether each of their inline comments was addressed.
+  See [The inbox](#the-inbox).
 - **A web front-end** (`web/`): sign in, register repositories, request a review, read a review,
   edit it, approve or reject it. Every write names the version of the job it was made on, so a
   stale page is refused rather than overwriting.
@@ -131,7 +135,7 @@ ignored.
 | `DIFF_REVIEWER_AGENT_TOKEN_FILE` | The bearer of `/api/agent/v1/` — every route but a rubric proposal's — and good for nothing else. Unset, those routes refuse everything. kleis holds it, never the agent. |
 | `DIFF_REVIEWER_PROPOSER_AGENT_TOKEN_FILE` | The bearer of a rubric proposal's agent routes (`/api/agent/v1/repos/{owner}/{name}/proposals/…`), and of nothing else: the agent token does not reach them, nor this one a pull request's. Unset, they refuse everything. kleis holds it, under an account of its own (see [Behind kleis](#behind-kleis)). |
 | `DIFF_REVIEWER_GITHUB_TOKEN_FILE` | The token for api.github.com: listing pull requests, reading one and its diff, posting reviews. Unset, there is no discovery, no diff and no posting. In production this is the placeholder `kleis` (see below). Also used by `diff-reviewer github`, which otherwise falls back to `gh auth token`. |
-| `DIFF_REVIEWER_GITHUB_LOGIN` | The GitHub login reviews are posted as. **Set it in production.** When a post's outcome is unknown, only reviews by this login count as the platform's: without it, anyone who writes a job's marker into a review of their own could make the platform record that job as posted (it logs this once). And on a pull request this login wrote, GitHub refuses an approval or a request for changes, so such a review is posted as a comment and the job's `postNote` says so. |
+| `DIFF_REVIEWER_GITHUB_LOGIN` | The GitHub login reviews are posted as, and whose reviews [the inbox](#the-inbox) follows (unset, it follows nobody). **Set it in production.** When a post's outcome is unknown, only reviews by this login count as the platform's: without it, anyone who writes a job's marker into a review of their own could make the platform record that job as posted (it logs this once). And on a pull request this login wrote, GitHub refuses an approval or a request for changes, so such a review is posted as a comment and the job's `postNote` says so. |
 | `DIFF_REVIEWER_GITHUB_API` | GitHub's API root, `https://api.github.com` by default. |
 | `DIFF_REVIEWER_RUBRICS_REPO` | The rubrics repository, `owner/name` (`chrisflav/review-rubrics`), read through the GitHub token: see [Rubrics](#rubrics). Unset, reviews have no rubric and there are no rubric proposals (it logs this once). |
 | `DIFF_REVIEWER_RUBRICS_BRANCH` | The branch whose head is the rubrics in use, and that rubric proposals' pull requests are opened into; `main` by default. |
@@ -490,6 +494,14 @@ The platform holds no real credential of GitHub, and agents hold none of the pla
   by reviewer needs kleis's `diff-reviewer-poster` grant at or after the change that allows this
   query for the repositories it lists (the query's `repo:` one of them, and the query of exactly
   this shape); with an older grant, import with `{"mode": "recent"}`, which needs nothing more.
+  [The inbox](#the-inbox) asks two more things, both reads: four searches of each registered
+  repository's open pull requests,
+  `GET /search/issues?q=repo:{owner}/{name} is:pr is:open {qualifier}:{login}&sort=updated&order=desc&per_page=100&page={n}`
+  with `{qualifier}` one of `reviewed-by`, `assignee`, `review-requested` and `mentions`, and
+  GraphQL queries, `POST /graphql`, of their lifecycle and of the operator's teams in the
+  repository's owner — never a mutation, which the platform refuses to send and kleis's grant
+  should refuse too. With a grant that allows neither, the inbox stays empty and says why on each
+  repository; the rest of the platform is unaffected.
 - **The rubrics repository.** The same token reads it, and opens rubric proposals' pull requests
   on it. A private one (`chrisflav/review-rubrics` is) needs the fine-grained PAT behind kleis to
   include it, with **Contents: read** — and, for proposals only, **Contents: write** and **Pull
@@ -1165,6 +1177,72 @@ one it follows.
 - **Off.** `PUT /api/v1/repos/{owner}/{name}` with `"incremental": false` reviews every head in
   full; it is on by default — repositories registered before it included — and kept by a write
   that leaves it out.
+
+## The inbox
+
+The platform is also where the operator keeps track of their own reviews, whoever wrote them:
+every review posted under their name (`DIFF_REVIEWER_GITHUB_LOGIN`), every pull request assigned
+to them or asking for their review, on every registered repository, and whose move each one is.
+
+- **Found by search.** Every 5 minutes, per registered repository, four searches of its open pull
+  requests: `reviewed-by`, `assignee`, `review-requested` (which GitHub takes to include requests
+  of a team the operator is in) and `mentions` of the operator. Whatever they find is kept,
+  backfill included: the first pass finds every open pull request the operator ever reviewed.
+  On mathlib4, with about 1500 open pull requests, that is the few dozen the operator is in, not
+  the rest.
+- **Read through GraphQL.** A pull request found is read with one GraphQL query per 10 of them:
+  its title, author, state, labels, heads, assignees and requested reviewers (people and teams),
+  the state of its head's checks, its review threads (up to 100, each with up to 50 comments, and
+  GitHub's `isResolved` and `isOutdated`), the last 100 events of its timeline — commits and
+  force-pushes, reviews by anyone, comments, review requests and their removal, labels added and
+  removed, assignments, merging and closing — and every review of the operator's apart from those.
+  A query of 10 pull requests costs GitHub about 10 points of the 5000 an hour. The operator's
+  teams are read once a day, with a query of their own: a token without `read:org` sees none, and
+  then a review requested of a team is not taken for the operator's.
+- **Incremental.** A pull request is read again only when a search gives it a later `updated_at`
+  than the one it was read at, and every 6 hours anyway — a thread resolved does not move it. One
+  no search finds any longer is read once more, to see whether it was merged or closed; it is kept,
+  marked so, under *recently closed* for 14 days. At most 50 pull requests are read a pass.
+- **Within GitHub's limits.** The token is shared with orchestra. The search is not asked anything
+  once its 30 requests a minute are used up, and GraphQL not once fewer than `--github-reserve`
+  points are left; a refusal for a rate limit ends the pass, and the repository says why and until
+  when (`GET /api/v1/inbox`'s `repos`).
+- **Whose move.** Computed when read, from what was kept: a pull request merged or closed is that.
+  One the operator never reviewed is *requested* when their review is requested now (directly or
+  of a team of theirs), else *assigned*, else *mentioned*. One they reviewed is *waiting for me*
+  when one of the repository's **re-review triggers** fired after their last review, each on what
+  somebody else did: `mention` (they are mentioned, in a comment, a review or the description),
+  `reRequest` (their review is requested again — GitHub drops a request when its reviewer reviews,
+  so one standing now was made since), `newCommits` (the head is not the commit they last
+  reviewed) and `labelRemoved:<label>` (the label was removed, and is not back). Otherwise it is
+  *approved* when their last review approved, and *waiting on author* when it did not. Each state
+  says why: "label awaiting-author removed by X", "review re-requested by X", "mentioned by X in a
+  comment", with when.
+- **Per repository.** `reReviewTriggers` in the repository's settings (`PUT
+  /api/v1/repos/{owner}/{name}`, and the settings page), `["mention", "reRequest"]` by default.
+  For mathlib4, whose reviewers mark a pull request `awaiting-author` and whose authors remove the
+  label once done: `["labelRemoved:awaiting-author"]`, with `mention` and `reRequest` beside it if
+  wanted.
+- **Was it addressed?** Each review thread the operator started is `resolved` (GitHub's
+  `isResolved`), `outdated` (the lines it was on changed), `replied` (the last word in it is
+  somebody else's) or `open`; the inbox counts the open ones and the pull request's page shows each
+  under the review it was in. An agent reviewing a pull request the operator reviewed before is
+  shown their comments that are not resolved (`agent show`'s `previousComments`) and asked to say
+  of each whether the code it reviews addresses it — `true`, `false` or `"partial"`, with a note —
+  in its submission's `previousComments`; the platform checks each against what it was shown and
+  keeps them on the job (`previousComments`), and the pull request's page shows the latest beside
+  each thread. A [fan-out](#fan-out)'s general sub-run reports them; a category's is shown none.
+- **The pages.** The inbox is the front-end's landing page, with a tab for each state; a pull
+  request's page (`/pulls/{owner}/{name}/{number}`) has its lifecycle, the operator's reviews and
+  the platform's set apart and linked to their jobs, their threads with what became of each, the
+  diff since their last review, and a button for an agent's review. The routes:
+  `GET /api/v1/inbox`, `GET /api/v1/pulls/{owner}/{name}/{number}` (and `…/changes`, the diff since
+  the operator's last review), and `POST …/refresh`, which reads the pull request now, whether or
+  not the inbox has it yet.
+- **Its limits.** The timeline is the last 100 events: an older one is not shown, and a trigger
+  whose event is older than that is missed, but for the operator's own reviews, which are read
+  apart. A thread with more than 50 comments is read in part. Mentions are found by `@login` in
+  what was written, so a team's mention is not one.
 
 ## Tests
 

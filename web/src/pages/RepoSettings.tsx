@@ -4,6 +4,7 @@ import { api, ApiError, UnauthorizedError, type PostingMode, type Repo } from ".
 import { proposalsPath } from "../proposals";
 import {
   addLogins,
+  addTrigger,
   evalShareProblem,
   formOf,
   formProblem,
@@ -14,6 +15,7 @@ import {
   resolveRepoConflict,
   sameForm,
   saveRefusal,
+  triggerLabel,
   type RepoConflict,
   type RepoForm,
   type RepoPicks,
@@ -96,6 +98,9 @@ function RepoSettingsView({
   const [busy, setBusy] = useState(false);
   const [login, setLogin] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [trigger, setTrigger] = useState("");
+  const [label, setLabel] = useState("");
+  const [triggerError, setTriggerError] = useState<string | null>(null);
   const [memoryOnly, setMemoryOnly] = useState(false);
   const [offer, setOffer] = useState<StashedRepo | null>(() => {
     const s = unstashRepo(key);
@@ -277,6 +282,22 @@ function RepoSettingsView({
     setLoginError(null);
     setLogin("");
     change((f) => ({ ...f, trustedReviewers: r.list }));
+  };
+
+  const addTriggerOf = (e: FormEvent) => {
+    e.preventDefault();
+    const r = addTrigger(
+      form.reReviewTriggers,
+      trigger === "labelRemoved" ? `labelRemoved:${label}` : trigger,
+    );
+    if ("problem" in r) {
+      setTriggerError(r.problem);
+      return;
+    }
+    setTriggerError(null);
+    setTrigger("");
+    setLabel("");
+    change((f) => ({ ...f, reReviewTriggers: r.list }));
   };
 
   const problem = formProblem(form);
@@ -464,6 +485,80 @@ function RepoSettingsView({
       {loginError !== null && (
         <p id="login-error" className="error small-text" role="alert">
           {loginError}
+        </p>
+      )}
+
+      <h2 id="triggers-h">Re-review triggers</h2>
+      <p className="mute small-text">
+        What puts a pull request you reviewed back under <Link to="/">Waiting for me</Link> in the
+        inbox, each on what somebody else did after your last review. With none, a pull request
+        you reviewed waits on its author until you review it again.
+      </p>
+      {!("reReviewTriggers" in repo) ? (
+        <p className="mute">The server does not have re-review triggers (API 1.5.0).</p>
+      ) : form.reReviewTriggers.length === 0 ? (
+        <p className="mute">None.</p>
+      ) : (
+        <ul className="logins" aria-labelledby="triggers-h">
+          {form.reReviewTriggers.map((t) => (
+            <li key={t}>
+              <span className="data">{t}</span> <span className="mute">— {triggerLabel(t)}</span>
+              <button
+                type="button"
+                className="ghost small"
+                disabled={!editable}
+                aria-label={`Remove ${t}`}
+                onClick={() =>
+                  change((f) => ({
+                    ...f,
+                    reReviewTriggers: f.reReviewTriggers.filter((x) => x !== t),
+                  }))
+                }
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {"reReviewTriggers" in repo && (
+        <form className="inline" onSubmit={addTriggerOf}>
+          <select
+            aria-label="Trigger to add"
+            value={trigger}
+            disabled={!editable}
+            onChange={(e) => {
+              setTrigger(e.target.value);
+              setTriggerError(null);
+            }}
+          >
+            <option value="">Trigger…</option>
+            <option value="mention">mention — they are mentioned</option>
+            <option value="reRequest">reRequest — their review is requested again</option>
+            <option value="newCommits">newCommits — new commits are pushed</option>
+            <option value="labelRemoved">labelRemoved — a label is removed</option>
+          </select>
+          {trigger === "labelRemoved" && (
+            <input
+              aria-label="Label"
+              placeholder="label, e.g. awaiting-author"
+              className="data"
+              value={label}
+              disabled={!editable}
+              onChange={(e) => {
+                setLabel(e.target.value);
+                setTriggerError(null);
+              }}
+            />
+          )}
+          <button type="submit" disabled={!editable || trigger === ""}>
+            Add
+          </button>
+        </form>
+      )}
+      {triggerError !== null && (
+        <p className="error small-text" role="alert">
+          {triggerError}
         </p>
       )}
 

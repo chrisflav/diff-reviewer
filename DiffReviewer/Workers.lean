@@ -5,6 +5,7 @@ import DiffReviewer.Diff
 import DiffReviewer.Calibration
 import DiffReviewer.Proposal
 import DiffReviewer.Fanout
+import DiffReviewer.InboxSync
 
 open Lean (Json)
 
@@ -33,6 +34,8 @@ What `serve` does without being asked, on a loop every `--interval` seconds (`st
     scored (`Calibration.scorePending`).
   * **rubric proposals** — each pending proposal's pull request opened on the rubrics repository,
     and followed: merged, accepted; closed, rejected (`Proposal.followPulls`).
+  * **the inbox** — the pull requests the operator (`DIFF_REVIEWER_GITHUB_LOGIN`) is involved in,
+    found by searches and their lifecycle read through GraphQL (`InboxSync.step`).
   * **settling** — every claim to post older than its window is settled as
     `POST /api/v1/jobs/{id}/reconcile` would settle it (`settleClaims`): a post whose outcome was
     unknown is not left holding its job until a person looks, which in a `direct` repository
@@ -138,6 +141,15 @@ structure Limits where
   githubReserve : Nat := 500
   /-- New rubric proposal jobs a person may ask for per repository in 24 hours. -/
   maxProposalsPerDay : Nat := 2
+  /-- Seconds between the inbox's searches of a repository (`DiffReviewer.InboxSync`). -/
+  inboxSearchSeconds : Nat := 300
+  /-- Pull requests the inbox reads through GraphQL in one pass, over all repositories. -/
+  inboxPullsPerPass : Nat := 50
+
+/-- How the inbox is kept under `limits`, for the operator `login`. -/
+def Limits.inbox (l : Limits) (login : String) : InboxSync.Settings :=
+  { login, searchSeconds := l.inboxSearchSeconds, perPass := l.inboxPullsPerPass
+  , reserve := l.githubReserve }
 
 structure Services where
   github    : Option GitHub.Client
@@ -703,7 +715,7 @@ def DiffError.message : DiffError → String
 
 /-- The diff of `base...head` of `owner/name`, from the cache or from GitHub, then cached; past
     `maxDiffBytes` it is refused. -/
-private def fetchDiff (s : Services) (owner name base head : String) :
+def fetchDiff (s : Services) (owner name base head : String) :
     IO (Except DiffError String) := do
   if let some d ← Platform.cachedDiff owner name base head then return .ok d
   let some gh := s.github | return .error .unavailable
@@ -1641,12 +1653,18 @@ def tick (s : Services) : IO Unit := do
     if let some (gh, src) := s.rubricsAt then Rubrics.refresh gh src s.logOnce
   let proposals : IO Unit := do
     if let some (gh, src) := s.rubricsAt then Proposal.followPulls gh src s.logOnce
+  let inbox : IO Unit := do
+    let some gh := s.github | return
+    let some login := s.limits.githubLogin
+      | s.logOnce "inbox-no-login" "DIFF_REVIEWER_GITHUB_LOGIN is not set: the inbox has nobody's \
+reviews to follow, and is not kept"
+    InboxSync.step gh s.log (s.limits.inbox login)
   for (what, step) in [("following the rubrics", rubrics), ("discovery", discover s),
                        ("queueing", queuePending s),
                        ("queueing sub-runs", queueRetries s), ("following", follow s),
                        ("following sub-runs", followSubRuns s), ("settling claims", settleClaims s),
                        ("calibration", calibrate), ("rubric proposals", proposals),
-                       ("labels", fillLabels s), ("pruning diffs", prune)] do
+                       ("labels", fillLabels s), ("inbox", inbox), ("pruning diffs", prune)] do
     try step catch e => s.log s!"{what}: {e}"
 
 /-- Run `tick` every `interval` seconds, on a thread of its own, for as long as the process. A pass
