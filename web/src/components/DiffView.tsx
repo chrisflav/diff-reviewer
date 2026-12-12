@@ -507,8 +507,10 @@ function useHighlight(file: DiffFile): (Token[] | null)[][] | null {
       closed.abort();
     };
   }, [file, lang]);
-  // Tokens of an earlier version of the file are not this one's.
-  return tokens !== null && tokens.of === file ? tokens.lines : null;
+  // Tokens of an earlier version of the file are not this one's; this one's, read before, are
+  // drawn at once.
+  if (tokens !== null && tokens.of === file) return tokens.lines;
+  return lang === null ? null : cachedHighlight(file);
 }
 
 /** A line's text as highlighted, each token an element whose text React escapes. */

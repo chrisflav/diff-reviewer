@@ -88,10 +88,10 @@ export function hunkSides(h: Hunk): { old: Side; new: Side } {
 
 /**
  * `tokens` if they are exactly `text` (without a CRLF file's carriage return), else null: a line
- * is never drawn other than it reads.
+ * is never drawn other than it reads. The worker sends null for a line it has nothing to colour.
  */
-export function checked(tokens: Token[] | undefined, text: string): Token[] | null {
-  if (tokens === undefined) return null;
+export function checked(tokens: Token[] | null | undefined, text: string): Token[] | null {
+  if (tokens == null) return null;
   return tokens.map((t) => t.content).join("") === withoutCr(text) ? tokens : null;
 }
 
@@ -116,7 +116,7 @@ export interface WorkerLike {
 }
 
 export type Outcome =
-  | { kind: "tokens"; tokens: Token[][][] }
+  | { kind: "tokens"; tokens: (Token[] | null)[][] }
   /** Past the budget: the file is plain. */
   | { kind: "timeout" }
   /** The worker or a grammar did not load, or the grammar threw: tried again later. */
@@ -227,7 +227,7 @@ export class WorkerPool {
         } else if (r.kind === "tokens") {
           this.failures.delete(lang);
           settle({ kind: "tokens", tokens: r.tokens });
-        } else settle(this.failed(lang));
+        } else settle(r.core === true ? this.workerFailed() : this.failed(lang));
       };
       w.postMessage({ id, lang, texts });
     });

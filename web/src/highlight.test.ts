@@ -13,7 +13,15 @@ import {
   type Token,
   type WorkerLike,
 } from "./highlight";
-import { handle, MAX_LINE_LENGTH, prelude, type Reply, type Request } from "./highlightCore";
+import {
+  handle,
+  highlighter,
+  MAX_LINE_LENGTH,
+  prelude,
+  tokenizeSide,
+  type Reply,
+  type Request,
+} from "./highlightCore";
 
 /** A worker in this thread, answering as `highlight.worker.ts` does; counts what it is asked. */
 function inProcess(asked: Request[] = []): WorkerLike {
@@ -157,6 +165,19 @@ describe("checked", () => {
     expect(checked(t, "def x\r")).toBe(t);
     expect(checked(t, "def y")).toBeNull();
     expect(checked(undefined, "def x")).toBeNull();
+    expect(checked(null, "def x")).toBeNull();
+  });
+});
+
+describe("tokenizeSide", () => {
+  it("has no tokens for a line it skips, nor for one with nothing to colour", async () => {
+    const long = `const a = "${"x".repeat(MAX_LINE_LENGTH)}";`;
+    const ts = tokenizeSide(await highlighter("typescript"), "typescript", `const a = 1;\n${long}`);
+    expect(ts[0]).not.toBeNull();
+    expect(ts[1]).toBeNull();
+    const md = tokenizeSide(await highlighter("markdown"), "markdown", "# A title\nplain words");
+    expect(md[0]).not.toBeNull();
+    expect(md[1]).toBeNull();
   });
 });
 
@@ -371,6 +392,35 @@ describe("WorkerPool", () => {
     expect(cachedHighlight(f)?.[0]?.[0]).toBeNull();
     await highlightFile(f, "markdown", p);
     expect(made.n).toBe(2);
+  });
+
+  it("waits for every language when the highlighter's core did not load", async () => {
+    let now = 0;
+    const asked: string[] = [];
+    const p = new WorkerPool(
+      () => {
+        const w: WorkerLike = {
+          onmessage: null,
+          onerror: null,
+          postMessage(req: Request) {
+            asked.push(req.lang);
+            const r: Reply = { id: req.id, kind: "failed", error: "offline", core: true };
+            setTimeout(() => w.onmessage?.({ data: r }));
+          },
+          terminate() {},
+        };
+        return w;
+      },
+      2000,
+      30000,
+      () => now,
+    );
+    expect((await p.run("lean", ["x"])).kind).toBe("failed");
+    expect((await p.run("typescript", ["x"])).kind).toBe("failed");
+    expect(asked).toEqual(["lean"]);
+    now = 2001;
+    await p.run("typescript", ["x"]);
+    expect(asked).toEqual(["lean", "typescript"]);
   });
 
   it("waits for every language when the worker itself failed before it loaded", async () => {

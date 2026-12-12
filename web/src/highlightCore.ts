@@ -70,8 +70,8 @@ const leanMarkdown = {
 let core: Promise<HighlighterCore> | null = null;
 const loaded = new Map<Lang, Promise<void>>();
 
-/** The highlighter with `lang` loaded. A load that failed is tried again on the next call. */
-export async function highlighter(lang: Lang): Promise<HighlighterCore> {
+/** The highlighter, no grammar loaded. A load that failed is tried again on the next call. */
+export function highlighterCore(): Promise<HighlighterCore> {
   core ??= (async () => {
     const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, light, dark] =
       await Promise.all([
@@ -89,7 +89,12 @@ export async function highlighter(lang: Lang): Promise<HighlighterCore> {
     core = null;
     throw e;
   });
-  const h = await core;
+  return core;
+}
+
+/** The highlighter with `lang` loaded. A load that failed is tried again on the next call. */
+export async function highlighter(lang: Lang): Promise<HighlighterCore> {
+  const h = await highlighterCore();
   let load = loaded.get(lang);
   if (load === undefined) {
     load = (async () => {
@@ -122,6 +127,11 @@ const blockComments: Partial<Record<Lang, { open: string; close: string; quotes:
  * opening or closing inside a string on its line is not one; a string over several lines is not
  * seen. A line the tokenizer skips (`MAX_LINE_LENGTH` or longer) is skipped here too. It runs in
  * the worker, under the file's time budget.
+ *
+ * It is a guess, and knows no more of the language than that: a line comment (`-- -/`, `// *\/`)
+ * is read as code, and a character literal holding a quote (Lean's `'"'`) as the start of a
+ * string. Either may open a block comment that is not there, or miss one that is, for the side of
+ * one hunk; the tokens still read as the line does.
  */
 export function prelude(lang: Lang, lines: string[]): string | null {
   const c = blockComments[lang];
@@ -169,12 +179,26 @@ export function tokenize(h: HighlighterCore, lang: Lang, text: string): Token[][
 
 /**
  * The tokens of each line of `text`, one side of a hunk, read after its prelude when it starts
- * inside a block comment.
+ * inside a block comment; null for a line with nothing to colour (one the tokenizer skips, at
+ * `MAX_LINE_LENGTH` or longer, or whose tokens have no colour), which the page draws as plain
+ * text rather than as spans that would only cost it a layout.
  */
-export function tokenizeSide(h: HighlighterCore, lang: Lang, text: string): Token[][] {
-  const p = prelude(lang, text.split("\n"));
-  if (p === null) return tokenize(h, lang, text);
-  return tokenize(h, lang, `${p}\n${text}`).slice(1);
+export function tokenizeSide(h: HighlighterCore, lang: Lang, text: string): (Token[] | null)[] {
+  const lines = text.split("\n");
+  const p = prelude(lang, lines);
+  const tokens =
+    p === null ? tokenize(h, lang, text) : tokenize(h, lang, `${p}\n${text}`).slice(1);
+  // The themes' text colours: a token of them, or of none, is coloured as plain text is.
+  const light = h.getTheme(LIGHT_THEME).fg.toLowerCase();
+  const dark = h.getTheme(DARK_THEME).fg.toLowerCase();
+  const plain = (k: Token) =>
+    (k.light === undefined || k.light.toLowerCase() === light) &&
+    (k.dark === undefined || k.dark.toLowerCase() === dark) &&
+    !k.italic &&
+    !k.bold;
+  return tokens.map((t, i) =>
+    (lines[i] ?? "").length >= MAX_LINE_LENGTH || t.every(plain) ? null : t,
+  );
 }
 
 /**
@@ -189,15 +213,22 @@ export interface Request {
 
 /**
  * What the worker answers: `loaded` once the grammar is (the time budget starts then), then the
- * tokens of each text, or why there are none.
+ * tokens of each text, or why there are none: `core` when the highlighter itself did not load,
+ * which no language can do without.
  */
 export type Reply =
   | { id: number; kind: "loaded" }
-  | { id: number; kind: "tokens"; tokens: Token[][][] }
-  | { id: number; kind: "failed"; error: string };
+  | { id: number; kind: "tokens"; tokens: (Token[] | null)[][] }
+  | { id: number; kind: "failed"; error: string; core?: boolean };
 
 /** The worker's answer to `req`, through `post`. */
 export async function handle(req: Request, post: (r: Reply) => void): Promise<void> {
+  try {
+    await highlighterCore();
+  } catch (e) {
+    post({ id: req.id, kind: "failed", error: String(e), core: true });
+    return;
+  }
   let h: HighlighterCore;
   try {
     h = await highlighter(req.lang);
@@ -207,7 +238,7 @@ export async function handle(req: Request, post: (r: Reply) => void): Promise<vo
   }
   post({ id: req.id, kind: "loaded" });
   // A grammar that throws on a text is the file's failure, at once, not a stall to the budget.
-  let tokens: Token[][][];
+  let tokens: (Token[] | null)[][];
   try {
     tokens = req.texts.map((t) => tokenizeSide(h, req.lang, t));
   } catch (e) {
