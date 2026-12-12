@@ -994,7 +994,8 @@ follow")])
 private def withTracked (owner name number : String)
     (k : Repo → List String → Inbox.Tracked → IO Reply) : IO Reply :=
   withRepo owner name fun repo => do
-    let some n := number.toNat? | return .error s!"'{number}' is not a pull request number" .badRequest
+    let some n := number.toNat?
+      | return .error s!"'{number}' is not a pull request number" .badRequest
     let some t ← Inbox.find repo.owner repo.name n
       | return .error s!"{repo.slug}#{n} is not in the inbox; refresh it to read it from GitHub"
           .notFound
@@ -1042,7 +1043,8 @@ private def changesReply (st : State) (owner name number : String) : IO Reply :=
     whether or not the inbox has it yet, and answer it as `GET` does. -/
 private def refreshReply (st : State) (owner name number : String) : IO Reply :=
   withRepo owner name fun repo => do
-    let some n := number.toNat? | return .error s!"'{number}' is not a pull request number" .badRequest
+    let some n := number.toNat?
+      | return .error s!"'{number}' is not a pull request number" .badRequest
     unless 1 ≤ n && n ≤ maxPrNumber do
       return .error s!"'{number}' is not a pull request number" .badRequest
     let some gh := st.services.github

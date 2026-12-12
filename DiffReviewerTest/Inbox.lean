@@ -183,7 +183,8 @@ def triggersFireAfterTheLastReview : Test := do
 def theLastReviewCounts : Test := do
   let first := reviewNode 1 tReview me
   let again := reviewNode 2 tLater me
-  let reviewedAgain := prNode (timeline := [first, labelNode tAfter "alice" "awaiting-author", again])
+  let reviewedAgain :=
+    prNode (timeline := [first, labelNode tAfter "alice" "awaiting-author", again])
   -- The timeline's page holds only what came after; the operator's reviews are read apart.
   let offPage := prNode (timeline := [labelNode tAfter "alice" "awaiting-author"])
     (mine := [first]) (timelineTotal := some 300)
@@ -194,7 +195,8 @@ def theLastReviewCounts : Test := do
                                                     commentNode 5 tAfter "bob" "@chrisflav"])
   let merged := prNode (state := "MERGED") (timeline := [first, mergedNode tAfter "bob"])
   let st := statusOf both (awaiting ++ [.mention])
-  return checkEq (stateOf reviewedAgain awaiting) "waitingOnAuthor" "a trigger before the last review"
+  return checkEq (stateOf reviewedAgain awaiting) "waitingOnAuthor"
+      "a trigger before the last review"
     ++ checkEq (stateOf offPage awaiting) "waitingForMe" "a review off the timeline's page"
     ++ check ((tracked offPage).toOption.any (·.truncated)) "a timeline read in part says so"
     ++ checkEq ((st.map (·.reasons.map (·.kind))).getD #[]) #["mention", "labelRemoved"]
@@ -221,11 +223,13 @@ def threadsSayWhatBecameOfThem : Test := do
     let st := t.threads.map (Inbox.threadStatus me ·)
     return checkEq st #[some ("replied", some "alice"), some ("resolved", some "alice"),
                         some ("outdated", none), some ("open", none), none] "the statuses"
-      ++ checkEq (Inbox.threadCounts me t) { open_ := 1, replied := 1, outdated := 1, resolved := 1 }
+      ++ checkEq (Inbox.threadCounts me t)
+          { open_ := 1, replied := 1, outdated := 1, resolved := 1 }
           "the counts"
       ++ checkEq (Inbox.offeredIds me t) [101, 104, 105] "what the agent is shown"
       ++ checkEq ((Inbox.previousComments me t).map
-          (·.getObjValAs? String "status" |>.toOption)) #[some "replied", some "outdated", some "open"]
+          (·.getObjValAs? String "status" |>.toOption))
+          #[some "replied", some "outdated", some "open"]
           "with their statuses"
 
 /-- The agent's report on earlier comments is checked against what it was shown. -/
@@ -242,7 +246,8 @@ def assessmentsAreChecked : Test := do
     ++ check (bad s!"[\{\"id\": 101, \"addressed\": true, \"note\": \"{"".pushn 'x' 2001}\"}]")
         "a note too long"
     ++ check (bad "{\"id\": 101}") "not an array"
-    ++ checkEq ((Inbox.assessmentsOfRaw (some "[{\"id\": 101, \"addressed\": false, \"note\": \"n\"}]"))
+    ++ checkEq ((Inbox.assessmentsOfRaw
+          (some "[{\"id\": 101, \"addressed\": false, \"note\": \"n\"}]"))
         |>.map (·.toJson.compress)) #["{\"addressed\":false,\"id\":101,\"note\":\"n\"}"]
         "read back as written"
 
@@ -297,7 +302,8 @@ def triggersAreNamed : Test := do
         "what this build does not know is left out"
     ++ checkEq ((Trigger.labelRemoved "x").toString) "labelRemoved:x" "named back"
 
-/-- Only a query is sent; GitHub's errors are read as the errors they are. -/
+/-- Only a query is sent; GitHub's errors are read as the errors they are; the search names the
+    repository and the operator in lower case. -/
 def graphqlIsReadOnly : Test := do
   let ans (s : String) := GitHub.GraphqlAnswer.ofBody s
   return check (GitHub.graphqlQuery? "query($n: Int!) { a }").isSome "a query"
@@ -314,6 +320,8 @@ def graphqlIsReadOnly : Test := do
         matches .error (.definite _)) "errors without data"
     ++ checkEq ((ans "{\"data\": {\"a\": 1}, \"errors\": [{\"message\": \"partly\"}]}").toOption.map
         (·.errors)) (some #["partly"]) "data with errors"
+    ++ checkEq (GitHub.involvedQuery "Acme" "Widgets" "reviewed-by" "ChrisFlav")
+        "repo:acme/widgets is:pr is:open reviewed-by:chrisflav" "the search, in lower case"
 
 /-! ## The sync, against a fake GitHub -/
 
@@ -417,7 +425,8 @@ def theSyncKeepsTheInbox : Test := withTempDb do
   let limitedSync ← Inbox.findSync "acme" "widgets"
   InboxSync.step gh log settings
   let waited ← f.searches.get
-  return checkEq (first.map (·.qsort (· < ·))) #[#[10, 11, 12]] "the first pass: one query of all three"
+  return checkEq (first.map (·.qsort (· < ·))) #[#[10, 11, 12]]
+      "the first pass: one query of all three"
     ++ checkEq ((rows.map (·.number)).qsort (· < ·)) #[10, 11, 12] "three kept"
     ++ checkEq ((row 11).map (·.involvement)) (some ["reviewed", "mentioned"]) "found as"
     ++ checkEq sync.teams ["acme/reviewers"] "the operator's teams, in lower case"

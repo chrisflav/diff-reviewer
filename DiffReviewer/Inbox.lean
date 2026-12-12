@@ -143,7 +143,8 @@ def ThreadComment.toJson (c : ThreadComment) : Json :=
 
 def ThreadComment.ofJson? (j : Json) : Option ThreadComment := do
   return { id := ← nat? j "id", author := (str? j "author").getD "", body := (str? j "body").getD ""
-         , time := (str? j "at").getD "", url := (str? j "url").getD "", reviewId := nat? j "reviewId" }
+         , time := (str? j "at").getD "", url := (str? j "url").getD ""
+         , reviewId := nat? j "reviewId" }
 
 /-- A review thread: inline comments on one place of the diff, the first one starting it. -/
 structure Thread where
@@ -300,24 +301,53 @@ def pullFragment : String :=
   headRefOid baseRefOid
   labels(first: 30) { nodes { name color description } }
   assignees(first: 20) { nodes { login } }
-  reviewRequests(first: 30) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { combinedSlug } } } }
+  reviewRequests(first: 30) {
+    nodes { requestedReviewer { __typename ... on User { login } ... on Team { combinedSlug } } }
+  }
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
-  mine: reviews(last: 50, author: $login) { nodes { databaseId state submittedAt body url commit { oid } author { login } } }
-  reviewThreads(first: 100) { totalCount nodes { id isResolved isOutdated path line originalLine resolvedBy { login }
-    comments(first: 50) { totalCount nodes { databaseId author { login } body createdAt url pullRequestReview { databaseId } } } } }
-  timelineItems(last: 100, itemTypes: [PULL_REQUEST_COMMIT, PULL_REQUEST_REVIEW, ISSUE_COMMENT, REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT, LABELED_EVENT, UNLABELED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+  mine: reviews(last: 50, author: $login) {
+    nodes { databaseId state submittedAt body url commit { oid } author { login } }
+  }
+  reviewThreads(first: 100) {
+    totalCount
+    nodes {
+      id isResolved isOutdated path line originalLine resolvedBy { login }
+      comments(first: 50) {
+        totalCount
+        nodes { databaseId author { login } body createdAt url pullRequestReview { databaseId } }
+      }
+    }
+  }
+  timelineItems(last: 100, itemTypes: [PULL_REQUEST_COMMIT, PULL_REQUEST_REVIEW, ISSUE_COMMENT,
+      REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT, LABELED_EVENT, UNLABELED_EVENT,
+      ASSIGNED_EVENT, UNASSIGNED_EVENT, MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT,
+      HEAD_REF_FORCE_PUSHED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
     totalCount
     nodes {
       __typename
-      ... on PullRequestCommit { commit { oid messageHeadline committedDate author { user { login } } } }
-      ... on PullRequestReview { databaseId state submittedAt body url commit { oid } author { login } }
+      ... on PullRequestCommit {
+        commit { oid messageHeadline committedDate author { user { login } } }
+      }
+      ... on PullRequestReview {
+        databaseId state submittedAt body url commit { oid } author { login }
+      }
       ... on IssueComment { databaseId body createdAt url author { login } }
-      ... on ReviewRequestedEvent { createdAt actor { login } requestedReviewer { __typename ... on User { login } ... on Team { combinedSlug } } }
-      ... on ReviewRequestRemovedEvent { createdAt actor { login } requestedReviewer { __typename ... on User { login } ... on Team { combinedSlug } } }
+      ... on ReviewRequestedEvent {
+        createdAt actor { login }
+        requestedReviewer { __typename ... on User { login } ... on Team { combinedSlug } }
+      }
+      ... on ReviewRequestRemovedEvent {
+        createdAt actor { login }
+        requestedReviewer { __typename ... on User { login } ... on Team { combinedSlug } }
+      }
       ... on LabeledEvent { createdAt actor { login } label { name } }
       ... on UnlabeledEvent { createdAt actor { login } label { name } }
-      ... on AssignedEvent { createdAt actor { login } assignee { __typename ... on User { login } } }
-      ... on UnassignedEvent { createdAt actor { login } assignee { __typename ... on User { login } } }
+      ... on AssignedEvent {
+        createdAt actor { login } assignee { __typename ... on User { login } }
+      }
+      ... on UnassignedEvent {
+        createdAt actor { login } assignee { __typename ... on User { login } }
+      }
       ... on MergedEvent { createdAt actor { login } commit { oid } }
       ... on ClosedEvent { createdAt actor { login } }
       ... on ReopenedEvent { createdAt actor { login } }
@@ -329,7 +359,9 @@ def pullFragment : String :=
 }"
 
 /-- The query of pull requests `numbers` of a repository, one alias each (`p0`, `p1`, …), and of
-    what the query cost; its variables are `pullsVariables`. -/
+    what the query cost; its variables are `pullsVariables`, in lower case. kleis's
+    `diff-reviewer-poster` grant allows this document (and `teamsQuery`) and no other, token by
+    token: a change to either needs the grant changed with it. -/
 def pullsQuery (count : Nat) : String :=
   let vars := ", ".intercalate ((List.range count).map (s!"$n{·}: Int!"))
   let aliases := "\n".intercalate ((List.range count).map fun i =>
@@ -343,7 +375,8 @@ def pullsQuery (count : Nat) : String :=
 {pullFragment}"
 
 def pullsVariables (owner name login : String) (numbers : Array Nat) : Json :=
-  .mkObj ([("owner", (owner : Json)), ("name", name), ("login", login)] ++
+  .mkObj ([("owner", (owner.toLower : Json)), ("name", name.toLower),
+           ("login", login.toLower)] ++
     (numbers.toList.zipIdx.map fun (n, i) => (s!"n{i}", (n : Json))))
 
 /-- The query of the teams of organization `$org` that `$login` is a member of. A token that may
@@ -380,7 +413,8 @@ private def reviewEvent? (n : Json) : Option Event := do
   guard (state != some "PENDING")
   let body := (str? n "body").getD ""
   return { kind := "review", time, actor := (login? n "author").getD "", id := nat? n "databaseId"
-         , state, commit := ((n.getObjVal? "commit").toOption.bind (str? · "oid")).map String.toLower
+         , state
+         , commit := ((n.getObjVal? "commit").toOption.bind (str? · "oid")).map String.toLower
          , body := shownBody body, url := str? n "url", jobId := jobOfBody body }
 
 /-- The events of a timeline node, as `pullFragment` reads it: the event itself, and a mention of

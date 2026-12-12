@@ -192,8 +192,9 @@ def refreshTeams (gh : GitHub.Client) (settings : Settings) (sync : Inbox.SyncSt
   let cutoff := isoOfEpoch (now - settings.teamsSeconds)
   if sync.teamsAt.any (· ≥ cutoff) then return sync
   match ← gh.graphql Inbox.teamsQuery
-      (.mkObj [("org", sync.owner), ("login", settings.login)]) with
-  | .ok a => return { sync with teams := Inbox.teamsOfAnswer a.data, teamsAt := some (isoOfEpoch now) }
+      (.mkObj [("org", sync.owner.toLower), ("login", settings.login.toLower)]) with
+  | .ok a =>
+    return { sync with teams := Inbox.teamsOfAnswer a.data, teamsAt := some (isoOfEpoch now) }
   -- A person's account, or a token that may not read the organization's teams: none.
   | .error (.definite _) => return { sync with teams := [], teamsAt := some (isoOfEpoch now) }
   | .error _ => return sync

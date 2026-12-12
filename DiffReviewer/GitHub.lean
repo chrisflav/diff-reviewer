@@ -464,9 +464,10 @@ def searchReviewedPath (owner name login : String) (before : Option String) (pag
 
 /-- The search of the open pull requests of `owner/name` in which `qualifier` (`reviewed-by`,
     `assignee`, `review-requested`, `mentions`) names `login`: how the inbox finds the pull
-    requests the operator is involved in. -/
+    requests the operator is involved in. In lower case, as GitHub compares them and as a kleis
+    grant that allows this query of exactly this shape compares it with its list. -/
 def involvedQuery (owner name qualifier login : String) : String :=
-  s!"repo:{owner}/{name} is:pr is:open {qualifier}:{login}"
+  s!"repo:{owner.toLower}/{name.toLower} is:pr is:open {qualifier}:{login.toLower}"
 
 /-- The path of page `page` of the search `query` of pull requests, most recently updated first,
     100 a page. -/
