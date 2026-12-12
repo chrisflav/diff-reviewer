@@ -1,0 +1,197 @@
+import { describe, expect, it } from "vitest";
+import {
+  accept,
+  agentSummaryOf,
+  anchorLabel,
+  isProposed,
+  liveRun,
+  noteFate,
+  noteProblem,
+  notesByLine,
+  openNoteCount,
+  proposalCount,
+  runBlocker,
+  withoutSummary,
+} from "./agentRuns";
+import type { AgentNote, AgentRun, InlineComment, Job } from "./api";
+import { jobMoves } from "./api";
+
+const job: Job = {
+  id: "j",
+  owner: "o",
+  name: "n",
+  prNumber: 1,
+  headSha: "aaaa",
+  status: "draft",
+  queueEntry: null,
+  review: null,
+  reviewError: null,
+  version: 3,
+  createdAt: "",
+  updatedAt: "",
+  baseSha: null,
+  title: null,
+  prBody: null,
+  error: null,
+  prType: null,
+  attempts: 0,
+  postStartedAt: null,
+  postedUrl: null,
+  postNote: null,
+  postedReview: null,
+  rubricSha: null,
+  rubricVersion: null,
+  directPosts: 0,
+  postDirect: false,
+  kind: "review",
+  agentRuns: [],
+};
+
+const run = (status: string, id = "r"): AgentRun => ({
+  id,
+  status,
+  headSha: "aaaa",
+  error: null,
+  attempts: 0,
+  queueEntry: null,
+  createdAt: "",
+  updatedAt: "",
+});
+
+const note = (more: Partial<AgentNote> = {}): AgentNote => ({
+  id: "n",
+  owner: "o",
+  name: "n",
+  prNumber: 1,
+  jobId: "j",
+  headSha: "aaaa",
+  scope: "all",
+  body: "Look here.",
+  anchor: null,
+  runJob: null,
+  createdAt: "2026-01-01T00:00:00Z",
+  deletedAt: null,
+  ...more,
+});
+
+const comment = (more: Partial<InlineComment> = {}): InlineComment => ({
+  file: "A.lean",
+  start_line: 2,
+  end_line: 2,
+  body: "Why?",
+  ...more,
+});
+
+describe("agent runs", () => {
+  it("runs the agent on a draft with nothing under way", () => {
+    expect(runBlocker(job, false)).toBeNull();
+    expect(runBlocker(job, true)).toMatch(/save or discard/);
+    expect(runBlocker({ ...job, status: "approved" }, false)).toMatch(/on a draft/);
+    expect(runBlocker({ ...job, runFor: "p" }, false)).toMatch(/is an agent run/);
+    expect(runBlocker({ ...job, kind: "calibration" }, false)).toMatch(/only a review/);
+    expect(runBlocker({ ...job, postStartedAt: "t" }, false)).toMatch(/reached GitHub/);
+  });
+
+  it("one run at a time, and again once it ended", () => {
+    const busy = { ...job, agentRuns: [run("queued", "r2"), run("failed", "r1")] };
+    expect(liveRun(busy)?.id).toBe("r2");
+    expect(runBlocker(busy, false)).toMatch(/under way \(queued\)/);
+    const done = { ...job, agentRuns: [run("merged", "r2"), run("failed", "r1")] };
+    expect(liveRun(done)).toBeNull();
+    expect(runBlocker(done, false)).toBeNull();
+    // A run whose review waits to go in is under way too.
+    expect(liveRun({ ...job, agentRuns: [run("draft")] })?.status).toBe("draft");
+  });
+
+  it("a run is never moved by a person", () => {
+    expect(jobMoves({ kind: "review", status: "draft", runFor: "p" })).toEqual([]);
+    expect(jobMoves({ kind: "review", status: "draft" })).toContain("approved");
+  });
+});
+
+describe("the agent's proposals", () => {
+  it("are marked until accepted", () => {
+    const mine = comment();
+    const theirs = comment({ origin: "agent", id: "a1" });
+    expect(isProposed(mine)).toBe(false);
+    expect(isProposed(theirs)).toBe(true);
+    expect(isProposed(accept(theirs))).toBe(false);
+    expect(accept(theirs).id).toBe("a1");
+    expect(accept(mine)).toBe(mine);
+    expect(proposalCount({ comments: [mine, theirs, theirs] })).toBe(2);
+  });
+
+  it("the agent's summary is read, and set aside", () => {
+    const r = {
+      decision: "request_changes",
+      body: "Mine.",
+      comments: [],
+      agentSummary: {
+        run: "r1",
+        decision: "approve",
+        body: "Theirs.",
+        taken: false,
+        added: 2,
+        repeats: 1,
+        dropped: 0,
+      },
+    };
+    expect(agentSummaryOf(r)).toEqual({
+      run: "r1",
+      decision: "approve",
+      body: "Theirs.",
+      taken: false,
+      added: 2,
+      repeats: 1,
+      dropped: 0,
+    });
+    expect(agentSummaryOf({ agentSummary: { body: 1 } })).toBeNull();
+    expect(agentSummaryOf({ agentSummary: { body: "x", decision: "merge" } })).toBeNull();
+    expect(agentSummaryOf({})).toBeNull();
+    expect("agentSummary" in withoutSummary(r)).toBe(false);
+    expect(withoutSummary(r).body).toBe("Mine.");
+  });
+});
+
+describe("notes for the agent", () => {
+  it("are checked before they are sent", () => {
+    expect(noteProblem("  ")).toMatch(/says something/);
+    expect(noteProblem("x".repeat(4001))).toMatch(/at most 4000/);
+    expect(noteProblem("Look at the proofs.")).toBeNull();
+  });
+
+  it("say what becomes of them", () => {
+    expect(noteFate(note())).toMatch(/every agent run/);
+    expect(noteFate(note({ scope: "run" }))).toBe("for the next agent run");
+    expect(noteFate(note({ scope: "run", runJob: "r1" }))).toBe("given to run r1");
+    expect(noteFate(note({ deletedAt: "t" }))).toBe("deleted t");
+  });
+
+  it("are drawn at the line their anchor ends on, unless outdated", () => {
+    const anchor = (startLine: number, endLine: number, more = {}) => ({
+      file: "A.lean",
+      side: "RIGHT" as const,
+      startLine,
+      endLine,
+      code: "",
+      outdated: false,
+      ...more,
+    });
+    const notes = [
+      note({ id: "a", anchor: anchor(2, 3) }),
+      note({ id: "b", anchor: anchor(1, 3) }),
+      note({ id: "c", anchor: anchor(4, 4, { outdated: true }) }),
+      note({ id: "d", anchor: anchor(5, 5, { side: "LEFT" }) }),
+      note({ id: "e", anchor: anchor(6, 6), deletedAt: "t" }),
+      note({ id: "f" }),
+    ];
+    const byLine = notesByLine(notes);
+    expect(byLine.get("A.lean")?.get(3)?.map((n) => n.id)).toEqual(["a", "b"]);
+    expect([...(byLine.get("A.lean")?.keys() ?? [])]).toEqual([3]);
+    expect(anchorLabel(notes[0]!)).toBe("A.lean, lines 2–3");
+    expect(anchorLabel(notes[3]!)).toBe("A.lean, line 5 (old side)");
+    expect(anchorLabel(notes[5]!)).toBeNull();
+    expect(openNoteCount(notes)).toBe(5);
+    expect(openNoteCount([note({ scope: "run", runJob: "r" })])).toBe(0);
+  });
+});

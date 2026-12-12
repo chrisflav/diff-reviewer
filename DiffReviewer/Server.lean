@@ -9,6 +9,8 @@ import DiffReviewer.Oidc
 import DiffReviewer.Inbox
 import DiffReviewer.InboxSync
 import DiffReviewer.Interdiff
+import DiffReviewer.Notes
+import DiffReviewer.Runs
 
 open Lean (Json)
 open Std.Net
@@ -24,7 +26,8 @@ open Std.Http.Server (Handler)
   * `GET /api/openapi.json` — the API's own description, uncredentialed.
   * `POST /api/login`, `POST /api/logout`, `GET /api/session`, and with OpenID Connect
     `GET /api/oidc/login` and `GET /api/oidc/callback` — the authentication surface.
-  * `/api/v1/…` — the repositories and review jobs, calibration
+  * `/api/v1/…` — the repositories and review jobs (with the agent runs a person starts,
+    `/api/v1/jobs/{id}/runs`, and notes for the agent, `/api/v1/jobs/{id}/notes`), calibration
     (`/api/v1/repos/{owner}/{name}/calibration/…`), rubric proposals
     (`/api/v1/repos/{owner}/{name}/proposals/…`) and the inbox (`/api/v1/inbox`,
     `/api/v1/pulls/{owner}/{name}/{number}…`); see `docs/openapi.json`.
@@ -592,12 +595,38 @@ labelRemoved:<label>" .badRequest
   | .error .notFound => return .error "not found" .notFound
 
 /-- A job as `GET` answers it: with the states of its sub-runs, when it is fanned out (empty when
-    it is not), and — for a job of before rubrics lived in git — the commit its rubric version was
-    exported as (`Rubrics.withLegacySha`). -/
-private def jobJson (job : Job) (subs : Array Fanout.SubRun) : IO Json :=
-  Rubrics.withLegacySha job (job.toJson.setObjVal! "subRuns" (.arr (subs.map (·.toJson))))
+    it is not), the agent runs a person started on it (`agentRuns`, newest first, at most
+    `Runs.maxRunsShown`), and — for a job of before rubrics lived in git — the commit its rubric
+    version was exported as (`Rubrics.withLegacySha`). -/
+private def jobJson (job : Job) (subs : Array Fanout.SubRun) (runs : Array Job) : IO Json :=
+  Rubrics.withLegacySha job (job.toJson.setObjVal! "subRuns" (.arr (subs.map (·.toJson)))
+    |>.setObjVal! "agentRuns" (.arr ((runs.extract 0 Runs.maxRunsShown).map Runs.runJson)))
 
-private def createJob (body : String) : IO Reply := do
+/-- `job` as `GET /api/v1/jobs/{id}` answers it. -/
+private def oneJobJson (job : Job) : IO Json := do
+  jobJson job (← Fanout.current job.id) (← Runs.runsOf job.id)
+
+/-- A review a person starts without the agent (`"agent": false`): the pull request is read from
+    GitHub, which must have it open, at `headSha` when that is named; the review job of its head
+    under way is answered (`200`), or a new draft (`201`) (`Runs.openForHead`). -/
+private def openReview (st : State) (repo : Repo) (prNumber : Nat) (headSha : Option String) :
+    IO Reply := do
+  let some gh := st.services.github
+    | return .error Workers.DiffError.unavailable.message .serviceUnavailable
+  let p ← match ← gh.getPull repo.owner repo.name prNumber with
+    | .ok p => pure p
+    | .error e => return .error s!"the pull request could not be read: {e.message}" .badGateway
+  if p.state != "open" then
+    return .error s!"{repo.slug}#{prNumber} is {p.state}; only an open pull request is reviewed"
+      .conflict
+  if let some sha := headSha then
+    unless sha == p.headSha.toLower do
+      let why := s!"the head of {repo.slug}#{prNumber} is {p.headSha} now, not {sha}; reload it"
+      return .error why .conflict
+  let (made, job) ← Runs.openForHead repo p
+  return .json (← oneJobJson job) (if made then .created else .ok)
+
+private def createJob (st : State) (body : String) : IO Reply := do
   let j ← match parseBody body with
     | .ok j => pure j
     | .error e => return .error e .badRequest
@@ -618,8 +647,13 @@ private def createJob (body : String) : IO Reply := do
           .badRequest
       pure (some sha)
     | .ok _ => return .error "'headSha' must be a string" .badRequest
+  let agent ← match j.getObjVal? "agent" with
+    | .error _ | .ok .null => pure true
+    | .ok (.bool b) => pure b
+    | .ok _ => return .error "'agent' must be true or false" .badRequest
   let some repo ← Platform.findRepo owner.toLower name.toLower
     | return .error s!"{owner}/{name} is not a registered repository" .notFound
+  unless agent do return ← openReview st repo prNumber headSha
   let job ← Platform.createJob repo prNumber headSha
   return .json job.toJson .created
 
@@ -673,9 +707,12 @@ private def putReview (st : State) (id body : String) : IO Reply := do
   let editable (job : Job) : Except Platform.UpdateError Unit := do
     let st ← current job version
     if let some why := job.claimBlocks then throw (.conflict why)
-    -- A calibration job's review is what the agent submitted, scored as it was.
+    -- A calibration job's review is what the agent submitted, scored as it was; an agent run's
+    -- goes into its job's draft, which is edited instead.
     unless job.isReview do
       throw (.conflict s!"job {id} is a {job.kindRaw.getD "review"} job; its review is not edited")
+    if let some p := job.runFor then
+      throw (.conflict s!"job {id} is an agent run of job {p}; edit that job's review")
     unless st.personCanEdit do
       throw (.conflict s!"job {id} is {st.toString}; its review is not edited now")
     if let some (.error e) := job.review? then
@@ -722,6 +759,10 @@ private def setStatus (st : State) (id body : String) : IO Reply := do
     if job.kind? == some .proposal then
       return .error s!"job {id} is a rubric proposal: merge or close the pull request of the \
 proposal it wrote, or ask for a new one" .conflict
+    -- A run's status is the platform's: it is run again from its job, as a new run.
+    if let some p := job.runFor then
+      return .error s!"job {id} is an agent run of job {p}; run the agent again from that job"
+        .conflict
   if to == .pending then
     if let some job ← Platform.findJob id then
       if job.kind? == some .calibration then
@@ -740,7 +781,12 @@ proposal it wrote, or ask for a new one" .conflict
     if to == .approved then
       if let some why := job.notPostable then throw (.conflict why)
       match job.review? with
-      | some (.ok _) => pure ()
+      | some (.ok r) =>
+        -- What the agent proposed is the person's to take or leave before anything is posted.
+        let n := Runs.proposals r
+        if n > 0 then
+          throw (.conflict s!"job {id}'s review holds {n} comment{if n == 1 then "" else "s"} \
+the agent proposed; accept or delete {if n == 1 then "it" else "them"} first")
       | some (.error e) => throw (.conflict s!"job {id}'s review does not parse ({e})")
       | none => throw (.conflict s!"job {id} has no review to approve")
     -- Another run: the entry of the last one is history, and so is why it failed.
@@ -816,6 +862,103 @@ without 'since'" .badRequest
   | .error .unavailable => return .error Workers.DiffError.unavailable.message .serviceUnavailable
   | .error (.tooLarge why) => return .error why .payloadTooLarge
   | .error (.github why) => return .error s!"the diff could not be read: {why}" .badGateway
+
+/-- `POST /api/v1/jobs/{id}/runs`: run the agent on a draft (`Runs.start`). The body is
+    `{"version": n}`. Answers the run, `pending`; the job is not written. -/
+private def startRun (id body : String) : IO Reply := do
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let version ← match versionOf j with
+    | .ok v => pure v
+    | .error e => return .error e .badRequest
+  match ← Runs.start id version with
+  | .ok run => return .json (← oneJobJson run) .created
+  | .error e => return updateReply (.error e)
+
+/-- The diff of `job`, when it can be had: what notes are anchored in and judged outdated by. -/
+private def diffText (st : State) (job : Job) : IO (Option String) := do
+  match ← Workers.diffOf st.services job with
+  | .ok (_, d) => return some d
+  | .error _ => return none
+
+/-- `GET /api/v1/jobs/{id}/notes`: the notes job `id`'s page shows (`Notes.ofJob`), deleted ones
+    too, each anchored one judged outdated or not against the job's head and diff. -/
+private def notesReply (st : State) (id : String) : IO Reply := do
+  let some job ← Platform.findJob id | return .error "not found" .notFound
+  let notes ← Notes.ofJob job
+  -- The diff only when a note of another head needs it.
+  let diff ← if notes.any (fun n => n.anchor.isSome && n.headSha != job.headSha) then
+      diffText st job else pure none
+  return .json (.mkObj [("items", .arr (notes.map (·.toJson job.headSha (some diff))))])
+
+/-- The anchor a note's body asks for, checked against `job`'s diff: the lines must be within one
+    hunk on their side, and are kept with their text. -/
+private def anchorOf (st : State) (job : Job) (a : Json) : IO (Except Reply Notes.Anchor) := do
+  let bad (why : String) : IO (Except Reply Notes.Anchor) :=
+    return .error (.error s!"'anchor': {why}" .badRequest)
+  let some file := (a.getObjValAs? String "file").toOption | bad "it must name a 'file'"
+  if file.isEmpty || file.length > Notes.maxPathChars then
+    return ← bad s!"'file' must be 1 to {Notes.maxPathChars} characters"
+  let some side := (a.getObjValAs? String "side").toOption.bind Notes.Side.ofString?
+    | bad "'side' must be RIGHT or LEFT"
+  let (some start, some stop) :=
+      ((a.getObjValAs? Nat "startLine").toOption, (a.getObjValAs? Nat "endLine").toOption)
+    | bad "'startLine' and 'endLine' must be whole numbers"
+  if start == 0 || stop < start then
+    return ← bad "lines start at 1, and 'endLine' is not before 'startLine'"
+  if stop + 1 - start > Notes.maxAnchorLines then
+    return ← bad s!"a note covers at most {Notes.maxAnchorLines} lines"
+  let diff ← match ← Workers.diffOf st.services job with
+    | .ok (_, d) => pure d
+    | .error e => return .error (.error s!"the diff could not be read to anchor the note: \
+{e.message}" .badGateway)
+  match Notes.linesOf diff file side start stop with
+  | .error e => bad e
+  | .ok code =>
+    if code.length > Notes.maxCodeChars then
+      return ← bad s!"the lines are {code.length} characters, more than a note keeps \
+({Notes.maxCodeChars})"
+    return .ok { file, side, startLine := start, endLine := stop, code }
+
+private def noteReply : Except Notes.WriteError Notes.Note → Job → Reply
+  | .ok n, job => .json (n.toJson job.headSha none) .created
+  | .error .notFound, _ => .error "not found" .notFound
+  | .error (.conflict why), _ => .error why .conflict
+  | .error (.invalid why), _ => .error why .badRequest
+
+/-- `POST /api/v1/jobs/{id}/notes`: a note for the agent (`Notes.create`). The body is
+    `{"version": n, "scope": "run" | "all", "body": …, "anchor": null | {"file", "side",
+    "startLine", "endLine"}}`. -/
+private def createNote (st : State) (id body : String) : IO Reply := do
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let version ← match versionOf j with
+    | .ok v => pure v
+    | .error e => return .error e .badRequest
+  let some job ← Platform.findJob id | return .error "not found" .notFound
+  if let some why := Notes.refusal job then return .error why .conflict
+  let some scope := (j.getObjValAs? String "scope").toOption
+    | return .error "'scope' must be run or all" .badRequest
+  let some text := (j.getObjValAs? String "body").toOption
+    | return .error "the body must carry the note's text as 'body'" .badRequest
+  let draft : Notes.Draft := { scope, body := text }
+  if let .error e := draft.check then return .error e .badRequest
+  let anchor ← match j.getObjVal? "anchor" with
+    | .error _ | .ok .null => pure none
+    | .ok a@(.obj _) => match ← anchorOf st job a with
+      | .ok a => pure (some a)
+      | .error reply => return reply
+    | .ok _ => return .error "'anchor' must be an object or null" .badRequest
+  return noteReply (← Notes.create id version { draft with anchor }) job
+
+/-- `DELETE /api/v1/jobs/{id}/notes/{noteId}` (`Notes.delete`). -/
+private def deleteNote (id noteId : String) : IO Reply := do
+  let some job ← Platform.findJob id | return .error "not found" .notFound
+  match ← Notes.delete id noteId with
+  | .ok n => return .json (n.toJson job.headSha none)
+  | .error e => return noteReply (.error e) job
 
 /-! ## Calibration -/
 
@@ -961,10 +1104,11 @@ job is cancelled" .conflict
 private def operator (st : State) : Option String :=
   st.services.limits.githubLogin.map String.toLower
 
-/-- The review jobs of `t`'s pull request among `jobs`, newest first, as `jobs` is. -/
+/-- The review jobs of `t`'s pull request among `jobs`, newest first, as `jobs` is; an agent run
+    is its job's, and not one of them. -/
 private def jobsOf (jobs : Array Job) (t : Inbox.Tracked) : Array Job :=
   jobs.filter fun j => j.owner == t.owner && j.name == t.name && j.prNumber == t.number &&
-    j.isReview
+    j.isReview && !j.isRun
 
 /-- `GET /api/v1/inbox`: every pull request of a registered repository the operator is involved
     in that is open, or was merged or closed in the last `Inbox.recentDays` days, as a row
@@ -1074,6 +1218,9 @@ def apiRoutes : Array (String × Array String) :=
     ("jobs/{id}/reconcile",      #["post"]),
     ("jobs/{id}/diff",           #["get"]),
     ("jobs/{id}/revisions",      #["get"]),
+    ("jobs/{id}/runs",           #["post"]),
+    ("jobs/{id}/notes",          #["get", "post"]),
+    ("jobs/{id}/notes/{noteId}", #["delete"]),
     ("repos/{owner}/{name}/rubrics",         #["get"]),
     ("repos/{owner}/{name}/rubrics/history", #["get"]),
     ("repos/{owner}/{name}/rubrics/commits/{sha}", #["get"]),
@@ -1113,14 +1260,21 @@ private def apiRoute (st : State) (r : Req) (segs : List String) : IO Reply := d
       | some "all" => pure fun (_ : Job) => true
       | some k =>
         return .error s!"'kind' must be review, calibration, proposal or all, not '{k}'" .badRequest
-    let jobs := (← Platform.listJobs).filter keep
+    let all ← Platform.listJobs
+    let jobs := all.filter keep
     let subs ← Fanout.currentByJob jobs
-    return .json (items (← jobs.mapM fun j => jobJson j ((subs.lookup j.id).getD #[])))
-  | ["jobs"], .post => createJob r.body
+    -- Each job's runs, from the list already read: newest first, as it is.
+    let runsOf (j : Job) : Array Job := all.filter (·.runFor == some j.id)
+    return .json (items (← jobs.mapM fun j => jobJson j ((subs.lookup j.id).getD #[]) (runsOf j)))
+  | ["jobs"], .post => createJob st r.body
   | ["jobs", id], .get =>
     match ← Platform.findJob id with
-    | some j => return .json (← jobJson j (← Fanout.current j.id))
+    | some j => return .json (← oneJobJson j)
     | none   => return .error "not found" .notFound
+  | ["jobs", id, "runs"], .post => startRun id r.body
+  | ["jobs", id, "notes"], .get => notesReply st id
+  | ["jobs", id, "notes"], .post => createNote st id r.body
+  | ["jobs", id, "notes", noteId], .delete => deleteNote id noteId
   | ["jobs", id, "review"], .put => putReview st id r.body
   | ["jobs", id, "status"], .post => setStatus st id r.body
   | ["jobs", id, "post"], .post => postJob st id r.body
@@ -1249,7 +1403,8 @@ import is cancelled"), ("import", i.toJson)]) .conflict
   | ["repos"], _ | ["repos", _, _], _ | ["jobs"], _ | ["jobs", _], _
   | ["jobs", _, "review"], _ | ["jobs", _, "status"], _ | ["jobs", _, "post"], _
   | ["jobs", _, "reconcile"], _ | ["jobs", _, "revisions"], _
-  | ["jobs", _, "diff"], _ =>
+  | ["jobs", _, "diff"], _ | ["jobs", _, "runs"], _ | ["jobs", _, "notes"], _
+  | ["jobs", _, "notes", _], _ =>
     return .error "method not allowed" .methodNotAllowed
   | _, _ => return .error "not found" .notFound
 
@@ -1455,7 +1610,7 @@ private def withScope (answer : Json) (job : Job) (scope : Workers.Scope) : Json
 /-- The first read of a queued job is the run starting: it moves to `running`; so does a sub-run,
     and its job with it. The examples of the repository's review style leave out every sample of
     the job's pull request (`Style.examplesFor`). A sub-run is shown the rubric its job fanned out
-    under, and its scope. -/
+    under, and its scope. A review is given the operator's notes for it (`Notes.forRun`). -/
 private def agentShow (st : State) (job : Job) (named : Option (Fanout.SubRun × Nat)) :
     IO Reply := do
   let rubric ← match ← jobRubric st job with
@@ -1494,6 +1649,17 @@ submit with `prType` `{t}`.")
     if previous.isEmpty then a else
     let instructions := (a.getObjValAs? String "instructions").toOption.getD ""
     a.setObjVal! "instructions" (instructions ++ previousCommentsInstructions)
+  -- The operator's notes, each anchored one judged against this run's diff when it was written at
+  -- another head.
+  let notes ← Notes.forRun job
+  let diff ← if notes.any (fun n => n.anchor.isSome && n.headSha != job.headSha) then
+      diffText st job else pure none
+  let given := Notes.agentJson notes job.headSha diff
+  let answer (j : Job) : Json :=
+    let a := (answer j).setObjVal! "operatorNotes" given
+    if notes.isEmpty then a else
+    let instructions := (a.getObjValAs? String "instructions").toOption.getD ""
+    a.setObjVal! "instructions" (instructions ++ Notes.instructions)
   if let some (s, n) := named then
     if s.status == "queued" && n == s.attempts then
       let _ ← Fanout.update s.id fun _ cur => do

@@ -158,6 +158,10 @@ structure JobRow where
   /-- The ids of the operator's earlier comments `agent show` offered the agent (`0013`), a JSON
       array: what its report is checked against. -/
   previous_offered : Option String
+  /-- For an agent run a person started on a review job (`0014`), that job: the run's review goes
+      into its draft beside the person's, and the run itself is never approved or posted. None for
+      any other job. -/
+  run_for : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -626,6 +630,37 @@ structure InboxSyncRow where
   retry_at : Option String
   deriving Repr
 
+/-- A note the operator leaves for the agent reviewing a pull request (`0014`): guidance on where
+    to look, never posted. It is written on a job, at that job's head, and is for the next agent
+    run started on that job (`scope` `run`) or for every agent run of the pull request from then on
+    (`all`). It may be anchored to lines of the diff: a file, a side and a range, with the code
+    there when it was written. Deleting it sets `deleted_at`; the row stays, as the job's history
+    shows it. -/
+@[model (dbName := "agent_note") (primaryKey := ["id"]) reviewdb]
+structure NoteRow where
+  id : String
+  owner : String
+  name : String
+  pr_number : Int
+  /-- The job it was written on, and that job's head commit then. -/
+  job_id : String
+  head_sha : Option String
+  /-- `run` or `all`. -/
+  scope : String
+  body : String
+  /-- The anchor, when it has one: the file (its new path, or its old one when the diff deletes
+      it), `RIGHT` or `LEFT`, the lines on that side, and their text. -/
+  file : Option String
+  side : Option String
+  start_line : Option Int
+  end_line : Option Int
+  code : Option String
+  /-- For a note of scope `run`, the agent run it was given to. -/
+  run_job : Option String
+  created_at : String
+  deleted_at : Option String
+  deriving Repr
+
 /-- Calibration's jobs are found by their kind, among every review the platform has made. -/
 def jobKindIndex : TableIndex String :=
   { name := "idx_review_job_kind", keys := [{ column := "kind" }] }
@@ -634,9 +669,15 @@ def jobKindIndex : TableIndex String :=
 def subRunJobIndex : TableIndex String :=
   { name := "idx_fanout_run_job", keys := [{ column := "job_id" }] }
 
+/-- A pull request's notes for the agent are found by the pull request. -/
+def notePullIndex : TableIndex String :=
+  { name := "idx_agent_note_pull"
+  , keys := [{ column := "owner" }, { column := "name" }, { column := "pr_number" }] }
+
 def target : DatabaseRecipe :=
   (%database reviewdb).recipe.withIndexes "review_job" [jobKindIndex]
     |>.withIndexes "fanout_run" [subRunJobIndex]
+    |>.withIndexes "agent_note" [notePullIndex]
 
 /-- `0001_initial`: the repositories and the review jobs. -/
 def migration0001 : Db.Migration.Migration where
@@ -1088,11 +1129,39 @@ def migration0013 : Db.Migration.Migration where
            ("retry_at", { type := .text, nullable := true })],
         primaryKey := ["owner", "name"] }]
 
+/-- `0014_agent_runs`: reviews a person starts without the agent — an agent run of such a job is a
+    job of its own, naming the job its review goes into — and the operator's notes for the agent.
+    The column is nullable: a job written before is no agent run of another. -/
+def migration0014 : Db.Migration.Migration where
+  name := "0014_agent_runs"
+  steps := [
+    .addColumn "review_job" "run_for" { type := .text, nullable := true },
+    .createTable "agent_note"
+      { columns := .ofList
+          [("id", { type := .text, nullable := false }),
+           ("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("pr_number", { type := .int, nullable := false }),
+           ("job_id", { type := .text, nullable := false }),
+           ("head_sha", { type := .text, nullable := true }),
+           ("scope", { type := .text, nullable := false }),
+           ("body", { type := .text, nullable := false }),
+           ("file", { type := .text, nullable := true }),
+           ("side", { type := .text, nullable := true }),
+           ("start_line", { type := .int, nullable := true }),
+           ("end_line", { type := .int, nullable := true }),
+           ("code", { type := .text, nullable := true }),
+           ("run_job", { type := .text, nullable := true }),
+           ("created_at", { type := .text, nullable := false }),
+           ("deleted_at", { type := .text, nullable := true })],
+        primaryKey := ["id"] },
+    .createIndex "agent_note" notePullIndex]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
-   migration0013]
+   migration0013, migration0014]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

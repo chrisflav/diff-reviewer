@@ -82,6 +82,8 @@ export function DiffView({
   actions,
   suggestionSeed,
   reveal = null,
+  notes,
+  composeNote,
 }: {
   files: DiffFile[];
   placement: Placement;
@@ -98,6 +100,10 @@ export function DiffView({
    * object each time it is asked for.
    */
   reveal?: { file: string; key?: number } | null;
+  /** What to draw under a line of the new side besides its comments (notes to the agent), by file. */
+  notes?: ReadonlyMap<string, ReadonlyMap<number, ReactNode>>;
+  /** Drawn under the comment form of a selection: another use of the lines picked. */
+  composeNote?: (selection: Selection) => ReactNode;
 }) {
   const total = files.reduce((n, f) => n + lineCount(f), 0);
   // By file, not by position, so that a fold stays with its file when the diff is reloaded.
@@ -220,6 +226,8 @@ export function DiffView({
             suggestionSeed={suggestionSeed}
             folded={f.newPath === null ? noneFolded : (perFile.get(path) ?? noneFolded)}
             onFold={fold}
+            notes={f.newPath === null ? undefined : notes?.get(path)}
+            composeNote={sel === null ? undefined : composeNote}
           />
         );
       })}
@@ -259,6 +267,8 @@ interface FileProps {
   suggestionSeed: (file: string, start: number, end: number) => string | null;
   folded: ReadonlySet<number>;
   onFold: (key: number, folded: boolean) => void;
+  notes: ReadonlyMap<number, ReactNode> | undefined;
+  composeNote: ((selection: Selection) => ReactNode) | undefined;
 }
 
 // Memoised: a keystroke or a pick in one file must not redraw every other file of a long diff.
@@ -331,6 +341,8 @@ function FileTable({
   wrap,
   folded,
   onFold,
+  notes,
+  composeNote,
 }: FileProps) {
   const path = displayPath(file);
   const commentable = canAdd && file.newPath !== null;
@@ -399,6 +411,14 @@ function FileTable({
       if (n === null) return;
       const here = byLine?.get(n);
       const composing = selection !== null && selection.end === n;
+      const noted = notes?.get(n);
+      if (noted !== undefined)
+        rows.push(
+          <tr key={`n${n}`} className="anchor notes">
+            <td colSpan={2} className="gutter" />
+            <td className="thread">{noted}</td>
+          </tr>,
+        );
       if (here !== undefined)
         rows.push(
           <tr key={`c${n}`} className="anchor">
@@ -448,6 +468,7 @@ function FileTable({
                   suggestionSeed={suggestionSeed}
                 />
               </div>
+              {composeNote?.(selection)}
             </td>
           </tr>,
         );

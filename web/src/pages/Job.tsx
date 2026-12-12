@@ -1,4 +1,12 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { Link, useBlocker, useParams } from "react-router-dom";
 import {
   api,
@@ -14,9 +22,19 @@ import {
   type Job,
   type JobDiff,
   type JobStatus,
+  type NoteInput,
   type Review,
   type RubricView,
 } from "../api";
+import {
+  accept,
+  agentSummaryOf,
+  liveRun,
+  notesByLine,
+  proposalCount,
+  withoutSummary,
+} from "../agentRuns";
+import { NoteCard, NoteForm, NotesPanel, RunPanel } from "../components/AgentPanel";
 import { CommentList } from "../components/CommentList";
 import { LabelChips, PullRef } from "../components/PullRef";
 import {
@@ -135,6 +153,16 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     () => (diff === null ? null : parseDiff(diff.diff)),
     [diff],
   );
+  // The notes to the agent, of a review job: fetched once the job is known, and after each write.
+  const fetchNotes = useCallback(
+    () => (loaded && !proposalJob ? api.notes(id) : Promise.resolve(null)),
+    [id, loaded, proposalJob],
+  );
+  const {
+    data: notes,
+    error: notesError,
+    reload: reloadNotes,
+  } = useLoad(fetchNotes, onUnauthorized);
 
   const [edits, setEdits] = useState<Edits | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -176,10 +204,18 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
         modify((r, b) => ({ ...r, comments: [...r.comments, { ...c, [KEY]: freshKeys(r, b)() }] }));
         setSelection(null);
       },
+      // A comment the agent proposed is the person's once they edit it.
       update: (key: number, c: InlineComment) =>
         modify((r) => ({
           ...r,
-          comments: r.comments.map((old) => (old[KEY] === key ? mergeComment(old, c, true) : old)),
+          comments: r.comments.map((old) =>
+            old[KEY] === key ? accept(mergeComment(old, c, true)) : old,
+          ),
+        })),
+      accept: (key: number) =>
+        modify((r) => ({
+          ...r,
+          comments: r.comments.map((old) => (old[KEY] === key ? accept(old) : old)),
         })),
       remove: (key: number) =>
         modify((r) => ({ ...r, comments: r.comments.filter((c) => c[KEY] !== key) })),
@@ -248,6 +284,46 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
 
   const placement = useMemo(() => placeComments(files ?? [], current.comments), [files, current]);
 
+  // While an agent run is under way the job is read again now and then, to show how it goes and
+  // its review once merged. Over unsaved edits only the runs are taken: the edits stay on the
+  // version they were made to, and saving them moves them onto the merge as any other change.
+  const running = job !== null && liveRun(job) !== null;
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const baseJobRef = useRef<Job | null>(null);
+  baseJobRef.current = job;
+  useEffect(() => {
+    if (!running) return;
+    const t = window.setInterval(() => {
+      api
+        .job(id)
+        .then((j) => {
+          if (!dirtyRef.current) setJob(j);
+          else setJob({ ...(baseJobRef.current ?? j), agentRuns: j.agentRuns ?? [] });
+          if (liveRun(j) === null) reloadNotes();
+        })
+        .catch(() => {
+          /* the next tick tries again; the page shows the job as last read */
+        });
+    }, 5000);
+    return () => window.clearInterval(t);
+  }, [running, id, setJob, reloadNotes]);
+
+  // Notes anchored on the new side, drawn under the line they end on.
+  const noteNodes = useMemo(() => {
+    const out = new Map<string, Map<number, ReactNode>>();
+    for (const [file, byLine] of notesByLine(notes ?? [])) {
+      const m = new Map<number, ReactNode>();
+      for (const [line, ns] of byLine)
+        m.set(
+          line,
+          ns.map((n) => <NoteCard key={n.id} note={n} showAnchor={false} />),
+        );
+      out.set(file, m);
+    }
+    return out;
+  }, [notes]);
+
   // The rubric the review was written to, for the categories its comments may carry.
   const owner = job?.owner;
   const repoName = job?.name;
@@ -315,8 +391,15 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   const claimed = job.postStartedAt !== null;
   // A calibration job's review is what the agent submitted, scored as it was: never edited.
   const reviewJob = isReviewJob(job);
+  // An agent run's review goes into its job's draft, which is edited instead.
+  const agentRun = typeof job.runFor === "string";
   const editable =
-    reviewJob && canEdit(job.status) && job.reviewError === null && offer === null && !claimed;
+    reviewJob &&
+    !agentRun &&
+    canEdit(job.status) &&
+    job.reviewError === null &&
+    offer === null &&
+    !claimed;
   const atCap = current.comments.length >= MAX_COMMENTS;
 
   const fail = (err: unknown) => {
@@ -466,6 +549,64 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
 
   const checkGitHub = () => run(api.reconcileJob(job.id, job.version));
 
+  // The run is a job of its own; this job is read again to list it.
+  const startRun = () => {
+    setBusy(true);
+    setError(null);
+    setConflict(null);
+    api
+      .startRun(job.id, job.version)
+      .then(() => {
+        reload();
+        reloadNotes();
+      })
+      .catch(fail)
+      .finally(() => setBusy(false));
+  };
+
+  const createNote = (n: NoteInput): Promise<boolean> => {
+    setBusy(true);
+    setError(null);
+    return api
+      .createNote(job.id, job.version, n)
+      .then(() => {
+        reloadNotes();
+        return true;
+      })
+      .catch((e: unknown) => {
+        fail(e);
+        return false;
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const deleteNote = (n: { id: string }) => {
+    setError(null);
+    api
+      .deleteNote(job.id, n.id)
+      .then(() => reloadNotes())
+      .catch(fail);
+  };
+
+  const composeNote = (s: Selection) => (
+    <details className="note-compose">
+      <summary className="small-text">Or a note to the agent about these lines</summary>
+      <NoteForm
+        anchor={{ file: s.file, side: "RIGHT", startLine: s.start, endLine: s.end }}
+        busy={busy}
+        onSubmit={(n) =>
+          createNote(n).then((ok) => {
+            if (ok) setSelection(null);
+            return ok;
+          })
+        }
+      />
+    </details>
+  );
+
+  const proposals = proposalCount(current);
+  const notesOpen = reviewJob && !agentRun;
+
   const moves = jobMoves(job);
   const postable = reviewJob && canPost(job.status);
   const blockers = postBlockers(job, dirty, diff, diffError, placement);
@@ -561,6 +702,14 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       </dl>
 
       {!reviewJob && <CalibrationNotice job={job} />}
+      {agentRun && (
+        <p className="notice">
+          An agent run of{" "}
+          <Link to={`/jobs/${encodeURIComponent(job.runFor ?? "")}`}>job {job.runFor}</Link>: its
+          review goes into that job's draft, where it is edited, approved and posted. The run itself
+          is not.
+        </p>
+      )}
       {offer !== null && (
         <div className="notice warn-notice" role="alert">
           <p>
@@ -581,7 +730,10 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       )}
       {job.status === "failed" && (
         <p className="notice danger-notice">
-          The agent's run ended without submitting a review. Retry puts the job back in the queue.
+          The agent's run ended without submitting a review.
+          {agentRun
+            ? " Run the agent again from its job."
+            : " Retry puts the job back in the queue."}
         </p>
       )}
       {job.error !== null && (
@@ -677,7 +829,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
               key={s}
               type="button"
               className={s === "approved" || s === "pending" ? "" : "ghost"}
-              disabled={busy || dirty || claimed}
+              disabled={busy || dirty || claimed || (s === "approved" && proposals > 0)}
               onClick={() => run(api.setStatus(job.id, job.version, s))}
             >
               {actionLabel[s] ?? s}
@@ -695,6 +847,11 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           )}
           {dirty && moves.length > 0 && (
             <span className="mute small-text">Save or discard your edits first.</span>
+          )}
+          {moves.includes("approved") && proposals > 0 && (
+            <span className="mute small-text">
+              Accept or delete the agent's proposed comments before approving.
+            </span>
           )}
         </div>
       )}
@@ -727,6 +884,30 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       ) : (
         <Summary review={current} editable={editable} modify={modify} />
       )}
+      {!proposalJob && job.reviewError === null && (
+        <AgentSummaryBox review={current} editable={editable} modify={modify} />
+      )}
+      {proposals > 0 && (
+        <div className="notice" role="status">
+          <p>
+            The agent proposed {proposals === 1 ? "one comment" : `${proposals} comments`}, marked
+            below. Accept, edit or delete each; the review is approved once none is left proposed.
+          </p>
+          {editable && (
+            <div className="actions">
+              <button
+                type="button"
+                className="ghost"
+                onClick={() =>
+                  modify((r) => ({ ...r, comments: r.comments.map((c) => accept(c)) }))
+                }
+              >
+                Accept all
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {job.reviewError === null && !proposalJob && (
         <CommentList comments={current.comments} onShow={showComment} />
@@ -748,6 +929,8 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
               setSelection={setSelection}
               actions={actions}
               reveal={reveal}
+              notes={noteNodes}
+              composeNote={notesOpen ? composeNote : undefined}
             />
           </SuggestionWarningsContext.Provider>
         </CategoryContext.Provider>
@@ -755,6 +938,20 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
 
       {(editable || edits !== null) && (
         <RawEditor review={current} base={edits?.base ?? saved} modify={modify} />
+      )}
+
+      {notesOpen && (job.status === "draft" || (job.agentRuns ?? []).length > 0) && (
+        <RunPanel job={job} dirty={dirty} busy={busy} onStart={startRun} />
+      )}
+      {notesOpen && (
+        <NotesPanel
+          notes={notes}
+          error={notesError}
+          canWrite
+          busy={busy}
+          onCreate={createNote}
+          onDelete={deleteNote}
+        />
       )}
 
       <History jobId={job.id} jobVersion={job.version} onUnauthorized={onUnauthorized} />
@@ -1081,6 +1278,66 @@ function Summary({
   );
 }
 
+/**
+ * What an agent run left of its summary and decision: offered beside the person's, which stand,
+ * or — taken while the person had written neither — said to be the agent's.
+ */
+function AgentSummaryBox({
+  review,
+  editable,
+  modify,
+}: {
+  review: LocalReview;
+  editable: boolean;
+  modify: Modify;
+}) {
+  const s = agentSummaryOf(review);
+  if (s === null) return null;
+  const setAside = () => modify((r) => withoutSummary(r));
+  return (
+    <section className="agent-summary" aria-label="The agent's summary">
+      {s.taken ? (
+        <p className="small-text">
+          The summary and decision above are agent run <span className="data">{s.run}</span>'s:
+          you had written neither. Edit them as your own.
+        </p>
+      ) : (
+        <>
+          <p className="small-text">
+            Agent run <span className="data">{s.run}</span> would say{" "}
+            <span className={`decision d-${s.decision}`}>{decisionLabel[s.decision]}</span>; your
+            summary and decision stand.
+          </p>
+          {s.body !== "" && <p className="body">{s.body}</p>}
+        </>
+      )}
+      <p className="mute small-text">
+        It added {s.added} {s.added === 1 ? "comment" : "comments"}
+        {s.repeats > 0 && `, left out ${s.repeats} repeating one already here`}
+        {s.dropped > 0 && `, and ${s.dropped} past the most a review carries`}.
+      </p>
+      {editable && (
+        <div className="actions">
+          {!s.taken && (
+            <button
+              type="button"
+              className="ghost"
+              onClick={() =>
+                modify((r) => ({ ...withoutSummary(r), decision: s.decision, body: s.body }))
+              }
+            >
+              Use the agent's
+            </button>
+          )}
+          <button type="button" className="ghost" onClick={setAside}>
+            {s.taken ? "Dismiss" : "Set it aside"}
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function DiffSection({
   job,
   diff,
@@ -1094,6 +1351,8 @@ function DiffSection({
   setSelection,
   actions,
   reveal,
+  notes,
+  composeNote,
 }: {
   job: Job;
   diff: JobDiff | null;
@@ -1108,6 +1367,8 @@ function DiffSection({
   setSelection: (f: (s: Selection | null) => Selection | null) => void;
   actions: CommentActions;
   reveal: { file: string; key?: number } | null;
+  notes: ReadonlyMap<string, ReadonlyMap<number, ReactNode>>;
+  composeNote: ((s: Selection) => ReactNode) | undefined;
 }) {
   const onSelect = useCallback(
     (file: string, line: number, extend: boolean) =>
@@ -1198,6 +1459,8 @@ function DiffSection({
             actions={actions}
             suggestionSeed={suggestionSeed}
             reveal={reveal}
+            notes={notes}
+            {...(composeNote === undefined ? {} : { composeNote })}
           />
         </>
       )}

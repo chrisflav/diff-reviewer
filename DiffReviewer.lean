@@ -17,6 +17,8 @@ import DiffReviewer.Git
 import DiffReviewer.Store
 import DiffReviewer.Platform
 import DiffReviewer.Fanout
+import DiffReviewer.Notes
+import DiffReviewer.Runs
 import DiffReviewer.Calibration
 import DiffReviewer.Proposal
 import DiffReviewer.Style

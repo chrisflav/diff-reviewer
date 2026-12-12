@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "diff-reviewer platform API",
-    "version": "1.6.0",
-    "description": "The review platform: the repositories whose pull requests it reviews, and one review job per review. A job moves `pending → queued → running → draft → approved → posted`; `rejected` is a discarded draft, `stale` a draft whose pull request has moved on, and `failed` a run that ended without a review.\n\nThree credentials, none standing in for another. The password (`$DIFF_REVIEWER_PASSWORD`, optional when OpenID Connect is configured) is accepted only by `POST /api/login`, which sets the session cookie; with OpenID Connect (`$DIFF_REVIEWER_OIDC_ISSUER`), `GET /api/oidc/login` and `GET /api/oidc/callback` sign a person in at the provider and end in the same session cookie; failed password logins are rate-limited (an immediate `429` with `Retry-After`), and the API token signs in there too, unlimited. Every route under `/api/v1/` needs the session cookie or the API token (`$DIFF_REVIEWER_API_TOKEN_FILE`) as `Authorization: Bearer <token>`. Every route under `/api/agent/v1/` needs the agent token (`$DIFF_REVIEWER_AGENT_TOKEN_FILE`) as a bearer, and nothing else reaches it; an agent's requests go through kleis, which supplies it.\n\nEvery write must be `application/json` (`415` otherwise). Every write to a job under `/api/v1/` names the job's `version` as last read, and is a `409` if the job has changed since. A request the server fails on is a `500` whose reason goes to the server log; a method a route does not answer is a `405`. Collections answer `{\"items\": [...]}`. Instants are RFC 3339 in UTC; an absent value is `null`.\n\nRubrics live in one GitHub repository, the rubrics repository (`$DIFF_REVIEWER_RUBRICS_REPO`, `owner/name`, on the branch `$DIFF_REVIEWER_RUBRICS_BRANCH`, `main` by default), one directory per reviewed repository: `<owner>/<name>/rubric.md` (YAML front matter `fanout` and, optionally, `types`, the order of the types; its body is the default rubric), `<owner>/<name>/types/<type>.md` (front matter `description`, `fanout` and `categories`, an ordered map of category name to description; its body is the type's rubric) and `<owner>/<name>/style.md` (the style notes). Git is the source of truth: the platform only reads it, and people change rubrics by commits and pull requests on GitHub. A head that does not parse leaves the last good commit in use, and says why (`error`). The rubric as read, its history and the diff between two commits are under `/api/v1/repos/{owner}/{name}/rubrics`; every job records the commit it was reviewed against (`rubricSha`). Every write of a job's review, by the agent, a person or (once posted) GitHub, is kept as a revision (`/api/v1/jobs/{id}/revisions`).\n\nCalibration (`/api/v1/repos/{owner}/{name}/calibration/…`) compares the agent's reviews with the reviews the repository's `trustedReviewers` wrote on its closed pull requests: an import stores each such review as a sample, a run makes one `calibration` job per sample at the sample's commit, and each job's draft is scored against its sample. A `calibration` job is queued and run like any other, but is never approved, claimed or posted.\n\nLearned review style: the agent's `examples` are inline comments the repository's trusted reviewers wrote, picked from its calibration samples — never of the pull request under review — and its instructions end with the repository's style notes, `<owner>/<name>/style.md` in the rubrics repository. A rubric proposal (`/api/v1/repos/{owner}/{name}/proposals`) is a `proposal` job of the repository, of no pull request: an agent reads the rubric and the style notes at the commit the job is pinned to, calibration's results and people's edits of the agent's drafts (`/api/agent/v1/repos/{owner}/{name}/proposals/{jobId}`), and proposes a rubric, which the platform opens as a pull request on the rubrics repository. Its status follows the pull request: merged is `accepted`, closed unmerged is `rejected`. A `proposal` job is never approved, claimed or posted.\n\nFan-out: a pull request type, or the rubric (`rubric.md`) for every review, may set `fanout`: a review under it is run as sub-runs side by side, one per category and one by the default rubric, each an orchestra task of its own that submits a partial review through the agent API naming itself `X-Diff-Reviewer-Job: <job>.<key>`; the platform merges them into the job's draft. The type must be known before anything is queued, so it is the repository's fixed `prType`. A job is `running` until merged, and shows its sub-runs (`subRuns`).\n\nIncremental re-review: a review job of a pull request whose review was posted, at a new head descending from the posted one, reviews the changes since. The job records what it follows (`previousJob`, `incrementalSince`, `incrementalCommits`); its agent is given the posted review and reads the diff since (`…/diff?since=<sha>`), every comment must be on that diff, and the draft ends with a line linking the earlier review, which a person reads and approves with it. A force-push falls back to a full review, with why in `fullReviewReason`. Per repository, `incremental` (on by default).\n\nThe inbox (`/api/v1/inbox`, API 1.5.0): every open pull request of a registered repository the operator (`$DIFF_REVIEWER_GITHUB_LOGIN`) is involved in — reviewed, assigned, asked to review, directly or through a team, or mentioned — found by GitHub's search and its lifecycle read through GraphQL, with whose move it is (`state`) and why (`reasons`). A pull request the operator reviewed is `waitingForMe` once a re-review trigger of its repository fired after their last review (`reReviewTriggers`: `mention`, `reRequest`, `newCommits`, `labelRemoved:<label>`; by default `mention` and `reRequest`), `approved` when that review approved, and `waitingOnAuthor` otherwise. A review that is only replies in threads — no body, no decision, no thread of its own — is not a review here: it answers no trigger, and the commit last reviewed stays the one before; `reRequest` fires on a request made after the last review. Drafts are shown as any other pull request, marked `draft`. A pull request's page (`/api/v1/pulls/{owner}/{name}/{number}`) has its timeline and its review threads, each the operator started with what became of it (`resolved`, `outdated`, `replied`, `open`) and what the agent last said of it; an agent re-reviewing it is shown those not resolved (`previousComments`) and reports on each in its submission."
+    "version": "1.7.0",
+    "description": "The review platform: the repositories whose pull requests it reviews, and one review job per review. A job moves `pending → queued → running → draft → approved → posted`; `rejected` is a discarded draft, `stale` a draft whose pull request has moved on, and `failed` a run that ended without a review.\n\nThree credentials, none standing in for another. The password (`$DIFF_REVIEWER_PASSWORD`, optional when OpenID Connect is configured) is accepted only by `POST /api/login`, which sets the session cookie; with OpenID Connect (`$DIFF_REVIEWER_OIDC_ISSUER`), `GET /api/oidc/login` and `GET /api/oidc/callback` sign a person in at the provider and end in the same session cookie; failed password logins are rate-limited (an immediate `429` with `Retry-After`), and the API token signs in there too, unlimited. Every route under `/api/v1/` needs the session cookie or the API token (`$DIFF_REVIEWER_API_TOKEN_FILE`) as `Authorization: Bearer <token>`. Every route under `/api/agent/v1/` needs the agent token (`$DIFF_REVIEWER_AGENT_TOKEN_FILE`) as a bearer, and nothing else reaches it; an agent's requests go through kleis, which supplies it.\n\nEvery write must be `application/json` (`415` otherwise). Every write to a job under `/api/v1/` names the job's `version` as last read, and is a `409` if the job has changed since. A request the server fails on is a `500` whose reason goes to the server log; a method a route does not answer is a `405`. Collections answer `{\"items\": [...]}`. Instants are RFC 3339 in UTC; an absent value is `null`.\n\nRubrics live in one GitHub repository, the rubrics repository (`$DIFF_REVIEWER_RUBRICS_REPO`, `owner/name`, on the branch `$DIFF_REVIEWER_RUBRICS_BRANCH`, `main` by default), one directory per reviewed repository: `<owner>/<name>/rubric.md` (YAML front matter `fanout` and, optionally, `types`, the order of the types; its body is the default rubric), `<owner>/<name>/types/<type>.md` (front matter `description`, `fanout` and `categories`, an ordered map of category name to description; its body is the type's rubric) and `<owner>/<name>/style.md` (the style notes). Git is the source of truth: the platform only reads it, and people change rubrics by commits and pull requests on GitHub. A head that does not parse leaves the last good commit in use, and says why (`error`). The rubric as read, its history and the diff between two commits are under `/api/v1/repos/{owner}/{name}/rubrics`; every job records the commit it was reviewed against (`rubricSha`). Every write of a job's review, by the agent, a person or (once posted) GitHub, is kept as a revision (`/api/v1/jobs/{id}/revisions`).\n\nCalibration (`/api/v1/repos/{owner}/{name}/calibration/…`) compares the agent's reviews with the reviews the repository's `trustedReviewers` wrote on its closed pull requests: an import stores each such review as a sample, a run makes one `calibration` job per sample at the sample's commit, and each job's draft is scored against its sample. A `calibration` job is queued and run like any other, but is never approved, claimed or posted.\n\nLearned review style: the agent's `examples` are inline comments the repository's trusted reviewers wrote, picked from its calibration samples — never of the pull request under review — and its instructions end with the repository's style notes, `<owner>/<name>/style.md` in the rubrics repository. A rubric proposal (`/api/v1/repos/{owner}/{name}/proposals`) is a `proposal` job of the repository, of no pull request: an agent reads the rubric and the style notes at the commit the job is pinned to, calibration's results and people's edits of the agent's drafts (`/api/agent/v1/repos/{owner}/{name}/proposals/{jobId}`), and proposes a rubric, which the platform opens as a pull request on the rubrics repository. Its status follows the pull request: merged is `accepted`, closed unmerged is `rejected`. A `proposal` job is never approved, claimed or posted.\n\nFan-out: a pull request type, or the rubric (`rubric.md`) for every review, may set `fanout`: a review under it is run as sub-runs side by side, one per category and one by the default rubric, each an orchestra task of its own that submits a partial review through the agent API naming itself `X-Diff-Reviewer-Job: <job>.<key>`; the platform merges them into the job's draft. The type must be known before anything is queued, so it is the repository's fixed `prType`. A job is `running` until merged, and shows its sub-runs (`subRuns`).\n\nIncremental re-review: a review job of a pull request whose review was posted, at a new head descending from the posted one, reviews the changes since. The job records what it follows (`previousJob`, `incrementalSince`, `incrementalCommits`); its agent is given the posted review and reads the diff since (`…/diff?since=<sha>`), every comment must be on that diff, and the draft ends with a line linking the earlier review, which a person reads and approves with it. A force-push falls back to a full review, with why in `fullReviewReason`. Per repository, `incremental` (on by default).\n\nThe inbox (`/api/v1/inbox`, API 1.5.0): every open pull request of a registered repository the operator (`$DIFF_REVIEWER_GITHUB_LOGIN`) is involved in — reviewed, assigned, asked to review, directly or through a team, or mentioned — found by GitHub's search and its lifecycle read through GraphQL, with whose move it is (`state`) and why (`reasons`). A pull request the operator reviewed is `waitingForMe` once a re-review trigger of its repository fired after their last review (`reReviewTriggers`: `mention`, `reRequest`, `newCommits`, `labelRemoved:<label>`; by default `mention` and `reRequest`), `approved` when that review approved, and `waitingOnAuthor` otherwise. A review that is only replies in threads — no body, no decision, no thread of its own — is not a review here: it answers no trigger, and the commit last reviewed stays the one before; `reRequest` fires on a request made after the last review. Drafts are shown as any other pull request, marked `draft`. A pull request's page (`/api/v1/pulls/{owner}/{name}/{number}`) has its timeline and its review threads, each the operator started with what became of it (`resolved`, `outdated`, `replied`, `open`) and what the agent last said of it; an agent re-reviewing it is shown those not resolved (`previousComments`) and reports on each in its submission.\n\nReviews without the agent (API 1.7.0): `POST /api/v1/jobs` with `\"agent\": false` opens a review of the pull request's head that is a `draft` from the first, with an empty review, and queues nothing; a job of that head already under way is answered instead. Running the agent on a draft is its own action (`POST /api/v1/jobs/{id}/runs`): an **agent run**, a review job of its own naming the draft's job (`runFor`), queued and run as any other. Its review goes into the draft beside the person's — the person's comments kept, the agent's added marked `\"origin\": \"agent\"` until accepted, its summary and decision taken only while the person has written neither and otherwise offered as `agentSummary` — and the run is `merged`. A draft holding a comment the agent proposed is not approved. Notes for the agent (`/api/v1/jobs/{id}/notes`) are general or anchored to lines of the diff, for the next run of the job (`run`) or every run of the pull request (`all`); the agent reads them in `operatorNotes`, an anchored note of another head marked `outdated` when its lines changed. Notes are never posted."
   },
   "security": [
     {
@@ -486,6 +486,11 @@
                     "type": "string",
                     "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$",
                     "description": "The head commit the review is for: a whole commit id (40 or 64 hex digits; an abbreviation is a `400`), stored in lower case. Queueing checks it is still the pull request's head, and makes the job `stale` if it is not."
+                  },
+                  "agent": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "`false`: a review by a person, without the agent (API 1.7.0). The pull request is read from GitHub and must be open, at `headSha` when that is named (`409` otherwise); the review job of its head under way — not an agent run, and `pending`, `queued`, `running`, `draft` or `approved` — is answered (`200`), or a new `draft` with an empty review is made (`201`). Nothing is queued. Without GitHub, `503`."
                   }
                 }
               }
@@ -520,6 +525,25 @@
             }
           },
           "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "200": {
+            "description": "With `\"agent\": false`: the review job of the head already under way.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
             "$ref": "#/components/responses/Error"
           }
         }
@@ -3196,6 +3220,272 @@
           }
         }
       }
+    },
+    "/api/v1/jobs/{id}/runs": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Run the agent on a draft",
+        "description": "Makes an agent run of the job (API 1.7.0): a review job of its own at the job's head, `runFor` the job, `pending` for the workers to queue as any other. The job must be a review's `draft` at `version`, not itself a run, and have no run under way (`pending`, `queued`, `running`, or a `draft` whose review is not yet in): `409` otherwise. The job is not written. Its `run` notes for the next run are given to the run. Once the run's review is in it goes into the job's draft: the person's comments kept, the agent's added marked `\"origin\": \"agent\"` (a repeat of one there left out), the summary and decision the person's once they wrote a summary or chose a decision other than `comment` — the agent's then offered in `agentSummary` — and the agent's until then; an approved draft is a draft again. The run is then `merged`; a job no longer a draft, approved or rejected leaves the run `stale`, with why.",
+        "operationId": "startRun",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "version"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The run, `pending`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/{id}/notes": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "The job's notes for the agent",
+        "description": "The notes of scope `all` of the job's pull request, wherever written, and the others written on the job, oldest first, deleted ones too (`deletedAt`): the job's history of them. An anchored note of another head is judged `outdated` against the job's diff.",
+        "operationId": "listNotes",
+        "responses": {
+          "200": {
+            "description": "The notes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AgentNote"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "summary": "Leave a note for the agent",
+        "description": "A note for the agent reviewing the pull request, never posted. The job must be a review at `version` (a note does not change it; `409` otherwise), not an agent run, and its pull request have fewer than 50 open notes (`409`). `body` is 1 to 4000 characters. An `anchor` names lines within one hunk of the job's diff on its side, at most 200 (`400` otherwise, naming the hunks); their text is kept with it.",
+        "operationId": "createNote",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "version",
+                  "scope",
+                  "body"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "integer"
+                  },
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "run",
+                      "all"
+                    ]
+                  },
+                  "body": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4000
+                  },
+                  "anchor": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "file",
+                          "side",
+                          "startLine",
+                          "endLine"
+                        ],
+                        "properties": {
+                          "file": {
+                            "type": "string",
+                            "description": "The file's new path, or its old one when the diff deletes it."
+                          },
+                          "side": {
+                            "type": "string",
+                            "enum": [
+                              "RIGHT",
+                              "LEFT"
+                            ],
+                            "description": "`RIGHT`: the head's lines; `LEFT`: the base's."
+                          },
+                          "startLine": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "endLine": {
+                            "type": "integer",
+                            "minimum": 1
+                          }
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The note.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentNote"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "description": "The diff could not be read to anchor the note.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/{id}/notes/{noteId}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "noteId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "delete": {
+        "summary": "Delete a note",
+        "description": "A note of scope `all` of the job's pull request, or one written on the job, is marked deleted and kept, as the history shows it. A `run` note given to a run under way or merged is history already: `409`.",
+        "operationId": "deleteNote",
+        "responses": {
+          "200": {
+            "description": "The note, deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentNote"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3343,8 +3633,10 @@
           "posted",
           "rejected",
           "stale",
-          "failed"
-        ]
+          "failed",
+          "merged"
+        ],
+        "description": "`merged` (API 1.7.0): an agent run whose review went into the draft of the job it ran for."
       },
       "SuggestionWarning": {
         "type": "object",
@@ -3712,6 +4004,20 @@
               "$ref": "#/components/schemas/CommentAssessment"
             },
             "description": "What the agent said of the operator's earlier comments it was shown; null when it was shown none or said nothing (API 1.5.0)."
+          },
+          "runFor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an agent run a person started on a review job, that job: the run's review goes into its draft, and the run itself is never edited, approved or posted. Null for any other job (API 1.7.0)."
+          },
+          "agentRuns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentRun"
+            },
+            "description": "The agent runs a person started on the job, newest first, at most 20. In `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` (API 1.7.0)."
           }
         }
       },
@@ -4013,6 +4319,90 @@
               "$ref": "#/components/schemas/PreviousComment"
             },
             "description": "The inline comments the operator made in earlier reviews of the pull request that are not resolved on GitHub, as the inbox last read them; empty for a first review, a calibration job and a category's sub-run. When not empty, the instructions ask for `previousComments` in the submission (API 1.5.0)."
+          },
+          "operatorNotes": {
+            "type": "array",
+            "description": "The operator's notes for this review: the open notes of scope `all` of the pull request and the `run` notes given to this run; empty for a calibration job. When not empty, the instructions say how to read them: as guidance on where to look, not as review content (API 1.7.0).",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "scope",
+                "body",
+                "anchor",
+                "writtenAt"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "scope": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "writtenAt": {
+                  "type": "string"
+                },
+                "anchor": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "file",
+                        "side",
+                        "startLine",
+                        "endLine",
+                        "code",
+                        "headSha",
+                        "outdated"
+                      ],
+                      "properties": {
+                        "file": {
+                          "type": "string",
+                          "description": "The file's new path, or its old one when the diff deletes it."
+                        },
+                        "side": {
+                          "type": "string",
+                          "enum": [
+                            "RIGHT",
+                            "LEFT"
+                          ],
+                          "description": "`RIGHT`: the head's lines; `LEFT`: the base's."
+                        },
+                        "startLine": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "endLine": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "code": {
+                          "type": "string",
+                          "description": "The lines' text when the note was written."
+                        },
+                        "headSha": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "The head it was written at."
+                        },
+                        "outdated": {
+                          "type": "boolean",
+                          "description": "Whether the lines changed since: at another head, the run's diff does not show the same text at the same lines."
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           }
         }
       },
@@ -6341,6 +6731,176 @@
             "description": "GitHub has changed it since it was last read; it is read again on a later pass."
           },
           "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AgentRun": {
+        "type": "object",
+        "description": "An agent run of a job, as the job shows it; the run is a job of its own, `GET /api/v1/jobs/{id}`.",
+        "required": [
+          "id",
+          "status",
+          "headSha",
+          "error",
+          "attempts",
+          "queueEntry",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "description": "A `JobStatus`: `pending`, `queued`, `running`, `draft` while its review waits to go in, then `merged`; `failed` or `stale` with why in `error`."
+          },
+          "headSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "queueEntry": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "NoteAnchor": {
+        "type": "object",
+        "description": "Lines of the diff a note is about, within one hunk on their side, with their text when the note was written.",
+        "required": [
+          "file",
+          "side",
+          "startLine",
+          "endLine",
+          "code",
+          "outdated"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "The file's new path, or its old one when the diff deletes it."
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "RIGHT",
+              "LEFT"
+            ],
+            "description": "`RIGHT`: the head's lines; `LEFT`: the base's."
+          },
+          "startLine": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "endLine": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "code": {
+            "type": "string"
+          },
+          "outdated": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the lines changed between the note's head and the job's: the job's diff does not show the same text at the same lines. Never re-anchored. Null when not known."
+          }
+        }
+      },
+      "AgentNote": {
+        "type": "object",
+        "description": "A note for the agent: guidance on where to look, never posted (API 1.7.0).",
+        "required": [
+          "id",
+          "owner",
+          "name",
+          "prNumber",
+          "jobId",
+          "headSha",
+          "scope",
+          "body",
+          "anchor",
+          "runJob",
+          "createdAt",
+          "deletedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prNumber": {
+            "type": "integer"
+          },
+          "jobId": {
+            "type": "string",
+            "description": "The job it was written on."
+          },
+          "headSha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That job's head then."
+          },
+          "scope": {
+            "type": "string",
+            "description": "`run`: the next agent run started on its job (and, should that run end without a review, the one after); `all`: every agent run of the pull request from then on."
+          },
+          "body": {
+            "type": "string"
+          },
+          "anchor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NoteAnchor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "runJob": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a `run` note, the run it was given to."
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "deletedAt": {
             "type": [
               "string",
               "null"

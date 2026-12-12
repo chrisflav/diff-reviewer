@@ -253,7 +253,8 @@ td.right {
 }
 
 .s-approved,
-.s-posted {
+.s-posted,
+.s-merged {
   color: var(--accent);
 }
 
@@ -2035,4 +2036,96 @@ ul.replies {
 
 .as-partial strong {
   color: var(--warn);
+}
+
+/* What an agent run proposed in a person's draft: marked until the person takes it. */
+.comment.proposed,
+tr.anchor > td.thread > .comment.proposed {
+  border-left: 3px dashed var(--info);
+}
+
+/*
+ * A note to the agent: the person's guidance, never posted, so drawn apart from the review's
+ * comments, in the hue of a pick rather than of a comment.
+ */
+.agent-note {
+  border: 1px dashed var(--warn);
+  border-radius: 6px;
+  background: var(--pick-bg);
+  padding: 6px 10px;
+  margin: 4px 0;
+  max-width: 80ch;
+}
+
+.agent-note.gone {
+  opacity: 0.6;
+}
+
+.agent-note.gone .body {
+  text-decoration: line-through;
+}
+
+.agent-note header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.agent-note .tools {
+  margin-left: auto;
+}
+
+.agent-note .body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 4px 0;
+}
+
+.agent-note .note-code {
+  font-size: 0.9em;
+  margin: 4px 0 0;
+  max-height: 10em;
+  overflow: auto;
+}
+
+.tag.note-tag {
+  color: var(--warn);
+  border-color: currentColor;
+}
+
+tr.anchor.notes > td.thread {
+  padding: 4px 8px;
+}
+
+.composer .note-compose {
+  margin: 0 8px 8px 1px;
+}
+
+.note-form textarea {
+  width: 100%;
+}
+
+.note-form fieldset.scope {
+  border: 0;
+  padding: 0;
+  margin: 4px 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.agent-summary {
+  border-left: 3px dashed var(--info);
+  padding: 4px 12px;
+  margin: 8px 0;
+}
+
+.agent-summary .body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+ul.runs > li {
+  margin: 2px 0;
 }

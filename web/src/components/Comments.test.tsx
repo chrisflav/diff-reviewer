@@ -35,6 +35,23 @@ const c: InlineComment = {
 };
 
 describe("CommentCard", () => {
+  it("marks a comment the agent proposed, and offers to accept it", () => {
+    const [proposed] = toLocal({
+      decision: "comment",
+      body: "",
+      comments: [{ ...c, origin: "agent" }],
+    }).comments;
+    const html = renderToStaticMarkup(
+      <CommentCard comment={proposed!} editable actions={{ ...actions, accept: () => {} }} />,
+    );
+    expect(html).toContain('class="comment proposed"');
+    expect(html).toContain("proposed by the agent");
+    expect(html).toContain(">Accept<");
+    const mine = card(c, false);
+    expect(mine).not.toContain("proposed");
+    expect(mine).not.toContain(">Accept<");
+  });
+
   it("folds to one line: its place, severity, category and first words", () => {
     const html = card(c, true);
     expect(html).toContain('aria-expanded="false"');
