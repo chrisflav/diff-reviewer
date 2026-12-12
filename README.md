@@ -81,6 +81,9 @@ It is built in milestones. The first six are here:
   from a draft that is empty at first; running the agent on it is a separate action whose review
   goes in beside theirs, and notes tell the agent where to look. See
   [Reviews by a person](#reviews-by-a-person).
+- **Post-review actions**: what a repository does on a pull request once its review is posted —
+  add or remove a label, comment a fixed text — picked at each approval. See
+  [Post-review actions](#post-review-actions).
 - **The inbox** (`/api/v1/inbox`, the front-end's landing page): every open pull request of a
   registered repository the operator is involved in — whatever wrote their reviews — with its
   lifecycle, whose move it is and why, and whether each of their inline comments was addressed.
@@ -1242,6 +1245,42 @@ leave it notes on where to look.
   never posted; deleting one keeps it, marked, in the job's history, and a note a run was given is
   history already.
 
+## Post-review actions
+
+What follows a review on a pull request, beside the review itself. mathlib4, for instance, adds
+the label `awaiting-author` after a request for changes, and after an approval comments
+
+```
+Thanks!
+
+maintainer merge
+```
+
+- **The list** is the repository's (`postActions` on `PUT /api/v1/repos/{owner}/{name}`, the
+  settings page's *After a review is posted*): at most 10, each with an id, a name the operator
+  reads, a kind — `addLabel`, `removeLabel` or `comment` — the label or the whole text, and
+  optionally the decision that preselects it. A label is letters, digits, `-`, `_` and `.`; a
+  comment at most 8000 characters, with no control character but line breaks. Nothing is
+  built in for any repository: mathlib4's two are configured like any other.
+- **Nothing runs unasked.** Approving a review is where they are picked: the approval shows each
+  action as it is sent — the label, or the whole text — checked when its trigger is the review's
+  decision. The picked ones (`postActions` on `POST /api/v1/jobs/{id}/status`) are copied onto
+  the job as they are then, so that what was approved is what runs, whatever the list says
+  later; any other move of the job drops them. A person's review and the agent's are alike.
+- **After the post, in order, once each.** They run only once the review is posted, in the list's
+  order, each recorded on the job (`postActions`): `done`, or `failed` with what GitHub said. An
+  action is claimed just before its request, as a post is; one whose outcome is not known is
+  looked for on GitHub before it is sent again — the label there or gone, or the comment by its
+  text and the job's hidden marker, which follows the text after a blank line — and left alone
+  while its claim is recent. A `done` action never runs again. `POST /api/v1/jobs/{id}/actions`
+  (the job page's *Run what is not done*) runs what failed. Removing a label the pull request does
+  not have is done.
+- **The proxy pins them.** Behind kleis, the platform's spec must allow each label and each text,
+  exactly, on each repository: castor's `castor.diffReviewer.postActions` in
+  chrisflav/nixos-config lists them, and lets a comment's text be followed by the job's marker and
+  nothing else. The platform's list and that one must agree; an action the proxy refuses fails
+  with the proxy's own words (`the GitHub proxy refused the request (403): kleis: …`).
+
 ## The inbox
 
 The platform is also where the operator keeps track of their own reviews, whoever wrote them:
@@ -1403,7 +1442,10 @@ reviews by a person: opened as a draft with nothing queued, opened again rather 
 posted with no agent; an agent run beside a person's draft, one at a time, merged by the rules
 above and approval refused while the agent's comments are not taken; notes checked against the
 diff, given to the agent with each scope, carried to a later head, outdated anchors, and the
-migration from `0013` —
+migration from `0013` — post-review actions: the list checked, picked at approval and copied onto
+the job, run after the post in order and once, an agent's review commenting with its marker, a
+refusal recorded in the proxy's words and retried, a lost answer found on GitHub rather than sent
+again, and an unknown outcome left alone while its claim is recent —
 suggestions: applied as GitHub applies them; tried in the sandbox, where the pull request's code
 reads no variable of the agent's environment, no network, no process of the agent's through
 `/proc` and nothing of its `$HOME`, writes nothing of the checkout and is stopped in time (skipped

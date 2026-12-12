@@ -79,6 +79,8 @@ export interface Repo {
    * `mention`, `reRequest`, `newCommits`, `labelRemoved:<label>`. Absent before API 1.5.0.
    */
   reReviewTriggers?: string[];
+  /** What may be done on a pull request once its review is posted, in order (API 1.7.0). */
+  postActions?: PostAction[];
   /** Incremented by every write of the settings; sent back to have a stale write refused (409). */
   version: number;
   createdAt: string;
@@ -108,6 +110,8 @@ export interface RepoSettings {
   checkSuggestions?: boolean;
   /** The re-review triggers, once each (at most 10); kept when left out. */
   reReviewTriggers?: string[];
+  /** The whole list of post-review actions (at most 10, ids unique); kept when left out. */
+  postActions?: PostAction[];
   version?: number;
   [field: string]: unknown;
 }
@@ -381,6 +385,37 @@ export interface Job {
   startedBy?: string | null;
   /** The agent runs a person started on the job, newest first, at most 20 (API 1.7.0). */
   agentRuns?: AgentRun[];
+  /** The post-review actions its approval picked, in the order they run (API 1.7.0). */
+  postActions?: PostActionRun[];
+}
+
+/**
+ * What a repository may do on a pull request once its review is posted, picked at approval
+ * (API 1.7.0). A comment is posted with the job's hidden marker after its text.
+ */
+export interface PostAction {
+  /** Unique in the list, `[a-z0-9-]{1,40}`: what an approval picks it by. */
+  id: string;
+  name: string;
+  kind: "addLabel" | "removeLabel" | "comment";
+  /** A label's name, for a label's kinds. */
+  label?: string | null;
+  /** A comment's whole text. */
+  body?: string | null;
+  /** The decision that preselects it at approval. */
+  trigger?: Decision | null;
+}
+
+/** A post-review action an approval picked, as it was then, and what became of it. */
+export interface PostActionRun extends PostAction {
+  state: "pending" | "done" | "failed" | string;
+  /** GitHub's answer, or the proxy's. */
+  error: string | null;
+  /** Sent, its outcome not known: looked for on GitHub before it is sent again. */
+  startedAt: string | null;
+  doneAt: string | null;
+  /** A comment's, on GitHub. */
+  url: string | null;
 }
 
 /** An agent run of a job, as the job lists it (API 1.7.0). */
@@ -1156,8 +1191,16 @@ export const api = {
     ),
   putReview: (id: string, version: number, review: Review) =>
     request<Job>("PUT", `/api/v1/jobs/${seg(id)}/review`, { version, review }),
-  setStatus: (id: string, version: number, status: JobStatus) =>
-    request<Job>("POST", `/api/v1/jobs/${seg(id)}/status`, { status, version }),
+  /** With `approved`, `postActions` picks the repository's actions run once it is posted. */
+  setStatus: (id: string, version: number, status: JobStatus, postActions: string[] = []) =>
+    request<Job>("POST", `/api/v1/jobs/${seg(id)}/status`, {
+      status,
+      version,
+      ...(postActions.length === 0 ? {} : { postActions }),
+    }),
+  /** Run a posted job's post-review actions that are not done (API 1.7.0). */
+  runPostActions: (id: string, version: number) =>
+    request<Job>("POST", `/api/v1/jobs/${seg(id)}/actions`, { version }),
   /** Settle a post whose outcome is unknown, without posting (`POST /api/v1/jobs/{id}/reconcile`). */
   reconcileJob: (id: string, version: number) =>
     request<Job>("POST", `/api/v1/jobs/${seg(id)}/reconcile`, { version }),

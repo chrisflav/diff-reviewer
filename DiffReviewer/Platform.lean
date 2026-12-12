@@ -3,6 +3,7 @@ import DiffReviewer.Types
 import DiffReviewer.Rubric
 import DiffReviewer.Store
 import DiffReviewer.GitHub
+import DiffReviewer.PostActions
 
 open Lean (Json)
 
@@ -183,6 +184,9 @@ structure Repo where
   checkSuggestions : Bool := false
   /-- What puts a pull request the operator reviewed back in the inbox's *waiting for me*. -/
   reReviewTriggers : List Trigger := defaultTriggers
+  /-- What may be done on a pull request once its review is posted, picked at each approval
+      (`DiffReviewer.PostActions`), in the order they run. -/
+  postActions : List PostActions.Action := []
   /-- Incremented by every write of the settings, so that a stale page is refused (`409`) rather
       than overwriting what it never saw. -/
   version    : Nat := 1
@@ -199,6 +203,7 @@ def Repo.toJson (r : Repo) : Json :=
           ("prType", (r.prType.map Json.str).getD .null), ("maxFanout", r.maxFanout),
           ("incremental", r.incremental), ("checkSuggestions", r.checkSuggestions),
           ("reReviewTriggers", .arr (r.reReviewTriggers.map (Json.str ·.toString)).toArray),
+          ("postActions", .arr (r.postActions.map (·.toJson)).toArray),
           ("version", r.version), ("createdAt", r.createdAt)]
 
 /-- The strings a column holding a JSON array of strings holds; anything else is none. -/
@@ -225,6 +230,7 @@ private def Repo.ofRow (row : Store.RepoRow) : Repo :=
   , incremental := row.incremental.getD true
   , checkSuggestions := row.check_suggestions.getD false
   , reReviewTriggers := triggersOfRaw row.re_review_triggers
+  , postActions := PostActions.listOfRaw row.post_actions
   , version := (row.version.getD 1).toNat }
 
 /-- The repository as its row, for a write. -/
@@ -237,6 +243,7 @@ private def Repo.toRow (r : Repo) : Store.RepoRow :=
   , max_fanout := some r.maxFanout, incremental := some r.incremental
   , check_suggestions := some r.checkSuggestions
   , re_review_triggers := some (rawOfStrings (r.reReviewTriggers.map (·.toString)))
+  , post_actions := some (PostActions.listToRaw r.postActions)
   , version := some r.version }
 
 /-! ## Provenance -/
@@ -435,6 +442,12 @@ structure Job where
   runFor : Option String := none
   /-- `person` for a review a person started without the agent (`Runs.openForHead`). -/
   startedBy : Option String := none
+  /-- The post-review actions picked when the review was approved, and what became of each: a
+      JSON array of `PostActions.Run`. -/
+  postActionsRaw : Option String := none
+
+/-- The post-review actions of `j`, in the order they run. -/
+def Job.postActions (j : Job) : Array PostActions.Run := PostActions.runsOfRaw j.postActionsRaw
 
 /-- The ids a job's `previousOfferedRaw` holds; none when it holds nothing readable. -/
 def offeredIds (raw : Option String) : List Nat :=
@@ -527,7 +540,8 @@ def Job.toJson (j : Job) : Json :=
     ("rubricSha", optStr j.rubricSha)]
   let previous : Json := (j.previousCommentsRaw.bind (Json.parse · |>.toOption)).getD .null
   .mkObj (known ++ incremental ++ [("labels", labels), ("previousComments", previous),
-    ("runFor", optStr j.runFor), ("startedBy", optStr j.startedBy)])
+    ("runFor", optStr j.runFor), ("startedBy", optStr j.startedBy),
+    ("postActions", .arr (j.postActions.map (·.toJson)))])
 
 def Job.ofRow (row : Store.JobRow) : Job :=
   { id := row.id, owner := row.owner, name := row.name, prNumber := row.pr_number.toNat
@@ -547,7 +561,7 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , incrementalHead := row.incremental_head, isolated := row.isolated
   , rubricSha := row.rubric_sha, labelsRaw := row.labels
   , previousCommentsRaw := row.previous_comments, previousOfferedRaw := row.previous_offered
-  , runFor := row.run_for, startedBy := row.started_by }
+  , runFor := row.run_for, startedBy := row.started_by, postActionsRaw := row.post_actions }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -567,7 +581,7 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , incremental_head := j.incrementalHead, isolated := j.isolated
   , rubric_sha := j.rubricSha, labels := j.labelsRaw
   , previous_comments := j.previousCommentsRaw, previous_offered := j.previousOfferedRaw
-  , run_for := j.runFor, started_by := j.startedBy }
+  , run_for := j.runFor, started_by := j.startedBy, post_actions := j.postActionsRaw }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -717,6 +731,7 @@ structure RepoUpdate where
   incremental      : Option Bool := none
   checkSuggestions : Option Bool := none
   reReviewTriggers : Option (List Trigger) := none
+  postActions      : Option (List PostActions.Action) := none
   /-- The version of the settings the client last read (0 for a repository not yet registered);
       `none` writes whatever is there. -/
   expected         : Option Nat := none
@@ -798,6 +813,7 @@ were read (version {v}, now {current}); reload them"
                  incremental := u.incremental.getD old.incremental
                  checkSuggestions := u.checkSuggestions.getD old.checkSuggestions
                  reReviewTriggers := u.reReviewTriggers.getD old.reReviewTriggers
+                 postActions := u.postActions.getD old.postActions
                  version := old.version + 1 }
     HasModel.save repo.toRow
     return .ok (existing.isSome, repo)

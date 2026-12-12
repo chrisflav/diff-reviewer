@@ -1,0 +1,75 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { PostAction } from "../api";
+import { ActionResults, ApprovePanel } from "./PostActionsPanel";
+
+const actions: PostAction[] = [
+  {
+    id: "awaiting-author",
+    name: "Add awaiting-author",
+    kind: "addLabel",
+    label: "awaiting-author",
+    trigger: "request_changes",
+  },
+  {
+    id: "thanks",
+    name: "Thanks, and maintainer merge",
+    kind: "comment",
+    body: "Thanks!\n\nmaintainer merge",
+    trigger: "approve",
+  },
+];
+
+const panel = (decision: "approve" | "request_changes" | "comment") =>
+  renderToStaticMarkup(
+    <ApprovePanel
+      actions={actions}
+      decision={decision}
+      busy={false}
+      onApprove={() => {}}
+      onCancel={() => {}}
+    />,
+  );
+
+describe("ApprovePanel", () => {
+  it("shows each action as it is sent, preselected by the decision", () => {
+    const html = panel("approve");
+    expect(html).toContain("adds the label awaiting-author");
+    expect(html).toContain("Thanks!\n\nmaintainer merge");
+    expect(html.match(/checked=""/g)?.length).toBe(1);
+    expect(html).toContain("with one action");
+    expect(panel("comment")).not.toContain('checked=""');
+  });
+});
+
+describe("ActionResults", () => {
+  it("shows a failure with its error, and offers a retry once posted", () => {
+    const html = renderToStaticMarkup(
+      <ActionResults
+        runs={[
+          {
+            ...actions[1]!,
+            state: "failed",
+            error: "the GitHub proxy refused the request (403): kleis: no check passed",
+            startedAt: null,
+            doneAt: null,
+            url: null,
+          },
+        ]}
+        status="posted"
+        busy={false}
+        onRetry={() => {}}
+      />,
+    );
+    expect(html).toContain("the GitHub proxy refused the request");
+    expect(html).toContain("Run what is not done");
+  });
+
+  it("shows nothing when nothing was picked", () => {
+    expect(
+      renderToStaticMarkup(
+        <ActionResults runs={[]} status="posted" busy={false} onRetry={() => {}} />,
+      ),
+    ).toBe("");
+  });
+});

@@ -60,6 +60,9 @@ structure RepoRow where
   /-- What puts a pull request the operator reviewed back in the inbox's *waiting for me*, as a
       JSON array of `Platform.Trigger` names (`0013`); none is `mention` and `reRequest`. -/
   re_review_triggers : Option String
+  /-- What may be done on a pull request once its review is posted, as a JSON array of
+      `PostActions.Action` (`0015`); none is none. -/
+  post_actions : Option String
   deriving Repr
 
 /-- One review of one pull request at one head commit: queued, run, drafted, approved, posted. -/
@@ -165,6 +168,9 @@ structure JobRow where
   /-- `person` for a review a person started without the agent (`0014`): discovery never makes it
       `stale`, and a person's review of its head opens it. None for one the platform made. -/
   started_by : Option String
+  /-- The post-review actions picked when the review was approved, and what became of each, as a
+      JSON array of `PostActions.Run` (`0015`). None when none was picked. -/
+  post_actions : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -1161,11 +1167,19 @@ def migration0014 : Db.Migration.Migration where
         primaryKey := ["id"] },
     .createIndex "agent_note" notePullIndex]
 
+/-- Post-review actions: a repository's list, and a job's picked ones. -/
+def migration0015 : Db.Migration.Migration where
+  name := "0015_post_actions"
+  steps := [
+    .addColumn "repo" "post_actions" { type := .text, nullable := true },
+    .addColumn "review_job" "post_actions" { type := .text, nullable := true }
+  ]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
-   migration0013, migration0014]
+   migration0013, migration0014, migration0015]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

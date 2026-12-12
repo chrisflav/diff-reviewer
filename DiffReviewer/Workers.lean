@@ -859,9 +859,121 @@ def postedRevision (job : Job) (r : GitHub.PostedReview) (event : Option Decisio
     | some e => base.setObjVal! "decision" e.toJson
     | none => base).compress
 
+/-! ## Post-review actions -/
+
+/-- Whether post-review action `r` of `job` is done on GitHub already, as far as GitHub can be
+    read: the label there or gone, or the comment — its text with the job's marker, by the
+    operator — on the conversation; for a comment, its URL. -/
+private def actionDone (s : Services) (gh : GitHub.Client) (job : Job) (r : PostActions.Run) :
+    IO (Except GitHub.Error (Option (Option String))) := do
+  let a := r.action
+  match a.kind with
+  | .addLabel | .removeLabel =>
+    match ← gh.getPull job.owner job.name job.prNumber with
+    | .error e => return .error e
+    | .ok p =>
+      let has := p.labels.any (·.name == a.label)
+      return .ok (if has == (a.kind == .addLabel) then some none else none)
+  | .comment =>
+    let text := PostActions.commentText a.body (marker job.id)
+    let byOperator (c : GitHub.IssueComment) : Bool :=
+      s.limits.githubLogin.all (·.toLower == c.author.toLower)
+    return (← gh.listComments job.owner job.name job.prNumber).map fun cs =>
+      (cs.find? fun c => byOperator c && c.body == text).map (some ·.url)
+
+/-- Do post-review action `r` of `job` on GitHub; for a comment, its URL. Removing a label the pull
+    request does not have is done: GitHub's `404` says it is not there. -/
+private def doAction (gh : GitHub.Client) (job : Job) (r : PostActions.Run) :
+    IO (Except GitHub.Error (Option String)) := do
+  let a := r.action
+  match a.kind with
+  | .addLabel => return (← gh.addLabel job.owner job.name job.prNumber a.label).map fun _ => none
+  | .removeLabel =>
+    match ← gh.removeLabel job.owner job.name job.prNumber a.label with
+    | .error (.definite why) =>
+      if why.startsWith "GitHub answered 404" then return .ok none
+      return .error (.definite why)
+    | other => return other.map fun _ => none
+  | .comment =>
+    return (← gh.postComment job.owner job.name job.prNumber
+      (PostActions.commentText a.body (marker job.id))).map (some ·.url)
+
+/-- Write action `i` of job `id` as `f` makes it. -/
+private def setAction (id : String) (i : Nat) (f : PostActions.Run → PostActions.Run) :
+    IO (Except Platform.UpdateError Job) :=
+  Platform.updateJob id fun j =>
+    let rs := j.postActions
+    if h : i < rs.size then
+      return { j with postActionsRaw := some (PostActions.runsToRaw (rs.set i (f rs[i]))) }
+    else throw (.conflict s!"job {id} has no post-review action {i}")
+
+/-- Run the post-review actions of posted job `id` that are not done, in their order, each once:
+    what a review's post does after it, and a person's retry. As with the post itself, an action is
+    claimed (`startedAt`) just before its request; one whose outcome was not known is looked for on
+    GitHub first (`actionDone`) and run again only when it is not there, and a claim younger than
+    `postClaimSeconds` is left alone, its request maybe still under way. A failure is recorded on
+    the action, with what GitHub — or the proxy — said, and the rest run on. Answers the job. -/
+def runPostActions (s : Services) (id : String) : IO (Except PostError Job) := do
+  let key := s!"actions/{id}"
+  let claimed ← s.posting.modifyGet fun ids =>
+    if ids.contains key then (false, ids) else (true, key :: ids)
+  unless claimed do return .error (.conflict s!"the post-review actions of job {id} are running")
+  try
+    let some job ← Platform.findJob id | return .error .notFound
+    unless job.status? == some .posted do
+      return .error (.conflict s!"job {id} is {job.statusRaw}; its post-review actions run once \
+its review is posted")
+    let some gh := s.github | return .error .unavailable
+    let rs := job.postActions
+    for i in [0:rs.size] do
+      let some r := rs[i]? | continue
+      if r.state == .done then continue
+      let done (url : Option String) : IO Unit := do
+        let now ← nowIso
+        s.log s!"post-review action {r.action.id} of job {id} done"
+        discard <| setAction id i fun r =>
+          { r with state := .done, error := none, startedAt := none, doneAt := some now, url }
+      let failed (why : String) (keepClaim : Bool) : IO Unit := do
+        s.log s!"post-review action {r.action.id} of job {id} failed: {why}"
+        discard <| setAction id i fun r =>
+          { r with state := .failed, error := some why
+                   startedAt := if keepClaim then r.startedAt else none }
+      if let some t := r.startedAt then
+        let recent := isoOfEpoch ((← nowEpoch) - s.limits.postClaimSeconds)
+        if t > recent then continue
+        match ← actionDone s gh job r with
+        | .ok (some url) => done url; continue
+        | .ok none => pure ()
+        | .error e =>
+          failed s!"an earlier attempt may have succeeded, and GitHub could not be read to tell \
+({e.message})" true
+          continue
+      let now ← nowEpoch
+      if let .error _ ← setAction id i (fun r => { r with startedAt := some (isoOfEpoch now) }) then
+        continue
+      match ← doAction gh job r with
+      | .ok url => done url
+      | .error (.definite why) => failed why false
+      | .error (.rateLimited why) =>
+        failed s!"GitHub's rate limit refused it ({why}); retry once the limit resets" true
+      | .error e =>
+        match ← actionDone s gh job r with
+        | .ok (some url) => done url
+        | .ok none =>
+          failed s!"it may have failed ({e.message}); it is looked for before it is run again" true
+        | .error e2 =>
+          failed s!"it may have failed ({e.message}); GitHub could not be read to tell \
+({e2.message}), and is looked at before it is run again" true
+    match ← Platform.findJob id with
+    | some j => return .ok j
+    | none => return .error .notFound
+  finally
+    s.posting.modify (·.erase key)
+
 /-- Mark `job` posted as `r`, GitHub's record of it, posted as `event` when that is known. The
     job's own review is left as it is, which the claim kept from being edited meanwhile; what
-    GitHub holds is appended to its history. -/
+    GitHub holds is appended to its history. Then the post-review actions picked when it was
+    approved run (`runPostActions`). -/
 private def recordPosted (s : Services) (job : Job) (r : GitHub.PostedReview)
     (note : Option String) (event : Option Decision := none) : IO (Except PostError Job) := do
   s.log s!"posted the review of {job.owner}/{job.name}#{job.prNumber} (job {job.id}): {r.url}"
@@ -872,7 +984,11 @@ private def recordPosted (s : Services) (job : Job) (r : GitHub.PostedReview)
                       postedReview := some r.toJson.compress, postNote := note
                       postDirect := false }
   with
-  | .ok j => return .ok j
+  | .ok j =>
+    if j.postActions.isEmpty then return .ok j
+    match ← runPostActions s j.id with
+    | .ok j => return .ok j
+    | .error _ => return .ok ((← Platform.findJob j.id).getD j)
   | .error _ => return .error .notFound
 
 /-- Post job `id`'s review to its pull request and mark it `posted`. The job must be `approved` and,

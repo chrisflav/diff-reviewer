@@ -38,6 +38,7 @@ interface Rebased {
   picks: RepoPicks;
   conflicts: RepoConflict[];
 }
+import { PostActionsEditor } from "../components/PostActionsEditor";
 import { UnsavedContext } from "../unsaved";
 import { useLoad } from "../useLoad";
 import { repoPath } from "./Calibration";
@@ -561,6 +562,13 @@ function RepoSettingsView({
           {triggerError}
         </p>
       )}
+
+      <PostActionsEditor
+        repo={repo}
+        blocked={edits !== null}
+        onSaved={setRepo}
+        onUnauthorized={onUnauthorized}
+      />
 
       <h2 id="notes-h">Review style</h2>
       <p className="mute small-text">
