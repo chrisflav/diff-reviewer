@@ -1793,3 +1793,226 @@ ul.failed-jobs {
 .pr-closed {
   color: var(--danger);
 }
+
+/* The inbox: tabs over one dense table; colour only for the checks and whose move it is. */
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--rule);
+  margin: 8px 0 12px;
+}
+
+.tabs .tab {
+  background: none;
+  color: var(--mute);
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 6px 10px;
+  margin-bottom: -1px;
+}
+
+.tabs .tab.active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.tabs .count {
+  font-family: var(--data);
+  font-size: 0.85em;
+  color: var(--mute);
+}
+
+.tabs button.ghost {
+  margin-left: auto;
+}
+
+table.inbox td {
+  vertical-align: top;
+}
+
+table.inbox tr.draft-pr td {
+  color: var(--mute);
+}
+
+.ci {
+  font-size: 0.85em;
+}
+
+.ci-ok {
+  color: var(--accent);
+}
+
+.ci-bad {
+  color: var(--danger);
+}
+
+.ci-wait {
+  color: var(--warn);
+}
+
+.ci-none {
+  color: var(--mute);
+}
+
+.inbox-state {
+  font-weight: 600;
+}
+
+.st-waitingForMe,
+.st-requested {
+  color: var(--warn);
+}
+
+.st-approved,
+.st-merged {
+  color: var(--accent);
+}
+
+.st-closed,
+.st-none {
+  color: var(--mute);
+}
+
+ul.reasons,
+ul.plain {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+}
+
+/* A pull request's timeline: one line an event, the operator's reviews and the agent's marked. */
+ol.timeline {
+  list-style: none;
+  margin: 0 0 16px;
+  padding: 0;
+  border-left: 2px solid var(--rule);
+}
+
+ol.timeline .event {
+  display: grid;
+  grid-template-columns: 4em 1fr;
+  gap: 8px;
+  padding: 3px 8px;
+  border-left: 3px solid transparent;
+  margin-left: -2px;
+}
+
+ol.timeline .event.mine {
+  border-left-color: var(--accent);
+  background: var(--raised);
+}
+
+ol.timeline .event.agent {
+  border-left-color: var(--info);
+}
+
+ol.timeline .when {
+  text-align: right;
+}
+
+ol.timeline .event .tag {
+  margin-left: 6px;
+}
+
+.event-body {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--mute);
+  font-size: 0.92em;
+  max-height: 8em;
+  overflow: hidden;
+}
+
+.tag.agent-tag {
+  color: var(--info);
+  border-color: currentColor;
+  text-decoration: none;
+  margin-left: 6px;
+}
+
+/* The operator's threads, grouped by review, each with what became of it. */
+.thread-group h3 {
+  font-size: 1em;
+  margin: 12px 0 4px;
+}
+
+ul.threads {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+ul.threads .thread {
+  border: 1px solid var(--rule);
+  border-left-width: 3px;
+  background: var(--raised);
+  padding: 6px 10px;
+  margin-bottom: 6px;
+}
+
+.thread .body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 4px 0;
+}
+
+.th-open {
+  border-left-color: var(--warn);
+}
+
+.th-replied {
+  border-left-color: var(--info);
+}
+
+.th-resolved,
+.th-outdated {
+  border-left-color: var(--rule);
+}
+
+.thread-status {
+  font-size: 0.85em;
+  font-weight: 600;
+}
+
+.ts-open {
+  color: var(--warn);
+}
+
+.ts-replied {
+  color: var(--info);
+}
+
+.ts-resolved,
+.ts-outdated {
+  color: var(--mute);
+}
+
+ul.replies {
+  list-style: none;
+  margin: 0 0 0 16px;
+  padding: 0;
+  font-size: 0.95em;
+}
+
+.assessment {
+  margin: 4px 0 0;
+  font-size: 0.92em;
+  border-top: 1px dashed var(--rule);
+  padding-top: 4px;
+}
+
+.as-true strong {
+  color: var(--accent);
+}
+
+.as-false strong {
+  color: var(--danger);
+}
+
+.as-partial strong {
+  color: var(--warn);
+}

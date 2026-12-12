@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { Repo } from "./api";
 import {
   addLogins,
+  addTrigger,
+  DEFAULT_TRIGGERS,
   evalShareProblem,
   formOf,
   formProblem,
@@ -12,6 +14,7 @@ import {
   putBody,
   resolveRepoConflict,
   saveRefusal,
+  triggerLabel,
   type RepoForm,
 } from "./repoSettings";
 
@@ -21,6 +24,7 @@ const form = (over: Partial<RepoForm> = {}): RepoForm => ({
   trustedReviewers: ["alice", "bob"],
   evalShare: 50,
   checkSuggestions: false,
+  reReviewTriggers: ["mention", "reRequest"],
   ...over,
 });
 
@@ -287,5 +291,70 @@ describe("checking suggestions", () => {
     );
     expect(one.conflicts).toEqual([]);
     expect(one.form).toMatchObject({ checkSuggestions: true, evalShare: 20 });
+  });
+});
+
+describe("re-review triggers", () => {
+  const repo: Repo = {
+    owner: "o",
+    name: "n",
+    mode: "staged",
+    autoReview: false,
+    trustedReviewers: [],
+    evalShare: 50,
+    checkSuggestions: false,
+    reReviewTriggers: ["labelRemoved:awaiting-author"],
+    version: 2,
+    createdAt: "2026-01-01T00:00:00Z",
+  };
+
+  it("are read into the form, and the default from an older server", () => {
+    expect(formOf(repo).reReviewTriggers).toEqual(["labelRemoved:awaiting-author"]);
+    const old: Repo = { ...repo };
+    delete old.reReviewTriggers;
+    expect(formOf(old).reReviewTriggers).toEqual(DEFAULT_TRIGGERS);
+  });
+
+  it("are sent when the server knows them, and not otherwise", () => {
+    expect(putBody(repo, { ...formOf(repo), reReviewTriggers: ["mention"] })).toMatchObject({
+      reReviewTriggers: ["mention"],
+    });
+    const old: Repo = { ...repo };
+    delete old.reReviewTriggers;
+    expect(putBody(old, formOf(old))).not.toHaveProperty("reReviewTriggers");
+  });
+
+  it("are added as the server checks them", () => {
+    expect(addTrigger(["mention"], "newCommits")).toEqual({ list: ["mention", "newCommits"] });
+    expect(addTrigger([], "labelRemoved: awaiting-author ")).toEqual({
+      list: ["labelRemoved:awaiting-author"],
+    });
+    expect(addTrigger([], "labelRemoved:")).toHaveProperty("problem");
+    expect(addTrigger([], "labelRemoved:" + "x".repeat(101))).toHaveProperty("problem");
+    expect(addTrigger([], "labelRemoved:a\u0007b")).toHaveProperty("problem");
+    expect(addTrigger([], "approve")).toHaveProperty("problem");
+    expect(addTrigger(["mention"], "mention")).toEqual({ problem: "Already listed." });
+    const ten = Array.from({ length: 10 }, (_, i) => `labelRemoved:l${i}`);
+    expect(addTrigger(ten, "mention")).toHaveProperty("problem");
+  });
+
+  it("are said in words", () => {
+    expect(triggerLabel("labelRemoved:awaiting-author")).toBe(
+      "the label awaiting-author is removed",
+    );
+    expect(triggerLabel("reRequest")).toBe("their review is requested again");
+  });
+
+  it("merge as a set", () => {
+    const base = form({ reReviewTriggers: ["mention", "reRequest"] });
+    const mine = form({ reReviewTriggers: ["mention", "labelRemoved:awaiting-author"] });
+    const theirs = form({ reReviewTriggers: ["mention", "reRequest", "newCommits"] });
+    const m = mergeRepoSettings(base, mine, theirs);
+    expect(m.conflicts).toEqual([]);
+    expect(m.form.reReviewTriggers).toEqual([
+      "mention",
+      "newCommits",
+      "labelRemoved:awaiting-author",
+    ]);
   });
 });

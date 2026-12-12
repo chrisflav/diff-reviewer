@@ -16,6 +16,12 @@ export const MAX_TRUSTED_REVIEWERS = 50;
 export const MAX_LOGIN_LENGTH = 39;
 /** The share of pull requests held out when a repository has not said (`Repo.evalShare`). */
 export const DEFAULT_EVAL_SHARE = 50;
+/** The re-review triggers of a repository that has not said (`defaultTriggers`). */
+export const DEFAULT_TRIGGERS = ["mention", "reRequest"];
+/** The most triggers a repository names (`maxTriggers`). */
+export const MAX_TRIGGERS = 10;
+/** The longest label a trigger names (`maxTriggerLabelChars`). */
+export const MAX_TRIGGER_LABEL = 100;
 
 /** What the page edits of a repository's settings. */
 export interface RepoForm {
@@ -27,6 +33,8 @@ export interface RepoForm {
   evalShare: number;
   /** Whether the agent checks its code suggestions in a sandbox; off when the server says none. */
   checkSuggestions: boolean;
+  /** What puts a pull request the operator reviewed back in the inbox's "waiting for me". */
+  reReviewTriggers: string[];
 }
 
 /** The fields of a repository that are about the record, not settings a write sends. */
@@ -39,6 +47,9 @@ export function formOf(r: Repo): RepoForm {
     trustedReviewers: normalLogins(r.trustedReviewers ?? []),
     evalShare: typeof r.evalShare === "number" ? r.evalShare : DEFAULT_EVAL_SHARE,
     checkSuggestions: r.checkSuggestions === true,
+    reReviewTriggers: Array.isArray(r.reReviewTriggers)
+      ? r.reReviewTriggers.filter((t): t is string => typeof t === "string")
+      : DEFAULT_TRIGGERS,
   };
 }
 
@@ -66,6 +77,7 @@ export function putBody(read: Repo, form: RepoForm): RepoSettings {
     trustedReviewers: form.trustedReviewers,
     ...("evalShare" in read ? { evalShare: form.evalShare } : {}),
     ...("checkSuggestions" in read ? { checkSuggestions: form.checkSuggestions } : {}),
+    ...("reReviewTriggers" in read ? { reReviewTriggers: form.reReviewTriggers } : {}),
     version: read.version,
   };
 }
@@ -161,6 +173,8 @@ export function sameForm(a: RepoForm, b: RepoForm): boolean {
     a.autoReview === b.autoReview &&
     a.evalShare === b.evalShare &&
     a.checkSuggestions === b.checkSuggestions &&
+    a.reReviewTriggers.length === b.reReviewTriggers.length &&
+    a.reReviewTriggers.every((t, i) => b.reReviewTriggers[i] === t) &&
     a.trustedReviewers.length === b.trustedReviewers.length &&
     a.trustedReviewers.every((l, i) => b.trustedReviewers[i] === l)
   );
@@ -211,7 +225,17 @@ export function mergeRepoSettings(base: RepoForm, mine: RepoForm, theirs: RepoFo
     ...normalLogins(theirs.trustedReviewers).filter((l) => !removed.has(l)),
     ...added,
   ]);
-  return { form: { mode, autoReview, trustedReviewers, evalShare, checkSuggestions }, conflicts };
+  // The triggers merge as a set too, in the other write's order, this page's additions after.
+  const bt = new Set(base.reReviewTriggers);
+  const mt = new Set(mine.reReviewTriggers);
+  const reReviewTriggers = [
+    ...theirs.reReviewTriggers.filter((t) => !(bt.has(t) && !mt.has(t))),
+    ...mine.reReviewTriggers.filter((t) => !bt.has(t) && !theirs.reReviewTriggers.includes(t)),
+  ];
+  return {
+    form: { mode, autoReview, trustedReviewers, evalShare, checkSuggestions, reReviewTriggers },
+    conflicts,
+  };
 }
 
 /** `form` with conflict `c` settled for `pick`. */
@@ -246,4 +270,37 @@ export function onlyAutoReviewChanged(read: Repo, now: Repo): boolean {
     return b;
   };
   return same(settings(read), settings(now));
+}
+
+/** A re-review trigger as the page shows it, in words. */
+export function triggerLabel(t: string): string {
+  if (t === "mention") return "they are mentioned";
+  if (t === "reRequest") return "their review is requested again";
+  if (t === "newCommits") return "new commits are pushed";
+  if (t.startsWith("labelRemoved:"))
+    return `the label ${t.slice("labelRemoved:".length)} is removed`;
+  return t;
+}
+
+/**
+ * What adding trigger `t` (`mention`, `reRequest`, `newCommits`, or `labelRemoved:` and a label's
+ * name) to `list` gives, as `Trigger.ofString?` and `maxTriggers` check it: the new list, or why
+ * it is refused.
+ */
+export function addTrigger(list: string[], t: string): { list: string[] } | { problem: string } {
+  let name = t.trim();
+  if (name.startsWith("labelRemoved:")) {
+    const label = name.slice("labelRemoved:".length).trim();
+    if (label === "") return { problem: "Name the label." };
+    if ([...label].length > MAX_TRIGGER_LABEL)
+      return { problem: `A label has at most ${MAX_TRIGGER_LABEL} characters.` };
+    if ([...label].some((c) => c.charCodeAt(0) < 32))
+      return { problem: "A label has no control characters." };
+    name = `labelRemoved:${label}`;
+  } else if (!["mention", "reRequest", "newCommits"].includes(name))
+    return { problem: `'${name}' is not a trigger.` };
+  if (list.includes(name)) return { problem: "Already listed." };
+  if (list.length >= MAX_TRIGGERS)
+    return { problem: `A repository names at most ${MAX_TRIGGERS} triggers.` };
+  return { list: [...list, name] };
 }

@@ -90,6 +90,60 @@ def defaultMaxFanout : Nat := 8
     and the default. -/
 def maxFanoutLimit : Nat := maxCategories + 1
 
+/-- What, after the operator's last review of a pull request, puts it back in the inbox's
+    *waiting for me* (`DiffReviewer.Inbox`): a repository's rule, since repositories mark "the
+    author is done" differently. Each fires on what someone other than the operator did after that
+    review. -/
+inductive Trigger where
+  /-- The operator is mentioned (`@login`) in a comment, a review or the description. -/
+  | mention
+  /-- The operator's review is requested again: a request of them, or of a team of theirs,
+      standing now, whose latest making is after their last review. GitHub drops a request when
+      its reviewer reviews, but not for a reply in a thread, so one standing now need not be new. -/
+  | reRequest
+  /-- The pull request's head is not the commit the operator last reviewed. -/
+  | newCommits
+  /-- Label `name` was removed, and is not back: mathlib's `awaiting-author`, say. -/
+  | labelRemoved (name : String)
+  deriving Repr, BEq, Inhabited
+
+def Trigger.toString : Trigger → String
+  | .mention => "mention"
+  | .reRequest => "reRequest"
+  | .newCommits => "newCommits"
+  | .labelRemoved n => s!"labelRemoved:{n}"
+
+/-- The longest label name a trigger names, in characters, as `GitHub.maxLabelNameChars`. -/
+def maxTriggerLabelChars : Nat := 100
+
+/-- The most triggers a repository sets. -/
+def maxTriggers : Nat := 10
+
+/-- The trigger `s` names, if it names one: a `labelRemoved:` names a label, without line breaks
+    and at most `maxTriggerLabelChars` long, compared without case. -/
+def Trigger.ofString? (s : String) : Option Trigger :=
+  match s with
+  | "mention" => some .mention
+  | "reRequest" => some .reRequest
+  | "newCommits" => some .newCommits
+  | _ =>
+    if s.startsWith "labelRemoved:" then
+      let n := (s.drop "labelRemoved:".length).toString.trimAscii.toString
+      if n.isEmpty || n.length > maxTriggerLabelChars || n.toList.any (fun c => c.toNat < 32) then
+        none
+      else some (.labelRemoved n)
+    else none
+
+/-- The triggers of a repository that sets none: a mention, or the review requested again. -/
+def defaultTriggers : List Trigger := [.mention, .reRequest]
+
+/-- The triggers a column holds: a JSON array of their names, none read being the default. A name
+    this build does not know is left out. -/
+def triggersOfRaw (raw : Option String) : List Trigger :=
+  match raw.map Json.parse with
+  | some (.ok (.arr xs)) => xs.toList.filterMap fun x => x.getStr?.toOption.bind Trigger.ofString?
+  | _ => defaultTriggers
+
 structure Repo where
   owner      : String
   name       : String
@@ -122,6 +176,8 @@ structure Repo where
       try-suggestion`, which elaborates the pull request's code in a sandbox. Off by default: it
       needs a sandbox and a build in the agent's checkout, which not every deployment has. -/
   checkSuggestions : Bool := false
+  /-- What puts a pull request the operator reviewed back in the inbox's *waiting for me*. -/
+  reReviewTriggers : List Trigger := defaultTriggers
   /-- Incremented by every write of the settings, so that a stale page is refused (`409`) rather
       than overwriting what it never saw. -/
   version    : Nat := 1
@@ -137,6 +193,7 @@ def Repo.toJson (r : Repo) : Json :=
           ("evalShare", r.evalShare),
           ("prType", (r.prType.map Json.str).getD .null), ("maxFanout", r.maxFanout),
           ("incremental", r.incremental), ("checkSuggestions", r.checkSuggestions),
+          ("reReviewTriggers", .arr (r.reReviewTriggers.map (Json.str ·.toString)).toArray),
           ("version", r.version), ("createdAt", r.createdAt)]
 
 /-- The strings a column holding a JSON array of strings holds; anything else is none. -/
@@ -162,6 +219,7 @@ private def Repo.ofRow (row : Store.RepoRow) : Repo :=
   , maxFanout := (row.max_fanout.map (·.toNat)).getD defaultMaxFanout
   , incremental := row.incremental.getD true
   , checkSuggestions := row.check_suggestions.getD false
+  , reReviewTriggers := triggersOfRaw row.re_review_triggers
   , version := (row.version.getD 1).toNat }
 
 /-- The repository as its row, for a write. -/
@@ -172,7 +230,9 @@ private def Repo.toRow (r : Repo) : Store.RepoRow :=
   , style_notes := some r.styleNotes, eval_share := some r.evalShare
   , style_notes_version := some r.styleNotesVersion, pr_type := r.prType
   , max_fanout := some r.maxFanout, incremental := some r.incremental
-  , check_suggestions := some r.checkSuggestions, version := some r.version }
+  , check_suggestions := some r.checkSuggestions
+  , re_review_triggers := some (rawOfStrings (r.reReviewTriggers.map (·.toString)))
+  , version := some r.version }
 
 /-! ## Provenance -/
 
@@ -358,6 +418,17 @@ structure Job where
       gave when the platform last read the pull request, `none` until it has. Shown, never acted
       on, and so written without a new version (`setLabels`). -/
   labelsRaw : Option String := none
+  /-- What the agent said of the operator's earlier inline comments it was shown, as stored: a
+      JSON array of `{"id", "addressed", "note"}` (`DiffReviewer.Inbox`). -/
+  previousCommentsRaw : Option String := none
+  /-- The ids of the operator's earlier comments `agent show` offered its agent, a JSON array. -/
+  previousOfferedRaw : Option String := none
+
+/-- The ids a job's `previousOfferedRaw` holds; none when it holds nothing readable. -/
+def offeredIds (raw : Option String) : List Nat :=
+  match raw.bind (Json.parse · |>.toOption) with
+  | some (.arr xs) => xs.toList.filterMap (·.getNat?.toOption)
+  | _ => []
 
 def Job.status? (j : Job) : Option JobStatus := JobStatus.ofString? j.statusRaw
 
@@ -432,7 +503,8 @@ def Job.toJson (j : Job) : Json :=
     ("notesVersion", (j.notesVersion.map fun v => (v : Json)).getD .null),
     ("isolated", (j.isolated.map fun b => (b : Json)).getD .null),
     ("rubricSha", optStr j.rubricSha)]
-  .mkObj (known ++ incremental ++ [("labels", labels)])
+  let previous : Json := (j.previousCommentsRaw.bind (Json.parse · |>.toOption)).getD .null
+  .mkObj (known ++ incremental ++ [("labels", labels), ("previousComments", previous)])
 
 def Job.ofRow (row : Store.JobRow) : Job :=
   { id := row.id, owner := row.owner, name := row.name, prNumber := row.pr_number.toNat
@@ -450,7 +522,8 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , previousJob := row.previous_job, incrementalSince := row.incremental_since
   , incrementalCommitsRaw := row.incremental_commits, fullReviewReason := row.full_review_reason
   , incrementalHead := row.incremental_head, isolated := row.isolated
-  , rubricSha := row.rubric_sha, labelsRaw := row.labels }
+  , rubricSha := row.rubric_sha, labelsRaw := row.labels
+  , previousCommentsRaw := row.previous_comments, previousOfferedRaw := row.previous_offered }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -468,7 +541,8 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , previous_job := j.previousJob, incremental_since := j.incrementalSince
   , incremental_commits := j.incrementalCommitsRaw, full_review_reason := j.fullReviewReason
   , incremental_head := j.incrementalHead, isolated := j.isolated
-  , rubric_sha := j.rubricSha, labels := j.labelsRaw }
+  , rubric_sha := j.rubricSha, labels := j.labelsRaw
+  , previous_comments := j.previousCommentsRaw, previous_offered := j.previousOfferedRaw }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -612,6 +686,7 @@ structure RepoUpdate where
   maxFanout        : Option Nat := none
   incremental      : Option Bool := none
   checkSuggestions : Option Bool := none
+  reReviewTriggers : Option (List Trigger) := none
   /-- The version of the settings the client last read (0 for a repository not yet registered);
       `none` writes whatever is there. -/
   expected         : Option Nat := none
@@ -692,6 +767,7 @@ were read (version {v}, now {current}); reload them"
                  maxFanout := u.maxFanout.getD old.maxFanout
                  incremental := u.incremental.getD old.incremental
                  checkSuggestions := u.checkSuggestions.getD old.checkSuggestions
+                 reReviewTriggers := u.reReviewTriggers.getD old.reReviewTriggers
                  version := old.version + 1 }
     HasModel.save repo.toRow
     return .ok (existing.isSome, repo)
@@ -756,6 +832,30 @@ def setLabels (id : String) (labels : Array GitHub.Label) : IO Bool := do
     if job.labelsRaw == some raw then return false
     HasModel.save { job with labelsRaw := some raw }.toRow
     return true
+
+/-- Record `raw`, what the general sub-run of fan-out job `id` said of the operator's earlier
+    comments, on the job: a sub-run's submission is kept on the sub-run, and this is the one part of
+    it the merge does not carry. Shown, never acted on, so written without a new version, as
+    `setLabels` writes. Answers whether the job was there. -/
+def setPreviousComments (id raw : String) : IO Bool := do
+  Store.transact do
+    let some job ← fetchJob id | return false
+    HasModel.save { job with previousCommentsRaw := some raw }.toRow
+    return true
+
+/-- Record on job `id` the ids of the operator's earlier comments `agent show` offered its agent,
+    adding to those offered before: what its report is checked against, whatever became of the
+    threads since. Like `setPreviousComments`, not a revision of the job. -/
+def addPreviousOffered (id : String) (ids : List Nat) : IO Unit := do
+  if ids.isEmpty then return
+  Store.transact do
+    let some job ← fetchJob id | return
+    let before := offeredIds job.previousOfferedRaw
+    let all := before ++ ids.filter (!before.contains ·)
+    unless all.length == before.length do
+      HasModel.save { job with
+        previousOfferedRaw :=
+          some (Json.arr (all.map (fun (n : Nat) => (n : Json))).toArray).compress }.toRow
 
 /-- The most jobs `jobsWithoutLabels` answers, the limit of its query. -/
 def maxJobsWithoutLabels : Nat := 5

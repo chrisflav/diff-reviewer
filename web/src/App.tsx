@@ -4,9 +4,11 @@ import { api, ApiError, NetworkError, UnauthorizedError } from "./api";
 import { CalibrationPage } from "./pages/Calibration";
 import { CalibrationRunPage } from "./pages/CalibrationRun";
 import { CalibrationSamplePage } from "./pages/CalibrationSample";
+import { InboxPage } from "./pages/Inbox";
 import { JobsPage } from "./pages/Jobs";
 import { JobPage } from "./pages/Job";
 import { ProposalPage, ProposalsPage } from "./pages/Proposals";
+import { PullPage } from "./pages/Pull";
 import { RepoSettingsPage } from "./pages/RepoSettings";
 import { ReposPage } from "./pages/Repos";
 import { RubricPage } from "./pages/Rubric";
@@ -71,7 +73,12 @@ function SignedIn({
       {
         element: <Layout onSignedOut={onSignedOut} />,
         children: [
-          { path: "/", element: <JobsPage onUnauthorized={onUnauthorized} /> },
+          { path: "/", element: <InboxPage onUnauthorized={onUnauthorized} /> },
+          { path: "/jobs", element: <JobsPage onUnauthorized={onUnauthorized} /> },
+          {
+            path: "/pulls/:owner/:name/:number",
+            element: <PullPage onUnauthorized={onUnauthorized} />,
+          },
           { path: "/jobs/:id", element: <JobPage onUnauthorized={onUnauthorized} /> },
           { path: "/repos", element: <ReposPage onUnauthorized={onUnauthorized} /> },
           {
@@ -122,6 +129,9 @@ function Layout({ onSignedOut }: { onSignedOut: () => void }) {
         <span className="wordmark">diff-reviewer</span>
         <nav>
           <NavLink to="/" end>
+            Inbox
+          </NavLink>
+          <NavLink to="/jobs">
             Reviews
           </NavLink>
           <NavLink to="/repos">Repositories</NavLink>

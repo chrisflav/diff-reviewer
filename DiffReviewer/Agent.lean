@@ -69,6 +69,11 @@ def parseSubmission (contents : String) : Except String Json := do
   match j.getObjVal? "prType" with
   | .error _ | .ok .null | .ok (.str _) => pure ()
   | .ok _ => throw "\"prType\" must be a string or null"
+  -- What the agent says of the operator's earlier comments, when `agent show` printed any: the
+  -- platform checks each entry against them.
+  match j.getObjVal? "previousComments" with
+  | .error _ | .ok .null | .ok (.arr _) => pure ()
+  | .ok _ => throw "\"previousComments\" must be an array of {\"id\", \"addressed\", \"note\"}"
   let review ← (j.getObjVal? "review" >>= Review.ofJson).mapError
     (s!"\"review\" is not a review: " ++ ·)
   review.validate.mapError (s!"\"review\": " ++ ·)
