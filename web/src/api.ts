@@ -374,16 +374,16 @@ export interface Job {
   previousComments?: CommentAssessment[] | null;
   /**
    * For an agent run a person started on a review job, that job: the run's review goes into its
-   * draft, and the run is never edited, approved or posted (API 1.6.0).
+   * draft, and the run is never edited, approved or posted (API 1.7.0).
    */
   runFor?: string | null;
   /** `person` for a review a person started without the agent: never made stale by a push. */
   startedBy?: string | null;
-  /** The agent runs a person started on the job, newest first, at most 20 (API 1.6.0). */
+  /** The agent runs a person started on the job, newest first, at most 20 (API 1.7.0). */
   agentRuns?: AgentRun[];
 }
 
-/** An agent run of a job, as the job lists it (API 1.6.0). */
+/** An agent run of a job, as the job lists it (API 1.7.0). */
 export interface AgentRun {
   id: string;
   /** `pending`, `queued`, `running`, `draft` until merged, `merged`; or `failed`, `stale`. */
@@ -428,7 +428,7 @@ export interface NoteAnchor extends NoteAnchorInput {
   outdated: boolean | null;
 }
 
-/** A note for the agent: guidance on where to look, never posted (API 1.6.0). */
+/** A note for the agent: guidance on where to look, never posted (API 1.7.0). */
 export interface AgentNote {
   id: string;
   owner: string;
@@ -1110,7 +1110,7 @@ export const api = {
     ),
   job: (id: string) => request<Job>("GET", `/api/v1/jobs/${seg(id)}`),
   /**
-   * A review job of the pull request. With `agent` false (API 1.6.0), a person's review: the job
+   * A review job of the pull request. With `agent` false (API 1.7.0), a person's review: the job
    * of the head under way, or a new draft with nothing queued.
    */
   createJob: (
@@ -1127,10 +1127,10 @@ export const api = {
       ...(headSha === null ? {} : { headSha }),
       ...(agent ? {} : { agent: false }),
     }),
-  /** Run the agent on a draft (API 1.6.0): answers the run, `pending`; the job is not written. */
+  /** Run the agent on a draft (API 1.7.0): answers the run, `pending`; the job is not written. */
   startRun: (id: string, version: number) =>
     request<Job>("POST", `/api/v1/jobs/${seg(id)}/runs`, { version }),
-  /** The job's notes for the agent, oldest first, deleted ones too (API 1.6.0). */
+  /** The job's notes for the agent, oldest first, deleted ones too (API 1.7.0). */
   notes: (id: string) =>
     request<{ items: AgentNote[] }>("GET", `/api/v1/jobs/${seg(id)}/notes`).then(
       (r) => r.items,

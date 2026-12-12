@@ -10,7 +10,7 @@ import type {
 
 /**
  * Agent runs a person starts on a review, the agent's proposals in its draft, and notes for the
- * agent (API 1.6.0): what the job's page shows of them, worked out apart from the page.
+ * agent (API 1.7.0): what the job's page shows of them, worked out apart from the page.
  */
 
 /** The field marking a comment the agent proposed, until a person accepts or edits it. */

@@ -76,7 +76,7 @@ export interface CommentActions {
   remove: (key: number) => void;
   add: (c: InlineComment) => void;
   cancelSelection: () => void;
-  /** Take a comment the agent proposed as the person's own (API 1.6.0). */
+  /** Take a comment the agent proposed as the person's own (API 1.7.0). */
   accept?: (key: number) => void;
 }
 
