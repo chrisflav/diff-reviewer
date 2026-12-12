@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { displayPath, lineCount, numberDigits, type DiffFile, type DiffLine } from "../diff";
-import { highlightFile, languageOf, type Token } from "../highlight";
+import { cachedHighlight, highlightFile, languageOf, type Token } from "../highlight";
 import { commentsIn, KEY, type LocalComment, type Placement } from "../review";
 import { CommentCard, CommentForm, type CommentActions } from "./Comments";
 
@@ -485,10 +485,14 @@ const kindLabel = { context: "", add: "added", del: "removed" } as const;
 function useHighlight(file: DiffFile): (Token[] | null)[][] | null {
   const lang = languageOf(file.newPath ?? file.oldPath);
   const [tokens, setTokens] = useState<{ of: DiffFile; lines: (Token[] | null)[][] } | null>(
-    null,
+    () => {
+      // A file read before (opened, closed and opened again) is drawn at once, and not read again.
+      const known = cachedHighlight(file);
+      return known === null ? null : { of: file, lines: known };
+    },
   );
   useEffect(() => {
-    if (lang === null) return;
+    if (lang === null || cachedHighlight(file) !== null) return;
     let live = true;
     highlightFile(file, lang)
       .then((lines) => {

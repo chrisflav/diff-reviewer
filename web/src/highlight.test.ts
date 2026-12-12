@@ -1,14 +1,48 @@
+import { Worker } from "node:worker_threads";
 import { describe, expect, it } from "vitest";
-import { parseDiff } from "./diff";
+import { parseDiff, type DiffFile } from "./diff";
 import {
+  cachedHighlight,
   checked,
   highlightFile,
   hunkSides,
   languageOf,
   MAX_FILE_LINES,
   prelude,
+  WorkerPool,
   type Token,
+  type WorkerLike,
 } from "./highlight";
+import { handle, type Reply, type Request } from "./highlightCore";
+
+/** A worker in this thread, answering as `highlight.worker.ts` does; counts what it is asked. */
+function inProcess(asked: Request[] = []): WorkerLike {
+  const w: WorkerLike = {
+    onmessage: null,
+    onerror: null,
+    postMessage(req: Request) {
+      asked.push(req);
+      void handle(req, (r) => setTimeout(() => w.onmessage?.({ data: r })));
+    },
+    terminate() {},
+  };
+  return w;
+}
+
+const pool = new WorkerPool(() => inProcess());
+
+function fileOf(text: string): DiffFile {
+  const [f] = parseDiff(text);
+  if (f === undefined) throw new Error("no file");
+  return f;
+}
+
+/** A diff adding `lines` to `path`. */
+function added(path: string, lines: string[]): DiffFile {
+  const body = lines.map((l) => `+${l}`).join("\n");
+  const header = `diff --git a/${path} b/${path}\n--- /dev/null\n+++ b/${path}\n`;
+  return fileOf(`${header}@@ -0,0 +1,${lines.length} @@\n${body}\n`);
+}
 
 describe("languageOf", () => {
   it("takes the language from the extension", () => {
@@ -26,11 +60,14 @@ describe("languageOf", () => {
     expect(languageOf("castor/diff-reviewer.nix")).toBe("nix");
   });
 
-  it("is plain text otherwise", () => {
+  it("is plain text otherwise, an object's own names included", () => {
     expect(languageOf("LICENSE")).toBeNull();
     expect(languageOf(".gitignore")).toBeNull();
     expect(languageOf("lean-toolchain")).toBeNull();
     expect(languageOf("a.c")).toBeNull();
+    expect(languageOf("foo.constructor")).toBeNull();
+    expect(languageOf("foo.__proto__")).toBeNull();
+    expect(languageOf("foo.toString")).toBeNull();
     expect(languageOf(null)).toBeNull();
   });
 });
@@ -55,8 +92,7 @@ const leanDiff = `diff --git a/A.lean b/A.lean
 
 describe("hunkSides", () => {
   it("reads the old side as context and deleted lines, the new as context and added", () => {
-    const [f] = parseDiff(leanDiff);
-    const h = f?.hunks[0];
+    const h = fileOf(leanDiff).hunks[0];
     if (h === undefined) throw new Error("no hunk");
     const { old, new: neu } = hunkSides(h);
     expect(old.lines).toEqual([
@@ -86,28 +122,35 @@ describe("prelude", () => {
     expect(prelude("typescript", [" * more", " */", "const a = 1;"])).toBe("/*");
     expect(prelude("yaml", ["a: 1 */"])).toBeNull();
   });
+
+  it("does not take a closing inside a string on its line for one", () => {
+    expect(prelude("typescript", ['const glob = "**/*.ts";'])).toBeNull();
+    expect(prelude("typescript", ["const end = '*/';", "/* a */"])).toBeNull();
+    expect(prelude("lean", ['def s := "-/"'])).toBeNull();
+    expect(prelude("typescript", ['const s = "x"; */'])).toBe("/*");
+  });
 });
 
 describe("checked", () => {
-  it("keeps tokens only when they are the line's text", () => {
+  it("keeps tokens only when they are the line's text, a CRLF line's carriage return aside", () => {
     const t: Token[] = [
       { content: "def", italic: false, bold: false },
       { content: " x", italic: false, bold: false },
     ];
     expect(checked(t, "def x")).toBe(t);
+    expect(checked(t, "def x\r")).toBe(t);
     expect(checked(t, "def y")).toBeNull();
     expect(checked(undefined, "def x")).toBeNull();
   });
 });
 
-describe("highlightFile", () => {
-  const colourOf = (tokens: Token[] | null | undefined): string | undefined =>
-    tokens?.find((t) => t.content.trim() !== "")?.light;
+const colourOf = (tokens: Token[] | null | undefined): string | undefined =>
+  tokens?.find((t) => t.content.trim() !== "")?.light;
 
+describe("highlightFile", () => {
   it("highlights Lean, a comment over several lines as one", async () => {
-    const [f] = parseDiff(leanDiff);
-    if (f === undefined) throw new Error("no file");
-    const lines = await highlightFile(f, "lean");
+    const f = fileOf(leanDiff);
+    const lines = await highlightFile(f, "lean", pool);
     const first = lines[0] ?? [];
     // Every line of a hunk is drawn exactly as it reads.
     f.hunks.forEach((h, hi) =>
@@ -129,10 +172,17 @@ describe("highlightFile", () => {
     expect(def?.light).not.toBe(comment);
   });
 
+  it("colours Lean's line comments, after code and on a line of their own", async () => {
+    const f = added("A.lean", ["/-- doc -/", "def x := 1 -- c", "-- top"]);
+    const lines = (await highlightFile(f, "lean", pool))[0] ?? [];
+    const comment = colourOf(lines[0]);
+    expect(lines[1]?.find((t) => t.content.includes("c"))?.light).toBe(comment);
+    expect(lines[1]?.find((t) => t.content === "def")?.light).not.toBe(comment);
+    expect(colourOf(lines[2])).toBe(comment);
+  });
+
   it("reads a hunk that starts inside a block comment as a comment", async () => {
-    const [f] = parseDiff(leanDiff);
-    if (f === undefined) throw new Error("no file");
-    const lines = await highlightFile(f, "lean");
+    const lines = await highlightFile(fileOf(leanDiff), "lean", pool);
     const second = lines[1] ?? [];
     const comment = colourOf((lines[0] ?? [])[0]);
     expect(colourOf(second[0])).toBe(comment);
@@ -140,11 +190,15 @@ describe("highlightFile", () => {
     expect(colourOf(second[3])).not.toBe(comment);
   });
 
+  it("highlights a CRLF file's lines", async () => {
+    const f = added("a.ts", ["const a = 1;\r", "// one\r"]);
+    const lines = (await highlightFile(f, "typescript", pool))[0] ?? [];
+    expect(lines[0]?.map((t) => t.content).join("")).toBe("const a = 1;");
+    expect(new Set(lines[0]?.map((t) => t.light)).size).toBeGreaterThan(1);
+    expect(lines[1]).not.toBeNull();
+  });
+
   it("highlights the other languages it knows", async () => {
-    const one = (path: string, line: string) =>
-      parseDiff(
-        `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+${line}\n`,
-      )[0];
     for (const [path, line] of [
       ["a.ts", "const a: number = 1; // one"],
       ["a.py", "def f(x): return x  # one"],
@@ -155,21 +209,145 @@ describe("highlightFile", () => {
       ["a.md", "# A *title*"],
       ["a.sh", 'echo "$HOME"'],
     ] as const) {
-      const f = one(path, line);
       const lang = languageOf(path);
-      if (f === undefined || lang === null) throw new Error(path);
-      const tokens = (await highlightFile(f, lang))[0]?.[0];
+      if (lang === null) throw new Error(path);
+      const tokens = (await highlightFile(added(path, [line]), lang, pool))[0]?.[0];
       expect(tokens?.map((t) => t.content).join("")).toBe(line);
       expect(new Set(tokens?.map((t) => t.light)).size).toBeGreaterThan(1);
     }
   });
 
+  it("reads a file once: opened again, it is drawn from what was read", async () => {
+    const asked: Request[] = [];
+    const counting = new WorkerPool(() => inProcess(asked));
+    const f = added("a.ts", ["const a = 1;"]);
+    expect(cachedHighlight(f)).toBeNull();
+    const first = await highlightFile(f, "typescript", counting);
+    const again = await highlightFile(f, "typescript", counting);
+    expect(asked).toHaveLength(1);
+    expect(again).toBe(first);
+    expect(cachedHighlight(f)).toBe(first);
+  });
+
   it("leaves a file past the limit plain", async () => {
-    const body = Array.from({ length: MAX_FILE_LINES + 1 }, (_, i) => `+def x${i} := ${i}`);
-    const header = `diff --git a/A.lean b/A.lean\n--- /dev/null\n+++ b/A.lean\n`;
-    const [f] = parseDiff(`${header}@@ -0,0 +1,${body.length} @@\n${body.join("\n")}\n`);
-    if (f === undefined) throw new Error("no file");
-    const lines = await highlightFile(f, "lean");
+    const f = added(
+      "A.lean",
+      Array.from({ length: MAX_FILE_LINES + 1 }, (_, i) => `def x${i} := ${i}`),
+    );
+    const lines = await highlightFile(f, "lean", pool);
     expect(lines[0]?.every((t) => t === null)).toBe(true);
   });
+});
+
+describe("WorkerPool", () => {
+  /** A worker that loads and then never answers, as one stuck in a slow regular expression. */
+  function stuck(made: { n: number; ended: number }): () => WorkerLike {
+    return () => {
+      made.n++;
+      const w: WorkerLike = {
+        onmessage: null,
+        onerror: null,
+        postMessage(req: Request) {
+          setTimeout(() => w.onmessage?.({ data: { id: req.id, kind: "loaded" } }));
+        },
+        terminate() {
+          made.ended++;
+        },
+      };
+      return w;
+    };
+  }
+
+  it("ends a worker past the budget, leaves its file plain, and starts another", async () => {
+    const made = { n: 0, ended: 0 };
+    const p = new WorkerPool(stuck(made), 30);
+    const f = added("a.md", ["# a"]);
+    const lines = await highlightFile(f, "markdown", p);
+    expect(lines[0]?.[0]).toBeNull();
+    expect(made).toEqual({ n: 1, ended: 1 });
+    // Given up on: opened again, it is not tried again.
+    await highlightFile(f, "markdown", p);
+    expect(made.n).toBe(1);
+    // The next file gets a new worker.
+    await highlightFile(added("b.md", ["# b"]), "markdown", p);
+    expect(made).toEqual({ n: 2, ended: 2 });
+  });
+
+  it("tries a language that failed to load again, after a wait that doubles", async () => {
+    let now = 0;
+    let made = 0;
+    const p = new WorkerPool(
+      () => {
+        made++;
+        throw new Error("the chunk did not load");
+      },
+      2000,
+      30000,
+      () => now,
+    );
+    expect((await p.run("lean", ["x"])).kind).toBe("failed");
+    expect((await p.run("lean", ["x"])).kind).toBe("failed");
+    expect(made).toBe(1);
+    now = 2001;
+    await p.run("lean", ["x"]);
+    expect(made).toBe(2);
+    now = 4002;
+    await p.run("lean", ["x"]);
+    expect(made).toBe(2);
+    now = 6002;
+    await p.run("lean", ["x"]);
+    expect(made).toBe(3);
+  });
+
+  it("is not cached when it failed: the file is read on a later opening", async () => {
+    let broken = true;
+    const p = new WorkerPool(() => {
+      if (broken) throw new Error("offline");
+      return inProcess();
+    }, 2000, 30000, () => 0);
+    const f = added("a.ts", ["const a = 1;"]);
+    expect((await highlightFile(f, "typescript", p))[0]?.[0]).toBeNull();
+    expect(cachedHighlight(f)).toBeNull();
+    broken = false;
+    const q = new WorkerPool(() => inProcess());
+    expect((await highlightFile(f, "typescript", q))[0]?.[0]).not.toBeNull();
+  });
+
+  it(
+    "keeps the page responsive while a crafted Markdown file is slow, and shows it plain",
+    async () => {
+      // A line of backticks takes the Markdown grammar's regular expression about half a second;
+      // 40 of them would hold a thread for twenty.
+      const line = `x${"`".repeat(998)}`;
+      const made: Worker[] = [];
+      const p = new WorkerPool(() => {
+        const t = new Worker(new URL("../test/markdownWorker.mjs", import.meta.url));
+        made.push(t);
+        const w: WorkerLike = {
+          onmessage: null,
+          onerror: null,
+          postMessage: (req) => t.postMessage(req),
+          terminate: () => void t.terminate(),
+        };
+        t.on("message", (data: Reply) => w.onmessage?.({ data }));
+        t.on("error", (e) => w.onerror?.(e));
+        return w;
+      }, 500, 20000);
+      let ticks = 0;
+      const tick = setInterval(() => ticks++, 10);
+      const started = Date.now();
+      const f = added("README.md", Array.from({ length: 40 }, () => line));
+      const lines = await highlightFile(f, "markdown", p);
+      const took = Date.now() - started;
+      clearInterval(tick);
+      expect(lines[0]?.every((t) => t === null)).toBe(true);
+      expect(cachedHighlight(f)).not.toBeNull();
+      // Ended at the budget, not after the twenty seconds the grammar would take.
+      expect(took).toBeLessThan(8000);
+      // The page's thread ran its timers all the while: about one every 10 ms.
+      expect(ticks).toBeGreaterThan(took / 10 / 4);
+      expect(made).toHaveLength(1);
+    },
+    20000,
+  );
 });

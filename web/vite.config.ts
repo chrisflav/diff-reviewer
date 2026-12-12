@@ -6,6 +6,8 @@ const backend = process.env.DIFF_REVIEWER_URL ?? "http://127.0.0.1:8090";
 
 export default defineConfig({
   plugins: [react()],
+  // The highlighting worker loads each grammar when it is needed: a module, so it can split.
+  worker: { format: "es" },
   build: {
     // Served by `diff-reviewer serve --site web/dist`.
     outDir: "dist",
