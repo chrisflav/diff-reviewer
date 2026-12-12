@@ -8,5 +8,5 @@ def main : IO UInt32 := do
     DiffReviewerTest.Incremental.all ++ DiffReviewerTest.GitRubrics.all ++
     DiffReviewerTest.Oidc.all ++ DiffReviewerTest.Inbox.all ++ DiffReviewerTest.Interdiff.all ++
     DiffReviewerTest.Runs.all ++ DiffReviewerTest.PostActions.all ++
-    DiffReviewerTest.Concerns.all)
+    DiffReviewerTest.Concerns.all ++ DiffReviewerTest.Eval.all)
   return if ok then 0 else 1

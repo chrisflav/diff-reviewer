@@ -29,7 +29,8 @@ open Std.Http.Server (Handler)
   * `/api/v1/…` — the repositories and review jobs (with the agent runs a person starts,
     `/api/v1/jobs/{id}/runs`, notes for the agent, `/api/v1/jobs/{id}/notes`, and the actions
     run after a post, `/api/v1/jobs/{id}/actions`), calibration
-    (`/api/v1/repos/{owner}/{name}/calibration/…`), rubric proposals
+    (`/api/v1/repos/{owner}/{name}/calibration/…`), evaluation
+    (`/api/v1/repos/{owner}/{name}/eval/…`), rubric proposals
     (`/api/v1/repos/{owner}/{name}/proposals/…`) and the inbox (`/api/v1/inbox`,
     `/api/v1/pulls/{owner}/{name}/{number}…`); see `docs/openapi.json`.
   * `/api/agent/v1/…` — what a reviewing agent reads and submits, through kleis: of a pull
@@ -610,9 +611,11 @@ private def jobJson (job : Job) (subs : Array Fanout.SubRun) (runs : Array Job) 
   Rubrics.withLegacySha job (job.toJson.setObjVal! "subRuns" (.arr (subs.map (·.toJson)))
     |>.setObjVal! "agentRuns" (.arr ((runs.extract 0 Runs.maxRunsShown).map Runs.runJson)))
 
-/-- `job` as `GET /api/v1/jobs/{id}` answers it. -/
+/-- `job` as `GET /api/v1/jobs/{id}` answers it, with whether its run is an eval run
+    (`evalRun`): a review of one, or a judge. -/
 private def oneJobJson (job : Job) : IO Json := do
-  jobJson job (← Fanout.current job.id) (← Runs.runsOf job.id)
+  let j ← jobJson job (← Fanout.current job.id) (← Runs.runsOf job.id)
+  return j.setObjVal! "evalRun" (job.kind? == some .judge || (← Eval.isEvalJob job))
 
 /-- A review a person starts without the agent (`"agent": false`): the pull request is read from
     GitHub, which must have it open, at `headSha` when that is named; the review job of its head
@@ -750,10 +753,17 @@ left as it is")
     return { job.setReview review with statusRaw := JobStatus.draft.toString, postDirect := false
                                        postActionsRaw := none }
 
+/-- The reply to an eval write refused. -/
+private def evalError : Eval.Error → Reply
+  | .notFound => .error "not found" .notFound
+  | .invalid why => .error why .badRequest
+  | .conflict why => .error why .conflict
+  | .capped why => .error why .tooManyRequests
+
 /-- Make a person's decision on a job. The body is `{"status": …, "version": n}` and, approving,
     the post-review actions picked, whole, as the page showed them (`PostActions.pick`). Running a
     failed calibration job again charges its repository's daily cap of calibration jobs, as a new
-    one does: `429` past it. -/
+    one does: `429` past it; an eval review or judge, the daily cap of eval jobs. -/
 private def setStatus (st : State) (id body : String) : IO Reply := do
   let j ← match parseBody body with
     | .ok j => pure j
@@ -794,6 +804,18 @@ proposal it wrote, or ask for a new one" .conflict
     if let some p := job.runFor then
       return .error s!"job {id} is an agent run of job {p}; run the agent again from that job"
         .conflict
+    if job.kind? == some .curation then
+      return .error s!"job {id} is an eval curator: accept or reject its picks, or ask for a \
+new one" .conflict
+    -- An eval job — a review of an eval run, or a judge — is run again against the eval cap.
+    let evalReview ← Eval.isEvalJob job
+    if job.kind? == some .judge || (evalReview && to == .pending) then
+      unless to == .pending do
+        return .error s!"job {id} is an eval judge; its judgement is the platform's, and a \
+failed one is only run again (pending)" .conflict
+      return match ← Eval.retryJob id version st.services.limits.maxEvalJobsPerDay with
+        | .ok j => .json j.toJson
+        | .error e => evalError e
   if to == .pending then
     if let some job ← Platform.findJob id then
       if job.kind? == some .calibration then
@@ -1270,6 +1292,192 @@ private def refreshReply (st : State) (owner name number : String) : IO Reply :=
     | .error (.missing why) => return .error why .notFound
     | .error (.failed why) => return .error why .badGateway
 
+/-! ## Evaluation -/
+
+/-- Whether the samples the leak check flagged are counted: they are, apart, unless
+    `?suspect=exclude`. -/
+private def suspectIn (query : String) : Bool := queryParam query "suspect" != some "exclude"
+
+/-- The version a query or body names, or the latest; `none` when there is none. -/
+private def versionNamed (repo : Repo) (n : Option Nat) : IO (Option Eval.Version) := do
+  match n with
+  | some v => Eval.findVersion repo.owner repo.name v
+  | none => return (← Eval.versionsOf repo.owner repo.name)[0]?
+
+/-- The rubric an eval run of `repo` would be pinned to, and its document: `sha` when it is given
+    — a commit of the rubrics repository whose rubric for the repository reads — or the one in use
+    now. Why not, as a reply: a commit that cannot be read, or a rubrics repository never read. -/
+private def evalPin (st : State) (repo : Repo) (sha : Option String) :
+    IO (Except Reply (Option String × Option Rubric)) := do
+  match sha with
+  | some sha =>
+    let sha := sha.toLower
+    unless validSha sha do
+      return .error (.error s!"'rubricSha' must be a whole commit id, not '{sha}'" .badRequest)
+    let some (gh, src) := st.services.rubricsAt
+      | return .error (.error "no rubrics repository is configured" .conflict)
+    match ← Rubrics.snapshot gh src sha repo.owner repo.name with
+    | .error e => return .error (.error e .notFound)
+    | .ok snap => match snap.rubric? with
+      | .ok doc => return .ok (some sha, doc)
+      | .error es => return .error (.error s!"the rubric of {repo.slug} at {sha} does not read: \
+{Rubrics.errorsLine es}" .conflict)
+  | none =>
+    if st.services.rubrics.isSome then
+      if (← Rubrics.headOf repo.owner repo.name).all (·.readAt.isNone) then
+        return .error (.error s!"the rubrics repository has not been read for {repo.slug} yet; \
+the run waits for it" .conflict)
+    return .ok (← Rubrics.pinFor repo.owner repo.name, ← Rubrics.current repo.owner repo.name)
+
+/-- What `repo`'s evaluation stands at: the pre-filter's progress, the set, its versions and runs,
+    the curator at work if one is, and the day's cap. -/
+private def evalOverview (st : State) (repo : Repo) : IO Reply := do
+  let (samples, assessed) ← Eval.coverage repo
+  let passed := (← Eval.candidatesOf repo).size
+  let items ← Eval.itemsOf repo.owner repo.name
+  let count (s : String) : Nat := (items.filter (·.status == s)).size
+  let versions ← Eval.versionsOf repo.owner repo.name
+  let curators ← Eval.jobsOfKind repo.owner repo.name .curation
+  let live := curators.find? Eval.isLive
+  return .json (.mkObj [
+    ("owner", repo.owner), ("name", repo.name),
+    ("candidates", .mkObj [("evalSamples", samples), ("assessed", assessed), ("passed", passed),
+      ("filterVersion", EvalFilter.filterVersion)]),
+    ("set", .mkObj [("accepted", count "accepted"), ("proposed", count "proposed"),
+      ("rejected", count "rejected")]),
+    ("versions", versions.size),
+    ("latestVersion", (versions[0]?.map fun v => (v.version : Json)).getD .null),
+    ("runs", (← Eval.runsOf repo.owner repo.name).size),
+    ("curator", (← live.mapM Eval.curationJson).getD .null),
+    ("defaultSetSize", Eval.defaultSetSize), ("maxSetSize", Eval.maxSetSize),
+    ("cap", st.services.limits.maxEvalJobsPerDay),
+    ("chargedToday", ← Eval.chargesSince repo.owner repo.name)])
+
+/-- The routes under `/api/v1/repos/{owner}/{name}/eval`, of a registered repository. -/
+private def evalRoute (st : State) (repo : Repo) (rest : List String) (m : Method) (r : Req) :
+    IO Reply := do
+  let cap := st.services.limits.maxEvalJobsPerDay
+  match rest, m with
+  | [], .get => evalOverview st repo
+  | ["candidates"], .get =>
+    let passedOnly ← match queryParam r.query "passed" with
+      | none | some "only" => pure true
+      | some "include" => pure false
+      | some v => return .error s!"'passed' must be only or include, not '{v}'" .badRequest
+    let cands ← Eval.candidatesOf repo passedOnly
+    page r.query (cands.map fun (s, row) => Eval.candidateJson s row)
+  | ["curations"], .get =>
+    page r.query (← (← Eval.jobsOfKind repo.owner repo.name .curation).mapM Eval.curationJson)
+  | ["curations"], .post =>
+    let j ← match parseBody r.body with
+      | .ok j => pure j
+      | .error e => return .error e .badRequest
+    let target ← match j.getObjVal? "target" with
+      | .error _ | .ok .null => pure Eval.defaultSetSize
+      | .ok v => match v.getNat? with
+        | .ok n => pure n
+        | .error _ => return .error "'target' must be a whole number" .badRequest
+    match ← Eval.createCuration repo target cap with
+    | .ok job => return .json (← Eval.curationJson job) .created
+    | .error e => return evalError e
+  | ["items"], .get =>
+    let samples ← Calibration.listSamples repo.owner repo.name (deleted := true)
+    let rows ← Eval.candidateRows repo.owner repo.name
+    page r.query ((← Eval.itemsOf repo.owner repo.name).map fun i =>
+      Eval.itemJson i (samples.find? (·.id == i.sampleId))
+        (rows.find? (·.sample_id == i.sampleId)))
+  | ["items"], .post =>
+    let j ← match parseBody r.body with
+      | .ok j => pure j
+      | .error e => return .error e .badRequest
+    let some sid := (j.getObjValAs? String "sampleId").toOption
+      | return .error "'sampleId' must name an eval sample" .badRequest
+    let rationale := (j.getObjValAs? String "rationale").toOption.getD ""
+    match ← Eval.addItem repo sid rationale with
+    | .ok i => return .json (Eval.itemJson i (← Calibration.findSample sid) none) .created
+    | .error e => return evalError e
+  | ["items", id], .post =>
+    let j ← match parseBody r.body with
+      | .ok j => pure j
+      | .error e => return .error e .badRequest
+    let some status := (j.getObjValAs? String "status").toOption
+      | return .error "'status' must be accepted or rejected" .badRequest
+    match ← Eval.decide repo id status with
+    | .ok i => return .json (Eval.itemJson i (← Calibration.findSample i.sampleId) none)
+    | .error e => return evalError e
+  | ["versions"], .get =>
+    page r.query ((← Eval.versionsOf repo.owner repo.name).map (·.toJson false))
+  | ["versions"], .post =>
+    let j ← match parseBody r.body with
+      | .ok j => pure j
+      | .error e => return .error e .badRequest
+    match ← Eval.freeze repo ((j.getObjValAs? String "note").toOption.getD "") with
+    | .ok v => return .json (v.toJson true) .created
+    | .error e => return evalError e
+  | ["versions", v], .get =>
+    let some n := v.toNat? | return .error "not found" .notFound
+    match ← Eval.findVersion repo.owner repo.name n with
+    | some ver => return .json (ver.toJson true)
+    | none => return .error "not found" .notFound
+  | ["estimate"], .get =>
+    let n ← match queryParam r.query "version" with
+      | none => pure none
+      | some v => match v.toNat? with
+        | some n => pure (some n)
+        | none => return .error "'version' must be a whole number" .badRequest
+    let some ver ← versionNamed repo n
+      | return .error s!"{repo.slug} has no such frozen version of its eval set" .notFound
+    match ← evalPin st repo (queryParam r.query "rubricSha") with
+    | .error reply => return reply
+    | .ok (pin, doc) =>
+      let e ← Eval.estimateJson repo ver doc cap
+      return .json (e.setObjVal! "rubricSha" ((pin.map Json.str).getD .null))
+  | ["runs"], .get =>
+    let runs ← Eval.runsOf repo.owner repo.name
+    page r.query (← runs.mapM (Eval.runJson · (detail := false) (suspectIn r.query)))
+  | ["runs"], .post =>
+    let j ← match parseBody r.body with
+      | .ok j => pure j
+      | .error e => return .error e .badRequest
+    let n ← match j.getObjVal? "version" with
+      | .error _ | .ok .null => pure none
+      | .ok v => match v.getNat? with
+        | .ok n => pure (some n)
+        | .error _ => return .error "'version' must be a whole number" .badRequest
+    let sha ← match j.getObjVal? "rubricSha" with
+      | .error _ | .ok .null => pure none
+      | .ok (.str s) => pure (some s)
+      | .ok _ => return .error "'rubricSha' must be a commit id, or null" .badRequest
+    let label := (j.getObjValAs? String "label").toOption.getD ""
+    let some ver ← versionNamed repo n
+      | return .error s!"{repo.slug} has no such frozen version of its eval set; freeze \
+one first" .notFound
+    match ← evalPin st repo sha with
+    | .error reply => return reply
+    | .ok (pin, doc) =>
+      match ← Eval.createRun repo ver pin doc label cap with
+      | .ok run => return .json (← Eval.runJson run (detail := true)) .created
+      | .error e => return evalError e
+  | ["runs", id], .get =>
+    match ← Eval.findRun repo.owner repo.name id with
+    | some run => return .json (← Eval.runJson run (detail := true) (suspectIn r.query))
+    | none => return .error "not found" .notFound
+  | ["compare"], .get =>
+    let (some a, some b) := (queryParam r.query "a", queryParam r.query "b")
+      | return .error "'a' and 'b' must both name an eval run" .badRequest
+    match ← Eval.findRun repo.owner repo.name a, ← Eval.findRun repo.owner repo.name b with
+    | some ra, some rb =>
+      let force := queryParam r.query "force" == some "true"
+      match ← Eval.compareJson ra rb (suspectIn r.query) force with
+      | .ok j => return .json j
+      | .error why => return .error why .conflict
+    | _, _ => return .error "not found" .notFound
+  | [], _ | ["candidates"], _ | ["curations"], _ | ["items"], _ | ["items", _], _
+  | ["versions"], _ | ["versions", _], _ | ["estimate"], _ | ["runs"], _ | ["runs", _], _
+  | ["compare"], _ =>
+    return .error "method not allowed" .methodNotAllowed
+  | _, _ => return .error "not found" .notFound
+
 /-- Every route under `/api/v1/`, with the methods it answers. `DiffReviewerTest.Server` checks
     this against `docs/openapi.json`, so a route without a spec entry fails the suite. -/
 def apiRoutes : Array (String × Array String) :=
@@ -1301,6 +1509,17 @@ def apiRoutes : Array (String × Array String) :=
     ("repos/{owner}/{name}/proposals",                #["get", "post"]),
     ("repos/{owner}/{name}/proposals/{id}",           #["get"]),
     ("repos/{owner}/{name}/proposals/jobs/{jobId}/cancel", #["post"]),
+    ("repos/{owner}/{name}/eval",                     #["get"]),
+    ("repos/{owner}/{name}/eval/candidates",          #["get"]),
+    ("repos/{owner}/{name}/eval/curations",           #["get", "post"]),
+    ("repos/{owner}/{name}/eval/items",               #["get", "post"]),
+    ("repos/{owner}/{name}/eval/items/{id}",          #["post"]),
+    ("repos/{owner}/{name}/eval/versions",            #["get", "post"]),
+    ("repos/{owner}/{name}/eval/versions/{version}",  #["get"]),
+    ("repos/{owner}/{name}/eval/estimate",            #["get"]),
+    ("repos/{owner}/{name}/eval/runs",                #["get", "post"]),
+    ("repos/{owner}/{name}/eval/runs/{id}",           #["get"]),
+    ("repos/{owner}/{name}/eval/compare",             #["get"]),
     ("inbox",                                     #["get"]),
     ("pulls/{owner}/{name}/{number}",             #["get"]),
     ("pulls/{owner}/{name}/{number}/changes",     #["get"]),
@@ -1323,9 +1542,12 @@ private def apiRoute (st : State) (r : Req) (segs : List String) : IO Reply := d
       | none | some "review" => pure fun (j : Job) => j.isReview
       | some "calibration" => pure fun (j : Job) => j.kind? == some .calibration
       | some "proposal" => pure fun (j : Job) => j.kind? == some .proposal
+      | some "judge" => pure fun (j : Job) => j.kind? == some .judge
+      | some "curation" => pure fun (j : Job) => j.kind? == some .curation
       | some "all" => pure fun (_ : Job) => true
       | some k =>
-        return .error s!"'kind' must be review, calibration, proposal or all, not '{k}'" .badRequest
+        return .error s!"'kind' must be review, calibration, proposal, judge, curation or all, \
+not '{k}'" .badRequest
     let all ← Platform.listJobs
     let jobs := all.filter keep
     let subs ← Fanout.currentByJob jobs
@@ -1460,6 +1682,8 @@ import is cancelled"), ("import", i.toJson)]) .conflict
   | ["repos", _, _, "calibration", "samples", _], _ | ["repos", _, _, "calibration", "runs"], _
   | ["repos", _, _, "calibration", "runs", _], _ | ["repos", _, _, "calibration", "summary"], _ =>
     return .error "method not allowed" .methodNotAllowed
+  | "repos" :: owner :: name :: "eval" :: rest, m =>
+    withRepo owner name fun repo => evalRoute st repo rest m r
   | ["inbox"], .get => inboxReply st
   | ["pulls", owner, name, number], .get => pullReply st owner name number
   | ["pulls", owner, name, number, "changes"], .get => changesReply st owner name number
@@ -1529,15 +1753,22 @@ the prompt gives it)" .badRequest)
     | _ => (ref, none, 1)
   let active := (← Platform.jobsOfPull owner.toLower name.toLower pr).filter fun j =>
     (j.status? == some .queued || j.status? == some .running) &&
-      (j.isReview || j.kind? == some .calibration)
+      (j.isReview || j.kind? == some .calibration || j.kind? == some .judge)
   let some j := active.find? (·.id == id)
     | return .error (Reply.error s!"job {id} is not a review of {owner}/{name}#{pr} being run"
         .notFound)
-  -- Made later, to the second: two jobs made in one second are both answered. Only within a
-  -- lineage: a person's agent run (`runFor`) of a draft at this head neither supersedes the
-  -- platform's own review of it nor is superseded by one.
-  if let some newer := active.find? fun k =>
-      k.headSha == j.headSha && k.runFor == j.runFor && k.createdAt > j.createdAt
+  -- Made later, to the second: two jobs made in one second are both answered. Only a review is
+  -- superseded by a newer review of its commit, within its lineage: a person's agent run
+  -- (`runFor`) of a draft at this head neither supersedes the platform's own review of it nor is
+  -- superseded by one. A calibration job or an eval judge is of its sample, not of its commit:
+  -- two samples at one commit are two jobs, each run; only a newer job of the same kind, sample
+  -- and run supersedes it. A review is never told a judge's id, nor a judge a review's.
+  let supersedes (k : Job) : Bool :=
+    k.id != j.id && k.headSha == j.headSha && k.kindRaw == j.kindRaw &&
+      k.createdAt > j.createdAt &&
+      if j.isReview then k.runFor == j.runFor
+      else k.sampleId == j.sampleId && k.runId == j.runId
+  if let some newer := active.find? supersedes
   then
     return .error (Reply.error s!"job {id} has been superseded by job {newer.id}, a newer review \
 of the same commit; it is not run" .conflict)
@@ -1723,12 +1954,29 @@ private def withScope (answer : Json) (job : Job) (scope : Workers.Scope) : Json
       ("description", ((scope.category.map (·.description)).map Json.str).getD .null),
       ("others", .arr (scope.others.map Json.str).toArray)])
 
+/-- What an eval judge reads (`Eval.judgeJson`); the first read of a queued one moves it to
+    `running`, as a review's does. -/
+private def judgeShow (st : State) (job : Job) : IO Reply := do
+  let rubric ← match ← jobRubric st job with
+    | .ok r => pure r
+    | .error reply => return reply
+  match ← Eval.judgeJson job rubric.rubric Workers.stripHtmlComments with
+  | .error why => return .error why .conflict
+  | .ok answer =>
+    if job.status? != some .queued then return .json answer
+    match ← Platform.updateJob job.id fun j => do
+        unless j.status? == some .queued do return j
+        return { j with statusRaw := JobStatus.running.toString } with
+    | .ok j => return .json (answer.setObjVal! "status" j.statusRaw)
+    | .error _ => return .error "not found" .notFound
+
 /-- The first read of a queued job is the run starting: it moves to `running`; so does a sub-run,
     and its job with it. The examples of the repository's review style leave out every sample of
     the job's pull request (`Style.examplesFor`). A sub-run is shown the rubric its job fanned out
     under, and its scope. A review is given the operator's notes for it (`Notes.forRun`). -/
 private def agentShow (st : State) (job : Job) (named : Option (Fanout.SubRun × Nat)) :
     IO Reply := do
+  if job.kind? == some .judge then return ← judgeShow st job
   let rubric ← match ← jobRubric st job with
     | .ok r => pure r
     | .error reply => return reply
@@ -1809,8 +2057,8 @@ private def activeProposal (owner name id : String) (live := true) :
     .notFound
   let some repo ← Platform.findRepo owner name | return .error notRun
   let some job ← Platform.findJob id | return .error notRun
-  unless job.kind? == some .proposal && job.owner == owner && job.name == name &&
-      (!live || job.status? == some .queued || job.status? == some .running) do
+  unless (job.kind? == some .proposal || job.kind? == some .curation) && job.owner == owner &&
+      job.name == name && (!live || job.status? == some .queued || job.status? == some .running) do
     return .error notRun
   return .ok (repo, job)
 
@@ -1823,6 +2071,11 @@ private def agentProposalShow (st : State) (repo : Repo) (job : Job) : IO Reply 
     with
     | .ok j => pure j
     | .error _ => return .error "not found" .notFound
+  if job.kind? == some .curation then
+    let doc := match ← Rubrics.ofJob st.services.rubricsAt job with
+      | .ok r => r.rubric
+      | .error _ => none
+    return .json (← Eval.curatorJson repo job doc)
   return .json (← Proposal.contextJson st.services.rubrics repo job)
 
 /-- A proposal agent's submission: `{"rubric", "styleNotes", "rationale"}` (and `baseSha`, which
@@ -1834,6 +2087,15 @@ private def agentProposalSubmit (st : State) (repo : Repo) (job : Job) (body : S
   let j ← match parseBody body with
     | .ok j => pure j
     | .error e => return .error e .badRequest
+  -- An eval curator's picks, through the proposals' routes: `{"rubric": {}, "rationale",
+  -- "picks"}`, the `rubric` only there for the command's check.
+  if job.kind? == some .curation then
+    return match ← Eval.submitCuration repo job j with
+      | .ok items => .json (.mkObj [("jobId", job.id), ("status", "draft"),
+          ("picks", items.length),
+          ("message", s!"Accepted ({items.length} pick(s) of job {job.id}): a person accepts or \
+rejects each.")])
+      | .error e => evalError e
   let sub ← match Proposal.Submission.ofJson j with
     | .ok s => pure s
     | .error e => return .error e .badRequest
@@ -1856,6 +2118,8 @@ def submittedMessage (job : Job) : String :=
   let named := s!"job {job.id}, version {job.version}"
   if job.kind? == some .calibration then
     s!"Accepted ({named}): a calibration review, scored against its sample and never posted."
+  else if job.kind? == some .judge then
+    s!"Accepted ({named}): a judgement, kept with its eval run and never posted."
   else match job.status? with
   | some .draft =>
     s!"Accepted as a draft ({named}): a person reads it, may edit it, and approves it before it \
@@ -1953,6 +2217,23 @@ sub-runs' into the job's review once they are all in. " ++
   return .json (.mkObj ([("subRun", (sub.key : Json)), ("subRunStatus", "submitted")] ++
     submittedJson after message))
 
+/-- An eval judge's submission (`Eval.submitJudgement`): checked against what it was shown, its
+    review's comments looked over for leaks against the diff, and kept with its eval run. -/
+private def judgeSubmit (st : State) (job : Job) (body : String) : IO Reply := do
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let rubric ← match ← jobRubric st job with
+    | .ok r => pure r
+    | .error reply => return reply
+  -- The diff the leak check reads; none when it cannot be read, and the check's answer unknown.
+  let diff := match ← Workers.diffOf st.services job with
+    | .ok (_, d) => some d
+    | .error _ => none
+  match ← Eval.submitJudgement job j rubric.rubric diff with
+  | .ok after => return .json (.mkObj (submittedJson after (submittedMessage after)))
+  | .error e => return evalError e
+
 /-- The agent's review. The body is `{"headSha", "prType", "review"}`; the job must be running and
     at that head. `prType` must be a type of the rubric at the commit the job is pinned to (or
     `null` when it names none) — the one the repository fixes (`Repo.prType`), when it fixes one —
@@ -1966,6 +2247,7 @@ sub-runs' into the job's review once they are all in. " ++
 private def agentSubmit (st : State) (job : Job) (sub : Option (Fanout.SubRun × Nat))
     (body : String) : IO Reply := do
   if let some (s, n) := sub then return ← subRunSubmit st job s n body
+  if job.kind? == some .judge then return ← judgeSubmit st job body
   let j ← match parseBody body with
     | .ok j => pure j
     | .error e => return .error e .badRequest

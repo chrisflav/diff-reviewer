@@ -1075,13 +1075,35 @@ private def liveStatuses : List JobStatus := [.pending, .queued, .running]
 
 private def isLive (j : Job) : Bool := j.status?.any (liveStatuses.contains ·)
 
+/-- A live eval judge of pull request `pr` of `owner/name`, if there is one: the one job shown a
+    person's review, which no review of that pull request is run beside (`DiffReviewer.Eval`). -/
+def liveJudgeIn (owner name : String) (pr : Nat) : Sqlite.M (Option Job) := do
+  return (← fetchKindedJobs).find? fun j =>
+    j.owner == owner && j.name == name && j.prNumber == pr && j.kind? == some .judge && isLive j
+
+/-- Why a review of live judge `j`'s pull request waits. -/
+def judgeBusy (j : Job) : String :=
+  s!"a judge, job {j.id}, is being run on #{j.prNumber}, and is shown its person's review; \
+the review waits until it is done"
+
+/-- The ids of the eval runs (`DiffReviewer.Eval`): their jobs are calibration jobs, of samples
+    an operator chose, and count in none of calibration's own choices or aggregates. -/
+def evalRunIds : IO (List String) := do
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let r ← from Store.EvalRunRow
+    select r
+  return rows.toList.map (·.id)
+
 /-- `count` samples of `repo` of split `split` for a run: of those no live calibration job is
     reviewing, the ones reviewed by the fewest calibration jobs so far, the most recently reviewed
     first among equals. -/
 def pickSamples (repo : Repo) (count : Nat) (split := "eval") : IO (List String) := do
   assignSplits repo
   let jobs ← calibrationJobs repo.owner repo.name
-  let uses (s : Sample) : Nat := (jobs.filter (·.sampleId == some s.id)).size
+  -- A review of an eval run is no use of a sample by calibration; a live one still holds it.
+  let evalRuns ← evalRunIds
+  let own := jobs.filter fun j => !j.runId.any (evalRuns.contains ·)
+  let uses (s : Sample) : Nat := (own.filter (·.sampleId == some s.id)).size
   let live (s : Sample) : Bool := jobs.any fun j => j.sampleId == some s.id && isLive j
   let samples := (← listSamples repo.owner repo.name).filter fun s =>
     !live s && s.split == some split
@@ -1193,6 +1215,8 @@ of the {split} samples{if split == "eval" then "; examples and proposals learn f
 which calibration does not measure by" else ""}")
       if let some j := jobs.find? fun j => j.sampleId == some sid && isLive j then
         return .error (.conflict s!"sample {sid} is being reviewed already, by job {j.id}")
+      if let some j ← liveJudgeIn repo.owner repo.name s.prNumber then
+        return .error (.conflict (judgeBusy j))
       picked := picked.push s
     let made ← chargesSince repo.owner repo.name since
     -- A job that will fan out is charged for each of its sub-runs: one now, the rest when it is
@@ -1255,6 +1279,8 @@ here")
         j.id != id && j.sampleId.isSome && j.sampleId == job.sampleId && isLive j then
       return .error (.conflict s!"sample {job.sampleId.getD ""} is being reviewed by job \
 {other.id}; job {id} is not run again")
+    if let some j ← liveJudgeIn job.owner job.name job.prNumber then
+      return .error (.conflict (judgeBusy j))
     let made ← chargesSince job.owner job.name since
     if made + 1 > cap then return .error (capError s!"{job.owner}/{job.name}" made 1 cap)
     let next := { job with statusRaw := JobStatus.pending.toString, queueEntry := none
@@ -1473,7 +1499,10 @@ def runJson (run : Run) (detail : Bool) (includeStale := false) (includeDerived 
 def summaryJson (owner name : String) (includeStale := false) (includeDerived := false)
     (split := "eval") (includeUnisolated := true) : IO Json := do
   let f ← filterOf owner name includeStale includeDerived split includeUnisolated
-  let scores := (← scoresOf owner name).filter (!f.deleted.contains ·.sample_id)
+  let evalRuns ← evalRunIds
+  -- The scores of eval runs' reviews are the eval run's (`byPlace`), not calibration's.
+  let scores := (← scoresOf owner name).filter fun s =>
+    !f.deleted.contains s.sample_id && !s.run_id.any (evalRuns.contains ·)
   let jobs ← calibrationJobs owner name
   let mapping ← Rubrics.mappingRows owner name
   -- Each score's rubric: its commit, or its old version's, or the old version alone.

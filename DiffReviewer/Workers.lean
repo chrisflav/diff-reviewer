@@ -3,6 +3,7 @@ import DiffReviewer.GitHub
 import DiffReviewer.Orchestra
 import DiffReviewer.Diff
 import DiffReviewer.Calibration
+import DiffReviewer.Eval
 import DiffReviewer.Proposal
 import DiffReviewer.Fanout
 import DiffReviewer.InboxSync
@@ -144,6 +145,10 @@ structure Limits where
   githubReserve : Nat := 500
   /-- New rubric proposal jobs a person may ask for per repository in 24 hours. -/
   maxProposalsPerDay : Nat := 2
+  /-- Eval jobs per repository in 24 hours, apart from calibration's: each review of an eval run
+      (and each sub-run it fans out to), each judge, each curator, and each run again
+      (`DiffReviewer.Eval`). A run is refused unless the whole of it fits. -/
+  maxEvalJobsPerDay : Nat := 100
   /-- Seconds between the inbox's searches of a repository (`DiffReviewer.InboxSync`). -/
   inboxSearchSeconds : Nat := 300
   /-- Pull requests the inbox reads through GraphQL in one pass, over all repositories. -/
@@ -190,9 +195,11 @@ def Services.new (github : Option GitHub.Client := none)
 def Services.rubricsAt (s : Services) : Option (GitHub.Client × Rubrics.Source) := do
   return (← s.github, ← s.rubrics)
 
-/-- The orchestra client `job` is queued, followed and cancelled through. -/
+/-- The orchestra client `job` is queued, followed and cancelled through: the proposals' for a
+    job of the repository rather than of a pull request — a rubric proposal, an eval curator —
+    whose routes on the agent API are the proposals'. -/
 def Services.orchestraFor (s : Services) (job : Job) : Option Orchestra.Client :=
-  if job.kind? == some .proposal then s.proposer else s.orchestra
+  if job.kind? == some .proposal || job.kind? == some .curation then s.proposer else s.orchestra
 
 private def nowEpoch : IO Int :=
   return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
@@ -304,6 +311,48 @@ person merges it or closes it. \
 Do not change the repository, and do not comment on, review or otherwise write to anything on \
 GitHub."
 
+/-- The prompt of the orchestra task that curates `job`'s repository's eval set. -/
+def curationPrompt (job : Job) : String :=
+  let slug := s!"{job.owner}/{job.name}"
+  s!"Choose the eval set of {slug} for the diff-reviewer platform (job {job.id}).
+
+1. Run `diff-reviewer agent proposal show {slug} --job {job.id}`. It prints the candidates — past \
+reviews by the repository's trusted reviewers, each of one commit of a pull request — the samples \
+in the set already, and the instructions for your picks; follow them.
+2. The repository is checked out read-only in your working directory, at its default branch: read \
+its code where it helps you judge what a review of a candidate could catch. Do not use GitHub in \
+any way, not even anonymously; read nothing else.
+3. Write your picks as the instructions describe, and submit them with \
+`diff-reviewer agent proposal submit {slug} <file> --job {job.id}`. Fix what it reports and \
+submit again until it is accepted.
+
+A person reads your picks and accepts or rejects each. Do not change the repository, and do not \
+comment on, review or otherwise write to anything on GitHub."
+
+/-- The prompt of the orchestra task that judges an eval review (`job`, a `judge` job). -/
+def judgePrompt (job : Job) : String :=
+  let slug := s!"{job.owner}/{job.name}"
+  let tree := if job.isolated == some false then "The working directory holds the repository \
+read-only at a later state than that commit: read files at the commit with \
+`git show <headSha>:<path>` where the clone has it, and read no other ref." else "The working \
+directory holds the repository read-only at that commit, with its history and nothing after it: \
+read its files for context."
+  s!"Judge an agent's review of pull request #{job.prNumber} of {slug} against a trusted \
+reviewer's review of the same commit, for the diff-reviewer platform's evaluation (job {job.id}).
+
+1. Run `diff-reviewer agent show {slug} {job.prNumber} --job {job.id}`. It prints the pull \
+request, the person's review, the agent's review and the instructions for the judgement; follow \
+them.
+2. `diff-reviewer agent diff {slug} {job.prNumber} --job {job.id}` prints the diff both reviews \
+are of, at the head commit `agent show` names. {tree} Do not fetch anything, and do not use \
+GitHub in any way, not even anonymously.
+3. Write the judgement as a JSON file, as the instructions describe, and submit it with \
+`diff-reviewer agent submit {slug} {job.prNumber} <file> --job {job.id}`. Fix what it reports and \
+submit again until it is accepted.
+
+Do not comment on, review or otherwise write to the pull request on GitHub: the judgement is \
+kept by the platform, and never posted."
+
 /-- The step of `prompt` that says what to review by: the type the agent picks, or for a sub-run
     of a fan-out review, its one category — or, for the default sub-run, what no category
     covers. -/
@@ -351,6 +400,8 @@ a `category`: one of the type's `categories`, or, when it lists none, a word or 
     its category (`reviewStep`). -/
 def prompt (job : Job) (scope : Option Scope := none) : String :=
   if job.kind? == some .proposal then proposalPrompt job else
+  if job.kind? == some .curation then curationPrompt job else
+  if job.kind? == some .judge then judgePrompt job else
   let slug := s!"{job.owner}/{job.name}"
   let ref := agentRef job scope
   let prTypeLine := if scope.isSome then "`prType` the type `agent show` names (null when it \
@@ -372,7 +423,8 @@ important rather than exceed it.
 
 {postingLine job}"
 
-/-- The narrowing of a calibration or proposal job's kleis token: the platform's agent API
+/-- The narrowing of every job's kleis token but a review's — a calibration, a proposal, an eval
+    judge or curator: the platform's agent API
     (`diff-reviewer`) and no other service — of GitHub nothing at all, no REST or GraphQL read and
     no git either, so the agent can neither read the review it is scored against nor clone the
     repository or fetch `refs/pull/<n>/head` and see what came after the commit. It needs none:
@@ -390,23 +442,26 @@ def calibrationNarrowing : List String := ["services: diff-reviewer"]
     rubric proposal is of the repository, and reads its default branch: none. Nor is there one for
     a job that does not know its head yet, which is not queued. -/
 def checkoutFor (job : Job) : Option Orchestra.Checkout :=
-  if job.kind? == some .proposal then none else
-  if job.kind? == some .calibration && job.isolated == some false then none else
+  if job.kind? == some .proposal || job.kind? == some .curation then none else
+  let past := job.kind? == some .calibration || job.kind? == some .judge
+  if past && job.isolated == some false then none else
   job.headSha.map fun sha =>
-    { commit := sha, fetchRef := some s!"refs/pull/{job.prNumber}/head"
-      isolate := job.kind? == some .calibration }
+    { commit := sha, fetchRef := some s!"refs/pull/{job.prNumber}/head", isolate := past }
 
 /-- The narrowings a job's orchestra task is queued with: `calibrationNarrowing` for a
     calibration job and for a rubric proposal — which reads the repository's code through git and
     has no use for GitHub's API — and none for a review. -/
 def narrowingFor (job : Job) : List String :=
-  if job.kind? == some .calibration || job.kind? == some .proposal then calibrationNarrowing
-  else []
+  if job.isReview then [] else calibrationNarrowing
 
 /-- The checkable sentence the run is held to. -/
 def goal (job : Job) : String :=
   if job.kind? == some .proposal then
     s!"`diff-reviewer agent proposal submit {job.owner}/{job.name}` accepted a rubric proposal."
+  else if job.kind? == some .curation then
+    s!"`diff-reviewer agent proposal submit {job.owner}/{job.name}` accepted the eval set's picks."
+  else if job.kind? == some .judge then
+    s!"`diff-reviewer agent submit {job.owner}/{job.name} {job.prNumber}` accepted a judgement."
   else
   s!"`diff-reviewer agent submit {job.owner}/{job.name} {job.prNumber}` accepted a review of the \
 pull request."
@@ -1391,8 +1446,10 @@ reviewed in full"))
 private def pinOf (s : Services) (job : Job) : IO (Except String (Option String)) := do
   let calibration := job.kind? == some .calibration
   -- A calibration job keeps its run's commit: pinned when the run was made, or, when the rubrics
-  -- repository had not been read then, by the first of its jobs queued once it has.
-  if calibration && (job.rubricSha.isSome || job.rubricVersion.isSome) then
+  -- repository had not been read then, by the first of its jobs queued once it has. A judge keeps
+  -- the commit of the review it judges.
+  if (calibration || job.kind? == some .judge) &&
+      (job.rubricSha.isSome || job.rubricVersion.isSome) then
     return .ok job.rubricSha
   let some src := s.rubrics | return .ok none
   let pin ← match ← Rubrics.pinOrWait src job.owner job.name with
@@ -1477,16 +1534,18 @@ def queuePending (s : Services) : IO Unit := do
     let some repo ← Platform.findRepo job.owner job.name | continue
     if job.kind?.isNone then continue
     let proposal := job.kind? == some .proposal
+    -- A job of the repository, not of a pull request: no head to check, no diff, no fan-out.
+    let ofRepo := proposal || job.kind? == some .curation
     let some orch := s.orchestraFor job
-      | if proposal then
+      | if ofRepo then
           recordError job.id .pending "no orchestra client for rubric proposals is configured \
-(DIFF_REVIEWER_ORCHESTRA_URL, DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE); the proposal waits"
+(DIFF_REVIEWER_ORCHESTRA_URL, DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE); the job waits"
         else
           s.logOnce "queue-no-orchestra" "orchestra is not configured \
 (DIFF_REVIEWER_ORCHESTRA_URL, DIFF_REVIEWER_ORCHESTRA_TOKEN_FILE); pending jobs stay pending"
         continue
     let mut job := job
-    if !proposal then
+    if !ofRepo then
       match s.github with
       | none =>
         unless hasPull job do
@@ -1494,9 +1553,18 @@ def queuePending (s : Services) : IO Unit := do
 and GitHub is not configured to read them"
           continue
       | some gh =>
-        if job.kind? == some .calibration then
+        -- A judge is shown a person's review: it is never run beside a job reviewing its pull
+        -- request, which could name it.
+        if job.kind? == some .judge then
+          let others ← Platform.jobsOfPull job.owner job.name job.prNumber
+          if others.any fun j => Eval.isLive j && (j.isReview || j.kind? == some .calibration) then
+            recordError job.id .pending s!"a review of #{job.prNumber} is being run; the judge \
+waits until it is done"
+            continue
+        if job.kind? == some .calibration || job.kind? == some .judge then
           unless hasPull job do
-            retire s job .failed "the calibration job does not know its commit, base and title"
+            retire s job .failed s!"the {job.kindRaw.getD "calibration"} job does not know its \
+commit, base and title"
             continue
           -- Whether its commit can be checked out isolated: decided once, and kept on the job.
           if job.isolated.isNone then
@@ -1562,7 +1630,7 @@ and GitHub is not configured to read them"
       continue
     -- Pinned to none: reviewed against no rubric, which version 0 has always said.
     | .ok pin =>
-      let calibration := job.kind? == some .calibration
+      let calibration := job.kind? == some .calibration || job.kind? == some .judge
       job := { job with rubricSha := pin
                         rubricVersion := if pin.isSome then none
                           else if calibration then job.rubricVersion.orElse fun _ => some 0
@@ -1573,8 +1641,9 @@ and GitHub is not configured to read them"
 {(s.rubrics.map Rubrics.noBranchMessage).getD "no rubrics repository is configured \
 (DIFF_REVIEWER_RUBRICS_REPO)"}"
       continue
-    -- A rubric that asks for fan-out: the job's sub-runs are queued, not the job.
-    if !proposal then
+    -- A rubric that asks for fan-out: the job's sub-runs are queued, not the job — a review's, a
+    -- calibration's; a judge reads one review and is one run.
+    if job.isReview || job.kind? == some .calibration then
       let doc := match ← Rubrics.ofJob s.rubricsAt job with
         | .ok r => r.rubric
         | .error _ => none
@@ -1585,7 +1654,10 @@ default and {plan.categories.length} categories), more than {repo.slug}'s maxFan
 {repo.maxFanout}; raise it, or set a type with fewer categories"
           continue
         let since := isoOfEpoch ((← nowEpoch) - 86400)
-        let charge := if job.kind? == some .calibration then
+        let evalJob ← Eval.isEvalJob job
+        let charge := if evalJob then
+            Eval.chargeFanoutIn job plan.size s.limits.maxEvalJobsPerDay
+          else if job.kind? == some .calibration then
             Calibration.chargeFanoutIn job plan.size s.limits.maxCalibrationJobsPerDay
           else Fanout.reviewChargeIn job plan.size s.limits.maxJobsPerDay since
         let learnt (j : Job) : Job :=
@@ -1604,7 +1676,7 @@ default and {plan.categories.length} categories), more than {repo.slug}'s maxFan
         continue
     let req : Orchestra.QueueRequest :=
       { prompt := prompt job, goal := goal job, upstream := s!"{job.owner}/{job.name}"
-      , issueNumber := if proposal then none else some job.prNumber
+      , issueNumber := if ofRepo then none else some job.prNumber
       , externalId := externalId job.id job.attempts
       , kleisNarrow := narrowingFor job, checkout := checkoutFor job }
     match ← orch.queue req with
@@ -1670,6 +1742,14 @@ private def checkoutNote (job : Job) (status : String) : String :=
 log says whether that is why"
   | none => ""
 
+/-- What a job's agent submits, for the error of a run that ended without it. -/
+private def whatIsSubmitted (j : Job) : String :=
+  match j.kind? with
+  | some .proposal => "a proposal"
+  | some .curation => "its picks"
+  | some .judge => "a judgement"
+  | _ => "a review"
+
 /-- Following: move each queued or running job as its orchestra entry moves. -/
 def follow (s : Services) : IO Unit := do
   let jobs ← Platform.jobsWithStatus [.queued, .running]
@@ -1692,7 +1772,7 @@ def follow (s : Services) : IO Unit := do
         | some .failed =>
           return { j with statusRaw := JobStatus.failed.toString
                           error := some s!"the run ended ({e.status}) without submitting \
-{if j.kind? == some .proposal then "a proposal" else "a review"}{checkoutNote j e.status}" }
+{whatIsSubmitted j}{checkoutNote j e.status}" }
         | some st => return { j with statusRaw := st.toString }
         | none => return j
 
@@ -1706,9 +1786,10 @@ private def markRunning (id : String) : IO Unit := do
 
 /-- The charge for running a sub-run of `job` again, against its day's cap, inside the transaction
     that makes it `pending`: why not, past it. -/
-private def chargeRetryIn (s : Services) (job : Job) (since : String) :
+private def chargeRetryIn (s : Services) (job : Job) (since : String) (evalJob : Bool) :
     Sqlite.M (Except String Unit) :=
-  if job.kind? == some .calibration then
+  if evalJob then Eval.chargeRetryIn job s.limits.maxEvalJobsPerDay
+  else if job.kind? == some .calibration then
     Calibration.chargeRetryIn job s.limits.maxCalibrationJobsPerDay
   else Fanout.reviewRetryChargeIn job s.limits.maxJobsPerDay since
 
@@ -1733,6 +1814,7 @@ def followSubRuns (s : Services) : IO Unit := do
           -- Running it again costs a run more, charged like the first — checked and reserved in
           -- the transaction that makes it pending: past the cap it fails.
           let since := isoOfEpoch ((← nowEpoch) - 86400)
+          let evalJob ← Eval.isEvalJob job
           let r ← Fanout.updateM sub.id fun j cur => do
             unless cur.status == "queued" || cur.status == "running" do return .error "moved on"
             let cur := { cur with queueEntry := some e.id }
@@ -1740,7 +1822,7 @@ def followSubRuns (s : Services) : IO Unit := do
               let why := s!"the run ended ({e.status}) without submitting a review\
 {checkoutNote j e.status}"
               if cur.attempts < Fanout.maxAttempts then
-                match ← chargeRetryIn s j since with
+                match ← chargeRetryIn s j since evalJob with
                 | .ok () =>
                   return .ok { cur with status := "pending"
                                         error := some s!"{why}; it is run again" }
@@ -1850,6 +1932,9 @@ def tick (s : Services) : IO Unit := do
     if let some (gh, src) := s.rubricsAt then Rubrics.refresh gh src s.logOnce
   let proposals : IO Unit := do
     if let some (gh, src) := s.rubricsAt then Proposal.followPulls gh src s.logOnce
+  let evaluate : IO Unit :=
+    Eval.step s.github s.limits.maxDiffBytes s.limits.githubReserve s.limits.maxEvalJobsPerDay
+      s.log
   let inbox : IO Unit := do
     let some gh := s.github | return
     let some login := s.limits.githubLogin
@@ -1861,7 +1946,8 @@ reviews to follow, and is not kept"
                        ("queueing sub-runs", queueRetries s), ("following", follow s),
                        ("following sub-runs", followSubRuns s), ("merging runs", mergeRuns s),
                        ("settling claims", settleClaims s),
-                       ("calibration", calibrate), ("rubric proposals", proposals),
+                       ("calibration", calibrate), ("evaluation", evaluate),
+                       ("rubric proposals", proposals),
                        ("labels", fillLabels s), ("inbox", inbox), ("pruning diffs", prune)] do
     try step catch e => s.log s!"{what}: {e}"
 

@@ -21,6 +21,7 @@ USAGE:
                       [--trusted-proxy <ip>] [--max-jobs-per-day <n>]
                       [--max-diff-bytes <n>] [--max-calibration-jobs-per-day <n>]
                       [--github-reserve <n>] [--max-proposals-per-day <n>]
+                      [--max-eval-jobs-per-day <n>]
       Run the review platform: the HTTP API, the front-end built into <dir>
       (web/dist), and the workers that find pull requests, queue reviews on
       orchestra and follow them, every --interval seconds. Configured by the
@@ -29,7 +30,8 @@ USAGE:
       --max-diff-bytes 5242880, --max-calibration-jobs-per-day 20,
       --github-reserve 500 (GitHub requests calibration imports leave for
       discovery and posting), --max-proposals-per-day 2 (rubric proposals a
-      person may ask for per repository). --trusted-proxy is the reverse proxy whose
+      person may ask for per repository), --max-eval-jobs-per-day 100 (eval
+      reviews, judges and curators per repository). --trusted-proxy is the reverse proxy whose
       X-Forwarded-For names the client, for the login rate limit.
 
   diff-reviewer agent show   <owner/repo> <pr-number> --job <id>
@@ -164,6 +166,10 @@ private def serveFlags : List String → Except String (Server.Config → Server
     let some n := v.toNat? | .error s!"--max-calibration-jobs-per-day: '{v}' is not a number"
     let f ← serveFlags rest
     return fun c => f { c with limits.maxCalibrationJobsPerDay := n }
+  | "--max-eval-jobs-per-day" :: v :: rest => do
+    let some n := v.toNat? | .error s!"--max-eval-jobs-per-day: '{v}' is not a number"
+    let f ← serveFlags rest
+    return fun c => f { c with limits.maxEvalJobsPerDay := n }
   | "--max-proposals-per-day" :: v :: rest => do
     let some n := v.toNat? | .error s!"--max-proposals-per-day: '{v}' is not a number"
     let f ← serveFlags rest

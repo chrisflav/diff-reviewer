@@ -19,8 +19,10 @@ platform's own — queueing, following the run, the agent's submission, posting 
 
 A job is of a **kind** (`JobKind`): a `review` of a pull request, posted once a person approves
 it, or a `calibration` — a review of a past commit, scored against a trusted reviewer's review of
-it (`DiffReviewer.Calibration`) and never approved, claimed or posted. A kind this build does not
-know is treated as one that is never posted.
+it (`DiffReviewer.Calibration`) and never approved, claimed or posted, a rubric `proposal`, or
+one of evaluation's (`DiffReviewer.Eval`): a `judge` of an eval review against the person's, or a
+`curation` of a repository's eval set; none of those is ever posted either. A kind this build does
+not know is treated as one that is never posted.
 
 A review a person starts without the agent is a `draft` from the first (`DiffReviewer.Runs`). An
 agent run they start on it later is a review job of its own (`runFor` names the job it is for):
@@ -364,17 +366,29 @@ inductive JobKind where
       document, which a person accepts or rejects (`DiffReviewer.Proposal`). Of the repository,
       not of a pull request (its `prNumber` is 0), and never posted. -/
   | proposal
+  /-- An eval judge: an agent reads the diff of an eval sample, the trusted reviewer's comments on
+      it and the agent's review of it, and says which of the person's points the review caught
+      (`DiffReviewer.Eval`). Of the sample's pull request and commit, and never posted. -/
+  | judge
+  /-- An eval curator: an agent reads the pre-filtered candidates for a repository's eval set and
+      proposes a ranked, diverse set of them, which a person confirms (`DiffReviewer.Eval`). Of
+      the repository, like a proposal (`prNumber` 0), and never posted. -/
+  | curation
   deriving Repr, BEq, DecidableEq
 
 def JobKind.toString : JobKind → String
   | .review      => "review"
   | .calibration => "calibration"
   | .proposal    => "proposal"
+  | .judge       => "judge"
+  | .curation    => "curation"
 
 def JobKind.ofString? : String → Option JobKind
   | "review"      => some .review
   | "calibration" => some .calibration
   | "proposal"    => some .proposal
+  | "judge"       => some .judge
+  | "curation"    => some .curation
   | _             => none
 
 /-- One review job.

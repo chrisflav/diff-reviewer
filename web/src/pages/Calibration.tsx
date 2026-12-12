@@ -228,7 +228,9 @@ function CalibrationView({
         How close are the agent's reviews to those of the people this repository trusts? The agent
         reviews past commits a trusted reviewer has reviewed, without being shown that review, and
         the two are compared. Calibration jobs are never posted. Trusted reviewers are set in the{" "}
-        <Link to={repoPath(owner, name)}>repository's settings</Link>.
+        <Link to={repoPath(owner, name)}>repository's settings</Link>. Calibration compares where
+        comments are; <Link to={`${repoPath(owner, name)}/eval`}>evaluation</Link> judges what they
+        say, on a curated set.
       </p>
       <nav className="toc" aria-label="Sections">
         <a href="#summary">Summary</a>

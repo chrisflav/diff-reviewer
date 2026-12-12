@@ -21,6 +21,9 @@ import DiffReviewer.Notes
 import DiffReviewer.PostActions
 import DiffReviewer.Runs
 import DiffReviewer.Calibration
+import DiffReviewer.EvalFilter
+import DiffReviewer.EvalJudge
+import DiffReviewer.Eval
 import DiffReviewer.Proposal
 import DiffReviewer.Style
 import DiffReviewer.Server

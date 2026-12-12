@@ -110,7 +110,9 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
             ? "No calibration jobs yet."
             : kind === "proposal"
               ? "No proposal jobs yet."
-              : "No reviews yet."}
+              : kind === "judge" || kind === "curation"
+                ? "No eval jobs of this kind yet."
+                : "No reviews yet."}
         </p>
       ) : (
         <div className="table-scroll">
@@ -135,7 +137,7 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
                     <Link to={`/jobs/${j.id}`}>
                       {j.owner}/{j.name}#{j.prNumber}
                     </Link>
-                    {j.kind !== "proposal" && <GitHubMark job={j} />}
+                    {j.kind !== "proposal" && j.kind !== "curation" && <GitHubMark job={j} />}
                     <LabelChips labels={j.labels} />
                   </td>
                   {kind !== "review" && (
@@ -173,12 +175,17 @@ const kinds: { value: JobKind | "all"; label: string }[] = [
   { value: "review", label: "Reviews" },
   { value: "calibration", label: "Calibration jobs (never posted)" },
   { value: "proposal", label: "Proposal jobs (never posted)" },
+  { value: "judge", label: "Eval judges (never posted)" },
+  { value: "curation", label: "Eval curators (never posted)" },
   { value: "all", label: "All" },
 ];
 
 /** The kind of jobs `?kind=` asks for: reviews unless it names another. */
 function kindOf(k: string | null): JobKind | "all" {
-  return k === "calibration" || k === "proposal" || k === "all" ? k : "review";
+  return k === "calibration" || k === "proposal" || k === "judge" || k === "curation" ||
+    k === "all"
+    ? k
+    : "review";
 }
 
 /** How many blockers and majors a review carries, said in words as well as numbers. */
