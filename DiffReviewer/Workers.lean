@@ -904,21 +904,29 @@ private def doAction (gh : GitHub.Client) (job : Job) (r : PostActions.Run) :
     return (← gh.postComment job.owner job.name job.prNumber
       (PostActions.commentText a.body (marker job.id))).map (some ·.url)
 
-/-- Write action `i` of job `id` as `f` makes it. -/
+/-- Write action `i` of job `id`, its `i`th stored entry, as `f` makes it; the other entries,
+    those that do not read among them, as they were. -/
 private def setAction (id : String) (i : Nat) (f : PostActions.Run → PostActions.Run) :
     IO (Except Platform.UpdateError Job) :=
   Platform.updateJob id fun j =>
-    let rs := j.postActions
-    if h : i < rs.size then
-      return { j with postActionsRaw := some (PostActions.runsToRaw (rs.set i (f rs[i]))) }
-    else throw (.conflict s!"job {id} has no post-review action {i}")
+    let es := j.postActionEntries
+    match es[i]? with
+    | some (.ok r) =>
+      let raw := PostActions.entriesToRaw PostActions.Run.toJson (es.set! i (.ok (f r)))
+      return { j with postActionsRaw := some raw }
+    | _ => throw (.conflict s!"job {id} has no post-review action {i}")
 
 /-- Run the post-review actions of posted job `id` that are not done, in their order, each once:
     what a review's post does after it, and a person's retry. As with the post itself, an action is
     claimed (`startedAt`) just before its request; one whose outcome was not known is looked for on
     GitHub first (`actionDone`) and run again only when it is not there, and a claim younger than
     `postClaimSeconds` is left alone, its request maybe still under way. A failure is recorded on
-    the action, with what GitHub — or the proxy — said, and the rest run on. Answers the job. -/
+    the action, with what GitHub — or the proxy — said, and the rest run on. An entry this build
+    does not read is never run (`PostActions.Invalid`). Answers the job.
+
+    Only a post, or a person's retry, runs them: an action left `pending` by a crash between the
+    post and its run, or claimed when the server stopped, waits for the retry
+    (`POST /api/v1/jobs/{id}/actions`); no worker runs it on its own. -/
 def runPostActions (s : Services) (id : String) : IO (Except PostError Job) := do
   let key := s!"actions/{id}"
   let claimed ← s.posting.modifyGet fun ids =>
@@ -930,9 +938,9 @@ def runPostActions (s : Services) (id : String) : IO (Except PostError Job) := d
       return .error (.conflict s!"job {id} is {job.statusRaw}; its post-review actions run once \
 its review is posted")
     let some gh := s.github | return .error .unavailable
-    let rs := job.postActions
-    for i in [0:rs.size] do
-      let some r := rs[i]? | continue
+    let es := job.postActionEntries
+    for i in [0:es.size] do
+      let some (.ok r) := es[i]? | continue
       if r.state == .done then continue
       let done (url : Option String) : IO Unit := do
         let now ← nowIso

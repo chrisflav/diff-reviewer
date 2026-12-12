@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Decision, PostAction, PostActionRun } from "../api";
+import type { Decision, InvalidPostAction, PostAction, PostActionRun } from "../api";
 import { githubLink } from "../api";
 import { canRetry, preselected, runLabel, whatIsSent } from "../postActions";
 
@@ -70,22 +70,58 @@ export function ApprovePanel({
   );
 }
 
+/** Stored post-review actions the server does not read, as stored, with why. */
+export function InvalidActions({
+  entries,
+  note,
+}: {
+  entries: InvalidPostAction[];
+  note: string;
+}) {
+  return (
+    <div className="invalid-actions">
+      <p className="error small-text">
+        {entries.length === 1
+          ? "One stored action does not read as one."
+          : `${entries.length} stored actions do not read as ones.`}{" "}
+        {note}
+      </p>
+      <ul>
+        {entries.map((x) => (
+          <li key={x.index}>
+            <span className="mute small-text">
+              Number {x.index + 1}: {x.why}
+            </span>
+            <pre className="data sent">{JSON.stringify(x.raw)}</pre>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 /** What became of a job's post-review actions, and the retry of those not done. */
 export function ActionResults({
   runs,
+  invalid = [],
   status,
   busy,
   onRetry,
 }: {
   runs: PostActionRun[];
+  /** Picked actions the server does not read: never run. */
+  invalid?: InvalidPostAction[];
   status: string;
   busy: boolean;
   onRetry: () => void;
 }) {
-  if (runs.length === 0) return null;
+  if (runs.length === 0 && invalid.length === 0) return null;
   return (
     <section aria-labelledby="post-actions-h">
       <h2 id="post-actions-h">After the post</h2>
+      {invalid.length > 0 && (
+        <InvalidActions entries={invalid} note="They are kept as they are and never run." />
+      )}
       <ol className="post-actions">
         {runs.map((r) => {
           const link = githubLink(r.url);

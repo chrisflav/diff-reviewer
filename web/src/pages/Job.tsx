@@ -907,6 +907,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       )}
       <ActionResults
         runs={job.postActions ?? []}
+        invalid={job.invalidPostActions ?? []}
         status={job.status}
         busy={busy}
         onRetry={() => run(api.runPostActions(job.id, job.version))}

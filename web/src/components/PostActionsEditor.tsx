@@ -14,6 +14,7 @@ import {
   MAX_ACTIONS,
   whatIsSent,
 } from "../postActions";
+import { InvalidActions } from "./PostActionsPanel";
 import { formOf, putBody } from "../repoSettings";
 
 const triggerLabel: Record<Decision, string> = {
@@ -61,6 +62,7 @@ export function PostActionsEditor({
       </>
     );
   const list = repo.postActions ?? [];
+  const invalid = repo.invalidPostActions ?? [];
 
   const write = (next: PostAction[]) => {
     const p = listProblem(next);
@@ -133,6 +135,15 @@ export function PostActionsEditor({
         <p className="mute small-text">
           Save or discard the settings above first.
         </p>
+      )}
+      {invalid.length > 0 && (
+        <InvalidActions
+          entries={invalid}
+          note={
+            "They are kept as they are and never offered at approval. A change of the list " +
+            "below writes it anew, and leaves them out."
+          }
+        />
       )}
       {list.length === 0 ? (
         <p className="mute">None.</p>

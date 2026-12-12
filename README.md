@@ -1277,13 +1277,22 @@ maintainer merge
   repository's review, posted without anyone approving it, runs none.
 - **After the post, in order, once each.** They run only once the review is posted, in the list's
   order, each recorded on the job (`postActions`): `done`, or `failed` with what GitHub said; one
-  that fails does not stop the ones after it. An
-  action is claimed just before its request, as a post is; one whose outcome is not known is
-  looked for on GitHub before it is sent again — the label there or gone, or the comment by its
-  text and the job's hidden marker, which follows the text after a blank line, among the comments
-  written since ten minutes before its claim — and left alone while its claim is recent. A `done` action never runs again. `POST /api/v1/jobs/{id}/actions`
-  (the job page's *Run what is not done*) runs what failed. Removing a label the pull request does
-  not have is done.
+  that fails does not stop the ones after it. An action is claimed just before its request, as a
+  post is; one whose outcome is not known is looked for on GitHub before it is sent again — the
+  label there or gone, or the comment by its text and the job's hidden marker, which follows the
+  text after a blank line, among the comments written since ten minutes before its claim — and
+  left alone while its claim is recent. A `done` action never runs again.
+  `POST /api/v1/jobs/{id}/actions` (the job page's *Run what is not done*) runs what failed.
+  Removing a label the pull request does not have is done.
+- **Only the post and the retry run them.** No worker picks them up on its own: an action left
+  `pending` by a crash between the post and its run, or claimed when the server stopped, waits
+  for the retry, which the job page offers.
+- **What does not read is kept.** A stored action this build does not read — another build's, or
+  one valid under rules since tightened — is neither dropped nor rewritten: on the repository it
+  is listed in `invalidPostActions`, shown on the settings page with why, never offered at
+  approval, and kept through a write of the other settings, until the operator writes a new list;
+  on a job it is shown on the job page and never run, and kept as it was when the actions around
+  it are recorded.
 - **The proxy pins them.** Behind kleis, the platform's spec must allow each label and each text,
   exactly, on each repository: castor's `castor.diffReviewer.postActions` in
   chrisflav/nixos-config lists them, and lets a comment's text be followed by the job's marker and

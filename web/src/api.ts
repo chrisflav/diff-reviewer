@@ -81,6 +81,8 @@ export interface Repo {
   reReviewTriggers?: string[];
   /** What may be done on a pull request once its review is posted, in order (API 1.8.0). */
   postActions?: PostAction[];
+  /** Stored actions this build does not read: kept, never offered (API 1.8.0). */
+  invalidPostActions?: InvalidPostAction[];
   /** Incremented by every write of the settings; sent back to have a stale write refused (409). */
   version: number;
   createdAt: string;
@@ -387,6 +389,8 @@ export interface Job {
   agentRuns?: AgentRun[];
   /** The post-review actions its approval picked, in the order they run (API 1.8.0). */
   postActions?: PostActionRun[];
+  /** Picked actions this build does not read: kept, never run (API 1.8.0). */
+  invalidPostActions?: InvalidPostAction[];
 }
 
 /**
@@ -404,6 +408,17 @@ export interface PostAction {
   body?: string | null;
   /** The decision that preselects it at approval: a label's only; a comment is ticked by hand. */
   trigger?: Decision | null;
+}
+
+/**
+ * A stored post-review action the server does not read, written by another build or under rules
+ * since tightened: kept as it is, shown, and never offered, picked or run (API 1.8.0).
+ */
+export interface InvalidPostAction {
+  /** Its place in the stored list. */
+  index: number;
+  raw: unknown;
+  why: string;
 }
 
 /** A post-review action an approval picked, as it was then, and what became of it. */

@@ -385,6 +385,59 @@ def picksGoWithTheApproval : Test := withTempDb do
     ++ checkEq (statesOf directJob) [] "with no action"
     ++ checkEq (← f.writes.get) 0 "nothing sent but the reviews"
 
+/-- A stored action this build does not read is kept, shown as invalid and never run: in the
+    repository's list, through a write of its other settings; on a job, through the run of the
+    actions around it. -/
+def whatDoesNotReadIsKept : Test := withTempDb do
+  let (_, st, _, f) ← setUp
+  let odd := "{\"id\": \"odd\", \"name\": \"Odd\", \"kind\": \"addLabel\", \
+\"label\": \"two words\"}"
+  let list := ((Json.parse mathlibActions).toOption.bind (·.getArr?.toOption)).getD #[]
+  let some oddJson := (Json.parse odd).toOption | return #["the odd action is no JSON"]
+  let stored := (Json.arr ((list.extract 0 1).push oddJson ++ list.extract 1 list.size)).compress
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let r ← from Store.RepoRow
+    select r
+  for row in rows do
+    Store.run <| HasModel.save { row with post_actions := some stored }
+  let shown ← route st (req .get "/api/v1/repos/acme/widgets")
+  let ids (r : Reply) : List String :=
+    (((bodyJson r).getObjValD "postActions").getArr?.toOption.getD #[]).toList.filterMap
+      (·.getObjValAs? String "id" |>.toOption)
+  let invalid (r : Reply) : Array Json :=
+    ((bodyJson r).getObjValD "invalidPostActions").getArr?.toOption.getD #[]
+  let other ← route st (req .put "/api/v1/repos/acme/widgets"
+    s!"\{\"autoReview\": false, \"version\": {versionOf shown}}")
+  let after ← route st (req .get "/api/v1/repos/acme/widgets")
+  let refused ← approved st "request_changes" ["odd"]
+  -- On a job: an entry this build does not read, among the actions approved.
+  let (id, approval) ← approved st "request_changes" ["awaiting-author"]
+  let oddRun := "{\"id\": \"later\", \"kind\": \"reaction\", \"state\": \"pending\"}"
+  let some oddRunJson := (Json.parse oddRun).toOption | return #["the odd run is no JSON"]
+  let _ ← Platform.updateJob id fun j =>
+    let runs := ((j.postActionsRaw.bind (Json.parse · |>.toOption)).bind
+      (·.getArr?.toOption)).getD #[]
+    return { j with postActionsRaw := some (Json.arr (#[oddRunJson] ++ runs)).compress }
+  let some j ← Platform.findJob id | return #["the job is gone"]
+  let posted ← post st id j.version
+  let some kept ← Platform.findJob id | return #["the job is gone"]
+  let retried ← retry st id kept.version
+  return checkEq (ids shown) ["awaiting-author", "thanks", "unblock"] "the repository's list"
+    ++ checkEq ((invalid shown).map (·.getObjValAs? Nat "index" |>.toOption)) #[some 1]
+        "and the entry that does not read, in its place"
+    ++ checkStatus other 200 "another setting written"
+    ++ checkEq (invalid after).size 1 "the entry kept through it"
+    ++ checkStatus refused.2 409 "never picked"
+    ++ checkStatus approval 200 "an approval"
+    ++ checkStatus posted 200 "posted"
+    ++ checkEq (statesOf posted) ["done"] "the action that reads, run"
+    ++ checkEq ((invalid posted).map (·.getObjValAs? Nat "index" |>.toOption)) #[some 0]
+        "the other shown as invalid"
+    ++ check (kept.postActionsRaw.any (has · "reaction")) "and kept as it was"
+    ++ checkEq (← f.writes.get) 1 "nothing sent for it"
+    ++ checkEq (statesOf retried) ["done"] "nor on a retry"
+    ++ checkEq (← f.writes.get) 1 "still nothing"
+
 def all : List (String × Test) :=
   [("theListIsChecked", theListIsChecked),
    ("picksRunAfterThePost", picksRunAfterThePost),
@@ -392,6 +445,7 @@ def all : List (String × Test) :=
    ("failuresAreRetriedOnce", failuresAreRetriedOnce),
    ("anUnknownOutcomeWaits", anUnknownOutcomeWaits),
    ("aStaleListIsRefused", aStaleListIsRefused),
-   ("picksGoWithTheApproval", picksGoWithTheApproval)]
+   ("picksGoWithTheApproval", picksGoWithTheApproval),
+   ("whatDoesNotReadIsKept", whatDoesNotReadIsKept)]
 
 end DiffReviewerTest.PostActions

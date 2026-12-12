@@ -854,8 +854,9 @@ private def postJob (st : State) (id body : String) : IO Reply := do
       .badGateway
 
 /-- Run the post-review actions of a posted job that are not done: a person's retry
-    (`Workers.runPostActions`). The body is `{"version": n}`. Answers the job, each action with
-    what became of it. -/
+    (`Workers.runPostActions`), the only way an action left `pending` by a crash after the post is
+    run. An action the job keeps that this build does not read is never run. The body is
+    `{"version": n}`. Answers the job, each action with what became of it. -/
 private def runActions (st : State) (id body : String) : IO Reply := do
   let j ← match parseBody body with
     | .ok j => pure j

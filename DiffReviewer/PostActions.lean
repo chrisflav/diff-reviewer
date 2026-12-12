@@ -145,11 +145,67 @@ def listOfJson (j : Json) : Except String (List Action) := do
   if ids.eraseDups.length != ids.length then throw "two actions have the same 'id'"
   return as
 
-/-- A repository's list as its column keeps it; anything unreadable is none. -/
+/-! ## As stored
+
+A stored list is kept as it is. An entry this build does not read — written by another, or valid
+under rules since tightened — is not dropped: it is shown as invalid (`Invalid`), never offered,
+picked or run, and written back as it was whenever the list around it is. Only the operator's
+writing a new list replaces it. -/
+
+/-- An entry of a stored list that does not read: its place in the list, what it is, and why. -/
+structure Invalid where
+  index : Nat
+  raw : Json
+  why : String
+
+def Invalid.toJson (x : Invalid) : Json :=
+  .mkObj [("index", x.index), ("raw", x.raw), ("why", x.why)]
+
+/-- The entries of stored list `raw`, each as `read` reads it, or as it is when it does not read.
+    A column that is not a JSON array is one entry that does not read. -/
+def entriesOfRaw {α : Type} (read : Json → Except String α) (raw : Option String) :
+    Array (Except Invalid α) :=
+  match raw with
+  | none => #[]
+  | some s => match Json.parse s with
+    | .ok (.arr xs) =>
+      xs.mapIdx fun i x => (read x).mapError fun why => { index := i, raw := x, why }
+    | .ok j => #[.error { index := 0, raw := j, why := "the stored list is not an array" }]
+    | .error e =>
+      #[.error { index := 0, raw := .str s, why := s!"the stored list is not JSON: {e}" }]
+
+/-- Stored entries `es` as their column keeps them: one that does not read, as it was. -/
+def entriesToRaw {α : Type} (toJson : α → Json) (es : Array (Except Invalid α)) : String :=
+  (Json.arr (es.map fun | .ok a => toJson a | .error x => x.raw)).compress
+
+/-- The entries that do not read. -/
+def invalidOf {α : Type} (es : Array (Except Invalid α)) : Array Invalid :=
+  es.filterMap fun | .error x => some x | .ok _ => none
+
+/-- A repository's stored list, entry by entry: past `maxActions`, or of an id an earlier entry
+    has, an entry does not read either. -/
+def listEntriesOfRaw (raw : Option String) : Array (Except Invalid Action) := Id.run do
+  let mut out := #[]
+  let mut ids : List String := []
+  for e in entriesOfRaw Action.ofJson raw do
+    match e with
+    | .error x => out := out.push (.error x)
+    | .ok a =>
+      let i := out.size
+      if i ≥ maxActions then
+        out := out.push (.error { index := i, raw := a.toJson, why := s!"past the \
+{maxActions} actions a repository lists" })
+      else if ids.contains a.id then
+        out := out.push (.error { index := i, raw := a.toJson, why := s!"an earlier action has \
+the id '{a.id}'" })
+      else
+        ids := a.id :: ids
+        out := out.push (.ok a)
+  return out
+
+/-- A repository's actions as its column keeps them, those that read. -/
 def listOfRaw (raw : Option String) : List Action :=
-  match raw.map Json.parse with
-  | some (.ok j) => (listOfJson j).toOption.getD []
-  | _ => []
+  (listEntriesOfRaw raw).toList.filterMap (·.toOption)
 
 def listToRaw (as : List Action) : String := (Json.arr (as.map Action.toJson).toArray).compress
 
@@ -205,11 +261,13 @@ def Run.ofJson (j : Json) : Except String Run := do
   return { action, state, error := opt "error", startedAt := opt "startedAt"
          , doneAt := opt "doneAt", url := opt "url" }
 
-/-- A job's actions as its column keeps them; anything unreadable is none. -/
+/-- A job's stored actions, entry by entry: one that does not read is kept and never run. -/
+def runEntriesOfRaw (raw : Option String) : Array (Except Invalid Run) :=
+  entriesOfRaw Run.ofJson raw
+
+/-- A job's actions as its column keeps them, those that read. -/
 def runsOfRaw (raw : Option String) : Array Run :=
-  match raw.map Json.parse with
-  | some (.ok (.arr xs)) => xs.filterMap (Run.ofJson · |>.toOption)
-  | _ => #[]
+  (runEntriesOfRaw raw).filterMap (·.toOption)
 
 def runsToRaw (rs : Array Run) : String := (Json.arr (rs.map Run.toJson)).compress
 

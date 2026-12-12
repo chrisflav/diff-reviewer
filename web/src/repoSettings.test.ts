@@ -106,6 +106,17 @@ describe("putBody", () => {
       reviewHours: [9, 17],
     });
   });
+
+  it("leaves the post-review actions to their editor", () => {
+    const withActions: Repo = {
+      ...repo,
+      postActions: [{ id: "a", name: "A", kind: "addLabel", label: "a" }],
+      invalidPostActions: [{ index: 1, raw: { id: "b" }, why: "odd" }],
+    };
+    const b = putBody(withActions, form({ trustedReviewers: ["alice"] }));
+    expect(b).not.toHaveProperty("postActions");
+    expect(b).not.toHaveProperty("invalidPostActions");
+  });
 });
 
 describe("logins", () => {
