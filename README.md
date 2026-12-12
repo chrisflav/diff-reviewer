@@ -77,6 +77,10 @@ It is built in milestones. The first six are here:
 - **Incremental re-review**: a new head of a pull request whose review was posted is reviewed for
   the changes since, with the posted review in the agent's context. See
   [Incremental re-review](#incremental-re-review).
+- **Reviews by a person, agent runs and notes**: a pull request is reviewed by a person alone,
+  from a draft that is empty at first; running the agent on it is a separate action whose review
+  goes in beside theirs, and notes tell the agent where to look. See
+  [Reviews by a person](#reviews-by-a-person).
 - **The inbox** (`/api/v1/inbox`, the front-end's landing page): every open pull request of a
   registered repository the operator is involved in — whatever wrote their reviews — with its
   lifecycle, whose move it is and why, and whether each of their inline comments was addressed.
@@ -1179,6 +1183,65 @@ one it follows.
   full; it is on by default — repositories registered before it included — and kept by a write
   that leaves it out.
 
+## Reviews by a person
+
+A review need not start with the agent. A person opens a review of a pull request's head, writes
+it, approves it and posts it as any draft; they may run the agent on it as often as they like, and
+leave it notes on where to look.
+
+- **Opening one.** `POST /api/v1/jobs` with `"agent": false` (the front-end's **Review**) reads the
+  pull request from GitHub — open, and at `headSha` when that is named — and answers the review job
+  of that head under way that a person started (`200`): `pending`, `queued`, `running`, `draft` or
+  `approved`. A job the platform made for the head — the agent's review, on an `autoReview`
+  repository — is never opened in its place. Otherwise it makes a job that is a `draft` from the
+  first, with an empty review, `startedBy` `person`, and queues nothing (`201`). As with any job of
+  a head, discovery makes no other. A review a person started, or ran the agent on, is theirs to
+  settle: discovery does not make it `stale` when the pull request moves on (it reviews the new
+  head beside it), and it may be posted at the head it was written at.
+- **Running the agent** is its own action: `POST /api/v1/jobs/{id}/runs` with the draft's version.
+  It makes an *agent run*, a review job of its own at the same head naming the draft's job
+  (`runFor`), which the workers queue, follow, fan out or review incrementally as any other. The
+  draft stays a draft, at its version, and is edited while the agent works; there is one run under
+  way at a time, and a run that failed or went stale is run again as a new run; at most 5 are
+  started on a job in 24 hours (`429`, saying when the next may be). A job lists its runs, newest
+  first, in `agentRuns`. A run whose review this build cannot read is `failed`, with why.
+- **The merge.** When the run's review is in, it goes into the draft in one transaction, written
+  as a revision by `merge` — the person's work and the agent's proposals together, so calibration,
+  rubric proposals and the history never take it for the agent's draft, which is the run's own
+  first revision — and the run is `merged`. The person's comments are kept as they are. The
+  agent's are added after them, each marked `"origin": "agent"`, with a fresh id and the run's own
+  kept as `fromRun` (`{run}/{id}`), less one that repeats a comment already there (overlapping
+  lines, near-identical text) and, past the cap of 200, the least severe. The agent's summary and
+  decision are never the draft's: they are offered beside the person's (`agentSummary`, with what
+  was added, repeated and left out), even when the person wrote neither, and a later run's offer
+  replaces one still standing. A draft approved meanwhile is a draft again; one being posted is
+  merged into once the post is settled. A `rejected` job is merged into as well, and stays
+  `rejected`: the person may take it up again as a draft, the agent's proposals waiting there. One
+  posted or stale leaves the run `stale`, with why.
+- **Taking or leaving what the agent proposed.** Editing a proposed comment, or accepting it,
+  makes it the person's (the mark is dropped); deleting it leaves it out. The summary and decision
+  are used (the person's are replaced by them) or set aside; either removes the offer. A draft
+  holding a comment the agent proposed, or its offered summary, is not approved (`409`), so
+  nothing the agent wrote reaches GitHub without the person accepting it. Neither the mark,
+  `fromRun` nor `agentSummary` is ever sent to GitHub. A run itself is never edited, approved or
+  posted. Rubric proposals' `personEdits` follow a person's review through its runs: each run's
+  draft against what was posted, by `fromRun`, for the comments the merge offered; the person's
+  own comments are not counted as added, since the agent's repeats of them were never offered.
+- **Notes for the agent** (`/api/v1/jobs/{id}/notes`): a general note, or one anchored to lines of
+  the diff on one side (within one hunk; their text is kept with the note). A note is for the next
+  agent run the person starts on its job (`run`; given to the run it starts, and to the one after
+  should that run end without a review — and deletable again then; refused on a job posted or
+  stale, where no run is started), or for every run of the pull request from then on (`all`), of
+  later heads
+  too, incremental re-reviews and runs discovery makes included. `agent show` gives them as
+  `operatorNotes`, with instructions to read them as the operator's guidance on where to look, not
+  as review content. An anchored note of another head is never moved: when the run's diff no
+  longer shows the same text at the same lines, it is marked `outdated`; when that diff cannot be
+  read, `outdated` is `null` (the page says it could not be checked). A note is at most 4000
+  characters, a pull request holds at most 50 open notes, an anchor at most 200 lines. Notes are
+  never posted; deleting one keeps it, marked, in the job's history, and a note a run was given is
+  history already.
+
 ## The inbox
 
 The platform is also where the operator keeps track of their own reviews, whoever wrote them:
@@ -1336,6 +1399,11 @@ day's cap, and calibration scored on the merged draft — incremental re-review:
 posted review and the commits since, the diff since bound to the job, comments only on it, the
 follow-up line in the draft, posting refused unchecked, the decision made once, a force-push and
 a refused compare reviewed in full, GitHub not answering waited on once, and the setting —
+reviews by a person: opened as a draft with nothing queued, opened again rather than twice, and
+posted with no agent; an agent run beside a person's draft, one at a time, merged by the rules
+above and approval refused while the agent's comments are not taken; notes checked against the
+diff, given to the agent with each scope, carried to a later head, outdated anchors, and the
+migration from `0013` —
 suggestions: applied as GitHub applies them; tried in the sandbox, where the pull request's code
 reads no variable of the agent's environment, no network, no process of the agent's through
 `/proc` and nothing of its `$HOME`, writes nothing of the checkout and is stopped in time (skipped

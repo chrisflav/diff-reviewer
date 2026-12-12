@@ -2,7 +2,7 @@
  * A job's pull request on GitHub: its address and its labels, coloured as GitHub colours them.
  */
 
-import type { PullLabel } from "./api";
+import type { InboxJob, PullLabel } from "./api";
 
 /** The pull request on github.com, or null for a name that is not one. */
 export function pullUrl(owner: string, name: string, prNumber: number): string | null {
@@ -41,4 +41,29 @@ export function labelStyle(
 ): { backgroundColor: string; color: string } | undefined {
   const c = labelColor(label.color);
   return c === null ? undefined : { backgroundColor: `#${c}`, color: labelTextColor(c) };
+}
+
+const underWay = ["pending", "queued", "running", "draft", "approved"];
+
+/**
+ * The reviews a person started on a pull request whose head is `head`, among its jobs `jobs`:
+ * the one of that head still under way, which its page opens in place of starting another, and
+ * those of earlier heads still under way. The platform's own reviews and agent runs are neither:
+ * a person reviews the head beside them.
+ */
+export function ownReviews(
+  jobs: InboxJob[],
+  head: string | null,
+): { current: InboxJob | null; earlier: InboxJob[] } {
+  const mine = jobs.filter(
+    (j) =>
+      j.startedBy === "person" &&
+      (j.runFor ?? null) === null &&
+      j.kind === "review" &&
+      underWay.includes(j.status),
+  );
+  return {
+    current: mine.find((j) => head !== null && j.headSha === head) ?? null,
+    earlier: mine.filter((j) => head === null || j.headSha !== head),
+  };
 }

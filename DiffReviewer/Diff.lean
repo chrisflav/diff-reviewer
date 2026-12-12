@@ -13,6 +13,9 @@ Only what this needs is parsed: each file's new path (`+++ b/…`, unquoted when
 its hunks (`@@ -a,b +c,d @@`), giving the right-hand lines `c .. c+d-1`. A hunk's lines are counted
 off its header, so that inside a hunk a removed line reading `-- x` or an added one reading `++ x`
 is content, never a file header.
+
+A note for the agent is anchored to lines of either side, and keeps their text: `sideHunks` reads
+each hunk's lines on one side, and `linesAt` the text of lines that one hunk shows.
 -/
 
 namespace DiffReviewer.Diff
@@ -100,5 +103,71 @@ def check (r : Review) (diff : String) : Except String Unit := do
     unless hunks.any (fun (a, b) => a ≤ c.range.startLine && c.range.endLine ≤ b) do
       throw s!"{at_}: the lines are not all in one hunk of the diff's new side; its hunks there \
 are lines {showHunks hunks}"
+
+/-- One hunk of a file on one side of a diff: the number of its first line on that side, and the
+    text of each of its lines there. -/
+structure SideHunk where
+  start : Nat
+  lines : Array String
+  deriving Repr, Inhabited
+
+/-- A path of a `---` or `+++` header, without git's `a/` or `b/`. -/
+private def headerPath (rest : String) : String :=
+  let path := unquote rest.trimAscii.toString
+  if path.startsWith "a/" || path.startsWith "b/" then (path.drop 2).toString else path
+
+/-- Each file of a unified diff, named by its new path — or its old one, when the diff deletes
+    it — with its hunks on the old side (`left`) or on the new, each with its lines' text. A side a
+    hunk shows no line of (`-a,0`, `+c,0`) has no hunk there. -/
+def sideHunks (diff : String) (left : Bool) : List (String × List SideHunk) := Id.run do
+  let mut files : Array (String × Array SideHunk) := #[]
+  let mut oldPath : Option String := none
+  let mut oldLeft := 0
+  let mut newLeft := 0
+  for line in diff.splitOn "\n" do
+    if oldLeft > 0 || newLeft > 0 then
+      if line.startsWith "\\" then continue
+      let isOld := !line.startsWith "+"
+      let isNew := !line.startsWith "-"
+      if isOld then oldLeft := oldLeft - 1
+      if isNew then newLeft := newLeft - 1
+      if (left && isOld) || (!left && isNew) then
+        if let some (p, hs) := files.back? then
+          if let some h := hs.back? then
+            let text := (line.drop 1).toString
+            files := files.pop.push (p, hs.pop.push { h with lines := h.lines.push text })
+      continue
+    if line.startsWith "--- " then
+      oldPath := some (headerPath (line.drop 4).toString)
+    else if line.startsWith "+++ " then
+      let path := headerPath (line.drop 4).toString
+      files := files.push ((if path == "/dev/null" then oldPath.getD path else path), #[])
+    else if line.startsWith "@@ " && !files.isEmpty then
+      let words := line.splitOn " "
+      let side (sign : String) : Option (Nat × Nat) :=
+        (words.find? (·.startsWith sign)).bind fun w => range? (w.drop 1).toString
+      let some (oldStart, oldCount) := side "-" | continue
+      let some (newStart, newCount) := side "+" | continue
+      oldLeft := oldCount
+      newLeft := newCount
+      let (start, count) := if left then (oldStart, oldCount) else (newStart, newCount)
+      if count == 0 then continue
+      let (p, hs) := files.back!
+      files := files.pop.push (p, hs.push { start, lines := #[] })
+  return files.toList.map fun (p, hs) => (p, hs.toList)
+
+/-- The text of lines `start`..`stop` of `file` on the old side of `diff` (`left`) or the new,
+    when one hunk shows them all; why not, otherwise. -/
+def linesAt (diff file : String) (left : Bool) (start stop : Nat) :
+    Except String (List String) := do
+  let side := if left then "old" else "new"
+  let some (_, hunks) := (sideHunks diff left).find? (·.1 == file)
+    | throw s!"the diff does not change {file}"
+  let within (h : SideHunk) : Bool := h.start ≤ start && stop < h.start + h.lines.size
+  match hunks.find? within with
+  | some h => return (h.lines.extract (start - h.start) (stop + 1 - h.start)).toList
+  | none =>
+    throw s!"lines {start}-{stop} of {file} are not all in one hunk of the diff's {side} side; its \
+hunks there are lines {showHunks (hunks.map fun h => (h.start, h.start + h.lines.size - 1))}"
 
 end DiffReviewer.Diff

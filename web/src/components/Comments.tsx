@@ -76,6 +76,8 @@ export interface CommentActions {
   remove: (key: number) => void;
   add: (c: InlineComment) => void;
   cancelSelection: () => void;
+  /** Take a comment the agent proposed as the person's own (API 1.7.0). */
+  accept?: (key: number) => void;
 }
 
 /**
@@ -141,6 +143,8 @@ export function CommentCard({
       });
   };
   const where = `${comment.file} ${rangeLabel(comment)}`;
+  // Proposed by an agent run on the person's draft, until accepted or edited.
+  const proposed = comment.origin === "agent";
 
   if (editing)
     return (
@@ -164,8 +168,8 @@ export function CommentCard({
       ref={card}
       id={`comment-${comment[KEY]}`}
       tabIndex={-1}
-      className="comment"
-      aria-label={`Comment on ${where}`}
+      className={proposed ? "comment proposed" : "comment"}
+      aria-label={`${proposed ? "The agent's proposed comment" : "Comment"} on ${where}`}
     >
       <header
         className={foldable ? "foldable" : undefined}
@@ -196,6 +200,7 @@ export function CommentCard({
           {rangeLabel(comment)}
         </span>
         <span className="labels">
+          {proposed && <span className="tag agent-tag">proposed by the agent</span>}
           <SeverityBadge severity={comment.severity} />
           <CategoryTag category={comment.category} />
         </span>
@@ -203,6 +208,16 @@ export function CommentCard({
         {shut && <span className="excerpt">{commentExcerpt(comment)}</span>}
         {editable && !shut && (
           <span className="tools">
+            {proposed && actions.accept !== undefined && (
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => actions.accept?.(comment[KEY])}
+                aria-label={`Accept the agent's comment on ${where}`}
+              >
+                Accept
+              </button>
+            )}
             <button
               ref={edit}
               type="button"

@@ -6,6 +6,7 @@ import DiffReviewer.Calibration
 import DiffReviewer.Proposal
 import DiffReviewer.Fanout
 import DiffReviewer.InboxSync
+import DiffReviewer.Runs
 
 open Lean (Json)
 
@@ -29,6 +30,8 @@ What `serve` does without being asked, on a loop every `--interval` seconds (`st
   * **following** — read each queued or running job's entry (and whatever entry continues it) and
     move the job to `running` when the run starts, or to `failed` when it ends without the agent
     having submitted a review.
+  * **merging runs** — an agent run a person started on a draft whose review could not yet go into
+    that draft, its post being under way, is merged once it can be (`Runs.settle`).
   * **calibration** — the queued imports of past reviews read on (`Calibration.importStep`, a
     bounded number of pull requests a pass), and every calibration job with a draft and no score
     scored (`Calibration.scorePending`).
@@ -1036,9 +1039,21 @@ def postDirect (s : Services) (id : String) (version : Nat) : IO (Except PostErr
   | .error (.conflict why) | .error (.invalid why) => return .error (.conflict why)
   | .ok j => postJob s id (some j.version) (direct := true)
 
-/-- What follows a job's draft, the agent's or the merge of its sub-runs': a calibration job is
-    scored, and a `direct` repository's review posted. Answers the job as it then is. -/
+/-- Put the review of agent run `run` into its job's draft (`Runs.settle`), and log what became
+    of it. Answers the run as it then is. -/
+def settleRun (s : Services) (run : Job) : IO Job := do
+  match ← Runs.settle run with
+  | .merged j => s.log s!"merged agent run {run.id} into the draft of job {j.id}"
+  | .dropped why => s.log s!"agent run {run.id} was not merged: {why}"
+  | .waiting why => s.logOnce s!"run-wait-{run.id}" s!"agent run {run.id} waits: {why}"
+  | .none => pure ()
+  return (← Platform.findJob run.id).getD run
+
+/-- What follows a job's draft, the agent's or the merge of its sub-runs': an agent run's review
+    goes into its job's draft (`settleRun`), a calibration job is scored, and a `direct`
+    repository's review posted. Answers the job as it then is. -/
 def afterDraft (s : Services) (job : Job) : IO Job := do
+  if job.isRun then return ← settleRun s job
   if job.kind? == some .calibration then
     try
       let _ ← Calibration.scoreJob job
@@ -1094,7 +1109,8 @@ def retire (s : Services) (job : Job) (to : JobStatus) (why : String) : IO Unit 
           s.log s!"cancelling entry {entry} of a sub-run of job {job.id}: {e}"
   s.log s!"job {job.id} is {to.toString}: {why}"
 
-/-- The statuses in which a job of a superseded head is made `stale`. -/
+/-- The statuses in which a job of a superseded head is made `stale`: unless a person started it,
+    or ran the agent on it. -/
 private def supersedable : List JobStatus := [.pending, .queued, .running, .draft, .approved]
 
 /-- Discovery: a job for every new head of an open pull request of an `autoReview` repository, up
@@ -1129,9 +1145,15 @@ heads wait"
             s.log s!"new job {job.id} for {repo.slug}#{p.number} at {p.headSha}"
         for old in jobs do
           refreshLabels s old p
+          -- An agent run is its job's: it goes into that job's draft at the head it was started
+          -- at, which the person may still post, so a push does not retire it.
+          if old.isRun then continue
           let some sha := old.headSha | continue
           if sha == p.headSha then continue
           unless old.status?.any (supersedable.contains ·) do continue
+          -- A person's: a review they started, or one they ran the agent on. Theirs to settle,
+          -- posted at the head it was written at if they choose; never retired under them.
+          if old.byPerson || !(← Runs.runsOf old.id).isEmpty then continue
           -- A post of it may have reached GitHub: left until that is settled.
           if old.claimBlocks.isSome then continue
           retire s old .stale s!"the pull request moved on to {p.headSha}"
@@ -1623,6 +1645,11 @@ again"
     | .error (.conflict why) => s.log s!"posting job {j.id} again: {why}"
     | .error .notFound | .error .unavailable => pure ()
 
+/-- Merging runs: every agent run whose review is in but not yet in its job's draft. -/
+def mergeRuns (s : Services) : IO Unit := do
+  for run in ← Platform.jobsWithStatus [.draft] do
+    if run.isRun then discard <| settleRun s run
+
 /-- The labels of review jobs made before the platform kept them: each such job's pull request is
     read once — the request queueing and posting make anyway — and its labels recorded, newest jobs
     first and at most `Platform.maxJobsWithoutLabels` a pass. A job GitHub does not answer for is asked
@@ -1662,7 +1689,8 @@ reviews to follow, and is not kept"
   for (what, step) in [("following the rubrics", rubrics), ("discovery", discover s),
                        ("queueing", queuePending s),
                        ("queueing sub-runs", queueRetries s), ("following", follow s),
-                       ("following sub-runs", followSubRuns s), ("settling claims", settleClaims s),
+                       ("following sub-runs", followSubRuns s), ("merging runs", mergeRuns s),
+                       ("settling claims", settleClaims s),
                        ("calibration", calibrate), ("rubric proposals", proposals),
                        ("labels", fillLabels s), ("inbox", inbox), ("pruning diffs", prune)] do
     try step catch e => s.log s!"{what}: {e}"

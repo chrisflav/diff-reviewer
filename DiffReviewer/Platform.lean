@@ -21,6 +21,11 @@ it, or a `calibration` — a review of a past commit, scored against a trusted r
 it (`DiffReviewer.Calibration`) and never approved, claimed or posted. A kind this build does not
 know is treated as one that is never posted.
 
+A review a person starts without the agent is a `draft` from the first (`DiffReviewer.Runs`). An
+agent run they start on it later is a review job of its own (`runFor` names the job it is for):
+it is queued and run as any other, and its review goes into the person's draft beside theirs,
+after which it is `merged`. A run is never edited, approved or posted.
+
 Beside them, the **revisions** of each job's review, only ever appended to — every write of it, by
 the agent, a person or (once posted) GitHub, with what it said. (The versions of each repository's
 rubric document kept here before rubrics lived in git, `DiffReviewer.Rubrics`, are read and never
@@ -272,10 +277,12 @@ def validSlugPart (s : String) : Bool :=
 
 inductive JobStatus where
   | pending | queued | running | draft | approved | posted | rejected | stale | failed
+  /-- An agent run of another job (`Job.runFor`) whose review went into that job's draft. -/
+  | merged
   deriving Repr, BEq, DecidableEq
 
 def JobStatus.all : List JobStatus :=
-  [.pending, .queued, .running, .draft, .approved, .posted, .rejected, .stale, .failed]
+  [.pending, .queued, .running, .draft, .approved, .posted, .rejected, .stale, .failed, .merged]
 
 def JobStatus.toString : JobStatus → String
   | .pending  => "pending"
@@ -287,6 +294,7 @@ def JobStatus.toString : JobStatus → String
   | .rejected => "rejected"
   | .stale    => "stale"
   | .failed   => "failed"
+  | .merged   => "merged"
 
 def JobStatus.ofString? (s : String) : Option JobStatus :=
   JobStatus.all.find? (·.toString == s)
@@ -423,6 +431,10 @@ structure Job where
   previousCommentsRaw : Option String := none
   /-- The ids of the operator's earlier comments `agent show` offered its agent, a JSON array. -/
   previousOfferedRaw : Option String := none
+  /-- For an agent run a person started on a review job, that job (`DiffReviewer.Runs`). -/
+  runFor : Option String := none
+  /-- `person` for a review a person started without the agent (`Runs.openForHead`). -/
+  startedBy : Option String := none
 
 /-- The ids a job's `previousOfferedRaw` holds; none when it holds nothing readable. -/
 def offeredIds (raw : Option String) : List Nat :=
@@ -442,9 +454,19 @@ def Job.kind? (j : Job) : Option JobKind :=
     calibration, or a kind a newer build wrote — is never approved, claimed or posted. -/
 def Job.isReview (j : Job) : Bool := j.kind? == some .review
 
-/-- Why job `j` is not one to approve, claim or post, if it is not one: anything but a review. -/
+/-- Whether the job is an agent run of another review job, whose draft its review goes into. -/
+def Job.isRun (j : Job) : Bool := j.runFor.isSome
+
+/-- Whether a person started the review, without the agent (`Runs.openForHead`). -/
+def Job.byPerson (j : Job) : Bool := j.startedBy == some "person"
+
+/-- Why job `j` is not one to approve, claim or post, if it is not one: anything but a review, and
+    an agent run of another job, whose review is approved and posted with that job's. -/
 def Job.notPostable (j : Job) : Option String :=
-  if j.isReview then none
+  if let some p := j.runFor then
+    some s!"job {j.id} is an agent run of job {p}; its review goes into that job's draft, which is \
+approved and posted"
+  else if j.isReview then none
   else s!"job {j.id} is a {j.kindRaw.getD "review"} job; it is never approved or posted"
 
 /-- The review, `none` when there is none, and an error when the stored one does not parse. -/
@@ -504,7 +526,8 @@ def Job.toJson (j : Job) : Json :=
     ("isolated", (j.isolated.map fun b => (b : Json)).getD .null),
     ("rubricSha", optStr j.rubricSha)]
   let previous : Json := (j.previousCommentsRaw.bind (Json.parse · |>.toOption)).getD .null
-  .mkObj (known ++ incremental ++ [("labels", labels), ("previousComments", previous)])
+  .mkObj (known ++ incremental ++ [("labels", labels), ("previousComments", previous),
+    ("runFor", optStr j.runFor), ("startedBy", optStr j.startedBy)])
 
 def Job.ofRow (row : Store.JobRow) : Job :=
   { id := row.id, owner := row.owner, name := row.name, prNumber := row.pr_number.toNat
@@ -523,7 +546,8 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , incrementalCommitsRaw := row.incremental_commits, fullReviewReason := row.full_review_reason
   , incrementalHead := row.incremental_head, isolated := row.isolated
   , rubricSha := row.rubric_sha, labelsRaw := row.labels
-  , previousCommentsRaw := row.previous_comments, previousOfferedRaw := row.previous_offered }
+  , previousCommentsRaw := row.previous_comments, previousOfferedRaw := row.previous_offered
+  , runFor := row.run_for, startedBy := row.started_by }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -542,7 +566,8 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , incremental_commits := j.incrementalCommitsRaw, full_review_reason := j.fullReviewReason
   , incremental_head := j.incrementalHead, isolated := j.isolated
   , rubric_sha := j.rubricSha, labels := j.labelsRaw
-  , previous_comments := j.previousCommentsRaw, previous_offered := j.previousOfferedRaw }
+  , previous_comments := j.previousCommentsRaw, previous_offered := j.previousOfferedRaw
+  , run_for := j.runFor, started_by := j.startedBy }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -614,12 +639,17 @@ inductive Author where
   | person
   /-- What GitHub holds once the review is posted. -/
   | github
+  /-- An agent run's review merged into a person's draft (`Runs.settle`): the person's comments
+      and the agent's proposals together, neither's alone. The agent's draft is the run's own
+      first `agent` revision. -/
+  | merge
   deriving Repr, BEq
 
 def Author.toString : Author → String
   | .agent  => "agent"
   | .person => "person"
   | .github => "github"
+  | .merge  => "merge"
 
 /-- One write of a job's review. -/
 structure Revision where
@@ -977,9 +1007,11 @@ def cacheDiff (owner name base head diff : String) : IO Unit := do
 def maxRevisions : Nat := 100
 
 /-- Bound job `id`'s history: keep the agent's first draft, every revision by GitHub — what was
-    posted — and the last `maxRevisions`; drop the rest. What calibration needs is the draft and
-    the posted review; the edits between are kept as far back as is useful, and a job edited
-    without end does not grow without bound. -/
+    posted — every merge of an agent run's review (`Runs.settle`: what the agent proposed, which
+    `Proposal.personEdits` follows, at most `Runs.maxRunsPerDay` a day), and the last
+    `maxRevisions`; drop the rest. What calibration needs is the draft and the posted review; the
+    edits between are kept as far back as is useful, and a job edited without end does not grow
+    without bound. A merge is never the first draft: the agent's draft is the run's own. -/
 private def pruneRevisions (id : String) : Sqlite.M Unit := do
   let rows ← HasModel.fetch <| query% do
     let r ← from Store.RevisionRow
@@ -991,7 +1023,7 @@ private def pruneRevisions (id : String) : Sqlite.M Unit := do
   let recent := (rows.extract (rows.size - maxRevisions) rows.size).map (·.version)
   let drop := rows.filter fun r =>
     some r.version != firstDraft && !recent.contains r.version &&
-      r.author != Author.github.toString
+      r.author != Author.github.toString && r.author != Author.merge.toString
   if drop.isEmpty then return
   let _ ← HasModel.delete (α := Store.RevisionRow)
     (.and (.eq (.var Store.RevisionRowIndex.job_id .text) (.text id))
@@ -1020,6 +1052,31 @@ def updateJob (id : String) (f : Job → Except UpdateError Job)
                        , review, created_at := now } : Store.RevisionRow)
         pruneRevisions id
       return .ok next
+
+/-- Change jobs `first` and `second` together, as `updateJob` changes one, in one transaction: `f`
+    is given both as stored, and answers the first as it is to be written — or `none`, to leave it
+    as it is — and the second. Each job written is at its next version. `revision` records a write
+    of the first's review, as `updateJob`'s does. -/
+def updateJobs (first second : String) (f : Job → Job → Except UpdateError (Option Job × Job))
+    (revision : Job → Option (Author × String) := fun _ => none) :
+    IO (Except UpdateError (Option Job × Job)) := do
+  let now ← nowIso
+  Store.transact do
+    let some a ← fetchJob first | return .error .notFound
+    let some b ← fetchJob second | return .error .notFound
+    match f a b with
+    | .error e => return .error e
+    | .ok (a', b') =>
+      let b' := { b' with version := b.version + 1, updatedAt := now }
+      HasModel.save b'.toRow
+      let some a' := a' | return .ok (none, b')
+      let a' := { a' with version := a.version + 1, updatedAt := now }
+      HasModel.save a'.toRow
+      if let some (author, review) := revision a' then
+        HasModel.save ({ job_id := first, version := a'.version, author := author.toString
+                       , review, created_at := now } : Store.RevisionRow)
+        pruneRevisions first
+      return .ok (some a', b')
 
 /-- The revisions of job `id`'s review, oldest first. -/
 def revisions (id : String) : IO (Array Revision) := do
