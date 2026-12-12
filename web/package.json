@@ -13,9 +13,12 @@
     "fake": "node dev/fake-server.mjs"
   },
   "dependencies": {
+    "@shikijs/langs": "^4.6.1",
+    "@shikijs/themes": "^4.6.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^6.26.2"
+    "react-router-dom": "^6.26.2",
+    "shiki": "^4.6.1"
   },
   "devDependencies": {
     "@types/react": "^18.3.10",

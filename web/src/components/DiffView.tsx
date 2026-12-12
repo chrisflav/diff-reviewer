@@ -5,11 +5,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
 } from "react";
 import { displayPath, lineCount, numberDigits, type DiffFile, type DiffLine } from "../diff";
+import { cachedHighlight, highlightFile, languageOf, type Token } from "../highlight";
 import { commentsIn, KEY, type LocalComment, type Placement } from "../review";
 import { CommentCard, CommentForm, type CommentActions } from "./Comments";
 
@@ -337,6 +339,8 @@ function FileTable({
   const [focusLine, setFocusLine] = useState<number | null>(null);
   const tabLine = focusLine ?? selection?.end ?? first;
   const body = useRef<HTMLTableSectionElement>(null);
+  // Highlighted once the file is open (this table is drawn only then), its lines plain until then.
+  const tokens = useHighlight(file);
   // Closing the comment form puts focus back on the line it was opened from, not on the page.
   const refocus = (line: number) =>
     requestAnimationFrame(() =>
@@ -379,6 +383,7 @@ function FileTable({
         <Row
           key={`l${hi}.${li}`}
           line={l}
+          tokens={tokens?.[hi]?.[li] ?? null}
           path={path}
           commentable={commentable}
           tabbable={n !== null && n === tabLine}
@@ -473,8 +478,65 @@ function digits(f: DiffFile): number {
 const sign = { context: " ", add: "+", del: "-" } as const;
 const kindLabel = { context: "", add: "added", del: "removed" } as const;
 
+/**
+ * The tokens of each line of each hunk of `file`, once its language's grammar is loaded and it is
+ * read; null before, for plain text, and if highlighting fails.
+ */
+function useHighlight(file: DiffFile): (Token[] | null)[][] | null {
+  const lang = languageOf(file.newPath ?? file.oldPath);
+  const [tokens, setTokens] = useState<{ of: DiffFile; lines: (Token[] | null)[][] } | null>(
+    () => {
+      // A file read before (opened, closed and opened again) is drawn at once, and not read again.
+      const known = cachedHighlight(file);
+      return known === null ? null : { of: file, lines: known };
+    },
+  );
+  useEffect(() => {
+    if (lang === null || cachedHighlight(file) !== null) return;
+    let live = true;
+    // Closed or gone: the file is dropped from the queue, or its worker ended, unless another
+    // view still wants it.
+    const closed = new AbortController();
+    highlightFile(file, lang, undefined, closed.signal)
+      .then((lines) => {
+        if (live) setTokens({ of: file, lines });
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      closed.abort();
+    };
+  }, [file, lang]);
+  // Tokens of an earlier version of the file are not this one's; this one's, read before, are
+  // drawn at once.
+  if (tokens !== null && tokens.of === file) return tokens.lines;
+  return lang === null ? null : cachedHighlight(file);
+}
+
+/** A line's text as highlighted, each token an element whose text React escapes. */
+export function Highlighted({ tokens }: { tokens: Token[] }) {
+  return (
+    <>
+      {tokens.map((t, i) => {
+        const style: Record<string, string> = {};
+        if (t.light !== undefined) style["--tl"] = t.light;
+        if (t.dark !== undefined) style["--td"] = t.dark;
+        const cls = ["tok", t.italic ? "tok-i" : "", t.bold ? "tok-b" : ""]
+          .filter((c) => c !== "")
+          .join(" ");
+        return (
+          <span key={i} className={cls} style={style as CSSProperties}>
+            {t.content}
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
 function Row({
   line,
+  tokens,
   path,
   commentable,
   tabbable,
@@ -483,6 +545,7 @@ function Row({
   onPick,
 }: {
   line: DiffLine;
+  tokens: Token[] | null;
   path: string;
   commentable: boolean;
   tabbable: boolean;
@@ -518,7 +581,7 @@ function Row({
       </td>
       <td className="text data">
         <span className="sign">{sign[line.kind]}</span>
-        {line.text}
+        {tokens === null ? line.text : <Highlighted tokens={tokens} />}
         {line.noNewline && <span className="mute small-text"> (no newline at end of file)</span>}
       </td>
     </tr>
