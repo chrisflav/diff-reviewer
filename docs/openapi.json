@@ -2991,7 +2991,7 @@
       ],
       "get": {
         "summary": "What the author changed since the operator's last review",
-        "description": "The commit the operator last reviewed (`since`), the head, how GitHub compares them (`identical`, `ahead`; `diverged` after a force-push or a rebase), the commits since but those of the base branch, whether the base branch was merged in or rebased onto since (`baseMoved`), and the interdiff (`diff`): the pull request's diff now (`mergeBase(base, head)...head`) against its diff at the review (`mergeBase(base, since)...since`), file by file over the files either touches. A file the base branch did not change in between is the diff of `since` and `head`; one it did is the author's change at the review carried onto the new base, as a three-way merge carries it, against `head`, and named in `files` (`baseToo`); a file whose change cannot be carried — the base changed the lines next to it, or added or deleted the file — is not shown and is named (`conflict`), as are binary files and files that could not be read. A pull request diff or an interdiff past `--max-diff-bytes`, or more than 100 files to read, is no error: `tooLarge` says why, beside the commits. Read through the compare and contents routes only; cached by the base, `since` and `head`. `404` when they never reviewed it; `502` when GitHub cannot be read; `503` without a GitHub token.",
+        "description": "The commit the operator last reviewed (`since`), the head, how GitHub compares them (`identical`, `ahead`; `diverged` after a force-push or a rebase), the commits since but those of the base branch, whether the base branch was merged in or rebased onto since (`baseMoved`), and the interdiff (`diff`): the pull request's diff now (`mergeBase(base, head)...head`) against its diff at the review (`mergeBase(base, since)...since`), file by file over the files either touches. A file the base branch did not change in between is the diff of `since` and `head`; one it did is the author's change at the review carried onto the new base, as a three-way merge carries it, against `head`, and named in `files` (`baseToo`); a file whose change cannot be carried — the base changed the lines next to it, or added or deleted the file — is not shown and is named (`conflict`), as are binary files and files that could not be read; a change of mode is named (`mode`). A renamed file is compared with its source at each merge base, and the source is no file of its own; a file deleted in both versions is not named. A pull request diff or an interdiff past `--max-diff-bytes`, or more than 100 files to read, is no error: `tooLarge` says why, beside the commits. `commitsCut` says GitHub listed only the newest commits. Read through the compare and contents routes only; cached by the base, `since` and `head`. `404` when they never reviewed it; `502` when GitHub cannot be read; `503` without a GitHub token.",
         "operationId": "getPullChanges",
         "responses": {
           "200": {
@@ -3009,7 +3009,8 @@
                     "mergeBases",
                     "diff",
                     "files",
-                    "tooLarge"
+                    "tooLarge",
+                    "commitsCut"
                   ],
                   "properties": {
                     "since": {
@@ -3073,6 +3074,7 @@
                             "enum": [
                               "baseToo",
                               "conflict",
+                              "mode",
                               "binary",
                               "unread"
                             ]
@@ -3088,6 +3090,10 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "commitsCut": {
+                      "type": "boolean",
+                      "description": "GitHub listed only the newest commits: some are not in `commits`."
                     }
                   }
                 }

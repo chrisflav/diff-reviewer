@@ -187,16 +187,34 @@ def hunks (a b : Lines) : String := Id.run do
     for k in [i:aTo] do out := out ++ emit " " a[k]!
   return out
 
+/-- `pre ++ path` as git writes a name in a diff's headers: as it is, or — holding a control
+    character, a quote or a backslash — in double quotes with C escapes, so that no name can
+    end a header line and write lines of its own. `Diff.unquote`, and the front-end's reader,
+    read it back. -/
+def quotePath (pre path : String) : String :=
+  let p := pre ++ path
+  let special (c : Char) := c.toNat < 0x20 || c.toNat == 0x7f || c == '"' || c == '\\'
+  if !p.any special then p else
+  let hex (n : Nat) : Char := "01234567".toList[n % 8]!
+  let esc (c : Char) : String :=
+    match c with
+    | '"' => "\\\"" | '\\' => "\\\\" | '\n' => "\\n" | '\t' => "\\t" | '\r' => "\\r"
+    | c =>
+      if special c then String.ofList ['\\', hex (c.toNat / 64), hex (c.toNat / 8), hex c.toNat]
+      else c.toString
+  "\"" ++ String.join (p.toList.map esc) ++ "\""
+
 /-- The git diff of file `path` from `a` to `b`, each `none` where the file is not. -/
 def fileDiff (path : String) (a b : Option Lines) : String :=
   let body := hunks (a.getD #[]) (b.getD #[])
+  let qa := quotePath "a/" path
+  let qb := quotePath "b/" path
   match a, b with
   | none, some _ =>
-    s!"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n{body}"
+    s!"diff --git {qa} {qb}\nnew file mode 100644\n--- /dev/null\n+++ {qb}\n{body}"
   | some _, none =>
-    s!"diff --git a/{path} b/{path}\ndeleted file mode 100644\n--- a/{path}\n+++ /dev/null\n\
-{body}"
-  | _, _ => s!"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{body}"
+    s!"diff --git {qa} {qb}\ndeleted file mode 100644\n--- {qa}\n+++ /dev/null\n{body}"
+  | _, _ => s!"diff --git {qa} {qb}\n--- {qa}\n+++ {qb}\n{body}"
 
 /-! ## Three-way -/
 
@@ -253,6 +271,8 @@ structure FilePatch where
   binary : Bool := false
   /-- A copy: the old path is still there, unchanged. -/
   copy : Bool := false
+  /-- The new mode, when the diff says it (`new mode`, `new file mode`). -/
+  newMode : Option String := none
   hunks : Array Hunk := #[]
   deriving Repr, Inhabited
 
@@ -263,12 +283,26 @@ private def pathOf (s : String) (pre : String) : Option String :=
   let p := Diff.unquote s.trimAscii.toString
   if p == "/dev/null" then none else some (stripPrefix p pre)
 
+/-- The two names of `"a/X" "b/Y"`, quoted as git quotes a name with a control character, a
+    quote, a backslash or a byte past ASCII: the first ends at a quote no backslash escapes. -/
+private def quotedPair (rest : String) : Option (String × String) := Id.run do
+  let cs := rest.toList
+  let mut i := 1
+  while i < cs.length do
+    if cs[i]! == '\\' then i := i + 2
+    else if cs[i]! == '"' then
+      return some (Diff.unquote (String.ofList (cs.take (i + 1))),
+        Diff.unquote (String.ofList (cs.drop (i + 2))))
+    else i := i + 1
+  return none
+
 /-- The paths of `diff --git a/X b/Y` when they are one path: what is left of a file whose diff
-    has no `---`/`+++` (a mode change, a rename without change). -/
-private def gitLinePath (rest : String) : Option String :=
-  let n := (rest.length - 1) / 2
-  let a := (rest.take n).toString
-  let b := (rest.drop (n + 1)).toString
+    has no `---`/`+++` (a mode change, an empty file, a rename without change). -/
+private def gitLinePath (rest : String) : Option String := do
+  let (a, b) ← if rest.startsWith "\"" then quotedPair rest
+    else
+      let n := (rest.length - 1) / 2
+      some ((rest.take n).toString, (rest.drop (n + 1)).toString)
   if a.startsWith "a/" && b.startsWith "b/" && stripPrefix a "a/" == stripPrefix b "b/" then
     some (stripPrefix a "a/")
   else none
@@ -327,8 +361,11 @@ def parse (diff : String) : Array FilePatch := Id.run do
       cur := some { f with oldPath := pathOf (line.drop 4).toString "a/" }
     else if line.startsWith "+++ " then
       cur := some { f with newPath := pathOf (line.drop 4).toString "b/" }
-    else if line.startsWith "new file mode" then cur := some { f with oldPath := none }
+    else if line.startsWith "new file mode " then
+      cur := some { f with oldPath := none, newMode := some (line.drop 14).toString }
     else if line.startsWith "deleted file mode" then cur := some { f with newPath := none }
+    else if line.startsWith "new mode " then
+      cur := some { f with newMode := some (line.drop 9).toString }
     else if line.startsWith "rename from " then
       cur := some { f with oldPath := pathOf (line.drop 12).toString "" }
     else if line.startsWith "rename to " then
@@ -401,7 +438,15 @@ structure Result where
   notes : Array Note := #[]
   /-- Why the interdiff is not shown, when it is too large. -/
   tooLarge : Option String := none
+  /-- Whether GitHub listed only the newest of the commits, so that some are not in `commits`. -/
+  commitsCut : Bool := false
+  /-- Whether the answer may be kept: none of it was had in place of what failed. -/
+  cacheable : Bool := true
   deriving Repr
+
+/-- Whether `r` may be cached: nothing in it stands in for something that failed. -/
+def Result.keep (r : Result) : Bool :=
+  r.cacheable && !r.notes.any (·.kind == "unread")
 
 def Result.toJson (r : Result) (since head : String) : Json :=
   .mkObj [("since", since), ("head", head), ("status", r.status),
@@ -412,34 +457,75 @@ def Result.toJson (r : Result) (since head : String) : Json :=
             | some (a, b) => .mkObj [("since", a), ("head", b)]
             | none => .null),
           ("diff", r.diff), ("files", .arr (r.notes.map (·.toJson))),
-          ("tooLarge", (r.tooLarge.map Json.str).getD .null)]
+          ("tooLarge", (r.tooLarge.map Json.str).getD .null),
+          ("commitsCut", r.commitsCut)]
 
 /-- The most files whose versions are read for one view: two requests each at most. -/
 def maxFiles : Nat := 100
 
-/-- A file's versions at the tip of one version of the pull request and at its merge base,
-    `none` inside where it is not; `none` outside when its diff is binary or does not read back. -/
-private def sides (read : String → IO (Except String (Option Lines))) (patches : Array FilePatch)
-    (path : String) : IO (Except String (Option (Option Lines × Option Lines))) := do
-  if let some e := patches.find? (·.newPath == some path) then
-    if e.binary then return .ok none
-    let tip ← match ← read path with
-      | .ok t => pure t
-      | .error why => return .error why
-    if e.oldPath != some path then return .ok (some (tip, none))
-    return .ok ((unapply e.hunks (tip.getD #[])).map fun b => (tip, some b))
-  if let some e := patches.find? fun e => e.oldPath == some path && !e.copy then
-    if e.binary then return .ok none
+/-- Why a file's versions cannot be had: a note's kind and detail. -/
+structure Bad where
+  kind : String
+  detail : String
+
+/-- One version of the pull request: its diff from its merge base, and its tip, read by path. -/
+private structure Version where
+  patches : Array FilePatch
+  read : String → IO (Except String (Option Lines))
+
+private def Version.entryTo (v : Version) (p : String) : Option FilePatch :=
+  v.patches.find? (·.newPath == some p)
+
+private def Version.entryFrom (v : Version) (p : String) : Option FilePatch :=
+  v.patches.find? (·.oldPath == some p)
+
+/-- The file at `p` at the version's tip, `none` where it is not. -/
+private def Version.tip (v : Version) (p : String) : ExceptT Bad IO (Option Lines) := do
+  if let some e := v.entryTo p then
+    if e.binary then throw { kind := "binary", detail := "a binary file: compare it on GitHub" }
+  else if let some e := v.entryFrom p then
+    if !e.copy then return none
+  match ← v.read p with
+  | .error why => throw { kind := "unread", detail := s!"it could not be read: {why}" }
+  | .ok t =>
+    if (t.map isBinary).getD false then
+      throw { kind := "binary", detail := "a binary file: compare it on GitHub" }
+    return t
+
+/-- The file at `p` at the version's merge base, `none` where it is not: the tip's, with the
+    version's diff of it undone. -/
+private def Version.base (v : Version) (p : String) : ExceptT Bad IO (Option Lines) := do
+  if let some e := v.entryFrom p then
+    if e.binary then throw { kind := "binary", detail := "a binary file: compare it on GitHub" }
+    if e.copy then return ← v.tip p
     let tip ← match e.newPath with
-      | some n => match ← read n with
-        | .ok t => pure (t.getD #[])
-        | .error why => return .error why
+      | some n => pure ((← v.tip n).getD #[])
       | none => pure #[]
-    return .ok ((unapply e.hunks tip).map fun b => (none, some b))
-  let tip ← match ← read path with
-    | .ok t => pure t
-    | .error why => return .error why
-  return .ok (some (tip, tip))
+    match unapply e.hunks tip with
+    | some b => return some b
+    | none => throw { kind := "unread", detail := "its diff does not read back: compare it on \
+GitHub" }
+  if (v.entryTo p).isSome then return none
+  v.tip p
+
+/-- What `p` is a rename or a copy of in the version, if it is one. -/
+private def Version.origin (v : Version) (p : String) : Option String := do
+  let e ← v.entryTo p
+  let o ← e.oldPath
+  if o == p then none else some o
+
+private def Version.adds (v : Version) (p : String) : Bool :=
+  (v.entryTo p).any (·.oldPath.isNone)
+
+private def Version.deletes (v : Version) (p : String) : Bool :=
+  (v.entryFrom p).any (·.newPath.isNone)
+
+/-- How alike two texts are, as git's rename detection judges: twice the lines they share over
+    the lines of both. -/
+def similarity (a b : Lines) : Float :=
+  if a.isEmpty && b.isEmpty then 1 else
+  let changed := (chunks a b).foldl (fun n c => n + (c.a1 - c.a0)) 0
+  2 * (a.size - changed).toFloat / (a.size + b.size).toFloat
 
 /-- Whether `p0` and `p1` change `path` the same way: both modify it in place, from the same
     blob to the same blob, as their `index` lines say. -/
@@ -450,12 +536,24 @@ private def sameChange (p0 p1 : Array FilePatch) (path : String) : Bool :=
   | #[a], #[b] =>
     a.oldPath == some path && a.newPath == some path && b.oldPath == some path &&
       b.newPath == some path && a.oldBlob.isSome && a.newBlob.isSome && b.oldBlob.isSome &&
-      b.newBlob.isSome && sameBlob a.oldBlob b.oldBlob && sameBlob a.newBlob b.newBlob
+      b.newBlob.isSome && sameBlob a.oldBlob b.oldBlob && sameBlob a.newBlob b.newBlob &&
+      a.newMode == b.newMode
   | _, _ => false
+
+/-- Whether a mode is worth a word: any but a plain file's. -/
+private def unusualMode (m : Option String) : Bool := m.any (· != "100644")
 
 /-- The interdiff of the pull request diffs `d0` (`B₀...since`) and `d1` (`B₁...head`), each file
     of them read at `since` and at `head` through `fileAt`: the diff, and what became of the files
-    it does not show. `Except` a why, when more than `maxFiles` files are to be read. -/
+    it does not show. `Except` a why, when more than `maxFiles` files are to be read.
+
+    A file is compared with what it came from: a renamed or copied file with its source at each
+    merge base, so that a change the base made to the source, carried into the new name by a
+    merge, is the base's. A move shown as a deletion and an addition in one version is paired
+    with the rename the other version shows; one shown so in both is paired when the base
+    changed the deleted file and the added one is like it (half its lines, as git judges a
+    rename). The source of a move is no file of its own. A file deleted in both versions is
+    nothing to show. -/
 def interdiff (fileAt : String → String → IO (Except String (Option String)))
     (since head d0 d1 : String) : IO (Except String (String × Array Note)) := do
   let p0 := parse d0
@@ -467,43 +565,83 @@ def interdiff (fileAt : String → String → IO (Except String (Option String))
   if paths.size > maxFiles then
     return .error s!"{paths.size} files are to be compared, more than the {maxFiles} read for \
 one view"
-  let cache ← IO.mkRef (#[] : Array ((String × String) × Option String))
+  let cache ← IO.mkRef (#[] : Array ((String × String) × Except String (Option String)))
   let readAt (commit path : String) : IO (Except String (Option Lines)) := do
     if let some (_, t) := (← cache.get).find? (·.1 == (commit, path)) then
-      return .ok (t.map linesOf)
-    match ← fileAt commit path with
-    | .error why => return .error why
-    | .ok t =>
-      cache.modify (·.push ((commit, path), t))
-      return .ok (t.map linesOf)
+      return t.map (·.map linesOf)
+    let t ← fileAt commit path
+    cache.modify (·.push ((commit, path), t))
+    return t.map (·.map linesOf)
+  let v0 : Version := { patches := p0, read := readAt since }
+  let v1 : Version := { patches := p1, read := readAt head }
+  -- Each path's origin in each version, a move shown as a deletion and an addition paired.
+  let mut origins : Array (String × Option String × Option String) := #[]
+  for p in paths do
+    let mut o0 := v0.origin p
+    let mut o1 := v1.origin p
+    if let some x := o0 then
+      if o1.isNone && v1.adds p && v1.deletes x then o1 := some x
+    if let some x := o1 then
+      if o0.isNone && v0.adds p && v0.deletes x then o0 := some x
+    origins := origins.push (p, o0, o1)
+  let sources := origins.toList.flatMap fun (_, a, b) => [a, b].filterMap id
+  -- Deleted in both versions, changed by the base, and no move's source: paired with a file
+  -- added in both versions that is like it.
+  for x in paths do
+    unless v0.deletes x && v1.deletes x && !sources.contains x do continue
+    let .ok (some b0) ← (v0.base x).run | continue
+    let .ok (some b1) ← (v1.base x).run | continue
+    if b0 == b1 then continue
+    let mut best : Option (Nat × Float) := none
+    for i in [0:origins.size] do
+      let (p, o0, o1) := origins[i]!
+      unless o0.isNone && o1.isNone && v0.adds p && v1.adds p do continue
+      let .ok (some s) ← (v0.tip p).run | continue
+      let sim := similarity b0 s
+      if sim ≥ 0.5 && best.all (·.2 < sim) then best := some (i, sim)
+    if let some (i, _) := best then
+      origins := origins.modify i fun (p, _, _) => (p, some x, some x)
+  let sources := origins.toList.flatMap fun (_, a, b) => [a, b].filterMap id
   let mut diff := ""
   let mut notes : Array Note := #[]
-  for path in paths do
-    let old ← sides (readAt since) p0 path
-    let new ← sides (readAt head) p1 path
-    match old, new with
-    | .error why, _ | _, .error why =>
-      notes := notes.push { path, kind := "unread", detail := s!"it could not be read: {why}" }
-    | .ok none, _ | _, .ok none =>
-      notes := notes.push { path, kind := "binary", detail := "a binary file, or one whose diff \
-does not read back: compare it on GitHub" }
-    | .ok (some (s, b0)), .ok (some (h, b1)) =>
-      if (s.map isBinary).getD false || (h.map isBinary).getD false then
-        if s != h then
-          notes := notes.push { path, kind := "binary", detail := "a binary file: compare it on \
-GitHub" }
-        continue
-      match carry b0 s b1 with
-      | none =>
-        notes := notes.push { path, kind := "conflict", detail := if b0.isSome && b1.isSome then
-          "the base branch changed it next to the author's change: compare it on GitHub"
-          else "the base branch added or deleted it: compare it on GitHub" }
-      | some r =>
-        if r == h then continue
-        diff := diff ++ fileDiff path r h
-        if b0 != b1 then
-          notes := notes.push { path, kind := "baseToo", detail := "the base branch changed it \
-too: the author's change at the review is shown as it applies to the new base" }
+  for (path, o0, o1) in origins do
+    let unit : ExceptT Bad IO (Option String × Option Note) := do
+      let s ← v0.tip path
+      let h ← v1.tip path
+      -- Deleted, or moved away, in both versions: nothing the author changed.
+      if s.isNone && h.isNone then return (none, none)
+      let b0 ← v0.base (o0.getD path)
+      let b1 ← v1.base (o1.getD path)
+      let moved := match o0, o1 with
+        | some x, _ | _, some x => s!" (moved from {x})"
+        | _, _ => ""
+      let some r := carry b0 s b1
+        | throw { kind := "conflict", detail := if b0.isSome && b1.isSome then
+            s!"the base branch changed it{moved} next to the author's change: compare it on GitHub"
+            else s!"the base branch added or deleted it{moved}: compare it on GitHub" }
+      let mode := match v0.entryTo path, v1.entryTo path with
+        | e0, e1 =>
+          let m0 := e0.bind (·.newMode)
+          let m1 := e1.bind (·.newMode)
+          if m0 != m1 && (unusualMode m0 || unusualMode m1) then
+            some { path, kind := "mode", detail := s!"its mode is {m1.getD "the base's"}, \
+{m0.getD "the base's"} at the review" : Note }
+          else none
+      if r == h then return (none, mode)
+      let note : Option Note := if b0 != b1 then
+          some { path, kind := "baseToo", detail := s!"the base branch changed it{moved} too: \
+the author's change at the review is shown as it applies to the new base" }
+        else mode
+      return (some (fileDiff path r h), note)
+    -- The source of a move is the moved file's.
+    if sources.contains path then
+      if let .ok none ← (v0.tip path).run then
+        if let .ok none ← (v1.tip path).run then continue
+    match ← unit.run with
+    | .error b => notes := notes.push { path, kind := b.kind, detail := b.detail }
+    | .ok (d, n) =>
+      if let some d := d then diff := diff ++ d
+      if let some n := n then notes := notes.push n
   return .ok (diff, notes)
 
 /-- The commit `base` and `commit` have in common, from GitHub. -/
@@ -528,12 +666,17 @@ def changes (s : Workers.Services) (owner name base since head : String) :
     | .ok b => pure b
     | .error why => return .error s!"the merge base of {head} could not be read: {why}"
   let moved := b0 != b1
-  -- With the base merged in, the commits since are mostly the base's: keep the pull request's.
-  let commits ← if !moved then pure cmp.commits else
-    match ← gh.compare owner name base head with
-    | .ok own => pure (cmp.commits.filter fun c => own.commits.any (·.1 == c.1))
-    | .error _ => pure cmp.commits
-  let result : Result := { status := cmp.status, commits, bases := some (b0, b1)
+  -- With the base merged in, the commits since are mostly the base's: keep the pull request's,
+  -- which GitHub lists the newest 100 of. Past them, the author's older ones are not known.
+  let (commits, cut, complete) ← if !moved then
+      pure (cmp.commits, decide (cmp.totalCommits > cmp.commits.size), true)
+    else match ← gh.compare owner name base head with
+      | .ok own =>
+        pure (cmp.commits.filter fun c => own.commits.any (·.1 == c.1),
+          own.totalCommits > own.commits.size || cmp.totalCommits > cmp.commits.size, true)
+      | .error _ => pure (cmp.commits, decide (cmp.totalCommits > cmp.commits.size), false)
+  let result : Result := { status := cmp.status, commits, commitsCut := cut, cacheable := complete
+                         , bases := some (b0, b1)
                          , baseMoved := if !moved then none
                            else if cmp.status == "ahead" then some "merged" else some "rebased" }
   let read (b h : String) : IO (Except String (Option String)) := do
@@ -552,7 +695,9 @@ most the platform reads (--max-diff-bytes)"
     | .ok none => return .ok { result with tooLarge := some tooLarge }
     | .error why => return .error s!"the diff at {head} could not be read: {why}"
   let fileAt (commit path : String) : IO (Except String (Option String)) := do
-    return (← gh.fileAt owner name path commit).mapError (·.message)
+    -- A file that is not UTF-8 text cannot be had as a string: it is no failure of the view.
+    try return (← gh.fileAt owner name path commit).mapError (·.message)
+    catch e => return .error s!"it is not UTF-8 text ({e})"
   match ← interdiff fileAt since head d0 d1 with
   | .error why => return .ok { result with tooLarge := some why }
   | .ok (diff, notes) =>

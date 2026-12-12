@@ -1029,7 +1029,9 @@ private def changesReply (st : State) (owner name number : String) : IO Reply :=
       | return .error s!"{t.slug} has not been read from GitHub yet" .conflict
     let some base := t.baseSha
       | return .error s!"{t.slug} has not been read from GitHub yet" .conflict
-    let key := s!"interdiff:{base}:{since}"
+    -- Versioned, so that an answer an earlier build computed is not served; the limit decides
+    -- what is too large.
+    let key := s!"interdiff:v2:{st.services.limits.maxDiffBytes}:{base}:{since}"
     if let some cached ← Platform.cachedDiff repo.owner repo.name key head then
       if let .ok j := Json.parse cached then return .json j
     if since != head && st.services.github.isNone then
@@ -1038,7 +1040,7 @@ private def changesReply (st : State) (owner name number : String) : IO Reply :=
     | .error why => return .error why .badGateway
     | .ok r =>
       let j := r.toJson since head
-      unless r.notes.any (·.kind == "unread") do
+      if r.keep then
         Platform.cacheDiff repo.owner repo.name key head j.compress
       return .json j
 

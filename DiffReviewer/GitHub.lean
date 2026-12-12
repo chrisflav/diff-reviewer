@@ -793,9 +793,15 @@ def Client.curl (token : String) (api : String) (maxDiffBytes : Nat := defaultMa
           (parse Comparison.ofJson)
     rateLimit := lastRateLimit.get
     fileAt := fun owner name path ref => do
+      -- A `.` or `..` segment would name another path once the URL is resolved.
+      if (path.splitOn "/").any fun s => s.isEmpty || s == "." || s == ".." then
+        return .error (.definite s!"'{path}' is not a path of a file")
       match ← call "GET" s!"/repos/{owner}/{name}/contents/{encodePath path}?ref={ref}"
           (accept := "application/vnd.github.raw+json") (maxBytes := some maxDiffBytes) with
-      | .ok r => return .ok (some r.body)
+      | .ok r =>
+        -- A chunked answer has no length for curl to refuse up front.
+        if r.body.utf8ByteSize > maxDiffBytes then return .error (.tooLarge maxDiffBytes)
+        return .ok (some r.body)
       | .error (.definite why) =>
         if why.startsWith "GitHub answered 404" then return .ok none
         return .error (.definite why)

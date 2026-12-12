@@ -471,7 +471,7 @@ function Changes({
   const placement = useMemo(() => placeComments(files, []), [files]);
   const noop = () => {};
   const moved = baseMovedText(changes);
-  const { baseToo, hidden } = notesByKind(changes);
+  const { shown, hidden } = notesByKind(changes);
   const compare = compareUrl(owner, name, changes.since, changes.head);
   const onGitHub =
     compare === null ? null : (
@@ -511,18 +511,14 @@ function Changes({
           </ul>
         </div>
       )}
-      {baseToo.length > 0 && (
-        <p className="mute small-text">
-          The base branch changed these files too; the author's change at your review is shown as
-          it applies to the new base:{" "}
-          {baseToo.map((f, i) => (
-            <span key={f.path}>
-              {i > 0 && ", "}
-              <span className="data">{f.path}</span>
-            </span>
+      {shown.length > 0 && (
+        <ul className="plain mute small-text">
+          {shown.map((f) => (
+            <li key={`${f.kind}:${f.path}`}>
+              <span className="data">{f.path}</span>: {f.detail}
+            </li>
           ))}
-          .
-        </p>
+        </ul>
       )}
       {nothingChanged(changes) && changes.status !== "identical" && (
         <p className="mute">The author changed nothing of the pull request's own since.</p>
@@ -535,6 +531,11 @@ function Changes({
             </li>
           ))}
         </ul>
+      )}
+      {changes.commitsCut === true && (
+        <p className="mute small-text">
+          GitHub lists only the newest commits: some of the pull request's are not listed here.
+        </p>
       )}
       {files.length > 0 && (
         <DiffView

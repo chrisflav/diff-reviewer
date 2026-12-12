@@ -145,9 +145,20 @@ structure Repo where
   counter : IO.Ref Nat
   /-- Every request, as `METHOD path`. -/
   calls : IO.Ref (Array String)
+  /-- Whether the diffs show a move as a rename, as GitHub does when the file is alike enough,
+      or as a deletion and an addition. -/
+  renames : IO.Ref Bool
+  /-- The most commits a comparison lists, the newest; GitHub's is 100. -/
+  listed : IO.Ref Nat
+  /-- A base whose comparisons fail. -/
+  failFrom : IO.Ref (Option String)
+  /-- Paths whose reading throws, as a file that is not UTF-8 text does. -/
+  throwOn : IO.Ref (List String)
 
 def Repo.new : IO Repo :=
-  return { commits := ← IO.mkRef [], counter := ← IO.mkRef 0, calls := ← IO.mkRef #[] }
+  return { commits := ← IO.mkRef [], counter := ← IO.mkRef 0, calls := ← IO.mkRef #[]
+         , renames := ← IO.mkRef true, listed := ← IO.mkRef 100, failFrom := ← IO.mkRef none
+         , throwOn := ← IO.mkRef [] }
 
 def Repo.commit (r : Repo) (parents : Array String) (message : String)
     (files : List (String × String)) : IO String := do
@@ -193,22 +204,39 @@ def Repo.mergeBase (r : Repo) (a b : String) : IO String := do
 
 def blob (s : String) : String := (FakeGit.shaOf s!"blob {s}").take 14 |>.toString
 
-/-- The diff of `base...head`, as GitHub writes it, with its `index` lines. -/
+/-- The diff of `base...head`, as GitHub writes it, with its `index` lines; with `renames`, a
+    file gone and one new that are alike (half their lines) as a rename. -/
 def Repo.diff (r : Repo) (base head : String) : IO String := do
   let mb ← r.mergeBase base head
   let old ← r.files mb
   let new ← r.files head
   let paths := ((old ++ new).map (·.1)).eraseDups.toArray.qsort (· < ·)
+  let gone := paths.filter fun p => (old.lookup p).isSome && (new.lookup p).isNone
+  let added := paths.filter fun p => (old.lookup p).isNone && (new.lookup p).isSome
+  let moves : Array (String × String) ← if !(← r.renames.get) then pure #[] else
+    pure <| gone.filterMap fun x => (added.find? fun y =>
+      similarity (linesOf ((old.lookup x).getD "")) (linesOf ((new.lookup y).getD "")) ≥ 0.5).map
+        (x, ·)
+  let zero := "00000000000000"
   let mut out := ""
   for p in paths do
-    let a := old.lookup p
+    if moves.any (·.1 == p) then continue
     let b := new.lookup p
+    if let some (x, _) := moves.find? (·.2 == p) then
+      let a := old.lookup x
+      let body := hunks ((a.map linesOf).getD #[]) ((b.map linesOf).getD #[])
+      let idx := if a == b then "" else s!"index {(a.map blob).getD zero}..{(b.map blob).getD zero}\
+ 100644\n"
+      out := out ++ s!"diff --git a/{x} b/{p}\nsimilarity index 90%\nrename from {x}\n\
+rename to {p}\n{idx}" ++ (if body.isEmpty then "" else s!"--- a/{x}\n+++ b/{p}\n{body}")
+      continue
+    let a := old.lookup p
     if a == b then continue
     let full := fileDiff p (a.map linesOf) (b.map linesOf)
     -- `index` after the header lines git puts before it.
     let lines := full.splitOn "\n"
     let (head_, rest) := lines.span fun l => !l.startsWith "---"
-    let idx := s!"index {(a.map blob).getD "00000000000000"}..{(b.map blob).getD "00000000000000"}"
+    let idx := s!"index {(a.map blob).getD zero}..{(b.map blob).getD zero}"
     out := out ++ "\n".intercalate (head_ ++ [idx] ++ rest)
   return out
 
@@ -223,6 +251,7 @@ def Repo.client (r : Repo) : GitHub.Client :=
       return .ok (← r.diff b h)
     compare := fun _ _ b h => do
       log s!"GET compare/{b}...{h}"
+      if (← r.failFrom.get) == some b then return .error (.indefinite "GitHub answered 502")
       let ofHead ← r.ancestors h
       let ofBase ← r.ancestors b
       let status := if b == h then "identical" else if ofHead.contains b then "ahead"
@@ -230,12 +259,15 @@ def Repo.client (r : Repo) : GitHub.Client :=
       let between := (ofHead.filter (!ofBase.contains ·)).reverse
       let msgs ← between.mapM fun c => do
         return (c, (((← r.commits.get).lookup c).map (·.2.1)).getD "")
-      return .ok { status, commits := msgs.toArray }
+      let n ← r.listed.get
+      return .ok { status, commits := (msgs.drop (msgs.length - n)).toArray
+                 , totalCommits := msgs.length }
     mergeBase := fun _ _ b h => do
       log s!"GET compare/{b}...{h}?per_page=1"
       return .ok (← r.mergeBase b h)
     fileAt := fun _ _ path ref => do
       log s!"GET contents/{path}?ref={ref}"
+      if (← r.throwOn.get).contains path then throw (IO.userError "invalid UTF-8 string")
       return .ok ((← r.files ref).lookup path) }
 
 /-- Twenty lines, `l1` to `l20`, with line `i` as `edits` say. -/
@@ -364,8 +396,121 @@ def tooLargeIsNoError : Test := withTempDb do
     ++ checkEq (res.commits.map (·.2)).toList ["more"] "the commits still"
     ++ checkEq res.diff "" "no diff"
 
+/-- A file moved by the pull request, `X.lean` to `Y.lean`, and changed on the base after the
+    review; the base merged in carries the change into `Y.lean`, and the author changes it once
+    more. Only that last change is his, whether GitHub shows the move as a rename or as a
+    deletion and an addition, and `X.lean` is no file of its own. -/
+def movesAreFollowed : Test := do
+  let mut out := #[]
+  for renames in [true, false] do
+    out := out ++ (← withTempDb do
+      let r ← Repo.new
+      r.renames.set renames
+      let m0 ← r.commit #[] "base" [("X.lean", twenty), ("C.lean", "c\n")]
+      let p1 ← r.change m0 [("X.lean", none), ("Y.lean", some (twenty [(5, "mine5")]))] "move"
+      let m1 ← r.change m0 [("X.lean", some (twenty [(18, "base18")]))] "on the base"
+      let merged ← r.commit #[p1, m1] "Merge master"
+        [("Y.lean", twenty [(5, "mine5"), (18, "base18")]), ("C.lean", "c\n")]
+      let p3 ← r.change merged [("Y.lean", some (twenty [(5, "mine5"), (12, "mine12"),
+        (18, "base18")]))] "mine again"
+      let s ← Workers.Services.new (some r.client) none (fun _ => pure ())
+      let .ok res ← changes s "acme" "widgets" m1 p1 p3 | return #["no answer"]
+      let .ok same ← changes s "acme" "widgets" m1 p1 merged | return #["no answer"]
+      let how := if renames then "as a rename" else "as a deletion and an addition"
+      return checkEq (changeLines res.diff) ["-l12", "+mine12"] s!"only his change, {how}"
+        ++ checkEq (notesOf res) [("Y.lean", "baseToo")] s!"Y.lean named, X.lean not, {how}"
+        ++ check (res.notes.any fun n => (n.detail.splitOn "moved from X.lean").length == 2)
+            s!"as moved, {how}"
+        ++ checkEq same.diff "" s!"the merge alone is nothing of his, {how}"
+        ++ checkEq (notesOf same) [] s!"and says nothing, {how}")
+  return out
+
+/-- A file the pull request deletes at the review and still now, which the base changed: nothing
+    the author changed. -/
+def stillDeletedIsNothing : Test := withTempDb do
+  let (r, s, m0, p1) ← setup
+  let q1 ← r.change p1 [("C.lean", none)] "delete C"
+  let m1 ← r.change m0 [("C.lean", some "c changed\n")] "on the base"
+  let merged ← r.commit #[q1, m1] "Merge master"
+    [("A.lean", twenty [(5, "mine5")]), ("B.lean", "b\n")]
+  let .ok res ← changes s "acme" "widgets" m1 q1 merged | return #["no answer"]
+  return checkEq res.diff "" "nothing shown"
+    ++ checkEq (notesOf res) [] "no conflict"
+
+/-- A file named to forge lines of the diff is written quoted, as git quotes it: its name reads
+    back, and no line of its own is made. -/
+def namesCannotForgeLines : Test := withTempDb do
+  let (r, s, m0, p1) ← setup
+  let evil := "x\n@@ -1 +1 @@\n+forged"
+  let p2 ← r.change p1 [(evil, some "ok\n")] "a name"
+  let .ok res ← changes s "acme" "widgets" m0 p1 p2 | return #["no answer"]
+  let lines := res.diff.splitOn "\n"
+  return check (!lines.contains "+forged") "no forged line"
+    ++ checkEq (changeLines res.diff) ["+ok"] "the file's one line"
+    ++ checkEq ((parse res.diff).map (·.newPath)).toList [some evil] "its name read back"
+    ++ check (lines.contains "+++ \"b/x\\n@@ -1 +1 @@\\n+forged\"") "quoted"
+
+/-- With the base merged in: GitHub listing only the newest commits is said; a comparison of the
+    pull request's own commits that failed leaves the list unfiltered, and the answer uncached; a
+    file that is not UTF-8 text is a note, not a failure. -/
+def partialAnswersAreSaid : Test := withTempDb do
+  let (r, s, m0, p1) ← setup
+  let m1 ← r.change m0 [("C.lean", some "c changed\n")] "on the base"
+  let merged ← r.commit #[p1, m1] "Merge master"
+    [("A.lean", twenty [(5, "mine5")]), ("B.lean", "b\n"), ("C.lean", "c changed\n")]
+  let p3 ← r.change merged [("B.lean", some "b2\n")] "mine again"
+  r.listed.set 1
+  let .ok cut ← changes s "acme" "widgets" m1 p1 p3 | return #["no answer"]
+  r.listed.set 100
+  r.failFrom.set (some m1)
+  let .ok unfiltered ← changes s "acme" "widgets" m1 p1 p3 | return #["no answer"]
+  r.failFrom.set none
+  r.throwOn.set ["B.lean"]
+  let .ok unread ← changes s "acme" "widgets" m1 p1 p3 | return #["no answer"]
+  return check cut.commitsCut "some commits not listed"
+    ++ check cut.keep "and still kept"
+    ++ checkEq (unfiltered.commits.map (·.2)).toList ["on the base", "Merge master", "mine again"]
+        "unfiltered"
+    ++ check (!unfiltered.keep) "not cached"
+    ++ checkEq (notesOf unread) [("B.lean", "unread")] "a note"
+    ++ check (!unread.keep) "not cached either"
+
+/-- A quoted name of an empty file added, and a change of mode alone, are read and said. -/
+def emptyFilesAndModes : Test := do
+  let d1 := "diff --git \"a/caf\\303\\251.lean\" \"b/caf\\303\\251.lean\"
+new file mode 100644
+index 0000000..e69de29
+diff --git a/run.sh b/run.sh
+old mode 100644
+new mode 100755
+"
+  let ps := parse d1
+  let fileAt (commit path : String) : IO (Except String (Option String)) :=
+    return .ok (if path == "run.sh" then some "echo\n"
+      else if commit == "head" && path == "café.lean" then some "" else none)
+  let .ok (diff, notes) ← interdiff fileAt "since" "head" "" d1 | return #["no answer"]
+  return checkEq (ps.map fun p => (p.oldPath, p.newPath, p.newMode)).toList
+      [(none, some "café.lean", some "100644"), (some "run.sh", some "run.sh", some "100755")]
+      "read"
+    ++ check ((diff.splitOn "+++ b/café.lean").length == 2) "the empty file shown"
+    ++ checkEq (notes.map fun n => (n.path, n.kind)).toList [("run.sh", "mode")] "the mode said"
+
+/-- A path with a `.` or `..` segment is not asked for. -/
+def dotSegmentsAreRefused : Test := do
+  let gh := GitHub.Client.curl "token" "http://127.0.0.1:9"
+  let r ← gh.fileAt "acme" "widgets" "a/../b.lean" "0123456"
+  let s ← gh.fileAt "acme" "widgets" "./b.lean" "0123456"
+  return check (r matches .error (.definite _)) "`..` refused"
+    ++ check (s matches .error (.definite _)) "`.` refused"
+
 def all : List (String × Test) :=
   [("chunksAreDiffs", chunksAreDiffs),
+   ("movesAreFollowed", movesAreFollowed),
+   ("stillDeletedIsNothing", stillDeletedIsNothing),
+   ("namesCannotForgeLines", namesCannotForgeLines),
+   ("partialAnswersAreSaid", partialAnswersAreSaid),
+   ("emptyFilesAndModes", emptyFilesAndModes),
+   ("dotSegmentsAreRefused", dotSegmentsAreRefused),
    ("diffsReadBack", diffsReadBack),
    ("githubDiffsAreRead", githubDiffsAreRead),
    ("changesAreCarried", changesAreCarried),

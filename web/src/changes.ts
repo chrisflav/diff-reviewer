@@ -40,13 +40,14 @@ change now against its change at your review.`;
 
 /** Files not shown, or shown with something to know, in the order the server gave them. */
 export function notesByKind(c: PullChanges): {
-  baseToo: ChangedFileNote[];
+  shown: ChangedFileNote[];
   hidden: ChangedFileNote[];
 } {
   const files = c.files ?? [];
+  const isShown = (f: ChangedFileNote) => f.kind === "baseToo" || f.kind === "mode";
   return {
-    baseToo: files.filter((f) => f.kind === "baseToo"),
-    hidden: files.filter((f) => f.kind !== "baseToo"),
+    shown: files.filter(isShown),
+    hidden: files.filter((f) => !isShown(f)),
   };
 }
 

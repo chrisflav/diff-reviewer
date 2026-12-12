@@ -72,10 +72,11 @@ describe("notesByKind", () => {
         { path: "A.lean", kind: "baseToo", detail: "" },
         { path: "B.lean", kind: "conflict", detail: "" },
         { path: "logo.png", kind: "binary", detail: "" },
+        { path: "run.sh", kind: "mode", detail: "" },
       ],
     });
-    const { baseToo, hidden } = notesByKind(c);
-    expect(baseToo.map((f) => f.path)).toEqual(["A.lean"]);
+    const { shown, hidden } = notesByKind(c);
+    expect(shown.map((f) => f.path)).toEqual(["A.lean", "run.sh"]);
     expect(hidden.map((f) => f.path)).toEqual(["B.lean", "logo.png"]);
     expect(notesByKind(changes()).hidden).toEqual([]);
   });

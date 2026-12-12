@@ -1265,14 +1265,18 @@ to them or asking for their review, on every registered repository, and whose mo
   onto the new base as a three-way merge carries it, and diffed with `head`; the page names the
   file. A change of the author's that touches or adjoins one of the base's is not carried: the
   file is named, with a link to GitHub's comparison, and nothing of it is shown, so that no change
-  of the base is ever shown as the author's. The page says when the base was merged in or rebased
-  onto, and lists the commits since but the base's. Reads: GitHub's compare of `since...head`
+  of the base is ever shown as the author's. A renamed file is compared with its source at each
+  merge base, whether GitHub shows the move as a rename or as a deletion and an addition, so a
+  change the base made to the source is the base's; the source is no file of its own. A file
+  deleted at the review and still is not named. The page says when the base was merged in or
+  rebased onto, and lists the commits since but the base's, saying so when GitHub listed only the
+  newest. Reads: GitHub's compare of `since...head`
   (its commits, up to three pages), two compares for the merge bases, one more for the pull
   request's own commits when the base moved, the two pull request diffs (`.diff` compares, cached
   as a job's diff is), and at most two files a file (`GET /repos/{owner}/{name}/contents/{path}?ref=`)
   — none for a file whose two pull request diffs name the same blobs. More than 100 files to read,
   or a diff past `--max-diff-bytes`, is said as too large, beside the commits. The answer is cached
-  by the base, `since` and `head`.
+  by the base, `since`, `head` and the limit, unless part of it stands in for a read that failed.
 - **Its limits.** The timeline is the last 100 events: an older one is not shown, and a trigger
   whose event is older than that is missed, but for the operator's own reviews, which are read
   apart. A thread with more than 50 comments is read in part, its first and its latest, and the

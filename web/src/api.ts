@@ -552,7 +552,8 @@ export interface ChangedFileNote {
   path: string;
   /**
    * `baseToo`: shown, carried onto the base branch, which changed it too; `conflict`: the base
-   * changed it next to the author's change, so it is not shown; `binary`; `unread`.
+   * changed it next to the author's change, so it is not shown; `mode`: its mode changed;
+   * `binary`; `unread`.
    */
   kind: string;
   detail: string;
@@ -574,6 +575,8 @@ export interface PullChanges {
   files?: ChangedFileNote[];
   /** Why the interdiff is not shown, when it is too large. */
   tooLarge?: string | null;
+  /** GitHub listed only the newest commits: some of the pull request's are not in `commits`. */
+  commitsCut?: boolean;
 }
 
 /** One sub-run of a fan-out review (API 0.7.0). */
