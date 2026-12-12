@@ -27,9 +27,18 @@ def mathlibActions : String :=
   "[{\"id\": \"awaiting-author\", \"name\": \"Add awaiting-author\", \"kind\": \"addLabel\", \
 \"label\": \"awaiting-author\", \"trigger\": \"request_changes\"}, \
 {\"id\": \"thanks\", \"name\": \"Thanks, and maintainer merge\", \"kind\": \"comment\", \
-\"body\": \"Thanks!\\n\\nmaintainer merge\", \"trigger\": \"approve\"}, \
+\"body\": \"Thanks!\\n\\nmaintainer merge\"}, \
 {\"id\": \"unblock\", \"name\": \"Remove awaiting-author\", \"kind\": \"removeLabel\", \
 \"label\": \"awaiting-author\"}]"
+
+/-- The actions named by `ids`, as the page showed them: the list's, or for an id it does not have,
+    one made up. What an approval sends. -/
+def seen (ids : List String) (list : String := mathlibActions) : String :=
+  let all := ((Json.parse list).toOption.bind (·.getArr?.toOption)).getD #[]
+  let one (i : String) : Json :=
+    (all.find? fun a => (a.getObjValAs? String "id").toOption == some i).getD
+      (.mkObj [("id", i), ("name", i), ("kind", "addLabel"), ("label", i)])
+  (Json.arr (ids.map one).toArray).compress
 
 /-- How the fake answers a write of an action. -/
 inductive Outcome where
@@ -48,6 +57,8 @@ structure Fake where
   comments : IO.Ref (Array GitHub.IssueComment)
   /-- How many writes the fake was sent: labels added or removed, and comments. -/
   writes : IO.Ref Nat
+  /-- The `since` of each listing of the conversation. -/
+  sinces : IO.Ref (Array (Option String))
 
 /-- The pull request's labels, as the fake holds them. -/
 def labelsOf (f : Fake) : IO (List String) := do
@@ -86,7 +97,9 @@ is not allowed by the grant: no check passed\n\nrequest r1\n" }))
         { id := n, body, author := "chrisflav", url := s!"https://github.example/comment/{n}" }
       f.comments.modify (·.push c)
       return c
-    listComments := fun _ _ _ => return .ok (← f.comments.get) }
+    listComments := fun _ _ _ since => do
+      f.sinces.modify (·.push since)
+      return .ok (← f.comments.get) }
 
 /-- The fakes, the repository registered with the actions, and claims that never wait unless
     `claimSeconds` says. -/
@@ -94,7 +107,7 @@ def setUp (claimSeconds : Nat := 0) :
     IO (Workers.Services × State × FakeOrchestra × Fake) := do
   let gh ← FakeGitHub.new #[pull7 headA]
   let f : Fake := { gh, outcome := ← IO.mkRef .ok, comments := ← IO.mkRef #[]
-                  , writes := ← IO.mkRef 0 }
+                  , writes := ← IO.mkRef 0, sinces := ← IO.mkRef #[] }
   let orch ← FakeOrchestra.new
   let svc ← Workers.Services.new (some (client f)) (some orch.client) (fun _ => pure ())
     { postClaimSeconds := claimSeconds }
@@ -103,15 +116,16 @@ def setUp (claimSeconds : Nat := 0) :
     s!"\{\"mode\": \"staged\", \"postActions\": {mathlibActions}}")
   return (svc, st, orch, f)
 
-/-- A person's review of pull request 7 with `decision`, approved with the actions `picked`;
-    answers the job's id and the approval. -/
-def approved (st : State) (decision : String) (picked : String) : IO (String × Reply) := do
+/-- A person's review of pull request 7 with `decision`, approved with the actions named by
+    `ids`, as the page showed them; answers the job's id and the approval. -/
+def approved (st : State) (decision : String) (ids : List String) : IO (String × Reply) := do
   let opened ← openReview st
   let id := (field opened "id").getD ""
   let written ← route st (req .put s!"/api/v1/jobs/{id}/review"
     (reviewBody (versionOf opened) (review decision "Looks good." [])))
   let approval ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    s!"\{\"status\": \"approved\", \"version\": {versionOf written}, \"postActions\": {picked}}")
+    s!"\{\"status\": \"approved\", \"version\": {versionOf written}, \
+\"postActions\": {seen ids}}")
   return (id, approval)
 
 def post (st : State) (id : String) (version : Nat) : IO Reply :=
@@ -144,6 +158,13 @@ def theListIsChecked : Test := withTempDb do
   let control ← put (one "\"kind\": \"comment\", \"body\": \"a\\rb\"")
   let unknown ← put (one "\"kind\": \"merge\"")
   let badTrigger ← put (one "\"kind\": \"addLabel\", \"label\": \"x\", \"trigger\": \"merge\"")
+  let dot ← put (one "\"kind\": \"removeLabel\", \"label\": \".\"")
+  let dots ← put (one "\"kind\": \"removeLabel\", \"label\": \"..\"")
+  let bidi ← put (one "\"kind\": \"comment\", \"body\": \"Thanks!\\u202e egrem\"")
+  let accented ← put (one "\"kind\": \"comment\", \"body\": \"Merci, c\\u00e9tait bien.\"")
+  let zeroWidth ← put (one "\"kind\": \"comment\", \"body\": \"maintainer\\u200b merge\"")
+  let commentTrigger ← put
+    (one "\"kind\": \"comment\", \"body\": \"Thanks!\", \"trigger\": \"approve\"")
   let twice ← put "[{\"id\": \"a\", \"name\": \"A\", \"kind\": \"addLabel\", \"label\": \"x\"}, \
 {\"id\": \"a\", \"name\": \"B\", \"kind\": \"addLabel\", \"label\": \"y\"}]"
   let many ← put s!"[{", ".intercalate ((List.range 11).map fun i =>
@@ -162,6 +183,12 @@ def theListIsChecked : Test := withTempDb do
     ++ checkStatus control 400 "a control character"
     ++ checkStatus unknown 400 "a kind that is none"
     ++ checkStatus badTrigger 400 "a trigger that is no decision"
+    ++ checkStatus dot 400 "the label '.'"
+    ++ checkStatus dots 400 "the label '..'"
+    ++ checkStatus bidi 400 "a comment with a bidirectional control"
+    ++ checkStatus zeroWidth 400 "a comment with a zero-width space"
+    ++ checkStatus accented 400 "a comment beyond printable ASCII"
+    ++ checkStatus commentTrigger 400 "a comment preselected"
     ++ checkStatus twice 400 "two actions of one id"
     ++ checkStatus many 400 "eleven actions"
     ++ checkEq (((bodyJson kept).getObjValD "postActions").getArr?.toOption.map (·.size)) (some 3)
@@ -172,19 +199,23 @@ def theListIsChecked : Test := withTempDb do
     not have is refused. -/
 def picksRunAfterThePost : Test := withTempDb do
   let (_, st, _, f) ← setUp
-  let (id, approval) ← approved st "request_changes" "[\"unblock\", \"awaiting-author\"]"
+  let (id, approval) ← approved st "request_changes" ["unblock", "awaiting-author"]
   let before ← labelsOf f
   let posted ← post st id (versionOf approval)
   let after ← labelsOf f
   let again ← retry st id (versionOf posted)
-  let (other, missing) ← approved st "approve" "[\"merge\"]"
+  let (other, missing) ← approved st "approve" ["merge"]
   let back ← route st (req .post s!"/api/v1/jobs/{other}/status"
     (statusBody "draft" (versionOf missing)))
-  let (third, picked) ← approved st "approve" "[\"thanks\"]"
+  let (third, picked) ← approved st "approve" ["thanks"]
   let undone ← route st (req .post s!"/api/v1/jobs/{third}/status"
     (statusBody "draft" (versionOf picked)))
+  let (_, byIds) ← approved st "approve" []
+  let ids ← route st (req .post s!"/api/v1/jobs/{(field byIds "id").getD ""}/status"
+    s!"\{\"status\": \"approved\", \"version\": {versionOf byIds}, \"postActions\": [\"thanks\"]}")
   let onDraft ← route st (req .post s!"/api/v1/jobs/{third}/status"
-    s!"\{\"status\": \"rejected\", \"version\": {versionOf undone}, \"postActions\": [\"thanks\"]}")
+    s!"\{\"status\": \"rejected\", \"version\": {versionOf undone}, \
+\"postActions\": {seen ["thanks"]}}")
   return checkStatus approval 200 "approving with actions"
     ++ checkEq ((((bodyJson approval).getObjValD "postActions").getArr?.toOption.getD #[]).map
         (·.getObjValAs? String "id" |>.toOption)).toList
@@ -202,6 +233,7 @@ def picksRunAfterThePost : Test := withTempDb do
     ++ checkStatus back 409 "and the job stays a draft"
     ++ checkEq (statesOf undone) [] "back to draft drops the picks"
     ++ checkStatus onDraft 400 "actions are picked by an approval only"
+    ++ checkStatus ids 400 "actions named by their ids alone"
 
 /-- An agent's review gets them too, and a comment carries the job's marker after its text. -/
 def anAgentReviewComments : Test := withTempDb do
@@ -215,7 +247,7 @@ def anAgentReviewComments : Test := withTempDb do
     (asRun id .post "/review" (submission headA (review "approve" "Fine." [])))
   let approval ← route st (req .post s!"/api/v1/jobs/{id}/status"
     s!"\{\"status\": \"approved\", \"version\": {versionOf submitted}, \
-\"postActions\": [\"thanks\"]}")
+\"postActions\": {seen ["thanks"]}}")
   let posted ← post st id (versionOf approval)
   let cs ← f.comments.get
   return checkStatus posted 200 "posted"
@@ -232,14 +264,14 @@ def anAgentReviewComments : Test := withTempDb do
 def failuresAreRetriedOnce : Test := withTempDb do
   let (_, st, _, f) ← setUp
   f.outcome.set .proxyRefuses
-  let (id, approval) ← approved st "approve" "[\"awaiting-author\", \"thanks\"]"
+  let (id, approval) ← approved st "approve" ["awaiting-author", "thanks"]
   let posted ← post st id (versionOf approval)
   f.outcome.set .ok
   let stale ← retry st id (versionOf approval)
   let retried ← retry st id (versionOf posted)
   let writes ← f.writes.get
   -- A lost answer: the comment is there, found by its text and marker.
-  let (lost, lostApproval) ← approved st "approve" "[\"thanks\"]"
+  let (lost, lostApproval) ← approved st "approve" ["thanks"]
   let commentsBefore := (← f.comments.get).size
   f.outcome.set .lostAnswer
   let lostPosted ← post st lost (versionOf lostApproval)
@@ -261,7 +293,7 @@ def failuresAreRetriedOnce : Test := withTempDb do
 def anUnknownOutcomeWaits : Test := withTempDb do
   let (_, st, _, f) ← setUp (claimSeconds := 3600)
   f.outcome.set .noAnswer
-  let (id, approval) ← approved st "approve" "[\"thanks\"]"
+  let (id, approval) ← approved st "approve" ["thanks"]
   let posted ← post st id (versionOf approval)
   f.outcome.set .ok
   let early ← retry st id (versionOf posted)
@@ -272,18 +304,94 @@ def anUnknownOutcomeWaits : Test := withTempDb do
       { r with startedAt := some "2000-01-01T00:00:00Z" })) }
   let some j ← Platform.findJob id | return #["the job is gone"]
   let late ← retry st id j.version
+  let sinces ← f.sinces.get
   return checkEq (statesOf posted) ["failed"] "not known to be done"
     ++ check ((actionField posted 0 "startedAt").isSome) "the claim kept"
     ++ checkEq (statesOf early) ["failed"] "within the window, left alone"
     ++ checkEq sentEarly 0 "nothing sent"
     ++ checkEq (statesOf late) ["done"] "after it, sent"
     ++ checkEq (← f.comments.get).size 1 "once"
+    ++ checkEq sinces.back? (some (some "1999-12-31T23:50:00Z"))
+        "the conversation read from just before the claim, not whole"
+
+/-- An approval sends the actions as the page showed them: one changed or gone since is refused,
+    and nothing is copied onto the job that the operator did not see. -/
+def aStaleListIsRefused : Test := withTempDb do
+  let (_, st, _, f) ← setUp
+  let shown := mathlibActions
+  -- Between the page's load and the approval, the comment's text changes.
+  let changed := mathlibActions.replace "maintainer merge" "maintainer merge\\nbors r+"
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets" s!"\{\"postActions\": {changed}}")
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let written ← route st (req .put s!"/api/v1/jobs/{id}/review"
+    (reviewBody (versionOf opened) (review "approve" "Fine." [])))
+  let approve (picked : String) : IO Reply := route st (req .post s!"/api/v1/jobs/{id}/status"
+    s!"\{\"status\": \"approved\", \"version\": {versionOf written}, \"postActions\": {picked}}")
+  let stale ← approve (seen ["thanks"] shown)
+  let gone ← approve (seen ["unknown"] shown)
+  let fresh ← approve (seen ["thanks"] changed)
+  let posted ← post st id (versionOf fresh)
+  return checkStatus stale 409 "the text the page showed is not the list's any more"
+    ++ check (has ((field stale "error").getD (bodyJson stale).compress) "changed since")
+        "saying so"
+    ++ checkStatus gone 409 "an action the list does not have"
+    ++ checkStatus fresh 200 "as the list is now"
+    ++ checkEq ((← f.comments.get).map (·.body)).toList
+        [s!"Thanks!\n\nmaintainer merge\nbors r+\n\n<!-- diff-reviewer job {id} -->"]
+        "what was approved is what was posted"
+    ++ checkEq (statesOf posted) ["done"] "done"
+
+/-- The picks are the approval's: a person's edit drops them, and an agent run merged into the
+    draft after it was approved; a `direct` repository's post, which nobody approved, runs none. -/
+def picksGoWithTheApproval : Test := withTempDb do
+  let (svc, st, _, f) ← setUp
+  let (id, approval) ← approved st "approve" ["thanks"]
+  let edited ← route st (req .put s!"/api/v1/jobs/{id}/review"
+    (reviewBody (versionOf approval) (review "approve" "Edited." [])))
+  -- A run started on the draft, the draft approved with an action, then the run's review in.
+  let opened ← openReview st
+  let other := (field opened "id").getD ""
+  let started ← route st (req .post s!"/api/v1/jobs/{other}/runs"
+    s!"\{\"version\": {versionOf opened}}")
+  let run := (field started "id").getD ""
+  Workers.queuePending svc
+  let _ ← route st (asRun run .get "")
+  let written ← route st (req .get s!"/api/v1/jobs/{other}")
+  let picked ← route st (req .post s!"/api/v1/jobs/{other}/status"
+    s!"\{\"status\": \"approved\", \"version\": {versionOf written}, \
+\"postActions\": {seen ["thanks"]}}")
+  let submitted ← route st
+    (asRun run .post "/review" (submission headA (review "comment" "Hm." [])))
+  let merged ← route st (req .get s!"/api/v1/jobs/{other}")
+  -- Direct mode: the agent's review posted as it is in, with no action.
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets" "{\"mode\": \"direct\"}")
+  let job ← route st (req .post "/api/v1/jobs"
+    s!"\{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7, \"headSha\": \"{headA}\"}")
+  let direct := (field job "id").getD ""
+  Workers.queuePending svc
+  let _ ← route st (asRun direct .get "")
+  let _ ← route st (asRun direct .post "/review" (submission headA (review "approve" "Fine." [])))
+  let directJob ← route st (req .get s!"/api/v1/jobs/{direct}")
+  return checkEq (statesOf approval) ["pending"] "picked"
+    ++ checkStatus edited 200 "edited after approval"
+    ++ checkEq (field edited "status") (some "draft") "a draft again"
+    ++ checkEq (statesOf edited) [] "the picks dropped"
+    ++ checkStatus picked 200 "approved while the run works"
+    ++ checkStatus submitted 200 "the run's review"
+    ++ checkEq (field merged "status") (some "draft") "the merge makes it a draft"
+    ++ checkEq (statesOf merged) [] "and drops the picks"
+    ++ checkEq (field directJob "status") (some "posted") "a direct post"
+    ++ checkEq (statesOf directJob) [] "with no action"
+    ++ checkEq (← f.writes.get) 0 "nothing sent but the reviews"
 
 def all : List (String × Test) :=
   [("theListIsChecked", theListIsChecked),
    ("picksRunAfterThePost", picksRunAfterThePost),
    ("anAgentReviewComments", anAgentReviewComments),
    ("failuresAreRetriedOnce", failuresAreRetriedOnce),
-   ("anUnknownOutcomeWaits", anUnknownOutcomeWaits)]
+   ("anUnknownOutcomeWaits", anUnknownOutcomeWaits),
+   ("aStaleListIsRefused", aStaleListIsRefused),
+   ("picksGoWithTheApproval", picksGoWithTheApproval)]
 
 end DiffReviewerTest.PostActions

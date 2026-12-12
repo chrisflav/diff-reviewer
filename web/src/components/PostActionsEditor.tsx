@@ -7,7 +7,13 @@ import {
   type PostAction,
   type Repo,
 } from "../api";
-import { idFor, kindLabel, listProblem, MAX_ACTIONS, whatIsSent } from "../postActions";
+import {
+  idFor,
+  kindLabel,
+  listProblem,
+  MAX_ACTIONS,
+  whatIsSent,
+} from "../postActions";
 import { formOf, putBody } from "../repoSettings";
 
 const triggerLabel: Record<Decision, string> = {
@@ -17,7 +23,14 @@ const triggerLabel: Record<Decision, string> = {
 };
 
 /** An action as the form edits it, before it is checked. */
-const blank: PostAction = { id: "", name: "", kind: "addLabel", label: "", body: "", trigger: null };
+const blank: PostAction = {
+  id: "",
+  name: "",
+  kind: "addLabel",
+  label: "",
+  body: "",
+  trigger: null,
+};
 
 /**
  * A repository's post-review actions: the list, and a form for another. Saved on its own, as a
@@ -42,7 +55,9 @@ export function PostActionsEditor({
     return (
       <>
         <h2 id="actions-h">After a review is posted</h2>
-        <p className="mute">The server does not have post-review actions (API 1.7.0).</p>
+        <p className="mute">
+          The server does not have post-review actions (API 1.7.0).
+        </p>
       </>
     );
   const list = repo.postActions ?? [];
@@ -77,11 +92,17 @@ export function PostActionsEditor({
 
   const add = () => {
     const a: PostAction = {
-      id: idFor(draft.name, list.map((x) => x.id)),
+      id: idFor(
+        draft.name,
+        list.map((x) => x.id),
+      ),
       name: draft.name.trim(),
       kind: draft.kind,
-      trigger: draft.trigger ?? null,
-      ...(draft.kind === "comment" ? { body: draft.body ?? "" } : { label: (draft.label ?? "").trim() }),
+      // A comment is never preselected: each is ticked by hand at approval.
+      trigger: draft.kind === "comment" ? null : (draft.trigger ?? null),
+      ...(draft.kind === "comment"
+        ? { body: draft.body ?? "" }
+        : { label: (draft.label ?? "").trim() }),
     };
     write([...list, a]);
   };
@@ -99,14 +120,19 @@ export function PostActionsEditor({
     <section aria-labelledby="actions-h">
       <h2 id="actions-h">After a review is posted</h2>
       <p className="mute small-text">
-        What may be done on the pull request once its review is posted: add or remove a label, or
-        comment a fixed text. Approving a review is where you pick which of them run, each shown as
-        it is sent; a trigger picks it for you by the review's decision. They run in this order.
-        The deployment's GitHub proxy lets through only the labels and texts it lists, exactly: one
-        it does not list is refused there, and the job says so.
+        What may be done on the pull request once its review is posted: add or
+        remove a label, or comment a fixed text. Approving a review is where you
+        pick which of them run, each shown as it is sent. A label's trigger
+        ticks it for you by the review's decision; a comment is always ticked by
+        hand. They run in this order, and one that fails does not stop the rest.
+        The deployment's GitHub proxy lets through only the labels and texts it
+        lists, exactly: one it does not list is refused there, and the job says
+        so.
       </p>
       {blocked && (
-        <p className="mute small-text">Save or discard the settings above first.</p>
+        <p className="mute small-text">
+          Save or discard the settings above first.
+        </p>
       )}
       {list.length === 0 ? (
         <p className="mute">None.</p>
@@ -114,10 +140,16 @@ export function PostActionsEditor({
         <ol className="post-actions">
           {list.map((a, i) => (
             <li key={a.id}>
-              <strong>{a.name}</strong> <span className="mute">— {whatIsSent(a)}</span>
-              {a.kind === "comment" && <pre className="data sent">{a.body}</pre>}
+              <strong>{a.name}</strong>{" "}
+              <span className="mute">— {whatIsSent(a)}</span>
+              {a.kind === "comment" && (
+                <pre className="data sent">{a.body}</pre>
+              )}
               {a.trigger != null && (
-                <span className="mute small-text"> Picked for {triggerLabel[a.trigger]}.</span>
+                <span className="mute small-text">
+                  {" "}
+                  Picked for {triggerLabel[a.trigger]}.
+                </span>
               )}
               <span className="tools">
                 <button
@@ -158,7 +190,12 @@ export function PostActionsEditor({
             Does
             <select
               value={draft.kind}
-              onChange={(e) => setDraft({ ...draft, kind: e.target.value as PostAction["kind"] })}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  kind: e.target.value as PostAction["kind"],
+                })
+              }
             >
               {(Object.keys(kindLabel) as PostAction["kind"][]).map((k) => (
                 <option key={k} value={k}>
@@ -188,25 +225,34 @@ export function PostActionsEditor({
               />
             </label>
           )}
-          <label>
-            Picked for
-            <select
-              value={draft.trigger ?? ""}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  trigger: e.target.value === "" ? null : (e.target.value as Decision),
-                })
-              }
-            >
-              <option value="">no decision (picked by hand)</option>
-              <option value="approve">an approval</option>
-              <option value="request_changes">a request for changes</option>
-              <option value="comment">a comment</option>
-            </select>
-          </label>
+          {draft.kind !== "comment" && (
+            <label>
+              Picked for
+              <select
+                value={draft.trigger ?? ""}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    trigger:
+                      e.target.value === ""
+                        ? null
+                        : (e.target.value as Decision),
+                  })
+                }
+              >
+                <option value="">no decision (picked by hand)</option>
+                <option value="approve">an approval</option>
+                <option value="request_changes">a request for changes</option>
+                <option value="comment">a comment</option>
+              </select>
+            </label>
+          )}
           <div className="actions">
-            <button type="button" onClick={add} disabled={disabled || draft.name.trim() === ""}>
+            <button
+              type="button"
+              onClick={add}
+              disabled={disabled || draft.name.trim() === ""}
+            >
               Add
             </button>
           </div>

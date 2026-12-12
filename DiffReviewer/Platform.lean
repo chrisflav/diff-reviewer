@@ -61,6 +61,26 @@ def isoOfEpoch (t : Int) : String :=
   let (y, m, d) := civilOfDays days
   s!"{y}-{pad2 m}-{pad2 d}T{pad2 (secs / 3600)}:{pad2 (secs / 60 % 60)}:{pad2 (secs % 60)}Z"
 
+/-- The epoch second of an instant as `isoOfEpoch` writes it, `2026-10-24T20:18:25Z`; none for
+    anything else. -/
+def epochOfIso? (s : String) : Option Int := do
+  let num (a b : Nat) : Option Int := ((s.drop a).take (b - a)).toString.toNat?.map Int.ofNat
+  guard (s.length == 20 && s.endsWith "Z")
+  let y ← num 0 4
+  let m ← num 5 7
+  let d ← num 8 10
+  let hh ← num 11 13
+  let mm ← num 14 16
+  let ss ← num 17 19
+  -- Days from the civil date, the inverse of `civilOfDays`.
+  let y' := if m ≤ 2 then y - 1 else y
+  let era := (if y' ≥ 0 then y' else y' - 399) / 400
+  let yoe := y' - era * 400
+  let doy := (153 * (if m > 2 then m - 3 else m + 9) + 2) / 5 + d - 1
+  let doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+  let days := era * 146097 + doe - 719468
+  return days * 86400 + hh * 3600 + mm * 60 + ss
+
 def nowIso : IO String := do
   return isoOfEpoch (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
 

@@ -861,11 +861,16 @@ def postedRevision (job : Job) (r : GitHub.PostedReview) (event : Option Decisio
 
 /-! ## Post-review actions -/
 
+/-- How far before an action's claim its comment is looked for: clocks differ, and GitHub's own
+    time of the comment is what `since` compares. -/
+def actionSlackSeconds : Int := 600
+
 /-- Whether post-review action `r` of `job` is done on GitHub already, as far as GitHub can be
     read: the label there or gone, or the comment — its text with the job's marker, by the
-    operator — on the conversation; for a comment, its URL. -/
-private def actionDone (s : Services) (gh : GitHub.Client) (job : Job) (r : PostActions.Run) :
-    IO (Except GitHub.Error (Option (Option String))) := do
+    operator — on the conversation, among those written since `claimedAt` less `actionSlackSeconds`
+    (GitHub's `since`, so that a long conversation is not read whole); for a comment, its URL. -/
+private def actionDone (s : Services) (gh : GitHub.Client) (job : Job) (r : PostActions.Run)
+    (claimedAt : Int) : IO (Except GitHub.Error (Option (Option String))) := do
   let a := r.action
   match a.kind with
   | .addLabel | .removeLabel =>
@@ -878,7 +883,8 @@ private def actionDone (s : Services) (gh : GitHub.Client) (job : Job) (r : Post
     let text := PostActions.commentText a.body (marker job.id)
     let byOperator (c : GitHub.IssueComment) : Bool :=
       s.limits.githubLogin.all (·.toLower == c.author.toLower)
-    return (← gh.listComments job.owner job.name job.prNumber).map fun cs =>
+    let since := isoOfEpoch (claimedAt - actionSlackSeconds)
+    return (← gh.listComments job.owner job.name job.prNumber (some since)).map fun cs =>
       (cs.find? fun c => byOperator c && c.body == text).map (some ·.url)
 
 /-- Do post-review action `r` of `job` on GitHub; for a comment, its URL. Removing a label the pull
@@ -941,7 +947,8 @@ its review is posted")
       if let some t := r.startedAt then
         let recent := isoOfEpoch ((← nowEpoch) - s.limits.postClaimSeconds)
         if t > recent then continue
-        match ← actionDone s gh job r with
+        let claimedAt := (epochOfIso? t).getD ((← nowEpoch) - s.limits.postClaimSeconds * 10)
+        match ← actionDone s gh job r claimedAt with
         | .ok (some url) => done url; continue
         | .ok none => pure ()
         | .error e =>
@@ -957,7 +964,7 @@ its review is posted")
       | .error (.rateLimited why) =>
         failed s!"GitHub's rate limit refused it ({why}); retry once the limit resets" true
       | .error e =>
-        match ← actionDone s gh job r with
+        match ← actionDone s gh job r now with
         | .ok (some url) => done url
         | .ok none =>
           failed s!"it may have failed ({e.message}); it is looked for before it is run again" true
@@ -1149,7 +1156,8 @@ def postDirect (s : Services) (id : String) (version : Nat) : IO (Except PostErr
     if let some why := j.notPostable then throw (.conflict why)
     unless j.status? == some .draft && j.version == version do
       throw (.conflict s!"job {id} changed before it could be posted")
-    return { j with statusRaw := JobStatus.approved.toString }
+    -- Nobody approved it: no post-review action runs after a direct post.
+    return { j with statusRaw := JobStatus.approved.toString, postActionsRaw := none }
   match approved with
   | .error .notFound => return .error .notFound
   | .error (.conflict why) | .error (.invalid why) => return .error (.conflict why)

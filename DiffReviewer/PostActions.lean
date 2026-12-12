@@ -10,12 +10,20 @@ What a repository does on a pull request once a review of it is posted, beside t
 label, remove one, or post a comment of a fixed text. mathlib4, say, adds `awaiting-author` after
 a request for changes, and comments "Thanks!" and `maintainer merge` after an approval.
 
-A repository lists its actions (`Repo.postActions`), each with a name the operator reads and,
-optionally, the decision that preselects it. Nothing runs on its own: approving a review is where
-the operator picks which of them run, seeing the label or the whole text each sends, and the
-picked ones are copied onto the job (`Job.postActions`, `Run`), so that what was approved is what
-runs whatever the repository's list says later. They run after the review was posted, in the
-repository's order, each once (`DiffReviewer.Workers.runPostActions`).
+A repository lists its actions (`Repo.postActions`), each with a name the operator reads and, for
+a label's, optionally the decision that preselects it. A comment is never preselected: each needs
+its own tick, so that approving without looking never posts text under the operator's name. Nothing
+runs on its own: approving a review is where the operator picks which of them run, seeing the label
+or the whole text each sends. The approval sends the actions as the operator saw them; they must
+be the repository's as they are (`pick`), or the approval is refused, and they are copied onto the
+job (`Job.postActions`, `Run`), so that what was approved is what runs whatever the repository's
+list says later. Any move of the job but its post drops them. They run after the review was
+posted, in the repository's order, each once, a failed one not stopping the rest
+(`DiffReviewer.Workers.runPostActions`).
+
+A comment's text is printable ASCII and line breaks: nothing invisible or reordering — no control,
+format or bidirectional character — can hide in what the operator approves, and it is what the
+proxy can pin.
 
 What GitHub is sent is fixed by the action: a label's name, or the comment's text followed by the
 job's hidden marker, by which the comment is found again. The deployment's GitHub proxy pins the
@@ -66,7 +74,7 @@ structure Action where
   label : String := ""
   /-- The comment's text; the empty string for a label. -/
   body : String := ""
-  /-- The decision that preselects it at approval, if any. -/
+  /-- The decision that preselects it at approval, if any: a label's only. -/
   trigger : Option Decision := none
   deriving Repr, BEq, Inhabited
 
@@ -79,6 +87,9 @@ def Action.toJson (a : Action) : Json :=
 /-- Whether `c` may be in a label's name: what the GitHub proxy can match exactly in the path of a
     label's removal, which a space or any other character it would percent-encode would not be. -/
 def labelChar (c : Char) : Bool := c.isAlphanum || c == '-' || c == '_' || c == '.'
+
+/-- Whether `c` may be in a comment's text: printable ASCII, or a line break. -/
+def bodyChar (c : Char) : Bool := c == '\n' || (32 ≤ c.toNat && c.toNat < 127)
 
 /-- Whether `c` may be in an action's id. -/
 private def idChar (c : Char) : Bool := c.isLower || c.isDigit || c == '-'
@@ -108,14 +119,20 @@ def Action.ofJson (j : Json) : Except String Action := do
     if body.trimAscii.isEmpty then throw s!"action {id}: a comment says something ('body')"
     if body.length > maxBodyChars then
       throw s!"action {id}: 'body' is {body.length} characters; at most {maxBodyChars}"
-    if body.any (fun c => c == '\r' || (c.toNat < 32 && c != '\n')) then
-      throw s!"action {id}: 'body' holds a control character other than a line break"
+    unless body.all bodyChar do
+      throw s!"action {id}: 'body' is printable ASCII and line breaks: no other character, \
+which could not be told apart or seen, nor matched by the GitHub proxy"
+    if trigger.isSome then
+      throw s!"action {id}: a comment is never preselected ('trigger' must be null): each is \
+ticked by hand"
     return { id, name, kind, body, trigger }
   | _ =>
     let label ← str "label"
     unless 0 < label.length && label.length ≤ maxLabelChars && label.all labelChar do
       throw s!"action {id}: 'label' is 1 to {maxLabelChars} of letters, digits, '-', '_' and \
 '.', not '{label}'"
+    if label == "." || label == ".." then
+      throw s!"action {id}: 'label' is not '.' or '..', which a path would resolve"
     return { id, name, kind, label, trigger }
 
 /-- Read a repository's list, checked: at most `maxActions`, ids unique. -/
@@ -196,13 +213,19 @@ def runsOfRaw (raw : Option String) : Array Run :=
 
 def runsToRaw (rs : Array Run) : String := (Json.arr (rs.map Run.toJson)).compress
 
-/-- The actions of `list` named by `ids`, in the list's order, as runs: what approving with `ids`
-    picks. An id the list does not have is refused, since the operator picked something that is not
-    there any more. -/
-def pick (list : List Action) (ids : List String) : Except String (Array Run) := do
-  for i in ids do
-    unless list.any (·.id == i) do
-      throw s!"the repository has no post-review action '{i}' (any more); reload it"
+/-- The actions `seen` that an approval picked, as the operator saw them, in the order of `list`,
+    the repository's list as it is now, as runs. Each must be in `list` as it was seen: one gone,
+    or changed since the page read it, is refused, so that nothing runs that the operator did not
+    see. -/
+def pick (list : List Action) (seen : List Action) : Except String (Array Run) := do
+  for a in seen do
+    match list.find? (·.id == a.id) with
+    | none => throw s!"the repository has no post-review action '{a.id}' any more; reload the page"
+    | some now =>
+      unless now == a do
+        throw s!"the repository's post-review action '{a.id}' changed since the page read it; \
+reload the page and look at it again"
+  let ids := seen.map (·.id)
   return (list.filter (ids.contains ·.id)).toArray.map ({ action := · })
 
 /-- What GitHub is sent for a comment action of job `jobId`: its text, then the job's marker, which

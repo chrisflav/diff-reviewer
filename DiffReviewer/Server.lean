@@ -746,12 +746,14 @@ left as it is")
   let review ← review.assignIds
   updateReply <$> Platform.updateJob id (revision := Job.revisionBy .person) fun job => do
     editable job
-    -- A person's edit ends the platform's own attempts to post.
-    return { job.setReview review with statusRaw := JobStatus.draft.toString, postDirect := false }
+    -- A person's edit ends the platform's own attempts to post, and an approval's actions.
+    return { job.setReview review with statusRaw := JobStatus.draft.toString, postDirect := false
+                                       postActionsRaw := none }
 
-/-- Make a person's decision on a job. The body is `{"status": …, "version": n}`. Running a failed
-    calibration job again charges its repository's daily cap of calibration jobs, as a new one
-    does: `429` past it. -/
+/-- Make a person's decision on a job. The body is `{"status": …, "version": n}` and, approving,
+    the post-review actions picked, whole, as the page showed them (`PostActions.pick`). Running a
+    failed calibration job again charges its repository's daily cap of calibration jobs, as a new
+    one does: `429` past it. -/
 private def setStatus (st : State) (id body : String) : IO Reply := do
   let j ← match parseBody body with
     | .ok j => pure j
@@ -761,13 +763,18 @@ private def setStatus (st : State) (id body : String) : IO Reply := do
     | .error e => return .error e .badRequest
   let some to := (j.getObjValAs? String "status").toOption.bind JobStatus.ofString?
     | return .error "'status' must be approved, rejected, stale, draft or pending" .badRequest
-  -- The post-review actions an approval picks, by id; none when left out.
+  -- The post-review actions an approval picks, each as the operator saw it; none when left out.
   let picked ← match j.getObjVal? "postActions" with
     | .error _ | .ok .null => pure []
-    | .ok (.arr xs) => match xs.toList.mapM (·.getStr?.toOption) with
-      | some ids => pure ids.eraseDups
-      | none => return .error "'postActions' must be an array of action ids" .badRequest
-    | .ok _ => return .error "'postActions' must be an array of action ids" .badRequest
+    | .ok (.arr xs) => match xs.toList.mapM PostActions.Action.ofJson with
+      | .ok as =>
+        if (as.map (·.id)).eraseDups.length != as.length then
+          return .error "'postActions' names an action twice" .badRequest
+        pure as
+      | .error e =>
+        let why := s!"'postActions' must be the actions as the page showed them: {e}"
+        return .error why .badRequest
+    | .ok _ => return .error "'postActions' must be an array of actions" .badRequest
   unless picked.isEmpty || to == .approved do
     return .error "'postActions' are picked when a review is approved" .badRequest
   let actions ← if picked.isEmpty then pure #[] else
@@ -819,7 +826,8 @@ proposed; use them or set them aside first")
     -- Another run: the entry of the last one is history, and so is why it failed.
     if to == .pending then
       return { job with statusRaw := to.toString, queueEntry := none, error := none
-                        postDirect := false, fanoutRound := none, incrementalHead := none }
+                        postDirect := false, fanoutRound := none, incrementalHead := none
+                        postActionsRaw := none }
     -- A person's move ends the platform's own attempts to post. The post-review actions are the
     -- approval's: picked by it, and dropped by any other move.
     return { job with statusRaw := to.toString, postDirect := false

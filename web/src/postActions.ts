@@ -20,26 +20,33 @@ export const kindLabel: Record<PostAction["kind"], string> = {
 
 /** Why `a` would be refused, or null. */
 export function actionProblem(a: PostAction): string | null {
-  if (!/^[a-z0-9-]{1,40}$/.test(a.id)) return "An id is 1 to 40 of a–z, 0–9 and '-'.";
+  if (!/^[a-z0-9-]{1,40}$/.test(a.id))
+    return "An id is 1 to 40 of a–z, 0–9 and '-'.";
   const name = a.name.trim();
-  if (name === "" || name.length > MAX_NAME) return `A name is 1 to ${MAX_NAME} characters.`;
+  if (name === "" || name.length > MAX_NAME)
+    return `A name is 1 to ${MAX_NAME} characters.`;
   if (a.kind === "comment") {
     const body = a.body ?? "";
     if (body.trim() === "") return "A comment says something.";
-    if (body.length > MAX_BODY) return `A comment is at most ${MAX_BODY} characters.`;
-    if ([...body].some((c) => c === "\r" || (c.charCodeAt(0) < 32 && c !== "\n")))
-      return "A comment holds no control character but line breaks.";
+    if (body.length > MAX_BODY)
+      return `A comment is at most ${MAX_BODY} characters.`;
+    if (!/^[\x20-\x7e\n]*$/.test(body))
+      return "A comment is printable ASCII and line breaks: nothing that could not be seen, or told apart, in what you approve.";
+    if (a.trigger != null)
+      return "A comment is never preselected: each is ticked by hand.";
     return null;
   }
   const label = a.label ?? "";
   if (!/^[A-Za-z0-9._-]{1,50}$/.test(label))
     return "A label is 1 to 50 of letters, digits, '-', '_' and '.': what the GitHub proxy can match.";
+  if (label === "." || label === "..") return "A label is not '.' or '..'.";
   return null;
 }
 
 /** Why the list would be refused, or null. */
 export function listProblem(list: PostAction[]): string | null {
-  if (list.length > MAX_ACTIONS) return `A repository lists at most ${MAX_ACTIONS} actions.`;
+  if (list.length > MAX_ACTIONS)
+    return `A repository lists at most ${MAX_ACTIONS} actions.`;
   const ids = new Set<string>();
   for (const a of list) {
     const p = actionProblem(a);
@@ -63,9 +70,14 @@ export function idFor(name: string, taken: string[]): string {
   return id;
 }
 
-/** The actions a review with `decision` starts with picked: those it triggers. */
+/**
+ * The actions a review with `decision` starts with picked: the labels it triggers. A comment is
+ * never preselected, so that approving without looking posts no text under your name.
+ */
 export function preselected(list: PostAction[], decision: Decision): string[] {
-  return list.filter((a) => a.trigger === decision).map((a) => a.id);
+  return list
+    .filter((a) => a.kind !== "comment" && a.trigger === decision)
+    .map((a) => a.id);
 }
 
 /** Exactly what an action sends GitHub, as the approval shows it. */
@@ -82,7 +94,8 @@ export function whatIsSent(a: PostAction): string {
 
 /** What became of an action of a job, in words. */
 export function runLabel(r: PostActionRun): string {
-  if (r.state === "done") return r.doneAt === null ? "done" : `done ${r.doneAt}`;
+  if (r.state === "done")
+    return r.doneAt === null ? "done" : `done ${r.doneAt}`;
   if (r.state === "pending") return "not run yet";
   if (r.state === "failed")
     return r.startedAt === null

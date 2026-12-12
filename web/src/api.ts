@@ -402,7 +402,7 @@ export interface PostAction {
   label?: string | null;
   /** A comment's whole text. */
   body?: string | null;
-  /** The decision that preselects it at approval. */
+  /** The decision that preselects it at approval: a label's only; a comment is ticked by hand. */
   trigger?: Decision | null;
 }
 
@@ -1191,12 +1191,26 @@ export const api = {
     ),
   putReview: (id: string, version: number, review: Review) =>
     request<Job>("PUT", `/api/v1/jobs/${seg(id)}/review`, { version, review }),
-  /** With `approved`, `postActions` picks the repository's actions run once it is posted. */
-  setStatus: (id: string, version: number, status: JobStatus, postActions: string[] = []) =>
+  /**
+   * With `approved`, `postActions` picks the repository's actions run once it is posted, sent as
+   * the page showed them: one changed on the server since is a 409.
+   */
+  setStatus: (id: string, version: number, status: JobStatus, postActions: PostAction[] = []) =>
     request<Job>("POST", `/api/v1/jobs/${seg(id)}/status`, {
       status,
       version,
-      ...(postActions.length === 0 ? {} : { postActions }),
+      ...(postActions.length === 0
+        ? {}
+        : {
+            postActions: postActions.map((a) => ({
+              id: a.id,
+              name: a.name,
+              kind: a.kind,
+              label: a.label ?? null,
+              body: a.body ?? null,
+              trigger: a.trigger ?? null,
+            })),
+          }),
     }),
   /** Run a posted job's post-review actions that are not done (API 1.7.0). */
   runPostActions: (id: string, version: number) =>

@@ -704,9 +704,11 @@ structure Client where
   postComment : (owner name : String) → (number : Nat) → (body : String) →
       IO (Except Error IssueComment) :=
     fun _ _ _ _ => return .error (.definite "commenting is not supported")
-  /-- The comments on pull request `number`'s conversation, every page of them. -/
-  listComments : (owner name : String) → (number : Nat) → IO (Except Error (Array IssueComment)) :=
-    fun _ _ _ => return .error (.definite "listing comments is not supported")
+  /-- The comments on pull request `number`'s conversation, every page of them; with `since` (an
+      RFC 3339 instant), only those updated at or after it, as GitHub's `since` says. -/
+  listComments : (owner name : String) → (number : Nat) → (since : Option String) →
+      IO (Except Error (Array IssueComment)) :=
+    fun _ _ _ _ => return .error (.definite "listing comments is not supported")
 
 /-- The API's root, `https://api.github.com` unless `DIFF_REVIEWER_GITHUB_API` names another. -/
 def defaultApi : IO String := do
@@ -936,8 +938,9 @@ it ({w})")
     postComment := fun owner name number body => do
       return (← call "POST" s!"/repos/{owner}/{name}/issues/{number}/comments"
           (body := some (.mkObj [("body", body)]))).bind (parse IssueComment.ofJson)
-    listComments := fun owner name number =>
-      pages s!"/repos/{owner}/{name}/issues/{number}/comments?" IssueComment.ofJson }
+    listComments := fun owner name number since =>
+      let from_ := (since.map fun t => s!"since={t}&").getD ""
+      pages s!"/repos/{owner}/{name}/issues/{number}/comments?{from_}" IssueComment.ofJson }
 
 /-- The client configured by the environment: the token in `DIFF_REVIEWER_GITHUB_TOKEN_FILE`, or
     `none` when it is unset. -/

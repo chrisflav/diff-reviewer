@@ -16,7 +16,7 @@ const actions: PostAction[] = [
     name: "Thanks, and maintainer merge",
     kind: "comment",
     body: "Thanks!\n\nmaintainer merge",
-    trigger: "approve",
+    trigger: null,
   },
 ];
 
@@ -32,13 +32,19 @@ const panel = (decision: "approve" | "request_changes" | "comment") =>
   );
 
 describe("ApprovePanel", () => {
-  it("shows each action as it is sent, preselected by the decision", () => {
-    const html = panel("approve");
+  it("shows each action as it is sent, a label preselected by the decision", () => {
+    const html = panel("request_changes");
     expect(html).toContain("adds the label awaiting-author");
     expect(html).toContain("Thanks!\n\nmaintainer merge");
     expect(html.match(/checked=""/g)?.length).toBe(1);
     expect(html).toContain("with one action");
     expect(panel("comment")).not.toContain('checked=""');
+  });
+
+  it("never preselects a comment", () => {
+    const html = panel("approve");
+    expect(html).not.toContain('checked=""');
+    expect(html).not.toContain("with one action");
   });
 });
 

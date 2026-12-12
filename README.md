@@ -1258,21 +1258,30 @@ maintainer merge
 
 - **The list** is the repository's (`postActions` on `PUT /api/v1/repos/{owner}/{name}`, the
   settings page's *After a review is posted*): at most 10, each with an id, a name the operator
-  reads, a kind — `addLabel`, `removeLabel` or `comment` — the label or the whole text, and
-  optionally the decision that preselects it. A label is letters, digits, `-`, `_` and `.`; a
-  comment at most 8000 characters, with no control character but line breaks. Nothing is
-  built in for any repository: mathlib4's two are configured like any other.
+  reads, a kind — `addLabel`, `removeLabel` or `comment` — the label or the whole text, and, for a
+  label's, optionally the decision that preselects it. A comment is never preselected (a
+  `trigger` on one is refused): each is ticked by hand, so that approving without looking never
+  posts text under the operator's name. A label is letters, digits, `-`, `_` and `.`, and not `.`
+  or `..`; a comment at most 8000 characters of printable ASCII and line breaks, so that nothing
+  invisible or reordering — no control, zero-width or bidirectional character — hides in what is
+  approved, and so that the proxy can pin it. Nothing is built in for any repository: mathlib4's
+  two are configured like any other.
 - **Nothing runs unasked.** Approving a review is where they are picked: the approval shows each
-  action as it is sent — the label, or the whole text — checked when its trigger is the review's
-  decision. The picked ones (`postActions` on `POST /api/v1/jobs/{id}/status`) are copied onto
-  the job as they are then, so that what was approved is what runs, whatever the list says
-  later; any other move of the job drops them. A person's review and the agent's are alike.
+  action as it is sent — the label, or the whole text — a label's checked when its trigger is the
+  review's decision. The approval sends the picked actions as the page showed them (`postActions`
+  on `POST /api/v1/jobs/{id}/status`, whole objects): one the repository changed or removed since
+  is refused (`409`), so that nothing runs that the operator did not see. They are copied onto the
+  job, so that what was approved is what runs, whatever the list says later. Every move of the job
+  but its post drops them: another status, a person's edit of the review (which makes it a draft),
+  an agent run's merge into it. A person's review and the agent's are alike. A `direct`
+  repository's review, posted without anyone approving it, runs none.
 - **After the post, in order, once each.** They run only once the review is posted, in the list's
-  order, each recorded on the job (`postActions`): `done`, or `failed` with what GitHub said. An
+  order, each recorded on the job (`postActions`): `done`, or `failed` with what GitHub said; one
+  that fails does not stop the ones after it. An
   action is claimed just before its request, as a post is; one whose outcome is not known is
   looked for on GitHub before it is sent again — the label there or gone, or the comment by its
-  text and the job's hidden marker, which follows the text after a blank line — and left alone
-  while its claim is recent. A `done` action never runs again. `POST /api/v1/jobs/{id}/actions`
+  text and the job's hidden marker, which follows the text after a blank line, among the comments
+  written since ten minutes before its claim — and left alone while its claim is recent. A `done` action never runs again. `POST /api/v1/jobs/{id}/actions`
   (the job page's *Run what is not done*) runs what failed. Removing a label the pull request does
   not have is done.
 - **The proxy pins them.** Behind kleis, the platform's spec must allow each label and each text,
@@ -1445,7 +1454,9 @@ diff, given to the agent with each scope, carried to a later head, outdated anch
 migration from `0013` — post-review actions: the list checked, picked at approval and copied onto
 the job, run after the post in order and once, an agent's review commenting with its marker, a
 refusal recorded in the proxy's words and retried, a lost answer found on GitHub rather than sent
-again, and an unknown outcome left alone while its claim is recent —
+again, an unknown outcome left alone while its claim is recent and looked for since just before
+it, an approval of a list changed since the page read it refused, and the picks dropped by an
+edit, by an agent run's merge, and in direct mode —
 suggestions: applied as GitHub applies them; tried in the sandbox, where the pull request's code
 reads no variable of the agent's environment, no network, no process of the agent's through
 `/proc` and nothing of its `$HOME`, writes nothing of the checkout and is stopped in time (skipped

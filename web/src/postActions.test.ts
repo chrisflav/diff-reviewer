@@ -23,7 +23,7 @@ const thanks: PostAction = {
   name: "Thanks, and maintainer merge",
   kind: "comment",
   body: "Thanks!\n\nmaintainer merge",
-  trigger: "approve",
+  trigger: null,
 };
 
 const run = (more: Partial<PostActionRun>): PostActionRun => ({
@@ -42,7 +42,12 @@ describe("post-review actions", () => {
     expect(actionProblem({ ...awaiting, label: "awaiting author" })).toMatch(/GitHub proxy/);
     expect(actionProblem({ ...awaiting, label: "" })).toMatch(/1 to 50/);
     expect(actionProblem({ ...thanks, body: "  " })).toMatch(/says something/);
-    expect(actionProblem({ ...thanks, body: "a\rb" })).toMatch(/control/);
+    expect(actionProblem({ ...thanks, body: "a\rb" })).toMatch(/printable ASCII/);
+    expect(actionProblem({ ...thanks, body: "Thanks!\u202e egrem" })).toMatch(/printable ASCII/);
+    expect(actionProblem({ ...thanks, body: "maintainer\u200b merge" })).toMatch(/printable/);
+    expect(actionProblem({ ...thanks, trigger: "approve" })).toMatch(/never preselected/);
+    expect(actionProblem({ ...awaiting, label: "." })).toMatch(/'\.'/);
+    expect(actionProblem({ ...awaiting, label: ".." })).toMatch(/'\.\.'/);
     expect(actionProblem({ ...thanks, id: "Thanks" })).toMatch(/id/);
     expect(listProblem([awaiting, { ...thanks, id: "awaiting-author" }])).toMatch(/Two actions/);
     const many = Array.from({ length: 11 }, (_, i) => ({ ...awaiting, id: `a${i}` }));
@@ -57,7 +62,9 @@ describe("post-review actions", () => {
 
   it("are preselected by the review's decision", () => {
     expect(preselected([awaiting, thanks], "request_changes")).toEqual(["awaiting-author"]);
-    expect(preselected([awaiting, thanks], "approve")).toEqual(["thanks"]);
+    expect(preselected([awaiting, thanks], "approve")).toEqual([]);
+    // A comment with a trigger, as an older list may hold, is still never preselected.
+    expect(preselected([{ ...thanks, trigger: "approve" }], "approve")).toEqual([]);
     expect(preselected([awaiting, thanks], "comment")).toEqual([]);
   });
 
