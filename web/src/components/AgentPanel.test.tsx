@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import type { AgentNote, Job } from "../api";
-import { NoteCard, RunPanel } from "./AgentPanel";
+import { NoteCard, NoteForm, RunPanel } from "./AgentPanel";
 
 const job: Job = {
   id: "j",
@@ -112,5 +112,45 @@ describe("NoteCard", () => {
     );
     expect(html).toContain("given to run r1");
     expect(html).not.toContain(">Delete<");
+  });
+
+  it("a note given to a run that ended without a review may be deleted", () => {
+    const html = renderToStaticMarkup(
+      <NoteCard
+        note={{ ...note, scope: "run", runJob: "r1" }}
+        onDelete={() => {}}
+        endedRuns={["r1"]}
+      />,
+    );
+    expect(html).toContain(">Delete<");
+  });
+
+  it("says when whether its lines changed could not be checked", () => {
+    const unread = { ...note, anchor: { ...note.anchor!, outdated: null } };
+    const other = renderToStaticMarkup(<NoteCard note={unread} ownHead={false} />);
+    expect(other).toContain("couldn&#x27;t check");
+    expect(other).not.toContain(">outdated<");
+    expect(renderToStaticMarkup(<NoteCard note={unread} />)).not.toContain("check");
+  });
+});
+
+describe("NoteForm", () => {
+  const form = (runScope: boolean) =>
+    renderToStaticMarkup(
+      <NoteForm anchor={null} busy={false} onSubmit={async () => true} runScope={runScope} />,
+    );
+
+  it("groups its scopes, and names the next run as the one you start", () => {
+    const html = form(true);
+    const names = [...html.matchAll(/type="radio" name="([^"]+)"/g)].map((m) => m[1]);
+    expect(names.length).toBe(2);
+    expect(new Set(names).size).toBe(1);
+    expect(html).toContain("the next agent run you start");
+  });
+
+  it("offers no note for the next run where none is started", () => {
+    const html = form(false);
+    expect(html).not.toContain("the next agent run");
+    expect(html).toContain('checked="" value="all"');
   });
 });

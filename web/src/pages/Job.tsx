@@ -29,6 +29,7 @@ import {
 import {
   accept,
   agentSummaryOf,
+  endedRunIds,
   liveRun,
   notesByLine,
   proposalCount,
@@ -292,12 +293,17 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   dirtyRef.current = dirty;
   const baseJobRef = useRef<Job | null>(null);
   baseJobRef.current = job;
+  // The newest version read, polls included: a note does not change the job, but is checked
+  // against its version, which a merge moved on even while unsaved edits keep the page on the old.
+  const seenVersion = useRef(0);
+  if (job !== null) seenVersion.current = Math.max(seenVersion.current, job.version);
   useEffect(() => {
     if (!running) return;
     const t = window.setInterval(() => {
       api
         .job(id)
         .then((j) => {
+          seenVersion.current = Math.max(seenVersion.current, j.version);
           if (!dirtyRef.current) setJob(j);
           else setJob({ ...(baseJobRef.current ?? j), agentRuns: j.agentRuns ?? [] });
           if (liveRun(j) === null) reloadNotes();
@@ -568,7 +574,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     setBusy(true);
     setError(null);
     return api
-      .createNote(job.id, job.version, n)
+      .createNote(job.id, Math.max(job.version, seenVersion.current), n)
       .then(() => {
         reloadNotes();
         return true;
@@ -594,6 +600,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       <NoteForm
         anchor={{ file: s.file, side: "RIGHT", startLine: s.start, endLine: s.end }}
         busy={busy}
+        runScope={runScope}
         onSubmit={(n) =>
           createNote(n).then((ok) => {
             if (ok) setSelection(null);
@@ -605,7 +612,11 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   );
 
   const proposals = proposalCount(current);
+  // The agent's summary and decision, offered and neither used nor set aside: approval waits.
+  const summaryOffered = agentSummaryOf(current) !== null;
   const notesOpen = reviewJob && !agentRun;
+  const endedRuns = endedRunIds(job.agentRuns ?? []);
+  const runScope = job.status !== "posted" && job.status !== "stale";
 
   const moves = jobMoves(job);
   const postable = reviewJob && canPost(job.status);
@@ -829,7 +840,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
               key={s}
               type="button"
               className={s === "approved" || s === "pending" ? "" : "ghost"}
-              disabled={busy || dirty || claimed || (s === "approved" && proposals > 0)}
+              disabled={busy || dirty || claimed || (s === "approved" && (proposals > 0 || summaryOffered))}
               onClick={() => run(api.setStatus(job.id, job.version, s))}
             >
               {actionLabel[s] ?? s}
@@ -851,6 +862,11 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           {moves.includes("approved") && proposals > 0 && (
             <span className="mute small-text">
               Accept or delete the agent's proposed comments before approving.
+            </span>
+          )}
+          {moves.includes("approved") && summaryOffered && (
+            <span className="mute small-text">
+              Use or set aside the agent's summary and decision before approving.
             </span>
           )}
         </div>
@@ -951,6 +967,9 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           busy={busy}
           onCreate={createNote}
           onDelete={deleteNote}
+          endedRuns={endedRuns}
+          head={job.headSha}
+          runScope={runScope}
         />
       )}
 
@@ -1279,8 +1298,8 @@ function Summary({
 }
 
 /**
- * What an agent run left of its summary and decision: offered beside the person's, which stand,
- * or — taken while the person had written neither — said to be the agent's.
+ * The summary and decision an agent run offered beside the person's, which stand until the
+ * person uses them or sets them aside.
  */
 function AgentSummaryBox({
   review,
@@ -1296,21 +1315,13 @@ function AgentSummaryBox({
   const setAside = () => modify((r) => withoutSummary(r));
   return (
     <section className="agent-summary" aria-label="The agent's summary">
-      {s.taken ? (
-        <p className="small-text">
-          The summary and decision above are agent run <span className="data">{s.run}</span>'s:
-          you had written neither. Edit them as your own.
-        </p>
-      ) : (
-        <>
-          <p className="small-text">
-            Agent run <span className="data">{s.run}</span> would say{" "}
-            <span className={`decision d-${s.decision}`}>{decisionLabel[s.decision]}</span>; your
-            summary and decision stand.
-          </p>
-          {s.body !== "" && <p className="body">{s.body}</p>}
-        </>
-      )}
+      <p className="small-text">
+        Agent run <span className="data">{s.run}</span> proposes{" "}
+        <span className={`decision d-${s.decision}`}>{decisionLabel[s.decision]}</span>
+        {s.body === "" ? ", with no summary" : ", with this summary"}. Yours stand until you use
+        it; the review is approved once you have used it or set it aside.
+      </p>
+      {s.body !== "" && <p className="body">{s.body}</p>}
       <p className="mute small-text">
         It added {s.added} {s.added === 1 ? "comment" : "comments"}
         {s.repeats > 0 && `, left out ${s.repeats} repeating one already here`}
@@ -1318,19 +1329,17 @@ function AgentSummaryBox({
       </p>
       {editable && (
         <div className="actions">
-          {!s.taken && (
-            <button
-              type="button"
-              className="ghost"
-              onClick={() =>
-                modify((r) => ({ ...withoutSummary(r), decision: s.decision, body: s.body }))
-              }
-            >
-              Use the agent's
-            </button>
-          )}
+          <button
+            type="button"
+            className="ghost"
+            onClick={() =>
+              modify((r) => ({ ...withoutSummary(r), decision: s.decision, body: s.body }))
+            }
+          >
+            Use the agent's
+          </button>
           <button type="button" className="ghost" onClick={setAside}>
-            {s.taken ? "Dismiss" : "Set it aside"}
+            Set it aside
           </button>
         </div>
       )}

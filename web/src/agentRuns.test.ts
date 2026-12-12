@@ -3,9 +3,11 @@ import {
   accept,
   agentSummaryOf,
   anchorLabel,
+  endedRunIds,
   isProposed,
   liveRun,
   noteFate,
+  noteFree,
   noteProblem,
   notesByLine,
   openNoteCount,
@@ -130,7 +132,6 @@ describe("the agent's proposals", () => {
         run: "r1",
         decision: "approve",
         body: "Theirs.",
-        taken: false,
         added: 2,
         repeats: 1,
         dropped: 0,
@@ -140,7 +141,6 @@ describe("the agent's proposals", () => {
       run: "r1",
       decision: "approve",
       body: "Theirs.",
-      taken: false,
       added: 2,
       repeats: 1,
       dropped: 0,
@@ -162,7 +162,7 @@ describe("notes for the agent", () => {
 
   it("say what becomes of them", () => {
     expect(noteFate(note())).toMatch(/every agent run/);
-    expect(noteFate(note({ scope: "run" }))).toBe("for the next agent run");
+    expect(noteFate(note({ scope: "run" }))).toBe("for the next agent run you start");
     expect(noteFate(note({ scope: "run", runJob: "r1" }))).toBe("given to run r1");
     expect(noteFate(note({ deletedAt: "t" }))).toBe("deleted t");
   });
@@ -193,5 +193,20 @@ describe("notes for the agent", () => {
     expect(anchorLabel(notes[5]!)).toBeNull();
     expect(openNoteCount(notes)).toBe(5);
     expect(openNoteCount([note({ scope: "run", runJob: "r" })])).toBe(0);
+  });
+});
+
+describe("notes of runs that ended", () => {
+  it("are free again, and deletable", () => {
+    const ended = endedRunIds([
+      { id: "a", status: "failed" },
+      { id: "b", status: "stale" },
+      { id: "c", status: "merged" },
+      { id: "d", status: "running" },
+    ]);
+    expect(ended).toEqual(["a", "b"]);
+    expect(noteFree(note({ scope: "run", runJob: "a" }), ended)).toBe(true);
+    expect(noteFree(note({ scope: "run", runJob: "c" }), ended)).toBe(false);
+    expect(noteFree(note({ scope: "run" }), ended)).toBe(true);
   });
 });

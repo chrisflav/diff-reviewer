@@ -1044,7 +1044,7 @@ def postDirect (s : Services) (id : String) (version : Nat) : IO (Except PostErr
 def settleRun (s : Services) (run : Job) : IO Job := do
   match ← Runs.settle run with
   | .merged j => s.log s!"merged agent run {run.id} into the draft of job {j.id}"
-  | .dropped why => s.log s!"agent run {run.id} is stale: {why}"
+  | .dropped why => s.log s!"agent run {run.id} was not merged: {why}"
   | .waiting why => s.logOnce s!"run-wait-{run.id}" s!"agent run {run.id} waits: {why}"
   | .none => pure ()
   return (← Platform.findJob run.id).getD run
@@ -1109,7 +1109,8 @@ def retire (s : Services) (job : Job) (to : JobStatus) (why : String) : IO Unit 
           s.log s!"cancelling entry {entry} of a sub-run of job {job.id}: {e}"
   s.log s!"job {job.id} is {to.toString}: {why}"
 
-/-- The statuses in which a job of a superseded head is made `stale`. -/
+/-- The statuses in which a job of a superseded head is made `stale`: unless a person started it,
+    or ran the agent on it. -/
 private def supersedable : List JobStatus := [.pending, .queued, .running, .draft, .approved]
 
 /-- Discovery: a job for every new head of an open pull request of an `autoReview` repository, up
@@ -1147,6 +1148,9 @@ heads wait"
           let some sha := old.headSha | continue
           if sha == p.headSha then continue
           unless old.status?.any (supersedable.contains ·) do continue
+          -- A person's: a review they started, or one they ran the agent on. Theirs to settle,
+          -- posted at the head it was written at if they choose; never retired under them.
+          if old.byPerson || !(← Runs.runsOf old.id).isEmpty then continue
           -- A post of it may have reached GitHub: left until that is settled.
           if old.claimBlocks.isSome then continue
           retire s old .stale s!"the pull request moved on to {p.headSha}"

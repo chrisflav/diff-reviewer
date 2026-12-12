@@ -162,6 +162,9 @@ structure JobRow where
       into its draft beside the person's, and the run itself is never approved or posted. None for
       any other job. -/
   run_for : Option String
+  /-- `person` for a review a person started without the agent (`0014`): discovery never makes it
+      `stale`, and a person's review of its head opens it. None for one the platform made. -/
+  started_by : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -1136,6 +1139,7 @@ def migration0014 : Db.Migration.Migration where
   name := "0014_agent_runs"
   steps := [
     .addColumn "review_job" "run_for" { type := .text, nullable := true },
+    .addColumn "review_job" "started_by" { type := .text, nullable := true },
     .createTable "agent_note"
       { columns := .ofList
           [("id", { type := .text, nullable := false }),

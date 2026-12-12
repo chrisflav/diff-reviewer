@@ -125,7 +125,7 @@ def aPersonReviewsWithoutTheAgent : Test := withTempDb do
 
 /-- The merge of a run's review into a person's draft: the person's comments kept, the agent's
     marked, a repeat left out, a clashing id made unique, the cap kept by the agent's least
-    severe; the summary and decision the agent's until the person wrote one, offered after. -/
+    severe; the summary and decision offered, never taken, even when the person wrote neither. -/
 def theMergeKeepsThePersons : Test := do
   let c (line : Nat) (body : String) (id : String) (sev : Option Severity := none) :
       InlineComment :=
@@ -152,11 +152,13 @@ def theMergeKeepsThePersons : Test := do
         "the person's summary and decision"
     ++ checkEq ((summary m).getObjValAs? String "body" |>.toOption) (some "Theirs.")
         "the agent's offered"
-    ++ checkEq ((summary m).getObjValAs? Bool "taken" |>.toOption) (some false) "not taken"
+    ++ check (Runs.summaryPending m) "pending"
     ++ checkEq ((summary m).getObjValAs? Nat "repeats" |>.toOption) (some 1) "one repeat"
-    ++ checkEq (blank.body, blank.decision) ("Theirs.", Decision.approve)
-        "the agent's, while the person has written neither"
-    ++ checkEq ((summary blank).getObjValAs? Bool "taken" |>.toOption) (some true) "taken"
+    ++ checkEq (blank.body, blank.decision) ("", Decision.comment)
+        "not the agent's, even while the person has written neither"
+    ++ checkEq ((summary blank).getObjValAs? String "body" |>.toOption) (some "Theirs.")
+        "only offered"
+    ++ check (Runs.summaryPending blank) "and pending"
     ++ checkEq capped.comments.length maxInlineComments "the cap"
     ++ checkEq (capped.comments.getLast?.map (·.body)) (some "Blocker.")
         "the agent's least severe left out first"
@@ -224,8 +226,9 @@ def anAgentRunOnAPersonsDraft : Test := withTempDb do
         "the agent's offered beside it"
     ++ checkEq (runs.map (·.getObjValAs? String "status" |>.toOption)) #[some "merged"]
         "the job shows its run"
-    ++ checkEq ((revs.find? (·.version == versionOf merged)).map (·.author)) (some "agent")
-        "the merge, a revision by the agent"
+    ++ checkEq ((revs.find? (·.version == versionOf merged)).map (·.author)) (some "merge")
+        "the merge, a revision by `merge`, not by the agent"
+    ++ check (!revs.any (·.author == "agent")) "the job has no draft by the agent of its own"
     ++ checkStatus approveEarly 409 "approving while the agent's proposals stand"
     ++ checkStatus approveRun 409 "approving the run"
     ++ checkStatus approved 200 "approving once they are accepted"
@@ -371,12 +374,193 @@ queue_entry, review, version, created_at, updated_at) VALUES ('j1', 'acme', 'wid
     ++ checkEq (notes.map (·.body)) #["Look at the proofs."] "and lists them"
     ++ checkEq runs.size 0 "it has no runs"
 
+/-- The agent's summary and decision are only offered, even on a draft that has neither: approval
+    is refused until the person uses them or sets them aside, and a later run's offer replaces one
+    still standing. -/
+def theSummaryIsOnlyOffered : Test := withTempDb do
+  let (svc, st, _, _) ← setUp
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let _ ← runAgent svc st id (versionOf opened) (review "approve" "Ship it." [])
+  let first ← route st (req .get s!"/api/v1/jobs/{id}")
+  let early ← route st (req .post s!"/api/v1/jobs/{id}/status"
+    (statusBody "approved" (versionOf first)))
+  let _ ← runAgent svc st id (versionOf first) (review "request_changes" "Not yet." [])
+  let second ← route st (req .get s!"/api/v1/jobs/{id}")
+  let rev := (bodyJson second).getObjValD "review"
+  let offer := rev.getObjValD "agentSummary"
+  -- Used: the person's write takes the agent's words, and the offer goes with it.
+  let used ← route st (req .put s!"/api/v1/jobs/{id}/review"
+    (reviewBody (versionOf second) (review "request_changes" "Not yet." [])))
+  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
+    (statusBody "approved" (versionOf used)))
+  let firstRev := (bodyJson first).getObjValD "review"
+  return checkEq (field opened "startedBy") (some "person") "a person started it"
+    ++ checkEq (firstRev.getObjValAs? String "body" |>.toOption) (some "")
+        "the draft's summary stays the person's, empty"
+    ++ checkEq (firstRev.getObjValAs? String "decision" |>.toOption) (some "comment")
+        "and its decision"
+    ++ checkStatus early 409 "approving while the agent's summary is offered"
+    ++ check (has ((field early "error").getD (bodyJson early).compress) "summary")
+        "and saying why"
+    ++ checkEq (offer.getObjValAs? String "body" |>.toOption) (some "Not yet.")
+        "a later run's offer replaces the first"
+    ++ checkStatus used 200 "the person uses it"
+    ++ check (((bodyJson used).getObjValD "review").getObjValD "agentSummary" == .null)
+        "and the offer is gone"
+    ++ checkStatus approved 200 "approved once it is used"
+
+/-- What a person made of an agent run's proposals, as `personEdits` reads it: the run's own draft
+    against what was posted, its comments followed by `fromRun` under the fresh ids the merge gave
+    them. Five of the person's comments, three proposed, two accepted: one removed, and none of
+    the person's own taken as added. -/
+def personEditsFollowTheRun : Test := withTempDb do
+  let (svc, st, _, _) ← setUp
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let mine := (List.range 5).map fun i => comment (i + 1) s!"Mine {i}."
+  let written ← route st (req .put s!"/api/v1/jobs/{id}/review"
+    (reviewBody (versionOf opened) (review "request_changes" "Mine." mine)))
+  let proposed := [comment 1 "Rename the binding x to something clearer." ",\"id\": \"p1\"",
+    comment 3 "This definition duplicates one in Mathlib." ",\"id\": \"p2\"",
+    comment 5 "The constant five deserves a docstring." ",\"id\": \"p3\""]
+  let (started, _, _) ← runAgent svc st id (versionOf written) (review "comment" "" proposed)
+  let run := (field started "id").getD ""
+  let merged ← route st (req .get s!"/api/v1/jobs/{id}")
+  let some (.ok m) := (← Platform.findJob id).bind (·.review?) | return #["no merged review"]
+  let fromRun (c : InlineComment) : Option String :=
+    (c.extra.lookup Runs.fromRunField).bind (·.getStr?.toOption)
+  let agentIds := (m.comments.filter Runs.proposedByAgent).map (·.id)
+  -- Two accepted (the mark dropped), the third deleted, the offered summary set aside.
+  let kept := m.comments.filter fun c =>
+    !Runs.proposedByAgent c || fromRun c != some s!"{run}/p3"
+  let kept := kept.map fun c => { c with extra := c.extra.filter (·.1 != Runs.originField) }
+  let accepted : Review := { m with comments := kept, extra := [] }
+  let put ← route st (req .put s!"/api/v1/jobs/{id}/review"
+    (reviewBody (versionOf merged) accepted.toJson.compress))
+  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
+    (statusBody "approved" (versionOf put)))
+  let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
+    s!"\{\"version\": {versionOf approved}}")
+  let (edits, prs) ← Proposal.personEdits "acme" "widgets"
+  let kinds := edits.filterMap (·.getObjValAs? String "change" |>.toOption)
+  let removed := edits.filterMap fun e =>
+    ((e.getObjValD "before").getObjValAs? String "body").toOption
+  return checkEq (m.comments.length) 8 "five of the person's and three proposed"
+    ++ check (agentIds.all fun i => i.isSome && !["p1", "p2", "p3"].contains (i.getD ""))
+        "each proposal with a fresh id"
+    ++ checkEq ((m.comments.filter Runs.proposedByAgent).map fromRun)
+        [some s!"{run}/p1", some s!"{run}/p2", some s!"{run}/p3"] "naming the run's comment"
+    ++ checkStatus put 200 "two accepted, one deleted"
+    ++ checkStatus approved 200 "approved"
+    ++ checkStatus posted 200 "posted"
+    ++ checkEq kinds.toList ["removed"] "the agent drafted three, and one was dropped"
+    ++ checkEq removed.toList ["The constant five deserves a docstring."] "that one"
+    ++ checkEq prs [7] "of pull request 7"
+
+/-- A review a person started outlives a push on an `autoReview` repository: discovery reviews the
+    new head, leaves the person's draft as it was, and a person's review of the new head is a job
+    of its own, not the agent's. -/
+def aPersonsDraftOutlivesAPush : Test := withTempDb do
+  let (svc, st, _, gh) ← setUp "{\"mode\": \"staged\", \"autoReview\": true}"
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  gh.pulls.set #[pull7 headB]
+  Workers.discover svc
+  let jobs ← Platform.jobsOfPull "acme" "widgets" 7
+  let agentJob := jobs.find? fun j => j.headSha == some headB && !j.byPerson
+  let later ← openReview st
+  return checkEq ((jobs.find? (·.id == id)).map (·.statusRaw)) (some "draft")
+      "the person's draft is not made stale"
+    ++ check agentJob.isSome "discovery reviews the new head"
+    ++ checkStatus later 201 "a person's review of the new head is made"
+    ++ check (field later "id" != agentJob.map (·.id)) "not the agent's job opened in its place"
+    ++ checkEq (field later "startedBy") (some "person") "a person's"
+
+/-- A run whose review this build cannot read is `failed`, and the next may be started; at most
+    `maxRunsPerDay` are started on a job in 24 hours, the next refused with why. -/
+def runsFailAndAreCapped : Test := withTempDb do
+  let (svc, st, _, _) ← setUp
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let v := versionOf opened
+  let start : IO Reply := route st (req .post s!"/api/v1/jobs/{id}/runs" s!"\{\"version\": {v}}")
+  let first ← start
+  let run := (field first "id").getD ""
+  Workers.queuePending svc
+  let _ ← Platform.updateJob run fun r =>
+    .ok { r with statusRaw := "draft", reviewRaw := some "{\"decision\": 5}" }
+  let some r ← Platform.findJob run | return #["the run is gone"]
+  let outcome ← Runs.settle r
+  let some after ← Platform.findJob run | return #["the run is gone"]
+  let mut more : Array Reply := #[]
+  for _ in [0:4] do
+    let s ← start
+    more := more.push s
+    let _ ← Platform.updateJob ((field s "id").getD "") fun r =>
+      .ok { r with statusRaw := "failed" }
+  let capped ← start
+  return check (outcome matches .dropped _) "an unreadable review is not merged"
+    ++ checkEq after.statusRaw "failed" "the run fails"
+    ++ check (after.error.any (has · "cannot be read")) "saying why"
+    ++ checkEq (more.map (·.status.toCode.toNat)) #[201, 201, 201, 201] "and the next runs start"
+    ++ checkStatus capped 429 "the sixth in 24 hours"
+    ++ check (has ((field capped "error").getD (bodyJson capped).compress) "24 hours")
+        "saying when the next may be"
+
+/-- A note for the next run is refused on a posted job, where none is started; and an anchor of
+    another head whose diff cannot be read is neither outdated nor not: `null`. -/
+def notesOnDoneJobsAndUnreadDiffs : Test := withTempDb do
+  let gh ← FakeGitHub.new #[pull7 headA]
+  let failing : GitHub.Client :=
+    { client gh with
+      diff := fun o n b head =>
+        if head == headB then return .error (.definite "GitHub is down")
+        else (client gh).diff o n b head }
+  let orch ← FakeOrchestra.new
+  let svc ← Workers.Services.new (some failing) (some orch.client) (fun _ => pure ())
+  let st ← State.new cfg svc
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets" "{\"mode\": \"staged\"}")
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let anchored ← route st (req .post s!"/api/v1/jobs/{id}/notes" s!"\{\"version\": \
+{versionOf opened}, \"scope\": \"all\", \"body\": \"Is z needed?\", \"anchor\": \{\"file\": \
+\"A.lean\", \"side\": \"RIGHT\", \"startLine\": 2, \"endLine\": 3}}")
+  let written ← route st (req .put s!"/api/v1/jobs/{id}/review"
+    (reviewBody (versionOf opened) fine))
+  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
+    (statusBody "approved" (versionOf written)))
+  let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
+    s!"\{\"version\": {versionOf approved}}")
+  let note (scope : String) : IO Reply := route st (req .post s!"/api/v1/jobs/{id}/notes"
+    s!"\{\"version\": {versionOf posted}, \"scope\": \"{scope}\", \"body\": \"Later.\"}")
+  let forRun ← note "run"
+  let forAll ← note "all"
+  gh.pulls.set #[pull7 headB]
+  let later ← openReview st
+  let listed ← route st (req .get s!"/api/v1/jobs/{(field later "id").getD ""}/notes")
+  let items := ((bodyJson listed).getObjValD "items").getArr?.toOption.getD #[]
+  let anchorOf := (items.find? fun n => (n.getObjValAs? String "body").toOption ==
+    some "Is z needed?").map (·.getObjValD "anchor")
+  return checkStatus anchored 201 "an anchored note"
+    ++ checkStatus posted 200 "the review posted"
+    ++ checkStatus forRun 409 "a note for the next run of a posted job"
+    ++ checkStatus forAll 201 "one for every run of the pull request"
+    ++ checkStatus later 201 "a review of the new head"
+    ++ checkEq (anchorOf.map (·.getObjValD "outdated")) (some .null)
+        "its diff unread, the anchor is not called outdated"
+
 def all : List (String × Test) :=
   [("aPersonReviewsWithoutTheAgent", aPersonReviewsWithoutTheAgent),
    ("theMergeKeepsThePersons", theMergeKeepsThePersons),
    ("anAgentRunOnAPersonsDraft", anAgentRunOnAPersonsDraft),
    ("notesAreGivenToTheAgent", notesAreGivenToTheAgent),
    ("notesCarryToALaterHead", notesCarryToALaterHead),
-   ("theMigrationFrom0013", theMigrationFrom0013)]
+   ("theMigrationFrom0013", theMigrationFrom0013),
+   ("theSummaryIsOnlyOffered", theSummaryIsOnlyOffered),
+   ("personEditsFollowTheRun", personEditsFollowTheRun),
+   ("aPersonsDraftOutlivesAPush", aPersonsDraftOutlivesAPush),
+   ("runsFailAndAreCapped", runsFailAndAreCapped),
+   ("notesOnDoneJobsAndUnreadDiffs", notesOnDoneJobsAndUnreadDiffs)]
 
 end DiffReviewerTest.Runs

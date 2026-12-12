@@ -555,41 +555,71 @@ private def commentJson (c : InlineComment) : Json :=
           [("category", optStr c.category),
            ("severity", (c.severity.map (Json.str ·.toString)).getD .null)])
 
+/-- The string field `key` a comment carries beside the known ones. -/
+private def extraString (c : InlineComment) (key : String) : Option String :=
+  (c.extra.find? (·.1 == key)).bind fun (_, v) => v.getStr?.toOption
+
 /-- What people changed in the agent's drafts before posting them: of the repository's posted
     review jobs of a pull request with no `eval` sample, most recently changed first, each comment
-    of the agent's first draft against the same comment (by its id) as GitHub holds it — changed,
-    removed, or added by the person — at most `maxContextItems`; and the pull requests they are of.
-    A held-out pull request's posted review is often what a trusted reviewer then reviewed. -/
+    of the agent's first draft against the same comment as GitHub holds it — changed, removed, or
+    added by the person — at most `maxContextItems`; and the pull requests they are of. A
+    held-out pull request's posted review is often what a trusted reviewer then reviewed.
+
+    The agent's first draft is the job's first revision by the agent, its comments followed by
+    their ids. A review a person wrote, with agent runs merged in (`Runs.settle`), has none: there
+    the agent's drafts are its runs' own first revisions, and of each only the comments the merge
+    offered the person — those a `merge` revision of the job holds, by their `fromRun` — are
+    followed to what was posted, by `fromRun`. Nothing there is `added`: the person's comments
+    were not edits of the agent's draft, which left out every comment repeating one of theirs. -/
 def personEdits (owner name : String) : IO (Array Json × List Nat) := do
   let held ← Calibration.evalPulls owner name
-  let jobs := (← Platform.listJobs).filter fun j =>
-    j.owner == owner && j.name == name && j.isReview && j.status? == some .posted &&
+  let all ← Platform.listJobs
+  let jobs := all.filter fun j =>
+    j.owner == owner && j.name == name && j.isReview && !j.isRun && j.status? == some .posted &&
       !held.contains j.prNumber
   let jobs := (jobs.qsort fun a b => a.updatedAt > b.updatedAt).extract 0 maxEditedJobsRead
   let mut out : Array Json := #[]
   for j in jobs do
     if out.size ≥ maxContextItems then break
     let revs ← Platform.revisions j.id
-    let some draft := revs.find? (·.author == Author.agent.toString) | continue
     let some posted := revs.reverse.find? (·.author == Author.github.toString) | continue
-    let (.ok d, .ok p) :=
-        (Review.ofJsonString draft.reviewRaw, Review.ofJsonString posted.reviewRaw)
-      | continue
+    let .ok p := Review.ofJsonString posted.reviewRaw | continue
     let item (kind : String) (before after : Option InlineComment) : Json :=
       .mkObj [("jobId", j.id), ("prNumber", j.prNumber), ("change", kind),
               ("before", (before.map commentJson).getD .null),
               ("after", (after.map commentJson).getD .null)]
-    for c in d.comments do
-      let after := c.id.bind fun i => p.comments.find? (·.id == some i)
-      match after with
-      | none => out := out.push (item "removed" (some c) none)
-      | some a =>
-        if a.body != c.body || a.suggestion != c.suggestion || a.category != c.category ||
-            a.severity != c.severity || a.file != c.file || a.range != c.range then
-          out := out.push (item "changed" (some c) (some a))
-    for a in p.comments do
-      unless a.id.any fun i => d.comments.any (·.id == some i) do
-        out := out.push (item "added" none (some a))
+    let changed (c a : InlineComment) : Bool :=
+      a.body != c.body || a.suggestion != c.suggestion || a.category != c.category ||
+        a.severity != c.severity || a.file != c.file || a.range != c.range
+    if let some draft := revs.find? (·.author == Author.agent.toString) then
+      let .ok d := Review.ofJsonString draft.reviewRaw | continue
+      for c in d.comments do
+        let after := c.id.bind fun i => p.comments.find? (·.id == some i)
+        match after with
+        | none => out := out.push (item "removed" (some c) none)
+        | some a => if changed c a then out := out.push (item "changed" (some c) (some a))
+      for a in p.comments do
+        unless a.id.any fun i => d.comments.any (·.id == some i) do
+          out := out.push (item "added" none (some a))
+      continue
+    -- A person's review: what each merge offered, from its run's own draft.
+    let offered : List String := revs.toList.flatMap fun r =>
+      if r.author != Author.merge.toString then [] else
+      match Review.ofJsonString r.reviewRaw with
+      | .ok m => m.comments.filterMap (extraString · "fromRun")
+      | .error _ => []
+    if offered.isEmpty then continue
+    let runs := all.filter (·.runFor == some j.id) |>.qsort (·.createdAt < ·.createdAt)
+    for run in runs do
+      let some draft := (← Platform.revisions run.id).find? (·.author == Author.agent.toString)
+        | continue
+      let .ok d := Review.ofJsonString draft.reviewRaw | continue
+      for c in d.comments do
+        let some ref := c.id.map (s!"{run.id}/{·}") | continue
+        unless offered.contains ref do continue
+        match p.comments.find? (extraString · "fromRun" == some ref) with
+        | none => out := out.push (item "removed" (some c) none)
+        | some a => if changed c a then out := out.push (item "changed" (some c) (some a))
   let kept := out.extract 0 maxContextItems
   let prs := (kept.toList.filterMap (·.getObjValAs? Nat "prNumber" |>.toOption)).eraseDups
   return (kept, prs)

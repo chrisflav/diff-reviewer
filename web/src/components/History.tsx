@@ -15,12 +15,14 @@ const authorLabel: Record<string, string> = {
   agent: "agent",
   person: "person",
   github: "GitHub",
+  merge: "agent run merged",
 };
 
 const authorHelp: Record<string, string> = {
   agent: "what the agent submitted",
   person: "an edit made here",
   github: "what GitHub holds, once posted",
+  merge: "an agent run's proposals merged into the person's draft; the run's own history holds its draft",
 };
 
 function revisionLabel(r: Revision): string {
@@ -128,7 +130,9 @@ export function History({
         shown.current = Math.max(shown.current, Math.ceil(items.length / 50));
         const pair = draftAndPosted(items);
         if (pair === null) {
-          setError("The history holds no draft by the agent: this review was not written by one.");
+          setError(
+            "The history holds no draft by the agent: a person wrote this review. The draft of an agent run merged into it is in that run's own history.",
+          );
           return;
         }
         setError(null);

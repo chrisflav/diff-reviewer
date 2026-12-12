@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   anchorLabel,
   liveRun,
   MAX_NOTE_CHARS,
   noteFate,
+  noteFree,
   noteProblem,
   runBlocker,
   runStateLabel,
@@ -91,15 +92,21 @@ export function NoteForm({
   onSubmit,
   onCancel,
   submitLabel = "Leave the note",
+  runScope = true,
 }: {
   anchor: NoteAnchorInput | null;
   busy: boolean;
   onSubmit: (n: NoteInput) => Promise<boolean>;
   onCancel?: () => void;
   submitLabel?: string;
+  /** Whether a run may still be started on the job: a note for the next one is offered then. */
+  runScope?: boolean;
 }) {
   const [body, setBody] = useState("");
-  const [scope, setScope] = useState<NoteScope>("run");
+  const [picked, setScope] = useState<NoteScope>(runScope ? "run" : "all");
+  // Once no run may be started on the job, a note is for every run, whatever was picked.
+  const scope: NoteScope = runScope ? picked : "all";
+  const group = useId();
   const [problem, setProblem] = useState<string | null>(null);
   const submit = () => {
     const p = noteProblem(body);
@@ -122,17 +129,23 @@ export function NoteForm({
       </label>
       <fieldset className="scope">
         <legend className="small-text">For</legend>
+        {runScope && (
+          <label className="check">
+            <input
+              type="radio"
+              name={group}
+              value="run"
+              checked={scope === "run"}
+              onChange={() => setScope("run")}
+            />
+            the next agent run you start
+          </label>
+        )}
         <label className="check">
           <input
             type="radio"
-            checked={scope === "run"}
-            onChange={() => setScope("run")}
-          />
-          the next run
-        </label>
-        <label className="check">
-          <input
-            type="radio"
+            name={group}
+            value="all"
             checked={scope === "all"}
             onChange={() => setScope("all")}
           />
@@ -163,15 +176,24 @@ export function NoteCard({
   note,
   onDelete,
   showAnchor = true,
+  endedRuns = [],
+  ownHead = true,
 }: {
   note: AgentNote;
   onDelete?: ((n: AgentNote) => void) | undefined;
   showAnchor?: boolean;
+  /** The runs that ended without a review (`failed`, `stale`): their notes wait for the next. */
+  endedRuns?: string[];
+  /** Whether the note was written at the head the page shows. */
+  ownHead?: boolean;
 }) {
   const where = anchorLabel(note);
   const gone = note.deletedAt !== null;
-  // A note given to a run is part of that run's history; the server refuses its deletion.
-  const deletable = !gone && onDelete !== undefined && (note.scope !== "run" || note.runJob === null);
+  // A note given to a run under way or merged is part of that run's history; the server refuses
+  // its deletion. One given to a run that ended without a review waits for the next, and may go.
+  const deletable =
+    !gone && onDelete !== undefined && (note.scope !== "run" || noteFree(note, endedRuns));
+  const unchecked = !ownHead && note.anchor !== null && note.anchor.outdated === null;
   return (
     <article className={`agent-note${gone ? " gone" : ""}`} aria-label="Note to the agent">
       <header>
@@ -180,6 +202,14 @@ export function NoteCard({
         {note.anchor?.outdated === true && (
           <span className="tag warn" title="Its lines changed since; the note is not moved.">
             outdated
+          </span>
+        )}
+        {unchecked && (
+          <span
+            className="tag"
+            title="The diff could not be read, so whether its lines changed is not known."
+          >
+            couldn't check
           </span>
         )}
         <span className="mute small-text">{noteFate(note)}</span>
@@ -210,6 +240,9 @@ export function NotesPanel({
   busy,
   onCreate,
   onDelete,
+  endedRuns = [],
+  head = null,
+  runScope = true,
 }: {
   notes: AgentNote[] | null;
   error: string | null;
@@ -217,6 +250,10 @@ export function NotesPanel({
   busy: boolean;
   onCreate: (n: NoteInput) => Promise<boolean>;
   onDelete: (n: AgentNote) => void;
+  endedRuns?: string[];
+  /** The head the page shows. */
+  head?: string | null;
+  runScope?: boolean;
 }) {
   return (
     <section className="agent-notes" aria-labelledby="notes-h">
@@ -228,9 +265,17 @@ export function NotesPanel({
       {error !== null && <p className="error">The notes could not be loaded: {error}</p>}
       {notes !== null && notes.length === 0 && <p className="mute">No notes.</p>}
       {notes?.map((n) => (
-        <NoteCard key={n.id} note={n} onDelete={canWrite ? onDelete : undefined} />
+        <NoteCard
+          key={n.id}
+          note={n}
+          onDelete={canWrite ? onDelete : undefined}
+          endedRuns={endedRuns}
+          ownHead={n.headSha === head}
+        />
       ))}
-      {canWrite && <NoteForm anchor={null} busy={busy} onSubmit={onCreate} />}
+      {canWrite && (
+        <NoteForm anchor={null} busy={busy} onSubmit={onCreate} runScope={runScope} />
+      )}
     </section>
   );
 }

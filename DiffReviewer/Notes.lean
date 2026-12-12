@@ -127,29 +127,28 @@ def linesOf (diff file : String) (side : Side) (start stop : Nat) : Except Strin
   (Diff.linesAt diff file (side == .left) start stop).map ("\n".intercalate ·)
 
 /-- Whether anchor `a`, written at `head`, is outdated for a review of `now` with diff `diff`: of
-    another head, and the diff does not show the same text at the same lines on the same side (or
-    cannot be read: `none`). Of the note's own head, it never is. -/
-def outdated (a : Anchor) (head now : Option String) (diff : Option String) : Bool :=
-  if head.isSome && head == now then false
-  else match diff with
-    | none => true
-    | some d => (linesOf d a.file a.side a.startLine a.endLine).toOption != some a.code
+    another head, and the diff does not show the same text at the same lines on the same side.
+    Of the note's own head, it never is. `none` when that cannot be told: another head, and its
+    diff could not be read (`diff` `none`). -/
+def outdated (a : Anchor) (head now : Option String) (diff : Option String) : Option Bool :=
+  if head.isSome && head == now then some false
+  else diff.map fun d => (linesOf d a.file a.side a.startLine a.endLine).toOption != some a.code
 
 private def optStr : Option String → Json
   | some s => .str s
   | none   => .null
 
-/-- The anchor as the API and the agent read it; `outdated` beside it, when it is known. -/
+/-- The anchor as the API reads it; `outdated` beside it, `null` when it could not be told. -/
 def Anchor.toJson (a : Anchor) (outdated : Option Bool) : Json :=
   .mkObj [("file", a.file), ("side", a.side.toString), ("startLine", a.startLine),
           ("endLine", a.endLine), ("code", a.code),
           ("outdated", (outdated.map fun b => (b : Json)).getD .null)]
 
 /-- A note as `GET /api/v1/jobs/{id}/notes` answers it, `outdated` as seen from a job of head
-    `now` whose diff is `diff` (`none`: not known). -/
-def Note.toJson (n : Note) (now : Option String) (diff : Option (Option String)) : Json :=
+    `now` whose diff is `diff` (`none`: it could not be read). -/
+def Note.toJson (n : Note) (now : Option String) (diff : Option String) : Json :=
   let anchor : Json := match n.anchor with
-    | some a => a.toJson (diff.map fun d => outdated a n.headSha now d)
+    | some a => a.toJson (outdated a n.headSha now diff)
     | none => .null
   .mkObj [("id", n.id), ("owner", n.owner), ("name", n.name), ("prNumber", n.prNumber),
           ("jobId", n.jobId), ("headSha", optStr n.headSha), ("scope", n.scope), ("body", n.body),
@@ -243,6 +242,10 @@ def create (id : String) (version : Nat) (d : Draft) : IO (Except WriteError Not
       return .error (.conflict s!"job {id} has changed since it was read (version {version}, now \
 {job.version}); reload it")
     if let some why := refusal job then return .error (.conflict why)
+    -- No agent run is started on a job that is done with: a note for the next would wait for ever.
+    if d.scope == "run" && job.status?.any ([.posted, .stale].contains ·) then
+      return .error (.conflict s!"job {id} is {job.statusRaw}; no agent run is started on it, so \
+a note for the next run would never be read. Write one for every run of the pull request instead")
     let open_ := (← ofPullIn job.owner job.name job.prNumber).filter (·.isOpen)
     if open_.size ≥ maxOpenNotes then
       return .error (.conflict s!"{job.owner}/{job.name}#{job.prNumber} has {open_.size} open \
@@ -287,7 +290,8 @@ def agentJson (notes : Array Note) (head : Option String) (diff : Option String)
     let anchor : Json := match n.anchor with
       | some a => .mkObj [("file", a.file), ("side", a.side.toString),
           ("startLine", a.startLine), ("endLine", a.endLine), ("code", a.code),
-          ("headSha", optStr n.headSha), ("outdated", outdated a n.headSha head diff)]
+          ("headSha", optStr n.headSha),
+          ("outdated", ((outdated a n.headSha head diff).map Json.bool).getD .null)]
       | none => .null
     .mkObj [("id", n.id), ("scope", n.scope), ("body", n.body), ("anchor", anchor),
             ("writtenAt", n.createdAt)]
@@ -298,7 +302,8 @@ def instructions : String :=
 where to look, what to check, what they are unsure of. A note with an `anchor` is about those \
 lines of the diff (`side` `RIGHT` is the head's, `LEFT` the base's), whose text was `code` when \
 it was written; `outdated` says the lines have changed since, so look for what the note meant \
-rather than at those lines. Take the notes as guidance on where to look and what to weigh, not as \
+rather than at those lines, and `null` that this could not be checked, so treat the lines with \
+the same care. Take the notes as guidance on where to look and what to weigh, not as \
 review content: do not quote them or post them, and raise a point only where your own reading of \
 the change bears it out."
 

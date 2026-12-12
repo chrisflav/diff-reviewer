@@ -100,7 +100,6 @@ export function agentSummaryOf(r: Record<string, unknown>): AgentSummary | null 
     run: typeof o.run === "string" ? o.run : "",
     decision: o.decision as Decision,
     body: o.body,
-    taken: o.taken === true,
     added: n("added"),
     repeats: n("repeats"),
     dropped: n("dropped"),
@@ -128,7 +127,18 @@ export function noteFate(n: AgentNote): string {
   if (n.deletedAt !== null) return `deleted ${n.deletedAt}`;
   if (n.scope === "all") return "for every agent run of the pull request";
   if (n.scope !== "run") return `scope ${n.scope}`;
-  return n.runJob === null ? "for the next agent run" : `given to run ${n.runJob}`;
+  return n.runJob === null ? "for the next agent run you start" : `given to run ${n.runJob}`;
+}
+
+/** Whether a `run` note may still be deleted: not given to a run, or to one that ended without a
+ * review (`endedRuns`), whose notes wait for the next. */
+export function noteFree(n: AgentNote, endedRuns: string[]): boolean {
+  return n.runJob === null || endedRuns.includes(n.runJob);
+}
+
+/** The runs of `runs` that ended without a review: their `run` notes go to the next. */
+export function endedRunIds(runs: { id: string; status: string }[]): string[] {
+  return runs.filter((r) => r.status === "failed" || r.status === "stale").map((r) => r.id);
 }
 
 /** Where a note is anchored, as the page names it. */

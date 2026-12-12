@@ -433,6 +433,8 @@ structure Job where
   previousOfferedRaw : Option String := none
   /-- For an agent run a person started on a review job, that job (`DiffReviewer.Runs`). -/
   runFor : Option String := none
+  /-- `person` for a review a person started without the agent (`Runs.openForHead`). -/
+  startedBy : Option String := none
 
 /-- The ids a job's `previousOfferedRaw` holds; none when it holds nothing readable. -/
 def offeredIds (raw : Option String) : List Nat :=
@@ -454,6 +456,9 @@ def Job.isReview (j : Job) : Bool := j.kind? == some .review
 
 /-- Whether the job is an agent run of another review job, whose draft its review goes into. -/
 def Job.isRun (j : Job) : Bool := j.runFor.isSome
+
+/-- Whether a person started the review, without the agent (`Runs.openForHead`). -/
+def Job.byPerson (j : Job) : Bool := j.startedBy == some "person"
 
 /-- Why job `j` is not one to approve, claim or post, if it is not one: anything but a review, and
     an agent run of another job, whose review is approved and posted with that job's. -/
@@ -522,7 +527,7 @@ def Job.toJson (j : Job) : Json :=
     ("rubricSha", optStr j.rubricSha)]
   let previous : Json := (j.previousCommentsRaw.bind (Json.parse · |>.toOption)).getD .null
   .mkObj (known ++ incremental ++ [("labels", labels), ("previousComments", previous),
-    ("runFor", optStr j.runFor)])
+    ("runFor", optStr j.runFor), ("startedBy", optStr j.startedBy)])
 
 def Job.ofRow (row : Store.JobRow) : Job :=
   { id := row.id, owner := row.owner, name := row.name, prNumber := row.pr_number.toNat
@@ -542,7 +547,7 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , incrementalHead := row.incremental_head, isolated := row.isolated
   , rubricSha := row.rubric_sha, labelsRaw := row.labels
   , previousCommentsRaw := row.previous_comments, previousOfferedRaw := row.previous_offered
-  , runFor := row.run_for }
+  , runFor := row.run_for, startedBy := row.started_by }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -562,7 +567,7 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , incremental_head := j.incrementalHead, isolated := j.isolated
   , rubric_sha := j.rubricSha, labels := j.labelsRaw
   , previous_comments := j.previousCommentsRaw, previous_offered := j.previousOfferedRaw
-  , run_for := j.runFor }
+  , run_for := j.runFor, started_by := j.startedBy }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -634,12 +639,17 @@ inductive Author where
   | person
   /-- What GitHub holds once the review is posted. -/
   | github
+  /-- An agent run's review merged into a person's draft (`Runs.settle`): the person's comments
+      and the agent's proposals together, neither's alone. The agent's draft is the run's own
+      first `agent` revision. -/
+  | merge
   deriving Repr, BEq
 
 def Author.toString : Author → String
   | .agent  => "agent"
   | .person => "person"
   | .github => "github"
+  | .merge  => "merge"
 
 /-- One write of a job's review. -/
 structure Revision where
@@ -997,9 +1007,11 @@ def cacheDiff (owner name base head diff : String) : IO Unit := do
 def maxRevisions : Nat := 100
 
 /-- Bound job `id`'s history: keep the agent's first draft, every revision by GitHub — what was
-    posted — and the last `maxRevisions`; drop the rest. What calibration needs is the draft and
-    the posted review; the edits between are kept as far back as is useful, and a job edited
-    without end does not grow without bound. -/
+    posted — every merge of an agent run's review (`Runs.settle`: what the agent proposed, which
+    `Proposal.personEdits` follows, at most `Runs.maxRunsPerDay` a day), and the last
+    `maxRevisions`; drop the rest. What calibration needs is the draft and the posted review; the
+    edits between are kept as far back as is useful, and a job edited without end does not grow
+    without bound. A merge is never the first draft: the agent's draft is the run's own. -/
 private def pruneRevisions (id : String) : Sqlite.M Unit := do
   let rows ← HasModel.fetch <| query% do
     let r ← from Store.RevisionRow
@@ -1011,7 +1023,7 @@ private def pruneRevisions (id : String) : Sqlite.M Unit := do
   let recent := (rows.extract (rows.size - maxRevisions) rows.size).map (·.version)
   let drop := rows.filter fun r =>
     some r.version != firstDraft && !recent.contains r.version &&
-      r.author != Author.github.toString
+      r.author != Author.github.toString && r.author != Author.merge.toString
   if drop.isEmpty then return
   let _ ← HasModel.delete (α := Store.RevisionRow)
     (.and (.eq (.var Store.RevisionRowIndex.job_id .text) (.text id))

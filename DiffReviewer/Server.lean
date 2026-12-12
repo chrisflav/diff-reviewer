@@ -787,6 +787,9 @@ proposal it wrote, or ask for a new one" .conflict
         if n > 0 then
           throw (.conflict s!"job {id}'s review holds {n} comment{if n == 1 then "" else "s"} \
 the agent proposed; accept or delete {if n == 1 then "it" else "them"} first")
+        if Runs.summaryPending r then
+          throw (.conflict s!"job {id}'s review holds the summary and decision an agent run \
+proposed; use them or set them aside first")
       | some (.error e) => throw (.conflict s!"job {id}'s review does not parse ({e})")
       | none => throw (.conflict s!"job {id} has no review to approve")
     -- Another run: the entry of the last one is history, and so is why it failed.
@@ -864,7 +867,8 @@ without 'since'" .badRequest
   | .error (.github why) => return .error s!"the diff could not be read: {why}" .badGateway
 
 /-- `POST /api/v1/jobs/{id}/runs`: run the agent on a draft (`Runs.start`). The body is
-    `{"version": n}`. Answers the run, `pending`; the job is not written. -/
+    `{"version": n}`. Answers the run, `pending`; the job is not written. `429` past
+    `Runs.maxRunsPerDay` runs of the job in 24 hours. -/
 private def startRun (id body : String) : IO Reply := do
   let j ← match parseBody body with
     | .ok j => pure j
@@ -874,7 +878,9 @@ private def startRun (id body : String) : IO Reply := do
     | .error e => return .error e .badRequest
   match ← Runs.start id version with
   | .ok run => return .json (← oneJobJson run) .created
-  | .error e => return updateReply (.error e)
+  | .error .notFound => return .error "not found" .notFound
+  | .error (.conflict why) => return .error why .conflict
+  | .error (.capped why) => return .error why .tooManyRequests
 
 /-- The diff of `job`, when it can be had: what notes are anchored in and judged outdated by. -/
 private def diffText (st : State) (job : Job) : IO (Option String) := do
@@ -883,14 +889,15 @@ private def diffText (st : State) (job : Job) : IO (Option String) := do
   | .error _ => return none
 
 /-- `GET /api/v1/jobs/{id}/notes`: the notes job `id`'s page shows (`Notes.ofJob`), deleted ones
-    too, each anchored one judged outdated or not against the job's head and diff. -/
+    too, each anchored one judged outdated or not against the job's head and diff — or, when
+    that diff cannot be read, neither (`null`). -/
 private def notesReply (st : State) (id : String) : IO Reply := do
   let some job ← Platform.findJob id | return .error "not found" .notFound
   let notes ← Notes.ofJob job
   -- The diff only when a note of another head needs it.
   let diff ← if notes.any (fun n => n.anchor.isSome && n.headSha != job.headSha) then
       diffText st job else pure none
-  return .json (.mkObj [("items", .arr (notes.map (·.toJson job.headSha (some diff))))])
+  return .json (.mkObj [("items", .arr (notes.map (·.toJson job.headSha diff)))])
 
 /-- The anchor a note's body asks for, checked against `job`'s diff: the lines must be within one
     hunk on their side, and are kept with their text. -/

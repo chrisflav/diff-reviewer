@@ -377,6 +377,8 @@ export interface Job {
    * draft, and the run is never edited, approved or posted (API 1.6.0).
    */
   runFor?: string | null;
+  /** `person` for a review a person started without the agent: never made stale by a push. */
+  startedBy?: string | null;
   /** The agent runs a person started on the job, newest first, at most 20 (API 1.6.0). */
   agentRuns?: AgentRun[];
 }
@@ -394,13 +396,14 @@ export interface AgentRun {
   updatedAt: string;
 }
 
-/** What became of the agent's summary and decision when its run was merged into a draft. */
+/**
+ * The agent's summary and decision a run's merge offered beside the person's: never the draft's
+ * until the person uses them, and approval is refused while the offer stands.
+ */
 export interface AgentSummary {
   run: string;
   decision: Decision;
   body: string;
-  /** Whether they replaced the draft's: only while the person had written neither. */
-  taken: boolean;
   added: number;
   repeats: number;
   dropped: number;
