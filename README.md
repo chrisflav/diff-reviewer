@@ -1266,8 +1266,12 @@ to them or asking for their review, on every registered repository, and whose mo
   file. A change of the author's that touches or adjoins one of the base's is not carried: the
   file is named, with a link to GitHub's comparison, and nothing of it is shown, so that no change
   of the base is ever shown as the author's. A renamed file is compared with its source at each
-  merge base, whether GitHub shows the move as a rename or as a deletion and an addition, so a
+  merge base, the rename one diff shows paired with a deletion and an addition in the other, so a
   change the base made to the source is the base's; the source is no file of its own. A file
+  moved from different sources at the review and now is named, not shown. A move shown as a
+  deletion and an addition in both diffs is git's judgement that it is no rename: where the base
+  changed the deleted file, an added file like it that the author changed since is named, not
+  shown. A file
   deleted at the review and still is not named. The page says when the base was merged in or
   rebased onto, and lists the commits since but the base's, saying so when GitHub listed only the
   newest. Reads: GitHub's compare of `since...head`
