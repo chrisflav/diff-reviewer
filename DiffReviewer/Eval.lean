@@ -1079,7 +1079,7 @@ def categoriesOf (doc : Option Rubric) (prType : Option String) : List String :=
   | some d =>
     let own := d.categoriesFor prType
     if !own.isEmpty || prType.isSome then own
-    else (d.prTypes.flatMap fun t => t.categories.map (·.name)).eraseDups
+    else d.everyCategory.map (·.name)
 
 /-- The categories a judge may file a comment not filed yet under, given `fixed`, the labels of
     its version: the rubric's (`categoriesOf`) and those its judges have fixed already — or, when
@@ -1110,7 +1110,10 @@ def judgeJson (job : Job) (doc : Option Rubric) (stripBody : String → String) 
   let cats := categoriesOf doc review.prType
   let catJson : List Json := match doc with
     | some d =>
-      let all : List Category := d.prTypes.flatMap fun (t : PrType) => t.categories
+      -- The type's categories, its concerns' included, as the review was told them.
+      let all : List Category := match review.prType.bind d.findType? with
+        | some t => d.allCategories t
+        | none => d.everyCategory
       cats.map fun (c : String) => Json.mkObj [("name", Json.str c),
         ("description", ((all.find? fun (k : Category) => k.name == c).map
           fun (k : Category) => k.description).getD "")]
