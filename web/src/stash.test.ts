@@ -159,6 +159,7 @@ describe("repo settings stash", () => {
     trustedReviewers: ["alice"],
     evalShare: 50,
     checkSuggestions: false,
+    reReviewTriggers: ["mention", "reRequest"],
   };
   const edits = {
     repo: "o/n",

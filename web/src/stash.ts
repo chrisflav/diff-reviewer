@@ -18,6 +18,7 @@ import {
 } from "./review";
 import {
   DEFAULT_EVAL_SHARE,
+  DEFAULT_TRIGGERS,
   mergeRepoSettings,
   type RepoConflict,
   type RepoForm,
@@ -250,6 +251,9 @@ function thawForm(j: unknown): (RepoForm & { legacy: boolean }) | null {
   const share = f.evalShare === null ? Number.NaN : f.evalShare;
   if (!legacy && typeof share !== "number") return null;
   if (f.checkSuggestions !== undefined && typeof f.checkSuggestions !== "boolean") return null;
+  const r = f.reReviewTriggers;
+  if (r !== undefined && (!Array.isArray(r) || !r.every((x) => typeof x === "string")))
+    return null;
   return {
     mode: f.mode,
     autoReview: f.autoReview,
@@ -257,6 +261,8 @@ function thawForm(j: unknown): (RepoForm & { legacy: boolean }) | null {
     evalShare: legacy ? DEFAULT_EVAL_SHARE : (share as number),
     // A form kept before the setting was of a server without it: off.
     checkSuggestions: f.checkSuggestions === true,
+    // A form kept before the triggers were a setting: the default, on both sides of an edit.
+    reReviewTriggers: r === undefined ? DEFAULT_TRIGGERS : (r as string[]),
     legacy,
   };
 }

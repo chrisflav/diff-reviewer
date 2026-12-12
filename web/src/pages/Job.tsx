@@ -476,11 +476,11 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     <FormsContext.Provider value={reportForm}>
       <p className="crumbs">
         {reviewJob ? (
-          <Link to="/">Reviews</Link>
+          <Link to="/jobs">Reviews</Link>
         ) : job.kind === "proposal" ? (
-          <Link to="/?kind=proposal">Proposal jobs</Link>
+          <Link to="/jobs?kind=proposal">Proposal jobs</Link>
         ) : (
-          <Link to="/?kind=calibration">Calibration jobs</Link>
+          <Link to="/jobs?kind=calibration">Calibration jobs</Link>
         )}
       </p>
       <h1>

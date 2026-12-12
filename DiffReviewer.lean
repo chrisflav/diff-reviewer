@@ -8,6 +8,8 @@ import DiffReviewer.Oidc
 import DiffReviewer.Diff
 import DiffReviewer.Orchestra
 import DiffReviewer.Workers
+import DiffReviewer.Inbox
+import DiffReviewer.InboxSync
 import DiffReviewer.Agent
 import DiffReviewer.GitHub
 import DiffReviewer.Git

@@ -6,6 +6,8 @@ import DiffReviewer.Workers
 import DiffReviewer.Proposal
 import DiffReviewer.Style
 import DiffReviewer.Oidc
+import DiffReviewer.Inbox
+import DiffReviewer.InboxSync
 
 open Lean (Json)
 open Std.Net
@@ -22,8 +24,9 @@ open Std.Http.Server (Handler)
   * `POST /api/login`, `POST /api/logout`, `GET /api/session`, and with OpenID Connect
     `GET /api/oidc/login` and `GET /api/oidc/callback` — the authentication surface.
   * `/api/v1/…` — the repositories and review jobs, calibration
-    (`/api/v1/repos/{owner}/{name}/calibration/…`) and rubric proposals
-    (`/api/v1/repos/{owner}/{name}/proposals/…`); see `docs/openapi.json`.
+    (`/api/v1/repos/{owner}/{name}/calibration/…`), rubric proposals
+    (`/api/v1/repos/{owner}/{name}/proposals/…`) and the inbox (`/api/v1/inbox`,
+    `/api/v1/pulls/{owner}/{name}/{number}…`); see `docs/openapi.json`.
   * `/api/agent/v1/…` — what a reviewing agent reads and submits, through kleis: of a pull
     request (`…/pulls/{pr}…`) for a review, of the repository and the job
     (`…/proposals/{jobId}`) for a rubric proposal.
@@ -483,8 +486,9 @@ private def parseBody (body : String) : Except String Json :=
     request type of the repository's reviews (a type of its current rubric; `""` for none, the
     agent's pick), which a fan-out needs (`DiffReviewer.Fanout`), and `maxFanout` bounds the
     sub-runs one review fans out to; `incremental` turns incremental re-review on or off, and
-    `checkSuggestions` whether the agent is asked to check its suggestions. All four are kept when
-    left out. `mode` and
+    `checkSuggestions` whether the agent is asked to check its suggestions; `reReviewTriggers`
+    names what puts a pull request back in the inbox's *waiting for me* (`Trigger.ofString?`).
+    All five are kept when left out. `mode` and
     `autoReview` take their defaults when left out, as they always have; `trustedReviewers` keeps
     what it was, so that a client that does not know it cannot wipe it. The style notes are no
     setting: they are the rubrics repository's `<owner>/<name>/style.md`, and `styleNotes` (or
@@ -562,9 +566,25 @@ or be \"\" for none; '{t}' is not one" .badRequest
     | .error _ | .ok .null => pure none
     | .ok (.bool b) => pure (some b)
     | .ok _ => return .error "'checkSuggestions' must be true or false" .badRequest
+  let triggers ← match j.getObjVal? "reReviewTriggers" with
+    | .error _ | .ok .null => pure none
+    | .ok (.arr xs) =>
+      let some names := xs.toList.mapM (·.getStr?.toOption)
+        | return .error "'reReviewTriggers' must be an array of trigger names" .badRequest
+      if names.length > maxTriggers then
+        return .error s!"'reReviewTriggers' names {names.length} triggers; at most {maxTriggers}"
+          .badRequest
+      let mut ts : List Trigger := []
+      for n in names do
+        let some t := Trigger.ofString? n
+          | return .error s!"'{n}' is not a re-review trigger: mention, reRequest, newCommits or \
+labelRemoved:<label>" .badRequest
+        unless ts.contains t do ts := ts ++ [t]
+      pure (some ts)
+    | .ok _ => return .error "'reReviewTriggers' must be an array of trigger names" .badRequest
   match ← Platform.putRepo owner name
       { mode, autoReview, trustedReviewers := trusted, evalShare, prType, maxFanout
-      , incremental, checkSuggestions, expected } with
+      , incremental, checkSuggestions, reReviewTriggers := triggers, expected } with
   | .ok (existed, repo) => return .json repo.toJson (if existed then .ok else .created)
   | .error (.invalid why) => return .error why .badRequest
   | .error (.conflict why) => return .error why .conflict
@@ -934,6 +954,107 @@ job is cancelled" .conflict
         .conflict
     return .json after.toJson
 
+/-! ## The inbox -/
+
+/-- The operator's login, in lower case: whose reviews the inbox follows. -/
+private def operator (st : State) : Option String :=
+  st.services.limits.githubLogin.map String.toLower
+
+/-- The review jobs of `t`'s pull request among `jobs`, newest first, as `jobs` is. -/
+private def jobsOf (jobs : Array Job) (t : Inbox.Tracked) : Array Job :=
+  jobs.filter fun j => j.owner == t.owner && j.name == t.name && j.prNumber == t.number &&
+    j.isReview
+
+/-- `GET /api/v1/inbox`: every pull request of a registered repository the operator is involved
+    in that is open, or was merged or closed in the last `Inbox.recentDays` days, as a row
+    (`Inbox.rowJson`), with how far the sync has got with each repository. Without
+    `DIFF_REVIEWER_GITHUB_LOGIN` it is empty, and says why. -/
+private def inboxReply (st : State) : IO Reply := do
+  let some me := operator st
+    | return .json (.mkObj [("login", .null), ("items", .arr #[]), ("repos", .arr #[]),
+        ("note", "DIFF_REVIEWER_GITHUB_LOGIN is not set: the inbox has nobody's reviews to \
+follow")])
+  let cutoff := isoOfEpoch ((← nowEpoch) - Inbox.recentDays * 86400)
+  let jobs ← Platform.listJobs
+  let mut items := #[]
+  let mut repos := #[]
+  for repo in ← Platform.listRepos do
+    let sync ← Inbox.findSync repo.owner repo.name
+    repos := repos.push (sync.toJson.setObjVal! "reReviewTriggers"
+      (.arr (repo.reReviewTriggers.map (Json.str ·.toString)).toArray))
+    for t in ← Inbox.ofRepo repo.owner repo.name do
+      let state := (Inbox.status me sync.teams repo.reReviewTriggers t).state
+      if state == "none" then continue
+      if t.state != "open" && !t.closedAt.any (· ≥ cutoff) then continue
+      items := items.push (Inbox.rowJson me sync.teams repo.reReviewTriggers (jobsOf jobs t) t)
+  return .json (.mkObj [("login", me), ("items", .arr items), ("repos", .arr repos)])
+
+/-- Answer `k` for pull request `number` of registered repository `owner/name` in the inbox, with
+    the operator's teams in its owner; `404` when it is not there. -/
+private def withTracked (owner name number : String)
+    (k : Repo → List String → Inbox.Tracked → IO Reply) : IO Reply :=
+  withRepo owner name fun repo => do
+    let some n := number.toNat?
+      | return .error s!"'{number}' is not a pull request number" .badRequest
+    let some t ← Inbox.find repo.owner repo.name n
+      | return .error s!"{repo.slug}#{n} is not in the inbox; refresh it to read it from GitHub"
+          .notFound
+    k repo (← Inbox.findSync repo.owner repo.name).teams t
+
+/-- `GET /api/v1/pulls/{owner}/{name}/{number}`: the pull request as its page shows it
+    (`Inbox.pullJson`). -/
+private def pullReply (st : State) (owner name number : String) : IO Reply :=
+  withTracked owner name number fun repo teams t => do
+    let jobs := jobsOf (← Platform.listJobs) t
+    return .json ((Inbox.pullJson ((operator st).getD "") teams repo.reReviewTriggers jobs t)
+      |>.setObjVal! "login" ((operator st).map Json.str |>.getD .null)
+      |>.setObjVal! "reReviewTriggers"
+        (.arr (repo.reReviewTriggers.map (Json.str ·.toString)).toArray))
+
+/-- `GET /api/v1/pulls/{owner}/{name}/{number}/changes`: what changed since the operator's last
+    review — the commit it was of (`since`), the head, how GitHub compares them (`ahead`, or
+    `diverged` after a force-push, when the diff is from their merge base), the commits between
+    and the diff, as GitHub's three-dot compare gives it. `404` when they never reviewed it. -/
+private def changesReply (st : State) (owner name number : String) : IO Reply :=
+  withTracked owner name number fun repo teams t => do
+    let me := (operator st).getD ""
+    let status := Inbox.status me teams repo.reReviewTriggers t
+    let some since := status.lastReview.bind (·.commit)
+      | return .error s!"{t.slug} has no review of yours to compare with" .notFound
+    let some head := t.headSha
+      | return .error s!"{t.slug} has not been read from GitHub yet" .conflict
+    let answer (st_ : String) (commits : Array (String × String)) (diff : String) : Json :=
+      .mkObj [("since", since), ("head", head), ("status", st_),
+              ("commits", .arr (commits.map fun (sha, msg) =>
+                .mkObj [("sha", sha), ("message", msg)])), ("diff", diff)]
+    if since == head then return .json (answer "identical" #[] "")
+    let some gh := st.services.github
+      | return .error Workers.DiffError.unavailable.message .serviceUnavailable
+    let cmp ← match ← gh.compare repo.owner repo.name since head with
+      | .ok c => pure c
+      | .error e =>
+        return .error s!"GitHub could not compare {since} with {head}: {e.message}" .badGateway
+    match ← Workers.fetchDiff st.services repo.owner repo.name since head with
+    | .ok diff => return .json (answer cmp.status cmp.commits diff)
+    | .error (.tooLarge why) => return .error why .payloadTooLarge
+    | .error e => return .error s!"the diff could not be read: {e.message}" .badGateway
+
+/-- `POST /api/v1/pulls/{owner}/{name}/{number}/refresh`: read the pull request from GitHub now,
+    whether or not the inbox has it yet, and answer it as `GET` does. -/
+private def refreshReply (st : State) (owner name number : String) : IO Reply :=
+  withRepo owner name fun repo => do
+    let some n := number.toNat?
+      | return .error s!"'{number}' is not a pull request number" .badRequest
+    unless 1 ≤ n && n ≤ maxPrNumber do
+      return .error s!"'{number}' is not a pull request number" .badRequest
+    let some gh := st.services.github
+      | return .error Workers.DiffError.unavailable.message .serviceUnavailable
+    let some me := operator st
+      | return .error "DIFF_REVIEWER_GITHUB_LOGIN is not set: the inbox follows nobody" .conflict
+    match ← InboxSync.refreshOne gh (st.services.limits.inbox me) repo n with
+    | .ok _ => pullReply st owner name number
+    | .error why => return .error why .badGateway
+
 /-- Every route under `/api/v1/`, with the methods it answers. `DiffReviewerTest.Server` checks
     this against `docs/openapi.json`, so a route without a spec entry fails the suite. -/
 def apiRoutes : Array (String × Array String) :=
@@ -960,7 +1081,11 @@ def apiRoutes : Array (String × Array String) :=
     ("repos/{owner}/{name}/calibration/summary",      #["get"]),
     ("repos/{owner}/{name}/proposals",                #["get", "post"]),
     ("repos/{owner}/{name}/proposals/{id}",           #["get"]),
-    ("repos/{owner}/{name}/proposals/jobs/{jobId}/cancel", #["post"])]
+    ("repos/{owner}/{name}/proposals/jobs/{jobId}/cancel", #["post"]),
+    ("inbox",                                     #["get"]),
+    ("pulls/{owner}/{name}/{number}",             #["get"]),
+    ("pulls/{owner}/{name}/{number}/changes",     #["get"]),
+    ("pulls/{owner}/{name}/{number}/refresh",     #["post"])]
 
 private def apiRoute (st : State) (r : Req) (segs : List String) : IO Reply := do
   match segs, r.method with
@@ -1108,6 +1233,13 @@ import is cancelled"), ("import", i.toJson)]) .conflict
   | ["repos", _, _, "calibration", "samples", _], _ | ["repos", _, _, "calibration", "runs"], _
   | ["repos", _, _, "calibration", "runs", _], _ | ["repos", _, _, "calibration", "summary"], _ =>
     return .error "method not allowed" .methodNotAllowed
+  | ["inbox"], .get => inboxReply st
+  | ["pulls", owner, name, number], .get => pullReply st owner name number
+  | ["pulls", owner, name, number, "changes"], .get => changesReply st owner name number
+  | ["pulls", owner, name, number, "refresh"], .post => refreshReply st owner name number
+  | ["inbox"], _ | ["pulls", _, _, _], _ | ["pulls", _, _, _, "changes"], _
+  | ["pulls", _, _, _, "refresh"], _ =>
+    return .error "method not allowed" .methodNotAllowed
   | ["repos"], _ | ["repos", _, _], _ | ["jobs"], _ | ["jobs", _], _
   | ["jobs", _, "review"], _ | ["jobs", _, "status"], _ | ["jobs", _, "post"], _
   | ["jobs", _, "reconcile"], _ | ["jobs", _, "revisions"], _
@@ -1244,6 +1376,44 @@ inline comment must be on a line of it — and do not repeat a point the earlier
 resolved or not. Say in the summary which of its points the new commits resolve, and which still \
 stand."
 
+/-- The operator's earlier inline comments an agent reviewing `job` reports on
+    (`Inbox.previousComments`), and their ids: those of the threads the operator started on its
+    pull request that are not resolved, as the inbox last read them. None for anything but a
+    review — a calibration job is never told of later reviews — for a sub-run of a category, which
+    leaves them to the general one, and when the inbox does not have the pull request. -/
+private def previousCommentsOf (st : State) (job : Job) (category : Option String) :
+    IO (Array Json × List Nat) := do
+  unless job.isReview && category.isNone do return (#[], [])
+  let some me := operator st | return (#[], [])
+  let some t ← Inbox.find job.owner job.name job.prNumber | return (#[], [])
+  return (Inbox.previousComments me t, Inbox.offeredIds me t)
+
+/-- What the `instructions` of a review shown the operator's earlier comments end with. -/
+def previousCommentsInstructions : String :=
+  "\n\n# The operator's earlier comments\n\n`previousComments` lists the inline comments the \
+operator made in earlier reviews of this pull request that are not resolved on GitHub: where each \
+was, what it said, its `status` (`outdated` when the lines it was on have changed, `replied` when \
+the last word in its thread is somebody else's, `open` otherwise) and the replies. For each, judge \
+whether the code at the head commit addresses it, and report every one in the submission, beside \
+`review`: `\"previousComments\": [{\"id\": <its id>, \"addressed\": true, false or \"partial\", \
+\"note\": \"a sentence or two: what was done, or what is still missing\"}]`. Do not raise these \
+points again as comments of your own."
+
+/-- The assessments of `previousComments` in submission `j` of `job`'s review, checked against
+    the comments `agent show` offers (`Inbox.assessmentsOfJson`), as the job stores them; none
+    when it has none. -/
+private def assessmentsOf (st : State) (job : Job) (category : Option String) (j : Json) :
+    IO (Except String (Option String)) := do
+  match j.getObjVal? "previousComments" with
+  | .error _ | .ok .null => return .ok none
+  | .ok v =>
+    if category.isSome then
+      return .error s!"'previousComments': this review covers the category '{category.getD ""}' \
+only; the general review reports on the earlier comments"
+    let (_, offered) ← previousCommentsOf st job none
+    return (Inbox.assessmentsOfJson v offered).map fun as_ =>
+      some (Json.arr (as_.map (·.toJson))).compress
+
 private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
     (examples : Array Style.Example) (checkSuggestions := false) : Json :=
   let doc := rubric.rubric
@@ -1309,6 +1479,12 @@ submit with `prType` `{t}`.")
     a.setObjVal! "incremental" incremental
       |>.setObjVal! "instructions"
         (instructions ++ incrementalInstructions (j.incrementalSince.getD ""))
+  let (previous, _) ← previousCommentsOf st job (scope.bind (·.category.map (·.name)))
+  let answer (j : Job) : Json :=
+    let a := (answer j).setObjVal! "previousComments" (.arr previous)
+    if previous.isEmpty then a else
+    let instructions := (a.getObjValAs? String "instructions").toOption.getD ""
+    a.setObjVal! "instructions" (instructions ++ previousCommentsInstructions)
   if let some (s, n) := named then
     if s.status == "queued" && n == s.attempts then
       let _ ← Fanout.update s.id fun _ cur => do
@@ -1441,6 +1617,9 @@ give every comment the category '{c}'" .badRequest
       return .error s!"'review': {e}" .badRequest
   if let .error e ← Workers.checkDiffs st.services job review then
     return .error s!"'review': {e}" .badRequest
+  let assessments ← match ← assessmentsOf st job sub.category j with
+    | .ok a => pure a
+    | .error e => return .error e .badRequest
   let review ← review.assignIds
   let headSha := headSha.toLower
   let submitted ← Fanout.update sub.id fun j cur => do
@@ -1459,6 +1638,9 @@ give every comment the category '{c}'" .badRequest
   let done ← match submitted with
     | .ok d => pure d
     | .error why => return .error why .conflict
+  -- What the general sub-run said of the earlier comments is the job's: the merge carries reviews.
+  if let some raw := assessments then
+    let _ ← Platform.setPreviousComments job.id raw
   -- A run given up on submitted after all: the run that replaced it, as the row now holds it, is
   -- not wanted.
   if attempt < done.attempts then
@@ -1516,6 +1698,9 @@ private def agentSubmit (st : State) (job : Job) (sub : Option (Fanout.SubRun ×
   -- since its previous review; the agent is told now, while it can still fix it.
   if let .error e ← Workers.checkDiffs st.services job review then
     return .error s!"'review': {e}" .badRequest
+  let assessments ← match ← assessmentsOf st job none j with
+    | .ok a => pure a
+    | .error e => return .error e .badRequest
   -- An incremental re-review's draft names the review it follows up, for a person to read.
   let review ← Workers.followUp job (← review.assignIds)
   let headSha := headSha.toLower
@@ -1526,7 +1711,8 @@ show` first")
     unless j.headSha == some headSha do
       throw (.conflict s!"the review is of {headSha}, but job {j.id} is of \
 {j.headSha.getD "no commit"}")
-    return { j.setReview review with statusRaw := JobStatus.draft.toString, prType, error := none }
+    return { j.setReview review with statusRaw := JobStatus.draft.toString, prType, error := none
+                                     previousCommentsRaw := assessments <|> j.previousCommentsRaw }
   let job ← match drafted with
     | .ok j => pure j
     | .error e => return updateReply (.error e)
