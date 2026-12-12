@@ -550,6 +550,63 @@ def notesOnDoneJobsAndUnreadDiffs : Test := withTempDb do
     ++ checkEq (anchorOf.map (·.getObjValD "outdated")) (some .null)
         "its diff unread, the anchor is not called outdated"
 
+/-- An agent run outlives a push on an `autoReview` repository, as the draft it is for does: a run
+    queued at `headA` is still queued after the pull request moves on to `headB`, and its review
+    goes into the draft. -/
+def aRunOutlivesAPush : Test := withTempDb do
+  let (svc, st, _, gh) ← setUp "{\"mode\": \"staged\", \"autoReview\": true}"
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let started ← route st (req .post s!"/api/v1/jobs/{id}/runs"
+    s!"\{\"version\": {versionOf opened}}")
+  let run := (field started "id").getD ""
+  Workers.queuePending svc
+  gh.pulls.set #[pull7 headB]
+  Workers.discover svc
+  let some after ← Platform.findJob run | return #["the run is gone"]
+  let shown ← route st (asRun run .get "")
+  let done ← route st (asRun run .post "/review"
+    (submission headA (review "comment" "Looks fine." [comment 4 "Name w better."])))
+  Workers.tick svc
+  let draft ← route st (req .get s!"/api/v1/jobs/{id}")
+  return checkStatus started 201 "a run started at headA"
+    ++ checkEq after.statusRaw "queued" "still queued after the push to headB"
+    ++ check after.error.isNone "with no error"
+    ++ checkStatus shown 200 "shown to its agent"
+    ++ checkStatus done 200 "its review taken"
+    ++ check ((commentsOf draft).any fun c =>
+        (c.getObjValAs? String "body").toOption == some "Name w better.")
+        "and merged into the person's draft"
+
+/-- A run of a person's draft at a head neither supersedes the platform's own review of that head
+    nor is superseded by it: the platform's job, queued before the run was started, is still shown
+    to its agent and takes its review. -/
+def aRunLeavesThePlatformsJob : Test := withTempDb do
+  let (svc, st, _, _) ← setUp "{\"mode\": \"staged\", \"autoReview\": true}"
+  Workers.discover svc
+  Workers.queuePending svc
+  let some platform := (← Platform.jobsOfPull "acme" "widgets" 7).find? fun j =>
+      j.headSha == some headA && !j.byPerson && !j.isRun
+    | return #["discovery made no job"]
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let started ← route st (req .post s!"/api/v1/jobs/{id}/runs"
+    s!"\{\"version\": {versionOf opened}}")
+  let run := (field started "id").getD ""
+  Workers.queuePending svc
+  let shown ← route st (asRun platform.id .get "")
+  let runShown ← route st (asRun run .get "")
+  let done ← route st (asRun platform.id .post "/review" (submission headA fine))
+  let runDone ← route st (asRun run .post "/review" (submission headA fine))
+  return checkEq platform.statusRaw "queued" "the platform's job queued"
+    ++ checkStatus opened 201 "a person's review of the same head"
+    ++ check (field opened "id" != some platform.id) "a job of its own"
+    ++ checkStatus started 201 "a run started on it"
+    ++ checkStatus shown 200 "the platform's job is still shown to its agent"
+    ++ checkStatus runShown 200 "and the run to its"
+    ++ checkStatus done 200 "the platform's job takes its review"
+    ++ checkStatus runDone 200 "and the run its"
+
 def all : List (String × Test) :=
   [("aPersonReviewsWithoutTheAgent", aPersonReviewsWithoutTheAgent),
    ("theMergeKeepsThePersons", theMergeKeepsThePersons),
@@ -561,6 +618,8 @@ def all : List (String × Test) :=
    ("personEditsFollowTheRun", personEditsFollowTheRun),
    ("aPersonsDraftOutlivesAPush", aPersonsDraftOutlivesAPush),
    ("runsFailAndAreCapped", runsFailAndAreCapped),
-   ("notesOnDoneJobsAndUnreadDiffs", notesOnDoneJobsAndUnreadDiffs)]
+   ("notesOnDoneJobsAndUnreadDiffs", notesOnDoneJobsAndUnreadDiffs),
+   ("aRunOutlivesAPush", aRunOutlivesAPush),
+   ("aRunLeavesThePlatformsJob", aRunLeavesThePlatformsJob)]
 
 end DiffReviewerTest.Runs

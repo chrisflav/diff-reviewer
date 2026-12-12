@@ -1471,8 +1471,11 @@ the prompt gives it)" .badRequest)
   let some j := active.find? (·.id == id)
     | return .error (Reply.error s!"job {id} is not a review of {owner}/{name}#{pr} being run"
         .notFound)
-  -- Made later, to the second: two jobs made in one second are both answered.
-  if let some newer := active.find? fun k => k.headSha == j.headSha && k.createdAt > j.createdAt
+  -- Made later, to the second: two jobs made in one second are both answered. Only within a
+  -- lineage: a person's agent run (`runFor`) of a draft at this head neither supersedes the
+  -- platform's own review of it nor is superseded by one.
+  if let some newer := active.find? fun k =>
+      k.headSha == j.headSha && k.runFor == j.runFor && k.createdAt > j.createdAt
   then
     return .error (Reply.error s!"job {id} has been superseded by job {newer.id}, a newer review \
 of the same commit; it is not run" .conflict)

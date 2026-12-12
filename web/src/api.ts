@@ -401,6 +401,11 @@ export interface AgentRun {
  * until the person uses them, and approval is refused while the offer stands.
  */
 export interface AgentSummary {
+  /**
+   * Whether the offer reads as one. One that does not is still an offer, as the server counts
+   * it: the draft is not approved while it stands, and the person can only set it aside.
+   */
+  readable: boolean;
   run: string;
   decision: Decision;
   body: string;
@@ -538,6 +543,10 @@ export interface InboxJob {
   createdAt: string;
   updatedAt: string;
   postedUrl: string | null;
+  /** `person` for a review a person started (API 1.7.0). */
+  startedBy?: string | null;
+  /** For an agent run, the job it ran for (API 1.7.0). */
+  runFor?: string | null;
 }
 
 /** How far the inbox's sync has got with one repository. */

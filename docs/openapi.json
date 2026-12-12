@@ -2950,7 +2950,8 @@
                           "type": "array",
                           "items": {
                             "type": "object"
-                          }
+                          },
+                          "description": "Its review jobs, newest first: `id`, `status`, `kind`, `headSha`, `createdAt`, `updatedAt`, `postedUrl`, and (API 1.7.0) `startedBy` and `runFor`, as a job has them."
                         },
                         "truncated": {
                           "type": "boolean"

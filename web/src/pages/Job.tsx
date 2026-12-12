@@ -1313,6 +1313,22 @@ function AgentSummaryBox({
   const s = agentSummaryOf(review);
   if (s === null) return null;
   const setAside = () => modify((r) => withoutSummary(r));
+  if (!s.readable)
+    return (
+      <section className="agent-summary" aria-label="The agent's summary">
+        <p className="small-text">
+          An agent run offered a summary and decision this page cannot read. The review is
+          approved once you have set it aside.
+        </p>
+        {editable && (
+          <div className="actions">
+            <button type="button" className="ghost" onClick={setAside}>
+              Set it aside
+            </button>
+          </div>
+        )}
+      </section>
+    );
   return (
     <section className="agent-summary" aria-label="The agent's summary">
       <p className="small-text">

@@ -89,17 +89,21 @@ export function proposalCount(r: Pick<Review, "comments">): number {
 
 const decisions: Decision[] = ["comment", "approve", "request_changes"];
 
-/** The agent's summary a merge left in review `r`, when it is there and reads as one. */
+/**
+ * The agent's summary a merge left in review `r`, when it is there: as the server counts it, any
+ * value under the key is an offer standing, one that does not read as a summary `readable: false`.
+ */
 export function agentSummaryOf(r: Record<string, unknown>): AgentSummary | null {
+  if (!(SUMMARY in r)) return null;
   const s = r[SUMMARY];
-  if (typeof s !== "object" || s === null) return null;
-  const o = s as Record<string, unknown>;
-  if (typeof o.body !== "string" || !decisions.includes(o.decision as Decision)) return null;
+  const o = typeof s === "object" && s !== null ? (s as Record<string, unknown>) : {};
   const n = (k: string) => (typeof o[k] === "number" ? (o[k] as number) : 0);
+  const readable = typeof o.body === "string" && decisions.includes(o.decision as Decision);
   return {
+    readable,
     run: typeof o.run === "string" ? o.run : "",
-    decision: o.decision as Decision,
-    body: o.body,
+    decision: readable ? (o.decision as Decision) : "comment",
+    body: readable ? (o.body as string) : "",
     added: n("added"),
     repeats: n("repeats"),
     dropped: n("dropped"),

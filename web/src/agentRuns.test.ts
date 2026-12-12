@@ -138,6 +138,7 @@ describe("the agent's proposals", () => {
       },
     };
     expect(agentSummaryOf(r)).toEqual({
+      readable: true,
       run: "r1",
       decision: "approve",
       body: "Theirs.",
@@ -145,8 +146,15 @@ describe("the agent's proposals", () => {
       repeats: 1,
       dropped: 0,
     });
-    expect(agentSummaryOf({ agentSummary: { body: 1 } })).toBeNull();
-    expect(agentSummaryOf({ agentSummary: { body: "x", decision: "merge" } })).toBeNull();
+    // As the server counts it: an offer that does not read is still one, to be set aside.
+    expect(agentSummaryOf({ agentSummary: { body: 1 } })?.readable).toBe(false);
+    expect(agentSummaryOf({ agentSummary: { body: "x", decision: "merge" } })).toMatchObject({
+      readable: false,
+      decision: "comment",
+      body: "",
+    });
+    expect(agentSummaryOf({ agentSummary: null })?.readable).toBe(false);
+    expect(agentSummaryOf({ agentSummary: "Theirs." })?.readable).toBe(false);
     expect(agentSummaryOf({})).toBeNull();
     expect("agentSummary" in withoutSummary(r)).toBe(false);
     expect(withoutSummary(r).body).toBe("Mine.");

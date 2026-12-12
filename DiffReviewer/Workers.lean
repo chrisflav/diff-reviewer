@@ -1145,6 +1145,9 @@ heads wait"
             s.log s!"new job {job.id} for {repo.slug}#{p.number} at {p.headSha}"
         for old in jobs do
           refreshLabels s old p
+          -- An agent run is its job's: it goes into that job's draft at the head it was started
+          -- at, which the person may still post, so a push does not retire it.
+          if old.isRun then continue
           let some sha := old.headSha | continue
           if sha == p.headSha then continue
           unless old.status?.any (supersedable.contains ·) do continue

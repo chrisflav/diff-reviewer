@@ -26,7 +26,7 @@ import {
   threadsByReview,
   type ReviewGroup,
 } from "../inbox";
-import { pullUrl } from "../pull";
+import { ownReviews, pullUrl } from "../pull";
 import { placeComments } from "../review";
 import { useLoad } from "../useLoad";
 
@@ -127,9 +127,8 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
     );
 
   const ci = ciOf(pull.ci);
-  const liveJob = pull.jobs.find((j) =>
-    ["pending", "queued", "running", "draft", "approved"].includes(j.status),
-  );
+  const own = ownReviews(pull.jobs, pull.headSha);
+  const liveJob = own.current ?? undefined;
 
   return (
     <>
@@ -253,6 +252,21 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
           {busy === "refresh" ? "Reading…" : "Read from GitHub now"}
         </button>
       </p>
+      {own.earlier.length > 0 && (
+        <p className="mute small-text">
+          Earlier review{own.earlier.length === 1 ? "" : "s"}, of a head the pull request has
+          left:{" "}
+          {own.earlier.map((j, i) => (
+            <span key={j.id}>
+              {i > 0 && ", "}
+              <Link to={`/jobs/${encodeURIComponent(j.id)}`}>
+                {j.status} at{" "}
+                <span className="data">{(j.headSha ?? "?").slice(0, 10)}</span>
+              </Link>
+            </span>
+          ))}
+        </p>
+      )}
 
       <h2 id="threads-h">Your comments</h2>
       {groups.length === 0 ? (
