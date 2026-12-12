@@ -56,7 +56,7 @@ export function PostActionsEditor({
       <>
         <h2 id="actions-h">After a review is posted</h2>
         <p className="mute">
-          The server does not have post-review actions (API 1.7.0).
+          The server does not have post-review actions (API 1.8.0).
         </p>
       </>
     );

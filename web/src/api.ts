@@ -79,7 +79,7 @@ export interface Repo {
    * `mention`, `reRequest`, `newCommits`, `labelRemoved:<label>`. Absent before API 1.5.0.
    */
   reReviewTriggers?: string[];
-  /** What may be done on a pull request once its review is posted, in order (API 1.7.0). */
+  /** What may be done on a pull request once its review is posted, in order (API 1.8.0). */
   postActions?: PostAction[];
   /** Incremented by every write of the settings; sent back to have a stale write refused (409). */
   version: number;
@@ -385,13 +385,13 @@ export interface Job {
   startedBy?: string | null;
   /** The agent runs a person started on the job, newest first, at most 20 (API 1.7.0). */
   agentRuns?: AgentRun[];
-  /** The post-review actions its approval picked, in the order they run (API 1.7.0). */
+  /** The post-review actions its approval picked, in the order they run (API 1.8.0). */
   postActions?: PostActionRun[];
 }
 
 /**
  * What a repository may do on a pull request once its review is posted, picked at approval
- * (API 1.7.0). A comment is posted with the job's hidden marker after its text.
+ * (API 1.8.0). A comment is posted with the job's hidden marker after its text.
  */
 export interface PostAction {
   /** Unique in the list, `[a-z0-9-]{1,40}`: what an approval picks it by. */
@@ -1212,7 +1212,7 @@ export const api = {
             })),
           }),
     }),
-  /** Run a posted job's post-review actions that are not done (API 1.7.0). */
+  /** Run a posted job's post-review actions that are not done (API 1.8.0). */
   runPostActions: (id: string, version: number) =>
     request<Job>("POST", `/api/v1/jobs/${seg(id)}/actions`, { version }),
   /** Settle a post whose outcome is unknown, without posting (`POST /api/v1/jobs/{id}/reconcile`). */

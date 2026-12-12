@@ -1,7 +1,7 @@
 import type { Decision, PostAction, PostActionRun } from "./api";
 
 /**
- * Post-review actions (API 1.7.0): what a repository may do on a pull request once its review is
+ * Post-review actions (API 1.8.0): what a repository may do on a pull request once its review is
  * posted, the checks of its list, which mirror `PostActions.Action.ofJson` in Lean, and what the
  * approval shows of each. Pure functions only.
  */
