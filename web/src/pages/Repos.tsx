@@ -151,6 +151,12 @@ export function ReposPage({ onUnauthorized }: { onUnauthorized: () => void }) {
                         Calibration
                       </Link>
                       <Link
+                        to={`${repoPath(r.owner, r.name)}/eval`}
+                        aria-label={`Evaluation of ${r.owner}/${r.name}`}
+                      >
+                        Evaluation
+                      </Link>
+                      <Link
                         to={`${repoPath(r.owner, r.name)}/proposals`}
                         aria-label={`Rubric proposals of ${r.owner}/${r.name}`}
                       >

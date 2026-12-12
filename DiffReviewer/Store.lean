@@ -670,6 +670,126 @@ structure NoteRow where
   deleted_at : Option String
   deriving Repr
 
+/-- What the eval set's deterministic pre-filter found of one calibration sample (`0016`):
+    `DiffReviewer.EvalFilter`'s assessment, read from the sample and the size of its diff. Made
+    by the workers, a few samples a pass, and made again when the sample or the filter changes. -/
+@[model (dbName := "eval_candidate") (primaryKey := ["sample_id"]) reviewdb]
+structure EvalCandidateRow where
+  sample_id : String
+  owner : String
+  name : String
+  /-- `EvalFilter.Assessment.toJson`, compressed. -/
+  assessment : String
+  /-- Whether it passed, and its rank among those that did. -/
+  passed : Bool
+  score : Int
+  /-- The filter's version, and the sample's `updated_at`, when it was assessed. -/
+  filter_version : Int
+  sample_updated_at : String
+  assessed_at : String
+  /-- Why its diff could not be read, when it could not; it is tried again later. -/
+  error : Option String
+  deriving Repr
+
+/-- One sample of a repository's eval set, proposed by the curator or added by a person, and what
+    a person decided of it (`0016`). Only `accepted` items go into a frozen version. -/
+@[model (dbName := "eval_item") (primaryKey := ["id"]) reviewdb]
+structure EvalItemRow where
+  id : String
+  owner : String
+  name : String
+  sample_id : String
+  /-- `proposed`, `accepted` or `rejected`. -/
+  status : String
+  /-- `curator` or `operator`. -/
+  source : String
+  /-- The curation job that proposed it, if one did. -/
+  curation_job : Option String
+  rationale : String
+  /-- The curator's estimate of its review potential, 0 to 100. -/
+  potential : Option Int
+  /-- What makes it one of a diverse set, as a JSON object: area, PR type, size and the rest. -/
+  facets : String
+  created_at : String
+  decided_at : Option String
+  deriving Repr
+
+/-- One frozen version of a repository's eval set (`0016`): the accepted samples, with what each
+    sample's human review said when it was frozen, so that later imports merged into a sample do
+    not move what runs of this version are judged by. Never changed once written. -/
+@[model (dbName := "eval_version") (primaryKey := ["owner", "name", "version"]) reviewdb]
+structure EvalVersionRow where
+  owner : String
+  name : String
+  version : Int
+  /-- A JSON array of `Eval.FrozenItem.toJson`. -/
+  items : String
+  note : String
+  created_at : String
+  deriving Repr
+
+/-- What a curator job was given (`0016`): the candidates it reads and how many picks are asked
+    for. -/
+@[model (dbName := "eval_curation") (primaryKey := ["job_id"]) reviewdb]
+structure EvalCurationRow where
+  job_id : String
+  owner : String
+  name : String
+  /-- A JSON array of sample ids. -/
+  candidate_ids : String
+  target : Int
+  created_at : String
+  /-- The curator's summary of its picks, once it has submitted. -/
+  summary : Option String
+  deriving Repr
+
+/-- An eval run (`0016`): one frozen version of the set, reviewed by one commit of the rubrics
+    repository — its calibration jobs carry the run's id as their `run_id` — and judged. -/
+@[model (dbName := "eval_run") (primaryKey := ["id"]) reviewdb]
+structure EvalRunRow where
+  id : String
+  owner : String
+  name : String
+  set_version : Int
+  /-- The commit of the rubrics repository its reviews are pinned to; `""` for none. -/
+  rubric_sha : String
+  /-- A JSON array of sample ids, in the version's order. -/
+  sample_ids : String
+  label : String
+  created_at : String
+  deriving Repr
+
+/-- One sample's result in an eval run (`0016`): its review job, its judge job once the review is
+    in, and the judge's verdicts once submitted. -/
+@[model (dbName := "eval_result") (primaryKey := ["run_id", "sample_id"]) reviewdb]
+structure EvalResultRow where
+  run_id : String
+  sample_id : String
+  owner : String
+  name : String
+  review_job : String
+  judge_job : Option String
+  /-- `EvalJudge.Judgement.toJson`, compressed, once the judge has submitted. -/
+  judgement : Option String
+  /-- What the leak check found (`EvalJudge.leakOf`), as JSON, once judged. -/
+  leak : Option String
+  judged_at : Option String
+  /-- Why no judge job could be made yet (the day's cap), until one is. -/
+  error : Option String
+  deriving Repr
+
+/-- One eval job's claim on its repository's daily cap of eval jobs (`0016`), apart from
+    calibration's: each review and judge job of a run, the curator, a run again, and the
+    sub-runs a review fans out to. -/
+@[model (dbName := "eval_charge") (primaryKey := ["id"]) reviewdb]
+structure EvalChargeRow where
+  id : String
+  owner : String
+  name : String
+  job_id : String
+  charged_at : String
+  deriving Repr
+
 /-- Calibration's jobs are found by their kind, among every review the platform has made. -/
 def jobKindIndex : TableIndex String :=
   { name := "idx_review_job_kind", keys := [{ column := "kind" }] }
@@ -1175,11 +1295,98 @@ def migration0015 : Db.Migration.Migration where
     .addColumn "review_job" "post_actions" { type := .text, nullable := true }
   ]
 
+/-- `0016_eval`: the eval set — what the pre-filter found of each sample, the items the curator
+    proposed and a person decided, the frozen versions, what each curator job was given — and eval
+    runs, their per-sample results and their charges on a daily cap of their own. New tables
+    only. -/
+def migration0016 : Db.Migration.Migration where
+  name := "0016_eval"
+  steps := [
+    .createTable "eval_candidate"
+      { columns := .ofList
+          [("sample_id", { type := .text, nullable := false }),
+           ("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("assessment", { type := .text, nullable := false }),
+           ("passed", { type := .bool, nullable := false }),
+           ("score", { type := .int, nullable := false }),
+           ("filter_version", { type := .int, nullable := false }),
+           ("sample_updated_at", { type := .text, nullable := false }),
+           ("assessed_at", { type := .text, nullable := false }),
+           ("error", { type := .text, nullable := true })],
+        primaryKey := ["sample_id"] },
+    .createTable "eval_item"
+      { columns := .ofList
+          [("id", { type := .text, nullable := false }),
+           ("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("sample_id", { type := .text, nullable := false }),
+           ("status", { type := .text, nullable := false }),
+           ("source", { type := .text, nullable := false }),
+           ("curation_job", { type := .text, nullable := true }),
+           ("rationale", { type := .text, nullable := false }),
+           ("potential", { type := .int, nullable := true }),
+           ("facets", { type := .text, nullable := false }),
+           ("created_at", { type := .text, nullable := false }),
+           ("decided_at", { type := .text, nullable := true })],
+        primaryKey := ["id"] },
+    .createTable "eval_version"
+      { columns := .ofList
+          [("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("version", { type := .int, nullable := false }),
+           ("items", { type := .text, nullable := false }),
+           ("note", { type := .text, nullable := false }),
+           ("created_at", { type := .text, nullable := false })],
+        primaryKey := ["owner", "name", "version"] },
+    .createTable "eval_curation"
+      { columns := .ofList
+          [("job_id", { type := .text, nullable := false }),
+           ("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("candidate_ids", { type := .text, nullable := false }),
+           ("target", { type := .int, nullable := false }),
+           ("created_at", { type := .text, nullable := false }),
+           ("summary", { type := .text, nullable := true })],
+        primaryKey := ["job_id"] },
+    .createTable "eval_run"
+      { columns := .ofList
+          [("id", { type := .text, nullable := false }),
+           ("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("set_version", { type := .int, nullable := false }),
+           ("rubric_sha", { type := .text, nullable := false }),
+           ("sample_ids", { type := .text, nullable := false }),
+           ("label", { type := .text, nullable := false }),
+           ("created_at", { type := .text, nullable := false })],
+        primaryKey := ["id"] },
+    .createTable "eval_result"
+      { columns := .ofList
+          [("run_id", { type := .text, nullable := false }),
+           ("sample_id", { type := .text, nullable := false }),
+           ("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("review_job", { type := .text, nullable := false }),
+           ("judge_job", { type := .text, nullable := true }),
+           ("judgement", { type := .text, nullable := true }),
+           ("leak", { type := .text, nullable := true }),
+           ("judged_at", { type := .text, nullable := true }),
+           ("error", { type := .text, nullable := true })],
+        primaryKey := ["run_id", "sample_id"] },
+    .createTable "eval_charge"
+      { columns := .ofList
+          [("id", { type := .text, nullable := false }),
+           ("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("job_id", { type := .text, nullable := false }),
+           ("charged_at", { type := .text, nullable := false })],
+        primaryKey := ["id"] }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
-   migration0013, migration0014, migration0015]
+   migration0013, migration0014, migration0015, migration0016]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

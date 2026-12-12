@@ -1,0 +1,119 @@
+import { describe, expect, it } from "vitest";
+import type { EvalCompare, EvalEstimate, EvalFlip } from "./api";
+import {
+  candidateFacts,
+  costLine,
+  deltaText,
+  flipsBySample,
+  recallDelta,
+  recallOf,
+  verdictClass,
+} from "./eval";
+
+describe("recallOf", () => {
+  it("counts a partly caught comment as a half", () => {
+    const r = recallOf({ comments: 4, caught: 1, partial: 1, missed: 2, recall: 0.375 });
+    expect(r.percent).toBe("37.5%");
+    expect(r.detail).toBe("1 caught, 1 partly, 2 missed of 4");
+    expect(r.few).toBe(true);
+  });
+
+  it("works it out when the server gave none", () => {
+    expect(recallOf({ comments: 2, caught: 1, partial: 0, missed: 1, recall: undefined as never })
+      .percent).toBe("50%");
+  });
+
+  it("has nothing to show with no comments", () => {
+    const r = recallOf({ comments: 0, caught: 0, partial: 0, missed: 0, recall: null });
+    expect(r.percent).toBe("—");
+    expect(r.few).toBe(false);
+  });
+});
+
+const estimate: EvalEstimate = {
+  version: 1,
+  samples: 30,
+  fanoutWeight: 1,
+  reviewRuns: 30,
+  judgeRuns: 30,
+  agentRuns: 60,
+  chargedToday: 10,
+  cap: 100,
+  left: 90,
+  fits: true,
+  rubricSha: null,
+};
+
+describe("costLine", () => {
+  it("says what a run costs", () => {
+    expect(costLine(estimate)).toBe(
+      "30 samples × (1 review + 1 judge) = 60 agent runs; 10 of 100 charged in the last 24 hours.",
+    );
+  });
+
+  it("says when it does not fit", () => {
+    const e = { ...estimate, fanoutWeight: 3, agentRuns: 120, fits: false };
+    expect(costLine(e)).toBe(
+      "30 samples × (3 review sub-runs + 1 judge) = 120 agent runs: more than the 90 left (10 of 100 charged in the last 24 hours).",
+    );
+  });
+});
+
+describe("candidateFacts", () => {
+  it("puts a candidate in a line", () => {
+    expect(
+      candidateFacts({
+        version: 1,
+        passed: true,
+        score: 20,
+        reasons: [],
+        kept: 8,
+        substantive: 6,
+        trivial: 1,
+        external: 0,
+        commands: 0,
+        thanks: 1,
+        suggestions: 2,
+        topics: ["generality", "api"],
+        substantiveIds: [],
+        lines: 119,
+        area: "Mathlib/RingTheory",
+      }),
+    ).toBe("6 substantive of 8 · 119 lines · Mathlib/RingTheory · generality, api");
+    expect(candidateFacts(null)).toBe("");
+  });
+});
+
+describe("verdicts", () => {
+  it("are shown by how they went", () => {
+    expect(verdictClass("caught")).toBe("agree");
+    expect(verdictClass("partial")).toBe("warn");
+    expect(verdictClass("wrong")).toBe("disagree");
+    expect(verdictClass(null)).toBe("mute");
+  });
+});
+
+describe("comparisons", () => {
+  const flip = (sampleId: string, commentId: number, direction: "up" | "down"): EvalFlip => ({
+    sampleId,
+    commentId,
+    a: direction === "up" ? "missed" : "caught",
+    b: direction === "up" ? "caught" : "missed",
+    direction,
+  });
+
+  it("put the samples that went down first", () => {
+    const c = { flips: [flip("a", 1, "up"), flip("b", 2, "down"), flip("a", 3, "up")] };
+    expect(flipsBySample(c as EvalCompare).map(([s, fs]) => [s, fs.length])).toEqual([
+      ["b", 1],
+      ["a", 2],
+    ]);
+  });
+
+  it("say the change in points", () => {
+    expect(deltaText(recallDelta(0.5, 0.625))).toBe("+12.5");
+    expect(deltaText(recallDelta(0.5, 0.47))).toBe("−3");
+    expect(deltaText(recallDelta(0.5, 0.5))).toBe("0");
+    expect(deltaText(recallDelta(null, 0.5))).toBe("—");
+  });
+});

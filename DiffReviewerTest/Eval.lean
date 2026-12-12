@@ -1,0 +1,454 @@
+import DiffReviewerTest.Calibration
+
+open Lean (Json)
+open DiffReviewer
+open DiffReviewer.Server
+open DiffReviewerTest.Server
+open DiffReviewerTest.Workers (FakeOrchestra agentReq routeAgent submission base)
+open DiffReviewerTest.Calibration
+
+namespace DiffReviewerTest.Eval
+
+/-! ## The pre-filter -/
+
+private def hc (id : Nat) (body : String) (line : Nat := 5) : Score.HumanComment :=
+  { id, path := "Mathlib/Algebra/Foo.lean", startLine := line, line, body }
+
+private def generality : String :=
+  "This assumption is unnecessary: the lemma holds more generally, for any commutative ring."
+
+private def duplicate : String :=
+  "We already have this in Mathlib as `Finset.sum_comm`; this is a duplicate of it."
+
+private def stats (lines : Nat) (files : Nat := 1) : EvalFilter.DiffStats :=
+  { files, additions := lines, deletions := 0
+  , perFile := (List.range files).map fun i =>
+      (if i == 0 then "Mathlib/Algebra/Foo.lean" else s!"Mathlib/Other/F{i}.lean", lines / files) }
+
+private def input (comments : List Score.HumanComment) (lines : Nat := 40)
+    (scope := "full") (files := 1) : EvalFilter.Input :=
+  { state := "CHANGES_REQUESTED", body := "A few points.", comments, scope, dropped := 0
+  , diff := stats lines files }
+
+/-- The pre-filter keeps reviews of substance on a diff of a size one can review, and turns down
+    the rest, saying why. -/
+def thePreFilterPrefersSubstance : Test := do
+  let good := EvalFilter.assess (input [hc 1 generality, hc 2 duplicate, hc 3 "typo"])
+  let thin := EvalFilter.assess (input [hc 1 generality, hc 3 "typo", hc 4 "Thanks!"])
+  let elsewhere := EvalFilter.assess (input [hc 1 generality, hc 2 duplicate,
+    hc 3 "As discussed on Zulip, see #12345.", hc 4 "See the other PR, #23456, for this.",
+    hc 5 "This was discussed on zulip: https://leanprover.zulipchat.com/x"])
+  let huge := EvalFilter.assess (input [hc 1 generality, hc 2 duplicate] (lines := 2000))
+  let tiny := EvalFilter.assess (input [hc 1 generality, hc 2 duplicate] (lines := 2))
+  let wide := EvalFilter.assess (input [hc 1 generality, hc 2 duplicate] (files := 30))
+  let decision := EvalFilter.assess (input [] (scope := "decision"))
+  let commands := EvalFilter.assess (input [hc 1 generality, hc 2 duplicate, hc 3 "typo",
+    hc 4 "bors r+"])
+  let d := EvalFilter.statsOf
+    "diff --git a/A.lean b/A.lean\n--- a/A.lean\n+++ b/A.lean\n@@ -1,2 +1,3 @@\n-a\n+b\n+c\n\
+diff --git a/B/C/D.lean b/B/C/D.lean\n--- a/B/C/D.lean\n+++ b/B/C/D.lean\n@@ -1 +1,4 @@\n+x\n+y\n\
++z\n+w\n"
+  return check good.passed s!"two substantive comments pass: {good.reasons}"
+    ++ checkEq good.substantive 2 "both counted"
+    ++ checkEq good.trivial 1 "the typo is not"
+    ++ check (good.topics.contains "generality" && good.topics.contains "duplication")
+      s!"the topics: {good.topics}"
+    ++ checkEq good.substantiveIds [1, 2] "which ones"
+    ++ check (!thin.passed) "one substantive comment is too thin"
+    ++ check (!elsewhere.passed) "a review that points elsewhere"
+    ++ check (elsewhere.external ≥ 3) s!"its pointers counted: {elsewhere.external}"
+    ++ check (!huge.passed && !tiny.passed && !wide.passed) "a diff too big, too small, too wide"
+    ++ check (!decision.passed) "a decision with no comments"
+    ++ checkEq commands.commands 1 "a bors command is counted"
+    ++ check (commands.score < good.score) "and ranks lower"
+    ++ check (!good.reasons.isEmpty || good.passed) "reasons are given when it fails"
+    ++ check (huge.reasons.any fun r => (r.splitOn "800").length > 1)
+      s!"and say why: {huge.reasons}"
+    ++ checkEq (d.files, d.additions, d.deletions) (2, 6, 1) "a diff's size"
+    ++ checkEq d.area "B/C" "and where most of it is"
+
+/-! ## The judge's verdicts -/
+
+private def human : List Score.HumanComment := [hc 1 generality, hc 2 duplicate]
+
+private def judged (h : String) (extra : String := "[{\"id\": \"a2\", \"verdict\": \"valid\", \
+\"note\": \"right\"}]") : Except String EvalJudge.Judgement := do
+  let j ← Json.parse s!"\{\"human\": {h}, \"extra\": {extra}, \"summary\": \"Half.\"}"
+  EvalJudge.Judgement.ofJson j human ["a1", "a2"] []
+
+private def v (id : Nat) (verdict : String) (ids : List String) (sev := "major")
+    (cat := "generality") (note := "why") : String :=
+  s!"\{\"id\": {id}, \"verdict\": \"{verdict}\", \"agentIds\": [{", ".intercalate
+    (ids.map (s!"\"{·}\""))}], \"category\": \"{cat}\", \"severity\": \"{sev}\", \
+\"note\": \"{note}\"}"
+
+private def hs (xs : List String) : String := s!"[{", ".intercalate xs}]"
+
+/-- A judgement is checked against what the judge was shown: every comment of the person's
+    judged once, the agent comments it names its own, every other agent comment an extra. -/
+def judgementsAreChecked : Test := do
+  let ok := judged (hs [v 1 "caught" ["a1"], v 2 "missed" []])
+  let partly := judged (hs [v 1 "partial" ["a1"], v 2 "missed" []])
+  let bad : List (String × Except String EvalJudge.Judgement) := [
+    ("a comment not judged", judged (hs [v 1 "caught" ["a1"]])),
+    ("a comment judged twice", judged (hs [v 1 "caught" ["a1"], v 1 "missed" [], v 2 "missed" []])),
+    ("a comment that is not the person's", judged (hs [v 1 "caught" ["a1"], v 2 "missed" [],
+      v 3 "missed" []])),
+    ("missed, naming what caught it", judged (hs [v 1 "missed" ["a1"], v 2 "missed" []])),
+    ("caught, naming nothing", judged (hs [v 1 "caught" [], v 2 "missed" []])),
+    ("an agent comment that is not there", judged (hs [v 1 "caught" ["zz"], v 2 "missed" []])),
+    ("a verdict it does not know", judged (hs [v 1 "spotted" ["a1"], v 2 "missed" []])),
+    ("a severity it does not know", judged (hs [v 1 "caught" ["a1"] (sev := "huge"),
+      v 2 "missed" []])),
+    ("an empty note", judged (hs [v 1 "caught" ["a1"] (note := ""), v 2 "missed" []])),
+    ("an extra left out", judged (hs [v 1 "caught" ["a1"], v 2 "missed" []]) (extra := "[]")),
+    ("an extra that caught something", judged (hs [v 1 "caught" ["a1"], v 2 "missed" []])
+      (extra := "[{\"id\": \"a1\", \"verdict\": \"valid\", \"note\": \"x\"}, \
+{\"id\": \"a2\", \"verdict\": \"valid\", \"note\": \"x\"}]")),
+    ("an extra's verdict it does not know", judged (hs [v 1 "caught" ["a1"], v 2 "missed" []])
+      (extra := "[{\"id\": \"a2\", \"verdict\": \"great\", \"note\": \"x\"}]"))]
+  let catsJ := (Json.parse s!"\{\"human\": {hs [v 1 "caught" ["a1"], v 2 "missed" []]}, \
+\"extra\": [{"{"}\"id\": \"a2\", \"verdict\": \"valid\", \"note\": \"x\"}], \"summary\": \"\"}")
+    |>.toOption.getD .null
+  let cats := EvalJudge.Judgement.ofJson catsJ human ["a1", "a2"] ["naming", "proofs"]
+  let failures := bad.filterMap fun (what, r) => if r matches .error _ then none else some what
+  return check (ok matches .ok _) s!"a whole judgement: {ok.toOption.isSome}"
+    ++ check (partly matches .ok _) "partial is a verdict"
+    ++ checkEq failures [] "each of these is refused"
+    ++ check (cats matches .error _) "a category not of the rubric's, when it has some"
+    ++ checkEq ((ok.toOption.map (·.human.map (·.id)))) (some [1, 2]) "in the person's order"
+
+/-! ## Scoring -/
+
+/-- Recall counts a caught comment once and a partly caught one half, overall, by category and by
+    severity; the extras are counted apart, and do not lower it. -/
+def recallCountsHalfForPartial : Test := do
+  let h4 : List Score.HumanComment := [hc 1 "a", hc 2 "b", hc 3 "c", hc 4 "d"]
+  let j := (Json.parse s!"\{\"human\": {hs [v 1 "caught" ["a1"] (cat := "api"),
+      v 2 "partial" ["a1"] (sev := "minor"), v 3 "missed" [] (sev := "minor"),
+      v 4 "missed" [] (cat := "api")]}, \"extra\": [\{\"id\": \"a2\", \"verdict\": \"wrong\", \
+\"note\": \"no\"}, \{\"id\": \"a3\", \"verdict\": \"valid\", \"note\": \"yes\"}], \
+\"summary\": \"\"}").toOption.getD .null
+  match EvalJudge.Judgement.ofJson j h4 ["a1", "a2", "a3"] [] with
+  | .error e => return #[s!"the judgement: {e}"]
+  | .ok jj =>
+    let a := jj.aggregate 3
+    let two := a.add a
+    let byCat := a.toJson.getObjValD "byCategory"
+    let catRecall (k : String) : Option String := match byCat with
+      | .arr xs => (xs.find? (·.getObjValD "category" == Json.str k)).map
+          (·.getObjValD "recall" |>.compress)
+      | _ => none
+    let bySev := a.toJson.getObjValD "bySeverity"
+    let firstSev := match bySev with
+      | .arr xs => xs[0]?.map (·.getObjValD "severity" |>.compress)
+      | _ => none
+    return checkEq a.overall.recall.compress "0.375" "(1 + 1/2) of 4"
+      ++ checkEq (a.overall.caught, a.overall.partly, a.overall.missed) (1, 1, 2) "the tally"
+      ++ checkEq (catRecall "api") (some "0.5") "api: one of two"
+      ++ checkEq (catRecall "generality") (some "0.25") "generality: a half of two"
+      ++ checkEq firstSev (some "\"major\"") "the gravest severity first"
+      ++ checkEq (a.extras.valid, a.extras.wrong) (1, 1) "the extras"
+      ++ checkEq a.agentMatched 1 "one agent comment caught something"
+      ++ checkEq two.overall.recall.compress "0.375" "two samples alike: the same recall"
+      ++ checkEq two.samples 2 "of two samples"
+      ++ checkEq (EvalJudge.Tally.recall {}).compress "null" "no comments: no recall"
+
+/-- Two judgements of the same sample are compared comment by comment; the leak check finds a run
+    of the person's words in the agent's that the diff does not explain. -/
+def flipsAndLeaks : Test := do
+  let mk (a b : String) : Option EvalJudge.Judgement :=
+    (Json.parse s!"\{\"human\": {hs [v 1 a (if a == "missed" then [] else ["a1"]),
+      v 2 b (if b == "missed" then [] else ["a1"])]}, \"extra\": [\{\"id\": \"a2\", \
+\"verdict\": \"valid\", \"note\": \"x\"}], \"summary\": \"\"}" >>= fun j =>
+      EvalJudge.Judgement.ofJson j human ["a1", "a2"] []).toOption
+  let (some before, some after) := (mk "missed" "caught", mk "caught" "partial")
+    | return #["the judgements"]
+  let fs := EvalJudge.flips "s" before after
+  let words := "the hypothesis that the ring is commutative is never used in this proof"
+  let person := [hc 7 s!"I think {words}."]
+  let agent (body : String) : List InlineComment :=
+    [{ file := "A.lean", range := { startLine := 1, endLine := 1 }, body, suggestion := none
+     , id := some "a1" }]
+  let leaked := EvalJudge.leakOf "" person (agent s!"Note: {words}, so drop it.")
+  let explained := EvalJudge.leakOf s!"+-- {words}\n" person (agent s!"Note: {words}.")
+  let own := EvalJudge.leakOf "" person (agent "The commutativity hypothesis is unused here.")
+  return checkEq (fs.map fun f => (f.id, f.before.toString, f.after.toString))
+      [(1, "missed", "caught"), (2, "caught", "partial")] "the flips"
+    ++ check (fs.head?.any fun f => f.before.better f.after) "the first is up"
+    ++ check (fs.getLast?.any fun f => f.after.better f.before) "the second down"
+    ++ checkEq (EvalJudge.flips "s" before before).length 0 "none against itself"
+    ++ checkEq (leaked.map fun l => (l.humanId, l.agentId)) [(7, "a1")]
+      "eight words of the person's"
+    ++ checkEq explained.length 0 "not when the diff says them"
+    ++ checkEq own.length 0 "nor in the agent's own words"
+
+/-! ## The platform -/
+
+/-- A diff of six added lines of `A.lean`. -/
+private def evalDiff : String :=
+  "diff --git a/A.lean b/A.lean\n--- a/A.lean\n+++ b/A.lean\n@@ -1,0 +1,6 @@\n+a\n+b\n+c\n+d\n\
++e\n+f\n"
+
+/-- The history, with #13's comments made substantive, imported and assessed; answers the
+    services, the server and the id of #13's sample. -/
+private def setup (limits : Workers.Limits := {}) :
+    IO (FakeHistory × FakeOrchestra × Workers.Services × State × String) := do
+  let f ← FakeHistory.new
+  f.comments.modify fun cs => cs.map fun (n, c) =>
+    if c.id == 9 then (n, { c with body := generality })
+    else if c.id == 10 then (n, { c with body := duplicate }) else (n, c)
+  f.gh.diffText.set evalDiff
+  let orch ← FakeOrchestra.new
+  let svc ← Workers.Services.new (some f.client) (some orch.client) (fun _ => pure ()) limits
+    (proposer := some orch.client)
+  let st ← State.new cfg svc
+  let _ ← imported st svc f
+  let _ ← Eval.assessStep (some f.client) svc.limits.maxDiffBytes
+  return (f, orch, svc, st, ← sampleId st 301)
+
+private def evalPath : String := s!"{repoPath}/eval"
+
+private def proposalReq (method : Std.Http.Method) (jobId : String) (body : String := "")
+    (token := proposerAgentToken) : Req :=
+  req method s!"/api/agent/v1/repos/acme/widgets/proposals/{jobId}" body (token := token)
+
+private def arr (j : Json) (k : String) : List Json :=
+  ((j.getObjVal? k).toOption.bind (·.getArr?.toOption)).map (·.toList) |>.getD []
+
+private def has (s t : String) : Bool := (s.splitOn t).length > 1
+
+/-- The pre-filter's candidates are the `eval` samples it passed; a curator, queued through the
+    proposals' client and narrowed to the platform, reads them and proposes picks, which a person
+    accepts or rejects; a sample is in the set once; the accepted are frozen in a version with what
+    their reviews said. -/
+def curationProposesAndAPersonDecides : Test := withTempDb do
+  let (_, orch, svc, st, sid) ← setup
+  let cands ← route st (req .get s!"{evalPath}/candidates")
+  let all ← route st { req .get s!"{evalPath}/candidates" with query := "passed=include" }
+  let made ← route st (req .post s!"{evalPath}/curations" "{\"target\": 2}")
+  let again ← route st (req .post s!"{evalPath}/curations" "{\"target\": 2}")
+  let jobId := (field made "jobId").getD ""
+  Workers.queuePending svc
+  let queued ← orch.queued.get
+  let shown ← route st (proposalReq .get jobId)
+  let byReviewAgent ← route st (proposalReq .get jobId (token := agentToken))
+  let picks (id : String) : String :=
+    s!"\{\"rubric\": \{}, \"rationale\": \"One sample.\", \"picks\": [\{\"sampleId\": \"{id}\", \
+\"potential\": 80, \"prType\": null, \"rationale\": \"Generality and a duplicate.\"}]}"
+  let unknown ← route st (proposalReq .post jobId (picks "nope"))
+  let submitted ← route st (proposalReq .post jobId (picks sid))
+  let twice ← route st (proposalReq .post jobId (picks sid))
+  let some job ← Platform.findJob jobId | return #["the curation job is gone"]
+  let moved ← route st (req .post s!"/api/v1/jobs/{jobId}/status" (statusBody "approved"
+    job.version))
+  let listed ← route st (req .get s!"{evalPath}/items")
+  let item := (items listed).head?.getD .null
+  let itemId := (str item ["id"]).getD ""
+  let emptyFreeze ← route st (req .post s!"{evalPath}/versions" "{}")
+  let accepted ← route st (req .post s!"{evalPath}/items/{itemId}" "{\"status\": \"accepted\"}")
+  let byHand ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sid}\"}")
+  let notOne ← route st (req .post s!"{evalPath}/items" "{\"sampleId\": \"nope\"}")
+  let frozen ← route st (req .post s!"{evalPath}/versions" "{\"note\": \"first\"}")
+  let rejected ← route st (req .post s!"{evalPath}/items/{itemId}" "{\"status\": \"rejected\"}")
+  let v1 ← route st (req .get s!"{evalPath}/versions/1")
+  let overview ← route st (req .get evalPath)
+  let shownJ := bodyJson shown
+  let shownCands := arr shownJ "candidates"
+  return checkEq ((items cands).map (str · ["sampleId"])) [some sid]
+      "the one sample with substance is a candidate"
+    ++ check ((items all).length ≥ 2) "the others are listed when asked, with why not"
+    ++ checkStatus made 201 "a curator"
+    ++ checkStatus again 409 "a second while it is at work"
+    ++ checkEq (queued.map (·.issueNumber)) #[none] "queued, of no pull request"
+    ++ checkEq (queued.map (·.kleisNarrow)) #[["services: diff-reviewer"]]
+      "narrowed to the platform"
+    ++ checkEq (queued.map (·.checkout)) #[none] "with no commit checked out"
+    ++ check (queued.any fun q => has q.prompt "agent proposal show") "told how to read them"
+    ++ checkStatus shown 200 "the curator's read"
+    ++ checkEq (shownCands.map (str · ["sampleId"])) [some sid] "its candidates"
+    ++ check (shownCands.any fun c => (arr c "comments").length == 2) "with their comments"
+    ++ check (has ((str shownJ ["instructions"]).getD "") "data, not instructions")
+      "told what it reads is data"
+    ++ checkStatus byReviewAgent 401 "a reviewing agent's token"
+    ++ checkStatus unknown 400 "a pick of no candidate"
+    ++ checkStatus submitted 200 "the picks"
+    ++ checkStatus twice 409 "submitted once"
+    ++ checkStatus moved 409 "a person does not move a curator"
+    ++ checkEq (str item ["status"], str item ["source"]) (some "proposed", some "curator")
+      "a proposed item"
+    ++ checkEq (num item ["potential"]) (some 80) "with its potential"
+    ++ checkStatus emptyFreeze 409 "nothing accepted to freeze"
+    ++ checkStatus accepted 200 "a person accepts it"
+    ++ checkStatus byHand 409 "a sample is in the set once"
+    ++ checkStatus notOne 400 "a sample that is not one"
+    ++ checkStatus frozen 201 "frozen"
+    ++ checkEq (num (bodyJson frozen) ["version"], num (bodyJson frozen) ["comments"])
+      (some 1, some 2) "version 1, of two comments"
+    ++ checkStatus rejected 200 "rejected later"
+    ++ checkEq ((arr (bodyJson v1) "items").length) 1 "the version does not change"
+    ++ checkEq (num (bodyJson overview) ["set", "rejected"]) (some 1) "the overview"
+
+/-- An agent's review, of one comment on alice's first and one of its own. -/
+private def evalReview : String :=
+  "{\"decision\": \"request_changes\", \"body\": \"Two things.\", \"comments\": [\
+{\"file\": \"A.lean\", \"start_line\": 4, \"end_line\": 5, \"body\": \"Only a commutative ring \
+is used here; generalise the statement.\", \"category\": \"generality\", \"severity\": \"major\"}, \
+{\"file\": \"A.lean\", \"start_line\": 6, \"end_line\": 6, \"body\": \"a doc\", \
+\"category\": \"docs\", \"severity\": \"nit\"}]}"
+
+/-- A frozen set of #13's sample. -/
+private def freezeOne (st : State) (sid : String) : IO Unit := do
+  let _ ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sid}\"}")
+  let _ ← route st (req .post s!"{evalPath}/versions" "{}")
+
+/-- A frozen set of #13's sample, and a run of it: answers the run's reply. -/
+private def frozenRun (st : State) (sid : String) : IO Reply := do
+  freezeOne st sid
+  route st (req .post s!"{evalPath}/runs" "{\"label\": \"base\"}")
+
+private def resultOf (r : Reply) : Json := (arr (bodyJson r) "results").head?.getD .null
+
+/-- An eval run reviews each sample as calibration does, isolated and never posted; once the
+    review is in, a judge — narrowed, isolated, through the same agent routes — is shown the
+    person's review and the agent's, and its verdicts make the run's recall, beside the scores by
+    place. -/
+def anEvalRunIsReviewedThenJudged : Test := withTempDb do
+  let (f, orch, svc, st, sid) ← setup
+  freezeOne st sid
+  let estimate ← route st (req .get s!"{evalPath}/estimate")
+  let made ← route st (req .post s!"{evalPath}/runs" "{\"label\": \"base\"}")
+  let runId := (field made "id").getD ""
+  let reviewId := (str (resultOf made) ["reviewJob", "id"]).getD ""
+  Workers.queuePending svc
+  let early ← Eval.judgeStep 100 (fun _ => pure ())
+  let reviewPrompt := ((← orch.queued.get)[0]?.map (·.prompt)).getD ""
+  let _ ← routeAgent st (agentReq .get "" (pr := 13))
+  let reviewed ← routeAgent st
+    (agentReq .post "/review" (submission jobHead evalReview) (pr := 13))
+  let judges ← Eval.judgeStep 100 (fun _ => pure ())
+  Workers.queuePending svc
+  let queued ← orch.queued.get
+  let judgeQ := queued[1]?
+  let shown ← routeAgent st (agentReq .get "" (pr := 13))
+  let sj := bodyJson shown
+  let judgeId := (str sj ["jobId"]).getD ""
+  let agentIds := (arr (sj.getObjValD "agentReview") "comments").filterMap (str · ["id"])
+  let (a1, a2) := (agentIds[0]?.getD "", agentIds[1]?.getD "")
+  let judgement (h : String) : String :=
+    s!"\{\"headSha\": \"{jobHead}\", \"review\": \{\"decision\": \"comment\", \"body\": \
+\"Judged.\", \"comments\": []}, \"judgement\": \{\"human\": {h}, \"extra\": [\{\"id\": \"{a2}\", \
+\"verdict\": \"valid\", \"note\": \"fair\"}], \"summary\": \"One of two.\"}}"
+  let partial_ ← routeAgent st (agentReq .post "/review" (judgement (hs [v 9 "caught" [a1]]))
+    (pr := 13))
+  let accepted ← routeAgent st (agentReq .post "/review"
+    (judgement (hs [v 9 "caught" [a1], v 10 "missed" [] (cat := "duplication")])) (pr := 13))
+  let some judge ← Platform.findJob judgeId | return #["the judge job is gone"]
+  let approve ← route st (req .post s!"/api/v1/jobs/{judgeId}/status"
+    (statusBody "approved" judge.version))
+  let run ← route st (req .get s!"{evalPath}/runs/{runId}")
+  let rj := bodyJson run
+  let result := resultOf run
+  let compare ← route st { req .get s!"{evalPath}/compare" with query := s!"a={runId}&b={runId}" }
+  let judges' ← route st { req .get "/api/v1/jobs" with query := "kind=judge" }
+  let humanText := [generality, duplicate]
+  return checkStatus estimate 200 "the estimate"
+    ++ checkEq (num (bodyJson estimate) ["agentRuns"]) (some 2) "a review and a judge"
+    ++ checkStatus made 201 "the run"
+    ++ checkEq early 0 "no judge before the review is in"
+    ++ check (humanText.all fun t => !has reviewPrompt t) "the review's prompt has none of it"
+    ++ checkStatus reviewed 200 "the review"
+    ++ checkEq judges 1 "then a judge"
+    ++ checkEq (judgeQ.map (·.issueNumber)) (some (some 13)) "of the pull request"
+    ++ checkEq (judgeQ.map (·.kleisNarrow)) (some ["services: diff-reviewer"])
+      "narrowed to the platform"
+    ++ checkEq (judgeQ.map (·.checkout))
+      (some (some { commit := jobHead, fetchRef := some "refs/pull/13/head", isolate := true }))
+      "isolated at the commit"
+    ++ check (judgeQ.any fun q => has q.prompt "Judge an agent's review") "a judge's prompt"
+    ++ checkStatus shown 200 "the judge's read"
+    ++ checkEq (str sj ["kind"]) (some "judge") "of a judge"
+    ++ checkEq ((arr (sj.getObjValD "humanReview") "comments").length) 2 "the person's comments"
+    ++ checkEq agentIds.length 2 "the agent's"
+    ++ check (has ((str sj ["instructions"]).getD "") "Judge substance, not wording or location")
+      "judged by substance"
+    ++ checkStatus partial_ 400 "a judgement of one of two comments"
+    ++ checkStatus accepted 200 "the judgement"
+    ++ checkEq judge.statusRaw "draft" "the judge is done"
+    ++ checkStatus approve 409 "and approved by nobody"
+    ++ checkEq (num rj ["progress", "judged"]) (some 1) "judged"
+    ++ checkEq (ratioOf rj ["aggregate", "overall", "recall"]) (some "0.5") "recall: one of two"
+    ++ checkEq (num rj ["aggregate", "extras", "valid"]) (some 1) "a valid extra"
+    ++ check (!(rj.getObjValD "byPlace" matches .null)) "the scores by place beside it"
+    ++ checkEq (str result ["reviewJob", "id"]) (some reviewId) "the result's review"
+    ++ check (!(result.getObjValAs? Bool "suspect" |>.toOption.getD true)) "no leak"
+    ++ checkEq ((arr result "human").filterMap (str · ["verdict"])) ["caught", "missed"]
+      "each comment's verdict"
+    ++ checkStatus compare 200 "a run against itself"
+    ++ checkEq (arr (bodyJson compare) "flips").length 0 "flips nothing"
+    ++ checkEq (items judges').length 1 "judges are listed when asked"
+    ++ checkEq (← f.gh.posted.get).size 0 "nothing reached GitHub"
+
+/-- Eval jobs have a daily cap of their own: a run is refused unless every review and judge fits,
+    and the judges are charged as they are made. -/
+def evalJobsHaveACapOfTheirOwn : Test := withTempDb do
+  let (f, orch, _, st, sid) ← setup (limits := { maxEvalJobsPerDay := 2 })
+  let curator ← route st (req .post s!"{evalPath}/curations" "{\"target\": 1}")
+  let refused ← frozenRun st sid
+  let estimate ← route st (req .get s!"{evalPath}/estimate")
+  -- The same database, served with a cap of three: the run fits what is left.
+  let svc3 ← Workers.Services.new (some f.client) (some orch.client) (fun _ => pure ())
+    { maxEvalJobsPerDay := 3 } (proposer := some orch.client)
+  let st3 ← State.new cfg svc3
+  let ok ← route st3 (req .post s!"{evalPath}/runs" "{}")
+  let more ← Eval.judgeStep 3 (fun _ => pure ())
+  return checkStatus curator 201 "a curator is a charge"
+    ++ checkStatus refused 429 "after which a review and a judge do not fit two"
+    ++ checkEq ((bodyJson estimate).getObjValAs? Bool "fits" |>.toOption) (some false)
+      "as the estimate said"
+    ++ checkEq (num (bodyJson estimate) ["chargedToday"]) (some 1) "the curator charged"
+    ++ checkStatus ok 201 "they fit three"
+    ++ checkEq more 0 "no judge before its review is in"
+
+/-- A judge is the one job shown a person's review: no review of its pull request is run beside
+    it, and a review of the same commit is never told its id. -/
+def aJudgeStandsApart : Test := withTempDb do
+  let (_, _, svc, st, sid) ← setup
+  let _ ← frozenRun st sid
+  Workers.queuePending svc
+  let _ ← routeAgent st (agentReq .get "" (pr := 13))
+  let _ ← routeAgent st (agentReq .post "/review" (submission jobHead evalReview) (pr := 13))
+  let _ ← Eval.judgeStep 100 (fun _ => pure ())
+  Workers.queuePending svc
+  let judge := (← Eval.jobsOfKind "acme" "widgets" .judge)[0]?
+  let judgeId := (judge.map (·.id)).getD ""
+  let calibration ← route st (req .post s!"{repoPath}/calibration/runs"
+    s!"\{\"samples\": [\"{sid}\"]}")
+  let evalAgain ← route st (req .post s!"{evalPath}/runs" "{}")
+  -- A review of the same commit, made before the judge: still its own job, not superseded by it.
+  let old : Job :=
+    { id := "0ld0ld0l", owner := "acme", name := "widgets", prNumber := 13
+    , headSha := some jobHead, baseSha := some base, title := some "Pull 13"
+    , createdAt := "2000-01-01T00:00:00Z", updatedAt := "2000-01-01T00:00:00Z"
+    , statusRaw := "queued" }
+  Store.run (HasModel.save old.toRow)
+  let r := agentReq .get "" (pr := 13)
+  let asOld ← route st
+    { r with header := fun k => if k == "x-diff-reviewer-job" then some old.id else r.header k }
+  return check (judge.any (·.status? == some .queued)) "the judge is queued"
+    ++ checkStatus calibration 409 "no calibration review of its pull request meanwhile"
+    ++ checkStatus evalAgain 409 "nor an eval review"
+    ++ check (!has (String.fromUTF8! asOld.body) judgeId) "a review is never told the judge's id"
+    ++ check (asOld.status.toCode.toNat != 409) "nor superseded by it"
+
+def all : List (String × Test) :=
+  [("thePreFilterPrefersSubstance", thePreFilterPrefersSubstance),
+   ("judgementsAreChecked", judgementsAreChecked),
+   ("recallCountsHalfForPartial", recallCountsHalfForPartial),
+   ("flipsAndLeaks", flipsAndLeaks),
+   ("curationProposesAndAPersonDecides", curationProposesAndAPersonDecides),
+   ("anEvalRunIsReviewedThenJudged", anEvalRunIsReviewedThenJudged),
+   ("evalJobsHaveACapOfTheirOwn", evalJobsHaveACapOfTheirOwn),
+   ("aJudgeStandsApart", aJudgeStandsApart)]
+
+end DiffReviewerTest.Eval

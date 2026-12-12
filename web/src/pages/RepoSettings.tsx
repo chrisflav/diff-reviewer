@@ -324,6 +324,7 @@ function RepoSettingsView({
       <p className="actions">
         <Link to={`${repoPath(repo.owner, repo.name)}/rubric`}>Rubric</Link>
         <Link to={`${repoPath(repo.owner, repo.name)}/calibration`}>Calibration</Link>
+        <Link to={`${repoPath(repo.owner, repo.name)}/eval`}>Evaluation</Link>
         <Link to={proposalsPath(repo.owner, repo.name)}>Rubric proposals</Link>
       </p>
 

@@ -4,6 +4,7 @@ import { api, ApiError, NetworkError, UnauthorizedError } from "./api";
 import { CalibrationPage } from "./pages/Calibration";
 import { CalibrationRunPage } from "./pages/CalibrationRun";
 import { CalibrationSamplePage } from "./pages/CalibrationSample";
+import { EvalComparePage, EvalPage, EvalRunPage } from "./pages/Eval";
 import { InboxPage } from "./pages/Inbox";
 import { JobsPage } from "./pages/Jobs";
 import { JobPage } from "./pages/Job";
@@ -100,6 +101,18 @@ function SignedIn({
           {
             path: "/repos/:owner/:name/calibration/samples/:id",
             element: <CalibrationSamplePage onUnauthorized={onUnauthorized} />,
+          },
+          {
+            path: "/repos/:owner/:name/eval",
+            element: <EvalPage onUnauthorized={onUnauthorized} />,
+          },
+          {
+            path: "/repos/:owner/:name/eval/runs/:id",
+            element: <EvalRunPage onUnauthorized={onUnauthorized} />,
+          },
+          {
+            path: "/repos/:owner/:name/eval/compare",
+            element: <EvalComparePage onUnauthorized={onUnauthorized} />,
           },
           {
             path: "/repos/:owner/:name/proposals",

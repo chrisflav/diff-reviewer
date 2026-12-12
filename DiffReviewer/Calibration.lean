@@ -1075,6 +1075,17 @@ private def liveStatuses : List JobStatus := [.pending, .queued, .running]
 
 private def isLive (j : Job) : Bool := j.status?.any (liveStatuses.contains ·)
 
+/-- A live eval judge of pull request `pr` of `owner/name`, if there is one: the one job shown a
+    person's review, which no review of that pull request is run beside (`DiffReviewer.Eval`). -/
+def liveJudgeIn (owner name : String) (pr : Nat) : Sqlite.M (Option Job) := do
+  return (← fetchKindedJobs).find? fun j =>
+    j.owner == owner && j.name == name && j.prNumber == pr && j.kind? == some .judge && isLive j
+
+/-- Why a review of live judge `j`'s pull request waits. -/
+def judgeBusy (j : Job) : String :=
+  s!"a judge, job {j.id}, is being run on #{j.prNumber}, and is shown its person's review; \
+the review waits until it is done"
+
 /-- `count` samples of `repo` of split `split` for a run: of those no live calibration job is
     reviewing, the ones reviewed by the fewest calibration jobs so far, the most recently reviewed
     first among equals. -/
@@ -1193,6 +1204,8 @@ of the {split} samples{if split == "eval" then "; examples and proposals learn f
 which calibration does not measure by" else ""}")
       if let some j := jobs.find? fun j => j.sampleId == some sid && isLive j then
         return .error (.conflict s!"sample {sid} is being reviewed already, by job {j.id}")
+      if let some j ← liveJudgeIn repo.owner repo.name s.prNumber then
+        return .error (.conflict (judgeBusy j))
       picked := picked.push s
     let made ← chargesSince repo.owner repo.name since
     -- A job that will fan out is charged for each of its sub-runs: one now, the rest when it is
@@ -1255,6 +1268,8 @@ here")
         j.id != id && j.sampleId.isSome && j.sampleId == job.sampleId && isLive j then
       return .error (.conflict s!"sample {job.sampleId.getD ""} is being reviewed by job \
 {other.id}; job {id} is not run again")
+    if let some j ← liveJudgeIn job.owner job.name job.prNumber then
+      return .error (.conflict (judgeBusy j))
     let made ← chargesSince job.owner job.name since
     if made + 1 > cap then return .error (capError s!"{job.owner}/{job.name}" made 1 cap)
     let next := { job with statusRaw := JobStatus.pending.toString, queueEntry := none

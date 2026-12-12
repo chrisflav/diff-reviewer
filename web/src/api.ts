@@ -801,7 +801,11 @@ export interface SubRun {
 }
 
 /** `proposal`: a rubric proposal of the repository (`prNumber` 0), never posted (API 0.6.0). */
-export type JobKind = "review" | "calibration" | "proposal";
+/**
+ * `judge`: an eval judge of one review of an eval run (API 1.10.0). `curation`: an eval curator
+ * of a repository, of no pull request.
+ */
+export type JobKind = "review" | "calibration" | "proposal" | "judge" | "curation";
 
 /** A trusted reviewer's inline comment, on the new side of the diff at the review's commit. */
 export interface HumanComment {
@@ -1175,6 +1179,266 @@ export interface JobDiff {
 }
 
 /** Thrown when the server could not be reached at all. */
+/** What the eval set's pre-filter made of a sample (API 1.10.0). */
+export interface EvalAssessment {
+  version: number;
+  passed: boolean;
+  score: number;
+  reasons: string[];
+  kept: number;
+  substantive: number;
+  trivial: number;
+  external: number;
+  commands: number;
+  thanks: number;
+  suggestions: number;
+  topics: string[];
+  substantiveIds: number[];
+  lines: number;
+  area: string;
+}
+
+export interface EvalCandidate {
+  sampleId: string;
+  prNumber: number;
+  title: string;
+  reviewer: string;
+  state: string;
+  scope: string;
+  commitId: string;
+  comments: number;
+  passed: boolean;
+  score: number;
+  assessment: EvalAssessment | null;
+  assessedAt: string;
+  error: string | null;
+}
+
+export type EvalItemStatus = "proposed" | "accepted" | "rejected";
+
+export interface EvalItem {
+  id: string;
+  sampleId: string;
+  status: EvalItemStatus;
+  source: "curator" | "operator";
+  curationJob: string | null;
+  rationale: string;
+  potential: number | null;
+  facets: Record<string, unknown> | null;
+  createdAt: string;
+  decidedAt: string | null;
+  sample: {
+    prNumber: number;
+    title: string;
+    reviewer: string;
+    state: string;
+    comments: number;
+    deleted: boolean;
+    split: string | null;
+  } | null;
+  assessment: EvalAssessment | null;
+}
+
+export interface EvalFrozenItem {
+  sampleId: string;
+  prNumber: number;
+  reviewer: string;
+  state: string;
+  body: string;
+  commitId: string;
+  title: string;
+  comments: HumanComment[];
+  facets: Record<string, unknown> | null;
+  rationale: string;
+}
+
+export interface EvalVersion {
+  version: number;
+  samples: number;
+  comments: number;
+  note: string;
+  createdAt: string;
+  items?: EvalFrozenItem[];
+}
+
+export interface EvalCuration {
+  jobId: string;
+  status: JobStatus;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+  candidates: number;
+  target: number | null;
+  summary: string | null;
+  picks: number;
+}
+
+export interface EvalOverview {
+  candidates: { evalSamples: number; assessed: number; passed: number; filterVersion: number };
+  set: { accepted: number; proposed: number; rejected: number };
+  versions: number;
+  latestVersion: number | null;
+  runs: number;
+  curator: EvalCuration | null;
+  defaultSetSize: number;
+  maxSetSize: number;
+  cap: number;
+  chargedToday: number;
+}
+
+export interface EvalEstimate {
+  version: number;
+  samples: number;
+  fanoutWeight: number;
+  reviewRuns: number;
+  judgeRuns: number;
+  agentRuns: number;
+  chargedToday: number;
+  cap: number;
+  left: number;
+  fits: boolean;
+  rubricSha: string | null;
+}
+
+/** Recall of a person's comments: (caught + partial / 2) / comments, null with none. */
+export interface EvalTally {
+  comments: number;
+  caught: number;
+  partial: number;
+  missed: number;
+  recall: number | null;
+  category?: string;
+  severity?: string;
+}
+
+export interface EvalAggregate {
+  samples: number;
+  overall: EvalTally;
+  byCategory: EvalTally[];
+  bySeverity: EvalTally[];
+  extras: {
+    total: number;
+    valid: number;
+    doubtful: number;
+    wrong: number;
+    validShare: number | null;
+  };
+  agentComments: number;
+  agentMatched: number;
+}
+
+export type EvalVerdict = "caught" | "partial" | "missed";
+
+export type EvalExtraVerdict = "valid" | "doubtful" | "wrong";
+
+export interface EvalJobBrief {
+  id: string;
+  status: JobStatus;
+  error: string | null;
+  prType: string | null;
+  isolated: boolean | null;
+}
+
+export interface EvalHumanResult extends HumanComment {
+  verdict: EvalVerdict | null;
+  agentIds: string[];
+  category: string | null;
+  severity: Severity | null;
+  note: string | null;
+}
+
+export interface EvalAgentResult extends InlineComment {
+  extra: EvalExtraVerdict | null;
+  note: string | null;
+}
+
+export interface EvalLeak {
+  agentId: string;
+  humanId: number;
+  words: string;
+}
+
+export interface EvalResult {
+  sampleId: string;
+  prNumber: number | null;
+  title: string | null;
+  reviewer: string | null;
+  facets: Record<string, unknown> | null;
+  reviewJob: EvalJobBrief | null;
+  judgeJob: EvalJobBrief | null;
+  error: string | null;
+  judged: boolean;
+  judgedAt: string | null;
+  suspect: boolean;
+  leaks: EvalLeak[];
+  aggregate: EvalAggregate | null;
+  humanBody?: string | null;
+  human?: EvalHumanResult[];
+  agentBody?: string | null;
+  agent?: EvalAgentResult[];
+  summary?: string | null;
+}
+
+export interface EvalRun {
+  id: string;
+  setVersion: number;
+  rubricSha: string | null;
+  label: string;
+  createdAt: string;
+  progress: {
+    samples: number;
+    judged: number;
+    judging: number;
+    reviewing: number;
+    failed: number;
+    waiting: number;
+    suspect: number;
+  };
+  agentRuns: number;
+  aggregate: EvalAggregate;
+  suspectIncluded: boolean;
+  /** Calibration's location-based aggregate of the same reviews. */
+  byPlace: CalibrationAggregate | null;
+  results?: EvalResult[];
+}
+
+export interface EvalFlip {
+  sampleId: string;
+  commentId: number;
+  a: EvalVerdict;
+  b: EvalVerdict;
+  direction: "up" | "down";
+}
+
+export interface EvalCompareSide {
+  id: string;
+  setVersion: number;
+  rubricSha: string | null;
+  label: string;
+  createdAt: string;
+  aggregate: EvalAggregate;
+}
+
+export interface EvalCompare {
+  a: EvalCompareSide;
+  b: EvalCompareSide;
+  sameVersion: boolean;
+  flips: EvalFlip[];
+  up: number;
+  down: number;
+  samples: {
+    sampleId: string;
+    prNumber: number | null;
+    title: string | null;
+    recallA: number | null;
+    recallB: number | null;
+    suspect: boolean;
+    flips: EvalFlip[];
+  }[];
+  onlyA: string[];
+  onlyB: string[];
+}
+
 export class NetworkError extends Error {
   constructor() {
     super("the server could not be reached");
@@ -1489,7 +1753,67 @@ export const api = {
       `${proposals(owner, name)}/jobs/${seg(jobId)}/cancel`,
       {},
     ),
+  /** Where a repository's evaluation stands (API 1.10.0). */
+  evalOverview: (owner: string, name: string) =>
+    request<EvalOverview>("GET", evalPath(owner, name)),
+  /** The pre-filter's candidates, best first; `all` lists those that failed too. */
+  evalCandidates: (owner: string, name: string, limit = 50, offset = 0, all = false) =>
+    request<Page<EvalCandidate>>(
+      "GET",
+      `${evalPath(owner, name)}/candidates?${pageQuery(limit, offset)}${all ? "&passed=include" : ""}`,
+    ),
+  evalCurations: (owner: string, name: string) =>
+    request<Page<EvalCuration>>("GET", `${evalPath(owner, name)}/curations?limit=20`),
+  /** Ask a curator for up to `target` picks; 409 while one is at work, 429 past the cap. */
+  createEvalCuration: (owner: string, name: string, target: number) =>
+    request<EvalCuration>("POST", `${evalPath(owner, name)}/curations`, { target }),
+  evalItems: (owner: string, name: string) =>
+    request<Page<EvalItem>>("GET", `${evalPath(owner, name)}/items?limit=200`),
+  /** Add an `eval` sample to the set by hand, accepted as it is added. */
+  addEvalItem: (owner: string, name: string, sampleId: string, rationale: string) =>
+    request<EvalItem>("POST", `${evalPath(owner, name)}/items`, { sampleId, rationale }),
+  decideEvalItem: (owner: string, name: string, id: string, status: "accepted" | "rejected") =>
+    request<EvalItem>("POST", `${evalPath(owner, name)}/items/${seg(id)}`, { status }),
+  evalVersions: (owner: string, name: string) =>
+    request<Page<EvalVersion>>("GET", `${evalPath(owner, name)}/versions?limit=200`),
+  /** Freeze the accepted items as the next version. */
+  freezeEvalVersion: (owner: string, name: string, note: string) =>
+    request<EvalVersion>("POST", `${evalPath(owner, name)}/versions`, { note }),
+  evalVersion: (owner: string, name: string, version: number) =>
+    request<EvalVersion>("GET", `${evalPath(owner, name)}/versions/${Math.trunc(version)}`),
+  /** What a run of `version` would cost, reviewed by `rubricSha` (the rubric in use by default). */
+  evalEstimate: (owner: string, name: string, version: number, rubricSha: string | null) =>
+    request<EvalEstimate>(
+      "GET",
+      `${evalPath(owner, name)}/estimate?version=${Math.trunc(version)}${
+        rubricSha ? `&rubricSha=${seg(rubricSha)}` : ""
+      }`,
+    ),
+  evalRuns: (owner: string, name: string, suspect = false) =>
+    request<Page<EvalRun>>(
+      "GET",
+      `${evalPath(owner, name)}/runs?limit=100${suspect ? "&suspect=include" : ""}`,
+    ),
+  createEvalRun: (
+    owner: string,
+    name: string,
+    body: { version: number; rubricSha: string | null; label: string },
+  ) => request<EvalRun>("POST", `${evalPath(owner, name)}/runs`, body),
+  evalRun: (owner: string, name: string, id: string, suspect = false) =>
+    request<EvalRun>(
+      "GET",
+      `${evalPath(owner, name)}/runs/${seg(id)}${suspect ? "?suspect=include" : ""}`,
+    ),
+  evalCompare: (owner: string, name: string, a: string, b: string, suspect = false) =>
+    request<EvalCompare>(
+      "GET",
+      `${evalPath(owner, name)}/compare?a=${seg(a)}&b=${seg(b)}${suspect ? "&suspect=include" : ""}`,
+    ),
 };
+
+function evalPath(owner: string, name: string): string {
+  return `/api/v1/repos/${seg(owner)}/${seg(name)}/eval`;
+}
 
 function rubrics(owner: string, name: string): string {
   return `/api/v1/repos/${seg(owner)}/${seg(name)}/rubrics`;
@@ -1573,7 +1897,10 @@ export function jobMoves(
   // An agent run's status is the platform's; it is run again from its job.
   if (j.runFor) return [];
   if (isReviewJob(j)) return nextStatuses(j.status);
-  return j.kind === "calibration" && j.status === "failed" ? ["pending"] : [];
+  // An eval judge, like a calibration job, is only run again once failed.
+  return (j.kind === "calibration" || j.kind === "judge") && j.status === "failed"
+    ? ["pending"]
+    : [];
 }
 
 /** Whether a GitHub URL the server recorded may be shown as a link: GitHub's own pages only. */

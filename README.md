@@ -120,7 +120,9 @@ jobs discovery makes per repository — each sub-run of a [fan-out](#fan-out) co
 checked when a review fans out — `--max-calibration-jobs-per-day` (default 20) the calibration
 jobs runs make (and their retries) per repository, apart from it, `--github-reserve` (default 500)
 the GitHub requests calibration imports leave for discovery and posting, `--max-proposals-per-day`
-(default 2) the rubric proposals a person may ask for per repository, and `--max-diff-bytes`
+(default 2) the rubric proposals a person may ask for per repository, `--max-eval-jobs-per-day`
+(default 100) the [eval](#evaluation) reviews, judges and curators per repository, apart from
+calibration's, and `--max-diff-bytes`
 (default 5242880) the largest diff the platform reads: the diff a job reviews, and each of the
 pull request diffs the inbox compares for "Changes since your last review".
 
@@ -1048,7 +1050,9 @@ to divide by.
   numbers.
 - **What isolation is not.** The checkout holds within git, and the token reaches nothing of
   GitHub; the agent may still have the network, and where its sandbox lets it past kleis it could
-  clone a public repository anonymously. It is told to fetch nothing.
+  clone a public repository anonymously — or read the person's review, which is public, from
+  GitHub's API without a token. Only its prompt stops it. See
+  [Contamination](#contamination): calibration and evaluation numbers are only as clean as that.
 - **A force-pushed sample is not isolated.** A sample whose pull request was rewritten after the
   review has a head that no longer reaches the reviewed commit (GitHub compares them as `behind`
   or `diverged`), and orchestra checks a commit out only if the head reaches it: it would fail
@@ -1076,6 +1080,110 @@ to divide by.
   base branch. A reviewed commit that a force-push left unreferenced may be gone from GitHub: it
   cannot be compared, and its reviews are counted as `unreachable` rather than stored, so a
   repository that force-pushes during review loses those samples.
+
+## Evaluation
+
+Calibration says where the agent's comments are; evaluation says what they say. Of a curated set of
+past reviews by the repository's trusted reviewers, the agent reviews the same commit again — not
+shown the review — and a **judge**, another agent, says of each of the person's comments whether
+the agent's review caught it, in substance: a comment on the call site catches a point the person
+made on the definition, and one on the same line that says something else catches nothing.
+Finding more than the person did is fine: the extra comments are judged apart and never count
+against recall. Everything is at `/api/v1/repos/{owner}/{name}/eval/…` (see
+`docs/openapi.json`) and on the repository's *Evaluation* page; nothing of it is ever posted.
+
+### The set
+
+The set is a **flagged subset of the `eval` calibration samples**, not a set of its own: what the
+agent learns from — the examples of style, rubric proposals — is the pool, never a pull request
+with an `eval` sample, so nothing it is judged by has taught it, and the samples, their imports
+and their history are calibration's. It is made in three steps.
+
+1. **The pre-filter** (`DiffReviewer.EvalFilter`): the workers assess each `eval` sample, a few
+   a pass (`GET …/eval/candidates`, `?passed=include` for those that failed and why). It counts a
+   comment substantive when, with its quotes and code blocks taken out, it says enough and names
+   a topic — correctness, generality, duplication, API, missing lemmas, proof structure,
+   documentation, organisation — and is not about the surface only (typos, formatting), thanks, a
+   bors or maintainer command, or a pointer elsewhere (Zulip, another pull request by number). A
+   sample passes with at least 2 substantive comments, at most 40 comments in all, no more than
+   half of them pointing elsewhere or dropped by the import, and a diff of 5 to 800 changed lines
+   in at most 20 files; a decision with no comment never does. Those that pass are ranked:
+   substantive comments first, then the distinct topics among them, a change request, a body that
+   says something, less what points elsewhere, the surface comments and a large diff. It is a
+   cheap hint, versioned (`filterVersion`): every sample is assessed again when it changes.
+2. **The curator**: `POST …/eval/curations` (`{"target": n}`, 30 by default) queues a `curation`
+   job through the proposals' orchestra client and routes, narrowed like a calibration job. Its
+   agent reads the best-ranked candidates not in the set yet — three times the target, at least
+   30, at most 120: each pull request's title and description, the review's body and comments and
+   the pre-filter's assessment — and submits a ranked, diverse set (by area, pull request type,
+   reviewer and size) with a rationale and a potential for each pick (`agent proposal submit`, the
+   CLI of 0.2.0 as it is). One live a repository.
+3. **A person decides**: each pick is a `proposed` item, accepted or rejected on the page
+   (`POST …/eval/items/{id}`); any `eval` sample may be added by hand, accepted as it is added
+   (`POST …/eval/items`). `POST …/eval/versions` freezes the accepted items as the next version,
+   with what each sample's review says then: a later import that merges a review into a sample
+   moves no version. Only a frozen version is run.
+
+**How big.** 30 samples by default, at most 60. The mathlib reviews that pass the pre-filter hold
+about 6 comments each, 3 or 4 of them substantive, so 30 samples are some 170 of the person's
+comments — one comment moves recall by about half a point — and a run of 30 is 60 agent runs
+without fan-out: within one day of the default cap.
+
+### Runs
+
+`GET …/eval/estimate?version=n[&rubricSha=…]` says what a run costs — a review of each sample, as
+many runs as the rubric fans it out to, and a judge of each — beside what is left of the day's
+cap. `POST …/eval/runs` (`{"version", "rubricSha", "label"}`) reviews every sample of the version
+with the rubric at `rubricSha`, or the one in use, as a `calibration` job of its own run: the same
+prompt, checkout isolated at the commit, narrowing and fan-out as calibration, scored by place as
+calibration scores (kept beside the judge's verdicts, `byPlace`), never posted. Every review, every
+sub-run and every judge is charged to `--max-eval-jobs-per-day`, a cap apart from calibration's,
+and a run is refused (`429`) unless the whole of it fits.
+
+### Judges
+
+Once a review is a draft, the workers make a `judge` job of its sample: of the same pull request
+and commit, pinned to the same rubric commit, checked out isolated the same way and narrowed the
+same way, queued through the review client and read and submitted through the same agent routes
+(`agent show`, `agent diff`, `agent submit` of the CLI as it is). It is shown the diff, the person's
+comments (file, lines, text) as frozen, the agent's review with its comment ids, and the rubric's
+categories, and told to judge substance, not wording or location. Its submission is a review
+placeholder (which the CLI checks for) and a `judgement`: for each of the person's comments
+`caught`, `partial` or `missed`, the agent comments that caught it, a category, a severity and a
+line of why; for each agent comment that caught none `valid`, `doubtful` or `wrong`, with a line of
+why. Each of the person's comments judged once, each other agent comment an extra once, every id
+one it was shown: anything else is refused with what to fix.
+
+### Results
+
+Recall counts a caught comment 1 and a partly caught one ½, over the person's comments: overall,
+by the category and the severity the judge gave each, and per sample, with the extras (valid,
+doubtful, wrong) beside it. `GET …/eval/compare?a=…&b=…` puts two runs side by side and lists
+every comment of the person's whose verdict flipped, up or down.
+
+### Contamination
+
+**A calibration or eval review could read the review it is scored against.** The kleis narrowing
+(`services: diff-reviewer`) takes GitHub away from the task's token, and the checkout holds nothing
+after the commit; but castor's runner pods have public egress outside kleis (its k3s network
+policy fences private ranges, not the internet), so an agent that bypasses its proxy can read the
+pull request's review comments from GitHub's API without a token, or find them with a web search.
+Only the prompt stops it. What this repository does about it:
+
+- **A leak check**: each judged review is compared with the person's comments, and a run of 8 or
+  more words of the person's, not in the diff, in an agent comment flags the sample (`suspect`):
+  left out of every aggregate unless `?suspect=include`, and shown on its run.
+- **The judge is the only job shown a person's review**, and is never live beside a job that
+  reviews its pull request: it is made only once no review or calibration job of that pull request
+  is being run, waits when one starts, and a calibration or eval run of a sample whose pull request
+  has a live judge is refused. A review is never told a judge's id (a job is superseded only by a
+  newer one of its own kind).
+
+What would close it is outside this repository: orchestra labelling the pods of a narrowed task
+and a network policy (nixos-config) letting them reach only the kleis proxy and DNS; kleis
+narrowing its passthrough hosts as well; and the agent image denying `WebFetch` and `WebSearch` to
+the agent by its managed settings. Until then, read a sudden jump in recall with the leak check's
+flags in hand.
 
 ## Review style
 
@@ -1567,8 +1675,14 @@ suggestions: applied as GitHub applies them; tried in the sandbox, where the pul
 reads no variable of the agent's environment, no network, no process of the agent's through
 `/proc` and nothing of its `$HOME`, writes nothing of the checkout and is stopped in time (skipped
 without `bwrap`), builds and toolchains linked out of the checkout refused, the output cut;
-checking them a setting, off by default; and a short one shown on the job, not to the agent — and
-that
+checking them a setting, off by default; and a short one shown on the job, not to the agent —
+evaluation: the pre-filter's verdicts and ranks, a judgement checked comment by comment, recall
+counting a partial half overall and by category and severity, flips between two judgements, the
+leak check; the curator queued through the proposals' client, narrowed, reading its candidates and
+submitting picks once, a person accepting and rejecting, a sample in the set once, versions frozen;
+a run reviewed as calibration, judged once its review is in through the same agent routes,
+narrowed and isolated, its recall and scores by place, nothing posted; the eval cap; and a judge
+never live beside a review of its pull request nor named to one — and that
 `docs/openapi.json`
 documents exactly the routes the server answers. Nothing in it reaches the network.
 
