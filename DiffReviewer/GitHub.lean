@@ -308,7 +308,8 @@ inductive Error where
 
 def Error.message : Error → String
   | .definite why | .indefinite why | .rateLimited why => why
-  | .tooLarge limit => s!"the diff is larger than {limit} bytes, the most the platform reviews"
+  | .tooLarge limit =>
+    s!"the diff is larger than {limit} bytes, the most the platform reads (--max-diff-bytes)"
 
 /-- GitHub's name for a decision, as a review's `event`. -/
 def Decision.toEvent : Decision → String
@@ -453,6 +454,14 @@ def encodeQuery (q : String) : String :=
     let c := Char.ofNat b.toNat
     if c == ' ' then "+"
     else if c.isAlphanum || "-._~:/".contains c then c.toString
+    else String.ofList ['%', hex (b.toNat / 16), hex b.toNat]
+
+/-- `path` as a URL's path: every byte but a letter, a digit and `-._~/` percent-encoded. -/
+def encodePath (path : String) : String :=
+  let hex (n : Nat) : Char := "0123456789ABCDEF".toList[n % 16]!
+  String.join <| path.toUTF8.toList.map fun b =>
+    let c := Char.ofNat b.toNat
+    if c.isAlphanum || "-._~/".contains c then c.toString
     else String.ofList ['%', hex (b.toNat / 16), hex b.toNat]
 
 /-- The path of page `page` of the search for the closed pull requests of `owner/name` that
@@ -616,6 +625,10 @@ structure Client where
     fun _ _ _ _ => return .error (.definite "comparing commits is not supported")
   /-- What GitHub last said of the rate limit, if it has said anything. -/
   rateLimit : IO (Option RateLimit) := pure none
+  /-- The text of file `path` at commit `ref` (`GET /repos/{o}/{n}/contents/{path}?ref=`, raw);
+      `none` when the commit has no such file. -/
+  fileAt : (owner name path ref : String) → IO (Except Error (Option String)) :=
+    fun _ _ _ _ => return .error (.definite "reading files is not supported")
   /-- The commit branch `branch` of `owner/name` is at; `none` when the repository is empty. A
       repository that has commits and not the branch is an error, and so is one not found — or
       one the token cannot read, which GitHub answers the same: never `none`. -/
@@ -779,6 +792,14 @@ def Client.curl (token : String) (api : String) (maxDiffBytes : Nat := defaultMa
         return (← call "GET" (comparePagePath owner name base head page)).bind
           (parse Comparison.ofJson)
     rateLimit := lastRateLimit.get
+    fileAt := fun owner name path ref => do
+      match ← call "GET" s!"/repos/{owner}/{name}/contents/{encodePath path}?ref={ref}"
+          (accept := "application/vnd.github.raw+json") (maxBytes := some maxDiffBytes) with
+      | .ok r => return .ok (some r.body)
+      | .error (.definite why) =>
+        if why.startsWith "GitHub answered 404" then return .ok none
+        return .error (.definite why)
+      | .error e => return .error e
     branchHead := fun owner name branch => do
       -- An empty repository answers 409, a branch it does not have 404: neither has a head. But a
       -- repository the token cannot see answers 404 too, so a 404 asks after the repository.

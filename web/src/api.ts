@@ -547,13 +547,33 @@ export interface InboxPull extends Omit<InboxItem, "threads"> {
 }
 
 /** What changed since the operator's last review. */
+/** What became of a file the interdiff compared, when it is not simply shown. */
+export interface ChangedFileNote {
+  path: string;
+  /**
+   * `baseToo`: shown, carried onto the base branch, which changed it too; `conflict`: the base
+   * changed it next to the author's change, so it is not shown; `binary`; `unread`.
+   */
+  kind: string;
+  detail: string;
+}
+
 export interface PullChanges {
   since: string;
   head: string;
-  /** GitHub's comparison: `ahead`, or `diverged` after a force-push. */
+  /** GitHub's comparison: `identical`, `ahead`, or `diverged` after a force-push. */
   status: string;
+  /** The commits since the review, but those that came from the base branch. */
   commits: { sha: string; message: string }[];
+  /** `merged`: the base branch was merged in since; `rebased`: rebased onto a newer base. */
+  baseMoved?: "merged" | "rebased" | null;
+  /** The merge bases with the base branch at the review and now. */
+  mergeBases?: { since: string; head: string } | null;
+  /** The interdiff: the pull request's diff now against its diff at the review. */
   diff: string;
+  files?: ChangedFileNote[];
+  /** Why the interdiff is not shown, when it is too large. */
+  tooLarge?: string | null;
 }
 
 /** One sub-run of a fan-out review (API 0.7.0). */

@@ -13,3 +13,4 @@ import DiffReviewerTest.Incremental
 import DiffReviewerTest.GitRubrics
 import DiffReviewerTest.Oidc
 import DiffReviewerTest.Inbox
+import DiffReviewerTest.Interdiff

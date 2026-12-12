@@ -6,6 +6,7 @@ import DiffReviewer.RubricCli
 import DiffReviewer.Http
 import DiffReviewer.Oidc
 import DiffReviewer.Diff
+import DiffReviewer.Interdiff
 import DiffReviewer.Orchestra
 import DiffReviewer.Workers
 import DiffReviewer.Inbox
