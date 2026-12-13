@@ -392,6 +392,170 @@ def aFetchedBuildIsKept : Test := do
       ++ checkEq runs2 "xx" "the cache tool ran again"
   finally IO.FS.removeDirAll base
 
+/-- Run `git` in `dir`, as a test's author. -/
+private def git (dir : System.FilePath) (args : Array String) : IO String := do
+  let o ← IO.Process.output { cmd := "git", args := #["-C", dir.toString, "-c", "user.name=t",
+    "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c",
+    "init.defaultBranch=master"] ++ args }
+  unless o.exitCode == 0 do throw (IO.userError s!"git {args}: {o.stderr}")
+  return o.stdout.trimAscii.toString
+
+/-- A toy project (`toyProject`) under git whose default library is `Smoke` (and `Archive` one
+    besides), and a pull request on it, behind master. The base commit holds `Smoke/Dep.lean`,
+    `Smoke/Gone.lean`, `Smoke/Moved.lean` and `Archive/Old.lean`. The pull request, checked out,
+    adds `Smoke/New.lean` — importing `Smoke.Dep`, `Smoke.Other` (which it adds too), `Init` and
+    `Batteries.Foo`, of no default library — and `Archive/Thing.lean`, importing `Archive.Old`,
+    of which no cache has a build; it deletes `Smoke/Gone.lean` and renames `Smoke/Moved.lean`.
+    Master, since, changed `Smoke/Dep.lean`. Its root, and master's head: the base `agent show`
+    names. -/
+private def toyPullRequest (base : System.FilePath) (main : String) :
+    IO (System.FilePath × String) := do
+  let root ← toyProject base main
+  IO.FS.writeFile (root / "lakefile.lean") "import Lake\nopen Lake DSL\n\npackage smoke\n\n\
+@[default_target]\nlean_lib Smoke\n\nlean_lib Archive\n\nlean_exe cache where\n  root := `Cache\n"
+  IO.FS.createDirAll (root / "Smoke")
+  IO.FS.createDirAll (root / "Archive")
+  IO.FS.writeFile (root / "Smoke" / "Dep.lean") "def dep := 1\n"
+  IO.FS.writeFile (root / "Smoke" / "Gone.lean") "import Smoke.Unbuilt\n"
+  IO.FS.writeFile (root / "Smoke" / "Moved.lean") "import Init\n\ndef moved := 1\n"
+  IO.FS.writeFile (root / "Archive" / "Old.lean") "def old := 1\n"
+  discard <| git root #["init", "-q"]
+  discard <| git root #["add", "-A"]
+  discard <| git root #["commit", "-q", "-m", "base"]
+  discard <| git root #["checkout", "-q", "-b", "pr"]
+  IO.FS.writeFile (root / "Smoke" / "Other.lean") "def other := 2\n"
+  IO.FS.writeFile (root / "Smoke" / "New.lean") "module\n\n/-! A file /- nested -/. -/\n\
+-- import Smoke.Commented\npublic import Smoke.Dep\nimport\tSmoke.Other--why\nimport Init\n\
+import Batteries.Foo\n\ndef new := 3\n"
+  IO.FS.writeFile (root / "Archive" / "Thing.lean") "import Archive.Old\n"
+  IO.FS.removeFile (root / "Smoke" / "Gone.lean")
+  discard <| git root #["mv", "Smoke/Moved.lean", "Smoke/Renamed.lean"]
+  discard <| git root #["add", "-A"]
+  discard <| git root #["commit", "-q", "-m", "head"]
+  discard <| git root #["checkout", "-q", "master"]
+  IO.FS.writeFile (root / "Smoke" / "Dep.lean") "def dep := 2\n"
+  discard <| git root #["commit", "-q", "-am", "master moves on"]
+  let master ← git root #["rev-parse", "HEAD"]
+  discard <| git root #["checkout", "-q", "pr"]
+  return (root, master)
+
+/-- A fetch whose build lacks what the pull request's changed files import — as when its CI
+    failed before uploading a build of its head, and the cache tool only said so — failed, of
+    class `no-build`, with the reason and the cache tool's hint in its report's lines, and is not
+    kept as fetched: what the pull request adds, the toolchain's, and what is of no default
+    library (`Archive`, another package's) are not missed; what master changed since the pull
+    request's merge base is. Without a base, a build too thin for the default library is no
+    build either, and says why it fell back. Once the cache has the build, a fetch of the same
+    checkout succeeds. Skipped without `bwrap`. -/
+def aBuildMustServeThePullRequest : Test := do
+  let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+  let cache := "def main : IO Unit := do
+  IO.println \"Your branch predates the cache storage-layout migration; merge master\"
+  IO.FS.createDirAll \".lake/build/lib/lean/Smoke\"
+  IO.FS.writeFile \".lake/build/lib/lean/Smoke/Unrelated.olean\" \"\"
+  if ← System.FilePath.pathExists \"ready\" then
+    IO.FS.writeFile \".lake/build/lib/lean/Smoke/Dep.olean\" \"\"
+"
+  let base ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let (root, master) ← toyPullRequest base cache
+    let home := base / "home"
+    let thin ← Agent.fetchBuildIn root home (← Agent.elanHome) none 300
+    let none' ← Agent.fetchBuildIn root home (← Agent.elanHome) none 300 (base := some master)
+    let again ← Agent.fetchBuildIn root home (← Agent.elanHome) none 300 (base := some master)
+    IO.FS.writeFile (root / "ready") ""
+    let served ← Agent.fetchBuildIn root home (← Agent.elanHome) none 300 (base := some master)
+    let has (o : Agent.FetchOutcome) (t : String) := o.lines.any fun l => (l.splitOn t).length > 1
+    return checkEq (thin.code, thin.errorClass) (1, "no-build") "no base, a thin build: failed"
+      ++ check (has thin "fell back" && has thin "no base commit" && has thin "1 object files")
+        s!"and says why it fell back: {thin.lines}"
+      ++ checkEq (none'.code, none'.errorClass) (1, "no-build") "no build of the head: failed"
+      ++ check (has none' "no build: " && has none' "Smoke.Dep")
+        s!"the reason, though master changed the module since the merge base: {none'.lines}"
+      ++ check (!has none' "Smoke.Other" && !has none' "Init" && !has none' "Archive" &&
+          !has none' "Batteries" && !has none' "Smoke.Unbuilt")
+        s!"what the pull request adds, the toolchain's, what is of no default library and what \
+it deletes are not missed: {none'.lines}"
+      ++ check (has none' "predates the cache storage-layout migration")
+        s!"the cache tool's hint: {none'.lines}"
+      ++ checkEq (again.code, again.reused) (1, false) "not kept as fetched"
+      ++ checkEq (served.code, served.errorClass, served.lines) (0, "ok", [])
+        "the cache has the build now: fetched, on the same checkout"
+  finally IO.FS.removeDirAll base
+
+/-- What tells a build that serves the pull request: the imports of a file's header, its module,
+    the default libraries, the changed files (from the merge base; a deleted file not, a renamed
+    one by its new name; none from a base that is no commit id or one the history lacks), a link
+    or a file too big not read, a build too thin for the project, the cache tool's hints, and what
+    the agent is told. -/
+def buildsAreToldFromThePullRequest : Test := do
+  let src := "/- a /- nested -/ comment\nimport Not.This -/\nmodule -- the module system\n\n\
+prelude\npublic import A.B\nimport all C\nmeta import D  E\nprivate import A.B\n\
+/-- doc -/\ndef x := 1\nimport F\n"
+  let stale := Agent.noBuildMessage "the build has no object file of `A`"
+    ["Your branch predates the cache storage-layout migration; merge master"]
+  let failed := Agent.noBuildMessage "x" ["If you have already opened a PR, this may mean the CI \
+build has failed part-way through building."]
+  let unknown := Agent.noBuildMessage "x" []
+  let has (m t : String) := (m.splitOn t).length > 1
+  let mathlib := "package mathlib where\n  testDriver := \"MathlibTest\"\n\n@[default_target]\n\
+lean_lib Mathlib where\n  leanOptions := x\n\nlean_lib Archive where\n\n@[default_target]\n\
+lean_exe cache where\n  root := `Cache.Main\n"
+  let base ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let (root, master) ← toyPullRequest base "def main : IO Unit := pure ()\n"
+    let changed ← Agent.changedLeanFiles root master
+    let lacking ← Agent.changedLeanFiles root "0123456789abcdef0123456789abcdef01234567"
+    let dir := base / "files"
+    IO.FS.createDirAll (dir / "Smoke")
+    IO.FS.writeFile (dir / "Target.lean") "import Smoke.Linked\n"
+    let ln ← IO.Process.output { cmd := "ln", args := #["-s", (dir / "Target.lean").toString,
+      (dir / "Smoke" / "Link.lean").toString] }
+    IO.FS.writeFile (dir / "Smoke" / "Big.lean")
+      ("import Smoke.Big2\n" ++ "".pushn '-' (4 * 1024 * 1024))
+    IO.FS.writeFile (dir / "Smoke" / "N.lean") "import Smoke.Z\nimport Archive.Y\n"
+    IO.FS.writeFile (dir / "Archive.lean") "import Archive.W\n"
+    let missing ← Agent.missingImports dir ["Smoke"]
+      ["Smoke/Link.lean", "Smoke/Big.lean", "Smoke/N.lean", "Archive.lean"] []
+    return checkEq (Agent.headerImports src) ["A.B", "C", "D", "E"] "the header's imports"
+      ++ checkEq (Agent.headerImports "import A\n\nimport B -- why\nimport\tC--c\r\nimport D\n")
+        ["A", "B", "C", "D"] "plain ones, a tab, a comment right after"
+      ++ checkEq (Agent.moduleOfPath "Mathlib/A/B.lean") (some "Mathlib.A.B") "a module"
+      ++ checkEq (Agent.moduleOfPath "README.md") none "no module"
+      ++ checkEq (Agent.defaultRoots mathlib false) ["Mathlib"]
+        "Mathlib's default library; not an executable, nor another library"
+      ++ checkEq (Agent.defaultRoots "name = \"p\"\ndefaultTargets = [\"A\", \"B.C\"]\n" true)
+        ["A", "B.C"] "a `lakefile.toml`'s"
+      ++ checkEq (← Agent.projectRoots root) ["Smoke"] "the project's"
+      ++ check (Agent.underRoots ["Mathlib"] "Mathlib" && Agent.underRoots ["Mathlib"] "Mathlib.A"
+          && !Agent.underRoots ["Mathlib"] "MathlibTest.A") "under a root"
+      ++ checkEq ((changed.toOption.getD []).mergeSort (· ≤ ·))
+        ["Archive/Thing.lean", "Smoke/New.lean", "Smoke/Other.lean", "Smoke/Renamed.lean"]
+        "from the merge base: not what master changed, nor the deleted file; the renamed by \
+its name"
+      ++ check (match (← Agent.changedLeanFiles root "HEAD; rm") with
+          | .error why => has why "no commit id" | .ok _ => false) "a base that is no commit id"
+      ++ check (match lacking with | .error why => has why "failed" | .ok _ => false)
+        s!"a base the history lacks: {repr (lacking.toOption)}"
+      ++ checkEq ln.exitCode 0 "the link made"
+      ++ checkEq missing ["Smoke.Z"] "a link and a file too big not read; nor what is of no root"
+      ++ check (Agent.thinBuild 6 7000 && !Agent.thinBuild 6900 7000 && !Agent.thinBuild 1 2)
+        "a build is thin under half the project's files"
+      ++ checkEq (Agent.cacheHints "Fetching\nIf you have already opened a PR, this may mean \
+the CI build has failed part-way through building.\nDone")
+        ["If you have already opened a PR, this may mean the CI build has failed part-way \
+through building."] "the cache tool's hint"
+      ++ check (["the pull request's CI produced no usable build of its head",
+          "  Your branch predates", "Check nothing", "mark every suggestion \"Untested.\"",
+          "one sentence of the review's summary", "merging master (or rebasing)"].all (has stale))
+        s!"what the agent is told, of a stale branch: {stale}"
+      ++ check (has failed "its CI build failed part-way (merging master may not help)" &&
+          !has failed "merging master (or")
+        s!"of a CI build that failed: {failed}"
+      ++ check (has unknown "no reason is known, so give none" && !has unknown "merging master")
+        s!"of none known: {unknown}"
+  finally IO.FS.removeDirAll base
+
 /-- With the machine's `/proc` (the container's fallback), the sandbox cannot read, trace or
     signal a process of its own user outside it: its `environ` and `mem` are denied, and so is
     `PTRACE_ATTACH` (with Python, where the machine has it); its pid names nothing in the
@@ -623,7 +787,8 @@ def fetchFailuresAreClassed : Test := do
     answering, is given up quietly. -/
 def reportsGoToTheShownJob : Test := do
   let ctx : Agent.JobContext :=
-    { slug := "acme/widgets", pr := "7", job := some "abc.general", headRepo := some "a/b" }
+    { slug := "acme/widgets", pr := "7", job := some "abc.general", headRepo := some "a/b"
+      baseSha := some "0123abc" }
   let cfg : Agent.Config := { url := "https://reviews.example", token := "kleis" }
   let r : Outcome.Report := { kind := .trySuggestion, exitCode := 0, durationMs := 10 }
   let req := Agent.outcomeRequest cfg ctx r
@@ -755,6 +920,32 @@ def submitIsHeldToTheChecks : Test := do
     ++ check ((List.range 60).map instant |>.toArray |>.zip ((List.range 60).drop 1 |>.map instant
         |>.toArray) |>.all fun (a, b) => a < b) "the instants of the reports sort as they came"
 
+/-- A fetch that left no build of the pull request's head (`no-build`, exit 1) is a failed fetch:
+    every suggestion must say "Untested.", whatever was checked after it. After a fetch that
+    succeeded, a suggestion no `try-suggestion` checked is refused. -/
+def aFetchWithNoBuildHoldsToUntested : Test := do
+  let h (line : Nat) (text : String) := some (Outcome.suggestionHash "A.lean" line line text)
+  let noBuild : Checks.Recorded :=
+    let r := recorded none .fetchBuild 1 1
+    { r with report := { r.report with errorClass := some "no-build" } }
+  let gate := Checks.gateOf #[noBuild, recorded none .trySuggestion 0 2 (h 3 "x")] none
+  let fetched := Checks.gateOf #[recorded none .fetchBuild 0 1,
+    recorded none .trySuggestion 0 2 (h 3 "x")] none
+  let says (o : Option String) (t : String) := o.any fun w => (w.splitOn t).length > 1
+  return check (says (Checks.refusal gate (withSuggestion 3 "x")) "fetch-build` failed")
+      "no build: unmarked, refused, though checked"
+    ++ check (says (Checks.refusal gate (withSuggestion 4 "y")) "\"Untested.\"")
+      "no build: unchecked and unmarked, refused"
+    ++ check (Checks.refusal gate (withSuggestion 4 "y" "Untested.")).isNone
+      "no build: marked, taken"
+    ++ check (Outcome.classOk "no-build" && Outcome.errorClasses.contains "no-build")
+      "a class of the shape, and known"
+    ++ check (says (Checks.refusal fetched (withSuggestion 4 "y")) "no `agent try-suggestion`")
+      "fetched: a suggestion never checked, refused"
+    ++ check (says (Checks.refusal fetched (withSuggestion 4 "y" "Untested."))
+        "no `agent try-suggestion`")
+      "fetched: never checked, refused even marked"
+
 /-- A run is held from its last fetch: one fetched again after a successful fetch counts only the
     checks since, and says so; one whose fetch again failed after a successful one is held to
     "Untested.". A run at the cap of its reports is held to nothing; `try-lean`'s do not count
@@ -866,6 +1057,9 @@ def all : List (String × Test) :=
    ("reportsAreCappedPerRun", reportsAreCappedPerRun),
    ("suggestionsAreNormalised", suggestionsAreNormalised),
    ("reportsAreRetried", reportsAreRetried),
-   ("aFetchedBuildIsKept", aFetchedBuildIsKept)]
+   ("aFetchedBuildIsKept", aFetchedBuildIsKept),
+   ("aBuildMustServeThePullRequest", aBuildMustServeThePullRequest),
+   ("buildsAreToldFromThePullRequest", buildsAreToldFromThePullRequest),
+   ("aFetchWithNoBuildHoldsToUntested", aFetchWithNoBuildHoldsToUntested)]
 
 end DiffReviewerTest.Build

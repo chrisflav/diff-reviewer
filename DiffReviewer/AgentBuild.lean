@@ -199,6 +199,232 @@ def reportLines (probe : List String) (said : String) : List String :=
   let room := Outcome.maxLines - probe.length
   probe ++ out.drop (out.length - room)
 
+/-! ## Whether the build serves the pull request
+
+`lake exe cache get` may succeed with no build of the pull request's head: when its CI failed
+before uploading one, the cache tool says so in a hint and leaves only what it built of its own.
+So a fetch is a success only when the build serves the pull request.
+
+What a cache holds is the closure of the project's default targets' libraries (`defaultRoots`):
+for Mathlib, `Mathlib` — never `Archive`, `Counterexamples` or `MathlibTest`. So the build must
+have an object file of every module of those roots that the pull request's changed files of those
+roots import — but for the modules the pull request adds or changes, which no cache of another
+commit has either (`missingImports`). The changed files are `git diff` from the merge base of the
+base `agent show` named (`JobContext.baseSha`) and `HEAD`, to `HEAD` (`changedLeanFiles`). Where
+they cannot be told — no base, a history without the merge base, no default library — the build
+must at least have an object file for half of the roots' Lean files (`thinBuild`), and the fetch
+says why it fell back. Otherwise the fetch failed, of class `no-build`. -/
+
+/-- The modules the header of Lean source `src` imports, each once, in order: the names of its
+    `import` lines (`public`, `private` or `meta`, `import all` too), before anything else but
+    `module`, `prelude` and comments. -/
+def headerImports (src : String) : List String := Id.run do
+  -- Comments out: nested block comments, and line comments.
+  let cs := src.toList.toArray
+  let mut text : Array Char := #[]
+  let mut depth := 0
+  let mut i := 0
+  while i < cs.size do
+    let c := cs[i]!
+    let n := cs[i + 1]?.getD ' '
+    if c == '/' && n == '-' then
+      depth := depth + 1
+      i := i + 2
+    else if depth > 0 && c == '-' && n == '/' then
+      depth := depth - 1
+      i := i + 2
+    else if depth > 0 then
+      if c == '\n' then text := text.push c
+      i := i + 1
+    else if c == '-' && n == '-' then
+      while i < cs.size && cs[i]! != '\n' do i := i + 1
+    else
+      text := text.push c
+      i := i + 1
+  let mut out : List String := []
+  for line in (String.ofList text.toList).splitOn "\n" do
+    let words := (line.split Char.isWhitespace).toList.map (·.toString) |>.filter (!·.isEmpty)
+    match words with
+    | [] => continue
+    | ["module"] | ["prelude"] => continue
+    | _ =>
+      let rest := words.dropWhile (["public", "private", "meta"].contains ·)
+      match rest with
+      | "import" :: names =>
+        for m in names.filter (· != "all") do
+          if !out.contains m then out := out ++ [m]
+      | _ => break
+  return out
+
+/-- The module a Lean file at `path` (from the project's root) is: `A/B.lean` is `A.B`. -/
+def moduleOfPath (path : String) : Option String :=
+  if path.endsWith ".lean" then
+    some (".".intercalate ((path.dropSuffix ".lean").toString.splitOn "/"))
+  else none
+
+/-- Whether module `m` is one of `roots` or below one. -/
+def underRoots (roots : List String) (m : String) : Bool :=
+  roots.any fun r => m == r || m.startsWith (r ++ ".")
+
+/-- The libraries the Lake project's default targets are, as its configuration `config` names
+    them — `lakefile.lean`'s `@[default_target] lean_lib <name>`, or `lakefile.toml`'s
+    `defaultTargets` (`toml`) — taken as their root modules: Mathlib's `Mathlib`. Names that are
+    no plain module name are left out. -/
+def defaultRoots (config : String) (toml : Bool) : List String := Id.run do
+  let plain (n : String) := !n.isEmpty && n.all fun c => c.isAlphanum || c == '_' || c == '.'
+  let words (l : String) := (l.split fun c => c.isWhitespace || c == ',' || c == '[' ||
+    c == ']' || c == '"' || c == '=').toList.map (·.toString) |>.filter (!·.isEmpty)
+  let mut out : List String := []
+  if toml then
+    for line in config.splitOn "\n" do
+      match words line with
+      | "defaultTargets" :: names => out := out ++ names.filter plain
+      | _ => pure ()
+  else
+    let ws := (config.split Char.isWhitespace).toList.map (·.toString) |>.filter (!·.isEmpty)
+    for (w, i) in ws.zipIdx do
+      if w == "@[default_target]" && ws[i + 1]? == some "lean_lib" then
+        let n := ((ws[i + 2]?.getD "").replace "«" "").replace "»" ""
+        if plain n then out := out ++ [n]
+  return out.eraseDups
+
+/-- `defaultRoots` of the Lake project `root`. -/
+def projectRoots (root : System.FilePath) : IO (List String) := do
+  if ← (root / "lakefile.lean").pathExists then
+    return defaultRoots ((← IO.FS.readFile (root / "lakefile.lean")).replace "\r" "") false
+  if ← (root / "lakefile.toml").pathExists then
+    return defaultRoots ((← IO.FS.readFile (root / "lakefile.toml")).replace "\r" "") true
+  return []
+
+/-- The Lean files the pull request adds or changes — from the merge base of `base` and `HEAD`,
+    to `HEAD` (`git diff base...HEAD`) — by their paths from `root`, the Lake project; or why
+    they cannot be told: `base` is no commit id, or `git` fails, as for a history without the merge
+    base. Run outside the sandbox, as a directory `git` might deem of another owner's
+    (`safe.directory`, for this command only): `git diff --name-only` runs no driver, filter or
+    monitor of the checkout's. -/
+def changedLeanFiles (root : System.FilePath) (base : String) :
+    IO (Except String (List String)) := do
+  unless base.length ≥ 7 && base.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) do
+    return .error s!"the base `{base.take 40}` is no commit id"
+  try
+    let o ← IO.Process.output { cmd := "git", args := #["-C", root.toString, "-c",
+      "safe.directory=*", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-renames",
+      "--relative", "--diff-filter=d", "--name-only", "-z", s!"{base}...HEAD", "--"] }
+    unless o.exitCode == 0 do
+      let said := (o.stderr.splitOn "\n").filter (!·.trimAscii.isEmpty) |>.headD ""
+      return .error s!"`git diff {base.take 12}...HEAD` failed: {Outcome.cleanLine said}"
+    return .ok ((o.stdout.splitOn "\x00").filter (·.endsWith ".lean"))
+  catch e => return .error s!"`git diff` could not be run: {Outcome.cleanLine (toString e)}"
+
+/-- The modules of `roots` that `files` (Lean files of the Lake project `root`, by their paths
+    from it) of `roots` import whose object files are in none of `libs` — the build's directories
+    and the toolchain's — but for the modules `files` are themselves. A file that is a link, or
+    over 4 MiB, is not read. -/
+def missingImports (root : System.FilePath) (roots files : List String)
+    (libs : List System.FilePath) : IO (List String) := do
+  let own := files.filterMap moduleOfPath
+  let mut missing := []
+  for f in files do
+    unless (moduleOfPath f).any (underRoots roots) do continue
+    let src ← try
+        let m ← (root / f).symlinkMetadata
+        if m.type == .file && m.byteSize ≤ 4 * 1024 * 1024 then IO.FS.readFile (root / f)
+        else pure ""
+      catch _ => pure ""
+    for m in headerImports src do
+      if !underRoots roots m || own.contains m || missing.contains m then continue
+      let rel := ("/".intercalate (m.splitOn ".")) ++ ".olean"
+      let mut found := false
+      for l in libs do
+        if ← (l / rel).pathExists then
+          found := true
+          break
+      unless found do missing := missing ++ [m]
+  return missing
+
+/-- The number of files named `*.<ext>` at the paths `paths`, files or directories, links not
+    followed. -/
+def countFiles (paths : List System.FilePath) (ext : String) : IO Nat := do
+  let there ← paths.filterM (·.pathExists)
+  if there.isEmpty then return 0
+  let o ← IO.Process.output { cmd := "find", args := #["-P"] ++ (there.map (·.toString)).toArray
+    ++ #["-type", "f", "-name", s!"*.{ext}", "-printf", "x"] }
+  return o.stdout.length
+
+/-- The paths that hold the modules of `roots` below `dir`, with extension `ext`: `R.ext` and
+    `R/`. -/
+def rootPaths (dir : System.FilePath) (roots : List String) (ext : String) :
+    List System.FilePath :=
+  roots.flatMap fun r =>
+    let p := dir / ("/".intercalate (r.splitOn "."))
+    [p.addExtension ext, p]
+
+/-- The number of Lean files of the project `root`, its `.lake` and `.git` left out. -/
+def countSources (root : System.FilePath) : IO Nat := do
+  let o ← IO.Process.output { cmd := "find", args := #["-P", root.toString, "(", "-path",
+    (root / ".lake").toString, "-o", "-path", (root / ".git").toString, ")", "-prune", "-o",
+    "-type", "f", "-name", "*.lean", "-printf", "x"] }
+  return o.stdout.length
+
+/-- Whether a build of `oleans` object files is too thin to be the build of `sources` Lean files:
+    under half of them. -/
+def thinBuild (oleans sources : Nat) : Bool := oleans * 2 < sources
+
+/-- Why the build of the Lake project `root` serves nothing of the pull request, if it does not
+    (see above): the build's own object files `oleans`, the toolchain's directory `toolchain`, the
+    base `base`. Says on standard error why it falls back to the count of files. -/
+def noBuildReason (root toolchain : System.FilePath) (oleans : Nat) (base : Option String) :
+    IO (Option String) := do
+  let roots ← projectRoots root
+  let changed ← match base with
+    | some b => changedLeanFiles root b
+    | none => pure (.error "no base commit was named (`agent show` first)")
+  let fallback ← match roots, changed with
+    | _ :: _, .ok files => do
+      let libs := (← leanPathOf root) ++ [toolchain / "lib" / "lean"]
+      let missing ← missingImports root roots files libs
+      return if missing.isEmpty then none else some s!"the build has no object file of \
+{namedModules missing}, which the pull request's changed files import"
+    | [], _ => pure "the project has no default library (`@[default_target] lean_lib`)"
+    | _, .error why => pure why
+  IO.eprintln s!"the import check fell back to the count of object files: {fallback}"
+  let lib := root / ".lake" / "build" / "lib" / "lean"
+  let (built, sources, what) ← if roots.isEmpty then
+      pure (oleans, ← countSources root, "the project's")
+    else
+      pure (← countFiles (rootPaths lib roots "olean") "olean",
+        ← countFiles (rootPaths root roots "lean") "lean", ", ".intercalate roots)
+  return if thinBuild built sources then some s!"the build has {built} object files of \
+{what}, for {sources} Lean files; the import check fell back to this count: {fallback}" else none
+
+/-- The lines of the cache tool's output `said` that say why there is no build of the head: its
+    hints, as Mathlib's cache tool words them. -/
+def cacheHints (said : String) : List String :=
+  let marks := ["predates the cache", "failed part-way", "merge master", "already opened a PR",
+    "CI build"]
+  Outcome.boundLines ((said.splitOn "\n").filter fun l =>
+    marks.any fun m => (l.splitOn m).length > 1)
+
+/-- What the agent is told when the build serves nothing of the pull request (`why`), with the
+    cache tool's hints (`hints`), and what its review is to say of it: merging master only when
+    the hints say the branch is stale; that CI failed when they say so; no reason otherwise. -/
+def noBuildMessage (why : String) (hints : List String) : String :=
+  let says (t : String) := hints.any fun l => (l.splitOn t).length > 1
+  let said := if hints.isEmpty then "" else
+    "\nThe cache tool said:\n" ++ "\n".intercalate (hints.map (s!"  " ++ ·))
+  let because :=
+    if says "predates the cache" || says "merge master" then
+      ": its branch predates a change of the cache, and merging master (or rebasing) and letting \
+CI run would give one"
+    else if says "failed part-way" then
+      ": its CI build failed part-way (merging master may not help)"
+    else
+      "; no reason is known, so give none"
+  s!"the pull request's CI produced no usable build of its head ({why}).{said}\n\
+Check nothing (no `agent try-suggestion`, no `agent try-lean`), mark every suggestion \
+\"Untested.\", and say in one sentence of the review's summary that its CI has no build of its \
+head{because}."
+
 /-- Install the toolchain the Lake project `root` (a real path) pins, with elan's home `elan`,
     and run `lake exe cache get` there in the sandbox, for at most `timeoutSecs`, keeping what it
     fetched under `home`. Before the fetch, the probe (`probeScript`) looks in the same sandbox
@@ -208,7 +434,7 @@ def reportLines (probe : List String) (said : String) : List String :=
     the tests. -/
 def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
     (timeoutSecs : Nat := 1200) (outerEnv : Array (String × Option String) := #[])
-    (force : Bool := false) : IO FetchOutcome := do
+    (force : Bool := false) (base : Option String := none) : IO FetchOutcome := do
   let deadline := (← IO.monoMsNow) + timeoutSecs * 1000
   if let some r := repo then
     unless repoSlugOk r do return ← cannot "setup" s!"'{r}' is not a repository's owner/name"
@@ -299,6 +525,15 @@ and mark each \"Untested.\""
   let oleans ← countOleans (root / ".lake" / "build" / "lib" / "lean")
   let said := out.stdout ++ "\n" ++ out.stderr
   if out.exitCode == 0 && oleans > 0 then
+    -- Whether the build serves the pull request: its changed files' imports, or its size.
+    let why ← noBuildReason root toolchain oleans base
+    if let some why := why then
+      let hints := cacheHints said
+      IO.eprintln s!"{lastLines said 10}\n\ncannot use the build: {noBuildMessage why hints}"
+      return { code := 1, errorClass := "no-build"
+               lines := Outcome.boundLines
+                 ((s!"no build: {why}" :: hints) ++ Outcome.lastLinesOf said
+                   |>.take Outcome.maxLines) }
     IO.eprintln (lastLines said 10)
     IO.println s!"fetched the build of {root} in {secs} s: {oleans} object files, toolchain \
 {name}, cache of {repo.getD "the repository the cache tool picked"}"
@@ -326,7 +561,8 @@ def fetchBuild (repo : Option String) (timeoutSecs : Nat := 1200) (force : Bool 
     let some home ← IO.getEnv "HOME" | cannot "setup" "HOME is not set"
     let some root ← findLakeRoot (← IO.FS.realPath (← IO.currentDir))
       | cannot "setup" "the working directory is in no Lake project"
-    fetchBuildIn root home (← elanHome) repo timeoutSecs (force := force)
+    let base := (← readJobContext).bind (·.baseSha)
+    fetchBuildIn root home (← elanHome) repo timeoutSecs (force := force) (base := base)
   if outcome.reused then return 0
   -- `hashesSuggestions`: this CLI's `try-suggestion` names what it checked, so that `agent
   -- submit` holds the run's suggestions to their checks.

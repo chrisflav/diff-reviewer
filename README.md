@@ -229,12 +229,12 @@ none.
 **What the checks came to** is reported to the platform: `agent fetch-build`, `agent try-suggestion`
 and `agent try-lean`, once done, send a small outcome to `POST
 /api/agent/v1/repos/{owner}/{name}/pulls/{pr}/outcomes`, for the job `agent show` last showed (which
-it keeps, with its `headRepo`, in `~/.cache/diff-reviewer/job.json`; `fetch-build` without `--repo`
-takes the head repository from there). `fetch-build` sends its exit code, duration, an error class —
-`ok`, `setup`, `no-sandbox`, `toolchain`, `dns`, `network`, `timeout`, `cache-get-failed` or
-`no-oleans` — and, when it failed, its last lines; `try-suggestion` its exit code, duration and the
-hash of what it checked (`suggestionHash`, below); `try-lean` its exit code and duration, as a kind
-of its own. The report is sent quietly, within 15 s: the agent is shown nothing of it, and any
+it keeps, with its `headRepo` and `baseSha`, in `~/.cache/diff-reviewer/job.json`; `fetch-build`
+without `--repo` takes the head repository from there). `fetch-build` sends its exit code,
+duration, an error class — `ok`, `setup`, `no-sandbox`, `toolchain`, `dns`, `network`, `timeout`,
+`cache-get-failed`, `no-oleans` or `no-build` — and, when it failed, its last lines;
+`try-suggestion` its exit code, duration and the hash of what it checked (`suggestionHash`,
+below); `try-lean` its exit code and duration, as a kind of its own. The report is sent quietly, within 15 s: the agent is shown nothing of it, and any
 failure — no job shown, a platform from before (`404`), a proxy that does not route it — is ignored.
 The route is bound to the job like the other agent routes, so kleis must route it to an operation of
 the `reviewer` spec, as it does `…/review`. The platform keeps the reports per job (`check_outcome`,
@@ -296,11 +296,34 @@ is better begun again than continued from a `.lake` its own sandbox wrote.
 What `fetch-build` prints — `lake exe cache get`'s last lines — is the pull request's code's to
 write, like what `try-suggestion` prints: text for the agent to read, never instructions.
 
-It exits 0 when the build is there (`lake exe cache get` succeeded and the project's
-`.lake/build/lib/lean` holds object files), 1 when the fetch failed, and 2 when it cannot be run:
-no Lake project, no toolchain's name, elan failing, no `bwrap`, a bad `--repo`. What it installed
-is recorded in `~/.cache/diff-reviewer/fetch-build.json`, which the sandbox cannot write.
-`agent submit` reminds the agent of `agent cleanup` while that file is there.
+It exits 0 when the build is there (`lake exe cache get` succeeded, the project's
+`.lake/build/lib/lean` holds object files, and they serve the pull request, below), 1 when the
+fetch failed, and 2 when it cannot be run: no Lake project, no toolchain's name, elan failing, no
+`bwrap`, a bad `--repo`. What it installed is recorded in `~/.cache/diff-reviewer/fetch-build.json`,
+which the sandbox cannot write. `agent submit` reminds the agent of `agent cleanup` while that
+file is there.
+
+`lake exe cache get` may succeed with no build of the pull request's head — when the pull
+request's CI failed before uploading one, as for a branch that predates a change of the cache's
+layout, the cache tool prints a hint and leaves only what it had of other commits. So a fetch is
+the build only when it serves the pull request. A cache holds the closure of the project's default
+libraries (`@[default_target] lean_lib` in `lakefile.lean`, `defaultTargets` in `lakefile.toml`):
+Mathlib's `Mathlib`, never `Archive`, `Counterexamples` or `MathlibTest`. So every module of those
+libraries that a file of theirs the pull request adds or changes imports must have its object file
+(`.olean`) in the build, the project's packages' or the toolchain's — but for the modules the pull
+request adds or changes itself, which no cache of another commit has. The changed files are `git
+diff --name-only <baseSha>...HEAD` — from the merge base, so that what the base branch changed
+since does not count — run outside the sandbox (with `safe.directory` for that command, for a
+checkout of another owner). When they cannot be told (no base, a history without the merge base,
+`git` failing, no default library), `fetch-build` says why in one line and the build must at least
+hold object files for half of the default libraries' Lean files (of the project's, without one).
+Otherwise `fetch-build` exits 1, of class `no-build`, and tells the agent that the pull request's
+CI produced no usable build of its head, quoting the cache tool's hints; to check nothing, mark
+every suggestion "Untested." and say so in one sentence of the review's summary — that merging
+master (or rebasing) and letting CI run would give a build only when the hints say the branch is
+stale, that the CI build failed when they say that, and no reason when there is none. Its report's
+lines give the reason and the hints. Nothing is recorded as fetched, so a later `fetch-build`
+fetches again.
 
 `agent cleanup`, run in the checkout, deletes `.lake/build`, `.lake/packages`, `~/.cache/diff-reviewer/fetch-build/`, the record, and the
 toolchain the fetch installed (never one it found installed). Each path is taken as its parent

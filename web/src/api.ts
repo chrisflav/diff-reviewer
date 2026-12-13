@@ -657,7 +657,7 @@ export interface BuildOutcome {
   exitCode: number;
   durationMs: number;
   /** `ok`, `setup`, `no-sandbox`, `toolchain`, `dns`, `network`, `timeout`, `cache-get-failed`,
-   * `no-oleans`, or one a newer agent sent. */
+   * `no-oleans`, `no-build`, or one a newer agent sent. */
   errorClass: string | null;
   /** The last lines of its output, and what the probe before it found of the network. */
   lines: string[];
