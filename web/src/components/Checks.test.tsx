@@ -52,4 +52,20 @@ describe("ChecksFacts", () => {
     expect(html).not.toContain("Suggestions checked");
     expect(html).toContain("<dt>Suggestions</dt><dd>2 compiled, 1 no build</dd>");
   });
+
+  it("shows an agent's job the statuses, the check runs in their title", () => {
+    const html = facts({
+      builds: [],
+      compiled: 3,
+      failed: 1,
+      couldNotCheck: 0,
+      agentRan: true,
+      statuses: { compiled: 2, failed: 1 },
+    });
+    expect(html).not.toContain("Suggestions checked");
+    expect(html).toContain(
+      '<dt>Suggestions</dt><dd title="Check runs: 3 compiled, 1 failed, 0 could not check">' +
+        "2 compiled, 1 failed</dd>",
+    );
+  });
 });

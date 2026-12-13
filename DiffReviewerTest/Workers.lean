@@ -707,8 +707,9 @@ running.")
     ++ check (!says onShown "holds you to this" && !says onShown "refuses a review" &&
         says onShown "The review's page shows the person reading it what each suggestion's last")
       "submit refuses nothing: the person is shown each suggestion's check"
-    ++ check (says onShown "add\n  `--with <file>`, the file holding that lemma exactly as the \
-comment writes it" && says onShown "Use `--with` for this case only.")
+    ++ check (says onShown "add\n  `--with <file>`, the file holding exactly the contents of that \
+```lean block" && says onShown "`sorry`, `admit` or an `axiom` fails it" &&
+        says onShown "Use `--with` for this case only.")
       "`--with` for a lemma the comment writes out, only"
     ++ check (!says offShown "try-lean" && says offShown "Unless reading them confirms it, ask \
 it as a question, never as a blocker")
@@ -890,7 +891,8 @@ def outputIsBoundedAndPrintable : Test := do
     IO.FS.removeDirAll dir
 
 /-- `agent try-suggestion --with`: a suggestion that uses a lemma the comment writes out, which
-    the file lacks, elaborates with the lemma inserted above the declaration, and not without it.
+    the file lacks, elaborates with the lemma inserted above the declaration, and not without it;
+    a lemma or a suggestion that proves by `sorry` fails, and one whose tactic leaves a `sorry` too.
     Skipped without `bwrap`. -/
 def aSuggestionIsTriedWithItsLemma : Test := do
   unless ← haveBwrap do
@@ -902,8 +904,18 @@ def aSuggestionIsTriedWithItsLemma : Test := do
     let lemma := "theorem two_eq : 1 + 1 = 2 := rfl\n"
     let with_ ← Agent.checkSuggestion file 3 3 "  exact two_eq" (helper := some lemma)
     let without ← Agent.checkSuggestion file 3 3 "  exact two_eq"
+    let sorryLemma ← Agent.checkSuggestion file 3 3 "  exact two_eq"
+      (helper := some "theorem two_eq : 1 + 1 = 2 := sorry\n")
+    let sorrySuggestion ← Agent.checkSuggestion file 3 3 "  sorry"
+    -- No `sorry` token, but a declaration that uses one: `lean` says so.
+    let leftOne ← Agent.checkSuggestion file 3 3 "  exact two_eq"
+      (helper := some "theorem two_eq : 1 + 1 = 2 := sorryAx _ false\n")
+    let failed (o : Except String Agent.TryOutcome) := o matches .ok (.checked false _)
     return check (with_ matches .ok (.checked true _)) s!"with the lemma: {repr with_}"
       ++ check (without matches .ok (.checked false _)) s!"without it: {repr without}"
+      ++ check (failed sorryLemma) s!"a lemma by `sorry`: {repr sorryLemma}"
+      ++ check (failed sorrySuggestion) s!"a suggestion by `sorry`: {repr sorrySuggestion}"
+      ++ check (failed leftOne) s!"a lemma that is no proof: {repr leftOne}"
   finally
     IO.FS.removeDirAll dir
 

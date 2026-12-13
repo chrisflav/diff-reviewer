@@ -5275,7 +5275,7 @@
       ],
       "post": {
         "summary": "Report what a build fetch or a check came to",
-        "description": "What `diff-reviewer agent fetch-build`, `agent try-suggestion` and `agent try-lean` (API 1.16.0) send once they are done, for the job `agent show` last showed, quietly: the agent is shown nothing of it, and the command ignores the answer, a `404` of an older platform included. Kept with the review job (and its fan-out sub-run, when a sub-run's agent sends it) and shown to the operator as the job's `checks` (API 1.12.0). `fetch-build` sends its exit code, duration, error class, `hashesSuggestions`, and, when it failed, the last lines of its output with what its network probe found; `try-suggestion` its exit code, duration, `suggestionHash` and `withHelper`; `try-lean` its exit code and duration only (`400` for anything else, or out of bounds). Each suggestion of the job's review is shown what these reports say of it (`checks.suggestions`, API 1.18.0; `agent submit` was held to them from API 1.16.0 to 1.17.0). Each line is kept without escape sequences or control characters and cut to 240 characters. Each run — the job's own, or a fan-out sub-run's — keeps at most 400 reports of `fetch-build` and `try-suggestion`, and 400 of `try-lean` (`429` past them; API 1.16.0, at most 400 a job before). The kleis extension must map this route to an operation the `reviewer` spec allows, bound to the task's repository and pull request as the other review routes are.",
+        "description": "What `diff-reviewer agent fetch-build`, `agent try-suggestion` and `agent try-lean` (API 1.16.0) send once they are done, for the job `agent show` last showed, quietly: the agent is shown nothing of it, and the command ignores the answer, a `404` of an older platform included. Kept with the review job (and its fan-out sub-run, when a sub-run's agent sends it), and the head the job is at, and shown to the operator as the job's `checks` (API 1.12.0). `fetch-build` sends its exit code, duration, error class, `hashesSuggestions`, and, when it failed, the last lines of its output with what its network probe found; `try-suggestion` its exit code, duration, `suggestionHash` and `helperHash`; `try-lean` its exit code and duration only (`400` for anything else, or out of bounds). Each suggestion of the job's review is shown what these reports say of it (`checks.suggestions`, API 1.18.0; `agent submit` was held to them from API 1.16.0 to 1.17.0). Each line is kept without escape sequences or control characters and cut to 240 characters. Each run — the job's own, or a fan-out sub-run's — keeps at most 400 reports of `fetch-build` and `try-suggestion`, and 400 of `try-lean` (`429` past them; API 1.16.0, at most 400 a job before). The kleis extension must map this route to an operation the `reviewer` spec allows, bound to the task's repository and pull request as the other review routes are.",
         "operationId": "agentReportOutcome",
         "security": [
           {
@@ -6427,7 +6427,7 @@
                 "type": "null"
               }
             ],
-            "description": "Only in `GET /api/v1/jobs/{id}`: what its agent reported of its build and suggestion checks; null for a job of another kind than a review, and for one with no report whose repository does not check suggestions (`checkSuggestions`) or that no agent ran, unless a suggestion an agent drafted is in its review (API 1.12.0); with each suggestion's status (`suggestions`, `statuses`, API 1.18.0)."
+            "description": "What its agent reported of its build and suggestion checks at the head it is at (API 1.18.0: a report of an earlier head is left out), in every answer that gives the job whole (`GET /api/v1/jobs/{id}`, and the answers of the routes that change it); null for a job of another kind than a review, and for one with no report whose repository does not check suggestions (`checkSuggestions`) or that no agent ran, unless a suggestion an agent drafted is in its review (API 1.12.0); with each suggestion's status (`suggestions`, `statuses`, API 1.18.0)."
           }
         }
       },
@@ -9490,7 +9490,7 @@
                 "type": "null"
               }
             ],
-            "description": "Only in `GET /api/v1/jobs/{id}`: what the run's agent reported of its build and suggestion checks, as the run's own `checks` (API 1.12.0), without `suggestions` and `statuses`."
+            "description": "In every answer that gives the job whole (`GET /api/v1/jobs/{id}`, and the answers of the routes that change it): what the run's agent reported of its build and suggestion checks, as the run's own `checks` (API 1.12.0), without `suggestions` and `statuses`."
           }
         }
       },
@@ -10585,7 +10585,7 @@
       },
       "CheckReport": {
         "type": "object",
-        "description": "What `agent fetch-build`, `agent try-suggestion` or `agent try-lean` reports of one run of it (API 1.12.0; `try-lean`, `suggestionHash` and `hashesSuggestions` API 1.16.0; `withHelper` API 1.18.0).",
+        "description": "What `agent fetch-build`, `agent try-suggestion` or `agent try-lean` reports of one run of it (API 1.12.0; `try-lean`, `suggestionHash` and `hashesSuggestions` API 1.16.0; `helperHash` API 1.18.0).",
         "required": [
           "kind",
           "exitCode",
@@ -10633,9 +10633,10 @@
             "type": "boolean",
             "description": "`fetch-build`'s only (API 1.16.0): its CLI sends `suggestionHash` with every check, by which each suggestion of the run's review is given its status. Left out (false) by an older CLI, whose run's suggestions are `unknown`."
           },
-          "withHelper": {
-            "type": "boolean",
-            "description": "`try-suggestion`'s only (API 1.18.0): it checked the suggestion with a helper inserted above the declaration (`--with`): the lemma the comment writes out, which the suggestion uses. Left out when false."
+          "helperHash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "`try-suggestion`'s only (API 1.18.0): it checked the suggestion with a helper inserted above the declaration (`--with`), the lemma the comment writes out, which the suggestion uses; the SHA-256, in lower-case hexadecimal, of its text with `\\n` line ends, no whitespace at the ends of its lines and no blank line first or last. The check counts only while the comment's body has a fenced code block whose contents hash the same. Left out without a helper."
           }
         }
       },
@@ -10727,7 +10728,7 @@
               "edited",
               "unknown"
             ],
-            "description": "`compiled`, `failed` or `couldNotCheck`: the last `try-suggestion` of the same file, lines and text after the run's last fetch exited 0, 1 or 2. `notChecked`: none did, after a fetch that succeeded. `noBuild`: the run's last fetch failed (any class, `no-build` too). `edited`: a person changed its suggestion, file or lines since the agent drafted it. `unknown`: the run reported no fetch, its CLI hashes no suggestion, it reached the cap of its reports, or the repository does not check suggestions."
+            "description": "`compiled`, `failed` or `couldNotCheck`: the last `try-suggestion` of the same file, lines and text after the run's last fetch, at the head the job is at, exited 0, 1 or 2; the best of them, should several sub-runs have drafted it. A check with a helper counts only while the comment's body writes it out (`helperHash`): else `edited` when the body changed, `notChecked` when it did not. `notChecked`: none did, after a fetch that succeeded. `noBuild`: the run's last fetch failed (any class, `no-build` too). `edited`: a person changed its suggestion, file or lines since the agent drafted it. `unknown`: the run reported no fetch, its CLI hashes no suggestion, it reached the cap of its reports, or the repository does not check suggestions."
           },
           "exitCode": {
             "type": [
@@ -10745,7 +10746,7 @@
           },
           "withHelper": {
             "type": "boolean",
-            "description": "The check inserted the lemma the comment writes out (`try-suggestion --with`)."
+            "description": "The check inserted the lemma the comment writes out (`try-suggestion --with`), which its body still writes out as it was checked."
           }
         }
       },

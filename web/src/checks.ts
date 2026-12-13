@@ -135,8 +135,18 @@ export function verdictFor(
     was.file === c.file &&
     was.start_line === c.start_line &&
     was.end_line === c.end_line &&
-    was.suggestion === c.suggestion;
+    was.suggestion !== undefined &&
+    normaliseSuggestion(was.suggestion) === normaliseSuggestion(c.suggestion);
   return same ? v : { ...v, status: "edited", exitCode: null, at: null, withHelper: false };
+}
+
+/**
+ * A suggestion as the server compares it: `\r\n` made `\n`, and one newline after its last line
+ * dropped.
+ */
+export function normaliseSuggestion(s: string): string {
+  const t = s.split("\r\n").join("\n");
+  return t.endsWith("\n") ? t.slice(0, -1) : t;
 }
 
 /** "5 compiled, 1 failed, 1 not checked": the statuses that have any, or null when none has. */

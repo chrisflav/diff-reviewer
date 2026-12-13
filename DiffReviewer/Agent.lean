@@ -367,14 +367,33 @@ def applySuggestion (contents : String) (start stop : Nat) (suggestion : String)
 /-- The words that begin a declaration, after its modifiers. -/
 def declarationKeywords : List String :=
   ["theorem", "lemma", "def", "instance", "example", "abbrev", "structure", "class", "inductive",
-   "opaque", "axiom"]
+   "coinductive", "opaque", "axiom", "irreducible_def", "alias", "notation", "infix", "infixl",
+   "infixr", "prefix", "postfix", "macro", "macro_rules", "syntax", "elab", "elab_rules",
+   "initialize", "builtin_initialize", "simproc", "dsimproc", "register_option", "add_decl_doc"]
 
 /-- The modifiers a declaration may begin with. -/
 def declarationModifiers : List String :=
-  ["private", "protected", "noncomputable", "nonrec", "partial", "unsafe", "public", "meta"]
+  ["private", "protected", "noncomputable", "nonrec", "partial", "unsafe", "public", "meta",
+   "scoped", "local"]
 
-/-- Whether `line` begins a declaration: unindented, its attributes (`@[…]`) and modifiers, then a
-    declaration's keyword. -/
+/-- The first words of unindented lines that go on with a declaration rather than begin a command:
+    a match arm, `where`, what ends a recursive definition, `deriving`, closing brackets. -/
+def continuationWords : List String :=
+  ["|", "where", "termination_by", "decreasing_by", "deriving", "with", ")", "]", "}", "⟩", ":=",
+   "·"]
+
+/-- The first words of commands that are no declaration: lines under one are in none. -/
+def commandWords : List String :=
+  ["namespace", "section", "end", "open", "variable", "variables", "universe", "universes",
+   "import", "set_option", "attribute", "export", "include", "omit", "module", "prelude",
+   "suppress_compilation", "assert_not_exists", "library_note", "mutual"]
+
+/-- The words of `line`, split at whitespace. -/
+private def wordsOf (line : String) : List String :=
+  (line.split Char.isWhitespace).toList.map (·.toString) |>.filter (!·.isEmpty)
+
+/-- Whether `line` begins a declaration: unindented, its attributes (`@[…]`, on the line) and
+    modifiers, then a declaration's keyword. -/
 def beginsDeclaration (line : String) : Bool := Id.run do
   if line.isEmpty || (line.front).isWhitespace then return false
   let mut rest := line
@@ -383,54 +402,178 @@ def beginsDeclaration (line : String) : Bool := Id.run do
     match rest.splitOn "]" with
     | _ :: after :: more => rest := ("]".intercalate (after :: more)).trimAsciiStart.toString
     | _ => return false
-  let words := (rest.split Char.isWhitespace).toList.map (·.toString) |>.filter (!·.isEmpty)
-  match words.dropWhile declarationModifiers.contains with
+  match (wordsOf rest).dropWhile declarationModifiers.contains with
   | w :: _ => return declarationKeywords.contains w
   | [] => return false
 
+/-- Whether `line` is a command scoped to the declaration after it: `open … in`,
+    `set_option … in`, `attribute […] … in`, `variable … in`, `include … in`, `omit … in`. -/
+def scopesNext (line : String) : Bool :=
+  let t := line.trimAsciiEnd.toString
+  !line.isEmpty && !(line.front).isWhitespace && t.endsWith " in" &&
+    ["open", "set_option", "attribute", "variable", "include", "omit"].contains
+      ((wordsOf t).headD "")
+
 /-- Where `try-suggestion --with` inserts its helper into `contents` for lines from `start` (from
-    1): before the first line of the declaration line `start` is in — the nearest line at or above
-    it that begins one (`beginsDeclaration`), with the attribute lines and the doc comment right
-    above it — or before line `start` itself, where none does before another unindented line (a
-    `namespace`, `section`, `open`, `variable` …), or none is found. A line number from 1. -/
+    1), as a line number from 1. Upward from line `start`, over indented and blank lines, comments
+    and unindented lines that go on with a declaration (`continuationWords`), to the first
+    unindented line of another kind:
+
+    - one that begins a declaration (`beginsDeclaration`): before its head — the attribute lines
+      right above it (`@[…]`, over several lines too), then a doc comment (`/-- … -/`) ending right
+      above those, and the commands scoped to it (`open … in`, `scopesNext`) above;
+    - a command that is no declaration (`commandWords`: `namespace`, `open`, `variable` …): the
+      lines are in none, and it goes right above line `start`;
+    - any other: above that line, the top-level block the lines are in. -/
 def helperLine (contents : String) (start : Nat) : Nat := Id.run do
   let lines := (contents.splitOn "\n").toArray
+  let line (k : Nat) : String := lines[k - 1]?.getD ""
+  let unindented (l : String) : Bool := !l.isEmpty && !(l.front).isWhitespace
   let mut k := start
-  let mut found := false
+  let mut head : Option Nat := none
   while k ≥ 1 do
-    let line := lines[k - 1]?.getD ""
-    if beginsDeclaration line then
-      found := true
-      break
-    -- An unindented line of another kind ends the search; a match arm (`| …`) does not.
-    if !line.isEmpty && !(line.front).isWhitespace && !line.startsWith "|" &&
-        !line.startsWith "--" && !line.startsWith "/-" && !line.startsWith "-/" then
-      break
-    k := k - 1
-  unless found do return start
-  -- Its attribute lines and its doc comment go with it.
-  let mut top := k
+    let l := line k
+    let t := l.trimAscii.toString
+    -- A comment above: skip it whole, from its end up to its start.
+    if t.endsWith "-/" && !(t.startsWith "/-") then
+      let mut j := k
+      while j ≥ 1 && !((line j).trimAsciiStart.toString.startsWith "/-") do j := j - 1
+      k := if j ≥ 1 then j - 1 else 0
+      continue
+    if !unindented l || t.startsWith "--" || t.startsWith "/-" ||
+        continuationWords.contains ((wordsOf t).headD "") then
+      k := k - 1
+      continue
+    if beginsDeclaration l then head := some k
+    else if commandWords.contains ((wordsOf t).headD "") && !scopesNext l then return start
+    else return k
+    break
+  let some h := head | return start
+  -- The head: attributes, then one doc comment ending right above them, then `… in` commands.
+  let mut top := h
+  -- Attribute lines, each on its own or over several (`@[simp,\n  norm_cast]`).
   let mut moved := true
   while moved do
     moved := false
-    let above := (lines[top - 2]?.getD "").trimAsciiEnd.toString
-    if top ≥ 2 && above.startsWith "@[" then
-      top := top - 1
-      moved := true
-    else if top ≥ 2 && above.endsWith "-/" then
-      let mut j := top - 1
-      while j ≥ 1 && !(lines[j - 1]?.getD "").startsWith "/--" do j := j - 1
-      if j ≥ 1 then
-        top := j
+    if top ≥ 2 then
+      if (line (top - 1)).startsWith "@[" then
+        top := top - 1
         moved := true
+      else if !(line (top - 1)).isEmpty && !unindented (line (top - 1)) then
+        let mut j := top - 1
+        while j ≥ 1 && !(line j).isEmpty && !unindented (line j) do j := j - 1
+        if j ≥ 1 && (line j).startsWith "@[" then
+          top := j
+          moved := true
+  -- A doc comment ending right above them; a plain comment is not the declaration's.
+  if top ≥ 2 && (line (top - 1)).trimAsciiEnd.toString.endsWith "-/" then
+    let mut j := top - 1
+    while j ≥ 1 && !((line j).trimAsciiStart.toString.startsWith "/-") do j := j - 1
+    if j ≥ 1 && (line j).trimAsciiStart.toString.startsWith "/--" then top := j
+  while top ≥ 2 && scopesNext (line (top - 1)) do top := top - 1
   return top
 
-/-- `contents` with `helper` inserted before line `at_` (from 1), and a blank line after it; and
-    how many lines that adds. -/
+/-- `contents` with `helper` (`Outcome.normaliseHelper`d) inserted before line `at_` (from 1), and
+    a blank line after it; and how many lines that adds. -/
 def insertHelper (contents : String) (at_ : Nat) (helper : String) : String × Nat :=
   let lines := contents.splitOn "\n"
-  let added := (normaliseSuggestion helper).splitOn "\n" ++ [""]
+  let added := (Outcome.normaliseHelper helper).splitOn "\n" ++ [""]
   ("\n".intercalate (lines.take (at_ - 1) ++ added ++ lines.drop (at_ - 1)), added.length)
+
+/-- Where a line of a checked copy of a file came from: the file's own line, a line of the
+    suggestion, or of the helper (`--with`), each from 1. -/
+inductive LineSource where
+  | own (line : Nat)
+  | suggestion (line : Nat)
+  | helper (line : Nat)
+  deriving Repr, BEq
+
+/-- How the lines of a checked copy map to the file's: the helper's `added` lines inserted before
+    the file's line `at_`, when there is one; and, in the patched copy, lines `start`..`stop`
+    replaced by the suggestion's `lines`. -/
+structure LineMap where
+  helper : Option (Nat × Nat) := none
+  replaced : Option (Nat × Nat × Nat) := none
+
+/-- Where line `n` of the copy `m` maps came from. The helper is inserted above the suggestion's
+    lines, so its place is the same in either numbering. -/
+def LineMap.source (m : LineMap) (n : Nat) : LineSource := Id.run do
+  let mut p := n
+  if let some (at_, added) := m.helper then
+    if n ≥ at_ && n < at_ + added then return .helper (n - at_ + 1)
+    if n ≥ at_ + added then p := n - added
+  match m.replaced with
+  | some (start, stop, k) =>
+    if p < start then return .own p
+    if p < start + k then return .suggestion (p - start + 1)
+    return .own (p - k + (stop + 1 - start))
+  | none => return .own p
+
+/-- `said`, `lean`'s output on a copy of `file`, each message's place (`{file}:{line}:{col}:`)
+    the file's own line: for a line of the suggestion, the line it begins at and on (`start`, …),
+    marked `(suggestion line {i})` after the place; for one of the helper, the line it was inserted
+    before, marked `(lemma line {i})`. -/
+def mapLines (m : LineMap) (file said : String) : String :=
+  if m.helper.isNone && m.replaced.isNone then said else
+  "\n".intercalate ((said.splitOn "\n").map fun l => Id.run do
+    let pre := s!"{file}:"
+    unless l.startsWith pre do return l
+    let rest := (l.drop pre.length).toString
+    let digits := rest.takeWhile Char.isDigit |>.toString
+    let some n := digits.toNat? | return l
+    let after := (rest.drop digits.length).toString
+    unless after.startsWith ":" do return l
+    -- The column, when there is one, stays with the place.
+    let afterLine := (after.drop 1).toString
+    let col := afterLine.takeWhile Char.isDigit |>.toString
+    let (place, tail) := if !col.isEmpty && (afterLine.drop col.length).startsWith ":" then
+        (s!":{col}:", (afterLine.drop (col.length + 1)).toString)
+      else (":", afterLine)
+    let (line, mark) := match m.source n with
+      | .own k => (k, "")
+      | .suggestion i =>
+        let start := match m.replaced with
+          | some (start, _, _) => start
+          | none => n
+        (start + i - 1, s!" (suggestion line {i})")
+      | .helper i =>
+        let at_ := match m.helper with
+          | some (at_, _) => at_
+          | none => n
+        (at_, s!" (lemma line {i})")
+    return pre ++ toString line ++ place ++ mark ++ tail)
+
+/-- Whether `text` has one of `words` as a token, its `--` comments left out: `sorry` in a
+    suggestion, `axiom` in a helper. -/
+def hasToken (text : String) (words : List String) : Bool :=
+  (text.splitOn "\n").any fun l =>
+    let code := (l.splitOn "--").headD ""
+    let tokens := code.split (fun c => !(c.isAlphanum || c == '_' || c == '\'' || c == '!' ||
+      c == '?')) |>.toList.map (·.toString)
+    tokens.any words.contains
+
+/-- Why a check of a suggestion with `helper` is no proof, before `lean` runs: the suggestion or the
+    helper uses `sorry` or `admit`, or the helper states an `axiom`. -/
+def unsound (suggestion : String) (helper : Option String) : Option String :=
+  if hasToken suggestion ["sorry", "admit"] then
+    some "the suggestion uses `sorry` or `admit`: it proves nothing"
+  else match helper with
+    | some h =>
+      if hasToken h ["sorry", "admit"] then
+        some "the lemma (`--with`) uses `sorry` or `admit`: it proves nothing"
+      else if hasToken h ["axiom"] then
+        some "the lemma (`--with`) states an `axiom`: it proves nothing"
+      else none
+    | none => none
+
+/-- Whether `lean`'s output `said`, its places mapped (`mapLines`), says a declaration of the
+    suggestion or of the helper uses `sorry`. -/
+def usesSorry (file said : String) : Bool :=
+  (said.splitOn "\n").any fun l =>
+    l.startsWith s!"{file}:" &&
+      ((l.splitOn ": (suggestion line ").length > 1 || (l.splitOn ": (lemma line ").length > 1) &&
+      ((l.splitOn "declaration uses 'sorry'").length > 1 ||
+        (l.splitOn "declaration uses `sorry`").length > 1)
 
 /-- The innermost directory holding `dir` (itself included) with a `lakefile.lean` or a
     `lakefile.toml`: the Lake project a file of `dir` belongs to. -/
@@ -893,13 +1036,20 @@ def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
   let patched ← match applySuggestion original start stop suggestion with
     | .ok p => pure p
     | .error e => return .error s!"{file}: {e}"
+  -- `sorry`, `admit` or an `axiom` proves nothing: a failure, without running `lean`.
+  if let some why := unsound suggestion helper then return .ok (.checked false s!"{why}\n")
   -- The helper above the declaration, in both: what the file says without the suggestion is said
   -- with the helper too. The insertion is above `start`, so the lines it moves are the same.
-  let (original, patched) := match helper with
+  let (original, patched, helperAt) := match helper with
     | some h =>
       let at_ := helperLine original start
-      ((insertHelper original at_ h).1, (insertHelper patched at_ h).1)
-    | none => (original, patched)
+      let (o, added) := insertHelper original at_ h
+      (o, (insertHelper patched at_ h).1, some (at_, added))
+    | none => (original, patched, none)
+  -- What `lean` says is told by the file's own lines (`mapLines`).
+  let k := if suggestion.isEmpty then 0 else (suggestion.splitOn "\n").length
+  let ofPatched : LineMap := { helper := helperAt, replaced := some (start, stop, k) }
+  let ofOriginal : LineMap := { helper := helperAt }
   let abs ← IO.FS.realPath path
   let some root ← findLakeRoot (abs.parent.getD ".")
     | return .ok (.cannot s!"{file} is in no Lake project, and no other checker is known")
@@ -908,7 +1058,20 @@ def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
     | .error why => return .ok (.cannot why)
   -- Removed on every path, a timeout's too; only the command killed itself leaves it behind.
   let dir ← IO.FS.createTempDir
-  try .ok <$> runLean dir root toolchain leanPath readable file original patched limitMs outerEnv
+  try
+    match ← runLean dir root toolchain leanPath readable file original patched limitMs outerEnv with
+    | .checked ok said =>
+      let said := mapLines ofPatched file said
+      -- A declaration of the suggestion's or the helper's that uses `sorry` (a tactic that left
+      -- one) proves nothing either.
+      if ok && usesSorry file said then
+        return .ok (.checked false s!"{said}a declaration of the suggestion or of the lemma uses \
+`sorry`: it proves nothing\n")
+      return .ok (.checked ok said)
+    | .unchecked why errors withSuggestion =>
+      return .ok (.unchecked why (mapLines ofOriginal file errors)
+        (mapLines ofPatched file withSuggestion))
+    | other => return .ok other
   finally IO.FS.removeDirAll dir
 
 /-- The innermost directory holding `dir` (itself included) with a `.git` — a directory, or a
@@ -974,7 +1137,19 @@ def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
   let report (code : UInt32) : IO Unit := do
     reportOutcome { kind := .trySuggestion, exitCode := code.toNat
                     durationMs := (← IO.monoMsNow) - start₀, suggestionHash := some hash
-                    withHelper := helper.isSome }
+                    helperHash := helper.map Outcome.helperHash }
+  -- One note, wherever `lean` spoke: how its places are told.
+  let shift := (if suggestion.isEmpty then 0 else (suggestion.splitOn "\n").length) !=
+    stop + 1 - start
+  let note : IO Unit := do
+    if helper.isSome || shift then
+      let at_ := helperLine (← IO.FS.readFile file) start
+      let lemma := match helper with
+        | some _ => s!"; the lemma (`--with`) was inserted before line {at_}, and its lines are \
+told as that line, marked `(lemma line <i>)`"
+        | none => ""
+      IO.eprintln s!"note: the messages name {file}'s own lines; the suggestion's line <i> is \
+told as line {start} + <i> - 1, marked `(suggestion line <i>)`{lemma}"
   match outcome with
   | .error e => fail e
   | .ok (.cannot why) =>
@@ -987,22 +1162,13 @@ def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
       else s!"With the suggestion, `lean` says:\n{withSuggestion}\n"
     IO.eprintln s!"cannot check: {why}. Without the suggestion, `lean` says:\n{errors}\n\
 {patched}submit the suggestion marked \"Untested.\""
+    note
     report 2
     return 2
   | .ok (.checked ok said) =>
     IO.print said
     (← IO.getStdout).flush
-    let shift : Int := (if suggestion.isEmpty then 0 else (suggestion.splitOn "\n").length) -
-      ((stop + 1 - start : Nat) : Int)
-    if shift != 0 then
-      IO.eprintln s!"note: the messages number the patched file: line {stop + 1} of {file} is \
-its line {(stop + 1 : Int) + shift}"
-    if let some h := helper then
-      let original ← IO.FS.readFile file
-      let at_ := helperLine original start
-      let n := (insertHelper original at_ h).2
-      IO.eprintln s!"note: the helper ({n} lines with the blank one after it) was inserted before \
-line {at_} of {file}: the messages number the lines from there {n} later"
+    note
     if ok then
       IO.eprintln s!"{file}: no errors with the suggestion for lines {start}-{stop}"
       report 0
@@ -1016,19 +1182,25 @@ def trySuggestionUsage : String :=
   "usage: diff-reviewer agent try-suggestion <file> --start <n> --end <m> \
 --suggestion <file | -> [--with <file>] [--timeout <s>]"
 
+/-- The optional flags of `agent try-suggestion`, in either order, each once: `--with <file>`
+    and `--timeout <seconds>` (at least 1). -/
+def trySuggestionOptions : List String → Option String → Option Nat →
+    Option (Option String × Option Nat)
+  | [], h, t => some (h, t)
+  | "--with" :: f :: more, none, t => trySuggestionOptions more (some f) t
+  | "--timeout" :: n :: more, h, none => do
+    let n ← n.toNat?
+    guard (n ≥ 1)
+    trySuggestionOptions more h (some n)
+  | _, _, _ => none
+
 /-- `agent try-suggestion`'s flags: `--start <n> --end <m> --suggestion <file>`, then perhaps
     `--with <file>` (a helper inserted above the declaration) and `--timeout <seconds>` (300 when
-    left out, at least 1), in that order. -/
+    left out), in either order (`trySuggestionOptions`). -/
 def trySuggestionFlags : List String → Option (Nat × Nat × String × Nat × Option String)
   | "--start" :: a :: "--end" :: b :: "--suggestion" :: s :: rest => do
-    let (helper, rest) := match rest with
-      | "--with" :: h :: more => (some h, more)
-      | more => (none, more)
-    let t ← match rest with
-      | [] => some 300
-      | ["--timeout", t] => t.toNat?.filter (· ≥ 1)
-      | _ => none
-    return (← a.toNat?, ← b.toNat?, s, t, helper)
+    let (helper, t) ← trySuggestionOptions rest none none
+    return (← a.toNat?, ← b.toNat?, s, t.getD 300, helper)
   | _ => none
 
 /-! ## `agent try-lean`

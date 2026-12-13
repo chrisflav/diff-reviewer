@@ -64,6 +64,8 @@ structure Recorded where
   report : Report
   subRun : Option String
   createdAt : String
+  /-- The job's head when it was kept; none for a report kept before `0021`. -/
+  headSha : Option String := none
   deriving Repr
 
 private def Recorded.ofRow (r : Store.CheckOutcomeRow) : Option Recorded := do
@@ -74,15 +76,15 @@ private def Recorded.ofRow (r : Store.CheckOutcomeRow) : Option Recorded := do
                        errorClass := r.error_class, lines := lines.getD []
                        suggestionHash := r.suggestion_hash
                        hashesSuggestions := r.hashes_suggestions.getD false
-                       withHelper := r.with_helper.getD false }
-           subRun := r.sub_run, createdAt := r.created_at }
+                       helperHash := r.helper_hash }
+           subRun := r.sub_run, createdAt := r.created_at, headSha := r.head_sha }
 
 /-- The reports of job `jobId`, oldest first: by when they were kept, to the second, and within
     a second by their ids, which since `0020` begin with their number in the job (`record`), so
     that a check and the one after it in the same second keep their order — what a suggestion's
     status reads as its last check. -/
-def ofJob (jobId : String) : IO (Array Recorded) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
+def fetchOfJob (jobId : String) : Sqlite.M (Array Recorded) := do
+  let rows ← HasModel.fetch <| query% do
     let c ← from Store.CheckOutcomeRow
     guard c.job_id = jobId
     select c
@@ -90,11 +92,14 @@ def ofJob (jobId : String) : IO (Array Recorded) := do
     (a.created_at == b.created_at && a.id < b.id)
   return rows.filterMap Recorded.ofRow
 
-/-- Keep report `r` of job `jobId`, of its sub-run `subRun` when a sub-run's agent sent it; refused
-    once that run has `cap` (`maxPerRun`) of its class (`Class`). Its id is its number in the
-    job, then random digits. -/
-def record (jobId : String) (subRun : Option String) (r : Report) (cap : Nat := maxPerRun) :
-    IO (Except String Unit) := do
+/-- `fetchOfJob`, as one use of the store. -/
+def ofJob (jobId : String) : IO (Array Recorded) := Store.run (fetchOfJob jobId)
+
+/-- Keep report `r` of job `jobId`, of its sub-run `subRun` when a sub-run's agent sent it, at the
+    job's head `headSha`; refused once that run has `cap` (`maxPerRun`) of its class (`Class`).
+    Its id is its number in the job, then random digits. -/
+def record (jobId : String) (subRun : Option String) (r : Report) (cap : Nat := maxPerRun)
+    (headSha : Option String := none) : IO (Except String Unit) := do
   let random ← randomHex 6
   let now ← nowIso
   Store.transact do
@@ -118,7 +123,7 @@ reports of this kind, the most one run keeps"
                      created_at := now, suggestion_hash := r.suggestionHash
                      hashes_suggestions :=
                        if r.kind == .fetchBuild then some r.hashesSuggestions else none
-                     with_helper := if r.withHelper then some true else none
+                     helper_hash := r.helperHash, head_sha := headSha
                      } : Store.CheckOutcomeRow)
     return .ok ()
 
@@ -221,7 +226,8 @@ def Status.all : List Status :=
   [.compiled, .failed, .couldNotCheck, .notChecked, .noBuild, .edited, .unknown]
 
 /-- A suggestion's status, with what tells it: the exit code and time of the check or of the
-    failed fetch, and whether the check inserted a helper (`try-suggestion --with`). -/
+    failed fetch, and whether the check inserted the lemma the comment writes out
+    (`try-suggestion --with`). -/
 structure Verdict where
   status : Status
   exitCode : Option Nat := none
@@ -229,8 +235,24 @@ structure Verdict where
   withHelper : Bool := false
   deriving Repr, BEq, Inhabited
 
-/-- The status of the suggestion `text` for lines `start`..`stop` of `file` under `gate`. -/
-def verdictOf (gate : Gate) (file : String) (start stop : Nat) (text : String) : Verdict :=
+/-- How good a status is, for the best of a suggestion's several drafting sub-runs: compiled
+    first, then failed, could not check, not checked, no build, edited, unknown. -/
+def Status.rank : Status → Nat
+  | .compiled => 0
+  | .failed => 1
+  | .couldNotCheck => 2
+  | .notChecked => 3
+  | .noBuild => 4
+  | .edited => 5
+  | .unknown => 6
+
+/-- The status of the suggestion `text` for lines `start`..`stop` of `file`, in a comment whose
+    body is now `body` and was `draftedBody` when the agent drafted it, under `gate`. A check with
+    a helper (`--with`) counts only while the body writes the lemma out as it was checked (one of
+    its `Outcome.codeBlocks`, `Outcome.helperHash`): else the suggestion is `edited` when the body
+    changed, and `notChecked` when it did not. -/
+def verdictOf (gate : Gate) (file : String) (start stop : Nat) (text : String)
+    (body : String := "") (draftedBody : String := body) : Verdict :=
   match gate with
   | .none => { status := .unknown }
   | .fetchFailed code => { status := .noBuild, exitCode := some code }
@@ -243,63 +265,112 @@ def verdictOf (gate : Gate) (file : String) (start stop : Nat) (text : String) :
         | .compiled => .compiled
         | .failed => .failed
         | .couldNotCheck => .couldNotCheck
-      { status, exitCode := some r.report.exitCode, checkedAt := some r.createdAt
-        withHelper := r.report.withHelper }
+      let checked : Verdict := { status, exitCode := some r.report.exitCode
+                                 checkedAt := some r.createdAt
+                                 withHelper := r.report.helperHash.isSome }
+      match r.report.helperHash with
+      | none => checked
+      | some hh =>
+        if (codeBlocks body).any (helperHash · == hh) then checked
+        else if body != draftedBody then { status := .edited }
+        else { status := .notChecked }
 
 /-- Whether comment `c` holds the suggestion `drafted` drafted: its file, lines and text. -/
 def sameSuggestion (c drafted : InlineComment) : Bool :=
   c.file == drafted.file && c.range == drafted.range &&
     (c.suggestion.map normaliseSuggestion) == (drafted.suggestion.map normaliseSuggestion)
 
-/-- The run that wrote a comment, and the comment as it drafted it. -/
-structure Origin where
-  /-- The job whose reports judge it: the job's own, or the agent run that proposed it. -/
-  jobId : String
-  subRun : Option String
-  drafted : InlineComment
+/-- What a run that drafted suggestions holds of them, read once per answer: its first draft by
+    the agent (its first `agent` revision), the partial reviews of its fan-out's current round by
+    key, and its reports of the head it is at now (and those kept before `0021`, which name none),
+    oldest first. -/
+structure RunData where
+  draft : Option Review
+  partials : List (String × Review)
+  reports : Array Recorded
 
-/-- The review job `jobId`'s first draft by the agent: its first `agent` revision. -/
-def agentDraft (jobId : String) : IO (Option Review) := do
-  let revs ← Platform.revisions jobId
-  let some r := revs.find? (·.author == Author.agent.toString) | return none
-  return (Review.ofJsonString r.reviewRaw).toOption
+/-- Those of `recorded`, job `job`'s reports, of the head it is at now, and those kept before
+    `0021`, which name none: an attempt at another head fetched another build. -/
+def ofHead (job : Job) (recorded : Array Recorded) : Array Recorded :=
+  recorded.filter fun r => r.headSha.isNone || r.headSha == job.headSha
 
-/-- The key of the sub-run of job `jobId` whose partial review drafted `c`'s suggestion as it is,
-    if the job was fanned out. -/
-def subRunOf (jobId : String) (c : InlineComment) : IO (Option String) := do
-  for s in ← Fanout.current jobId do
-    if let some (.ok r) := s.review? then
-      if r.comments.any (sameSuggestion c ·) then return some s.key
-  return none
+/-- `RunData` of the review job `job`, its reports `recorded` (`fetchOfJob`). -/
+def fetchRunData (job : Job) (recorded : Array Recorded) : Sqlite.M RunData := do
+  let revs ← HasModel.fetch <| query% do
+    let r ← from Store.RevisionRow
+    guard r.job_id = job.id
+    guard r.author = Author.agent.toString
+    select r
+    order_by r.version
+  let draft := revs[0]?.bind fun r => (Review.ofJsonString r.review).toOption
+  let subs ← Fanout.fetchCurrent job.id
+  let partials := subs.toList.filterMap fun s => match s.review? with
+    | some (.ok r) => some (s.key, r)
+    | _ => none
+  return { draft, partials, reports := ofHead job recorded }
 
-/-- Which run of `job` drafted each of `comments` (`Origin`), by its index; the person's own are
-    left out. -/
-def origins (job : Job) (comments : List InlineComment) : IO (List (Nat × Origin)) := do
-  let own ← agentDraft job.id
-  let runs ← Runs.runsOf job.id
-  let mut drafts : List (String × Option Review) := []
+/-- The status of `c`'s suggestion, which the run `data` drafted as `drafted`: `edited` when it
+    is no longer that, `unknown` where the repository does not check suggestions, and else by the
+    reports of the sub-run that drafted it — the best of them, should several have drafted the
+    same — or of the run's own. -/
+def verdictIn (data : RunData) (c drafted : InlineComment) (checkSuggestions : Bool) : Verdict :=
+  match c.suggestion with
+  | none => { status := .unknown }
+  | some text =>
+    if !sameSuggestion c drafted then { status := .edited }
+    else if !checkSuggestions then { status := .unknown }
+    else
+      let subs := data.partials.filterMap fun (k, r) =>
+        if r.comments.any (sameSuggestion c ·) then some (some k) else none
+      let runs := if subs.isEmpty then [none] else subs
+      let vs := runs.map fun sub =>
+        verdictOf (gateOf data.reports sub) c.file c.range.startLine c.range.endLine text
+          c.body drafted.body
+      vs.foldl (fun best v => if v.status.rank < best.status.rank then v else best)
+        (vs.headD { status := .unknown })
+
+/-- The statuses of the suggestions of `review`, job `job`'s (whose reports are `recorded`), each
+    comment with a suggestion that an agent drafted by its index, with its `Verdict`: of the run
+    that drafted it — the agent run its `fromRun` names, when that is a run of `job`, or else the
+    job's own agent, when its first draft has a comment of its id. The person's own are left out.
+    Read in the one use of the store its caller makes. -/
+def fetchVerdicts (job : Job) (recorded : Array Recorded) (review : Review)
+    (checkSuggestions : Bool) : Sqlite.M (List (Nat × InlineComment × Verdict)) := do
+  let withSuggestion := review.comments.zipIdx.filter
+    fun (p : InlineComment × Nat) => p.1.suggestion.isSome
+  if withSuggestion.isEmpty then return []
+  let refs : List (InlineComment × Nat × Option String) := withSuggestion.map fun (c, i) =>
+    (c, i, c.extra.find? (fun (p : String × Json) => p.1 == Runs.fromRunField) |>.bind
+      (·.2.getStr?.toOption))
+  let runs : Array Job ← if refs.any (·.2.2.isSome) then do
+      let rows ← HasModel.fetch <| query% do
+        let j ← from Store.JobRow
+        guard j.run_for = some job.id
+        select j
+      pure (rows.map Job.ofRow)
+    else pure #[]
+  let own ← fetchRunData job recorded
+  let mut loaded : List (String × RunData) := []
   let mut out := []
-  for (c, i) in comments.zipIdx do
-    let fromRun := c.extra.find? (·.1 == Runs.fromRunField) |>.bind (·.2.getStr?.toOption)
-    let found ← match fromRun with
-      | some ref =>
-        let runId := (ref.splitOn "/").headD ""
-        let commentId := ((ref.drop (runId.length + 1)).toString)
-        -- Only a run of this job: the field is the person's to edit.
-        if !runs.any (·.id == runId) then pure none
-        else do
-          let draft ← match drafts.lookup runId with
-            | some d => pure d
-            | none => do
-              let d ← agentDraft runId
-              drafts := (runId, d) :: drafts
-              pure d
-          pure ((draft.bind (·.comments.find? (·.id == some commentId))).map (runId, ·))
-      | none =>
-        pure ((c.id.bind fun id => own.bind (·.comments.find? (·.id == some id))).map
-          (job.id, ·))
-    let some (jobId, drafted) := found | continue
-    out := out ++ [(i, { jobId, subRun := ← subRunOf jobId drafted, drafted })]
+  for (c, i, ref) in refs do
+    match ref with
+    | some ref =>
+      let runId := (ref.splitOn "/").headD ""
+      let commentId := (ref.drop (runId.length + 1)).toString
+      -- Only a run of this job: the field is the person's to edit.
+      let some run := runs.find? (·.id == runId) | continue
+      let data ← match loaded.lookup runId with
+        | some d => pure d
+        | none => do
+          let d ← fetchRunData run (← fetchOfJob runId)
+          loaded := (runId, d) :: loaded
+          pure d
+      let some drafted := data.draft.bind (·.comments.find? (·.id == some commentId)) | continue
+      out := out ++ [(i, c, verdictIn data c drafted checkSuggestions)]
+    | none =>
+      let some drafted := c.id.bind fun id => own.draft.bind (·.comments.find? (·.id == some id))
+        | continue
+      out := out ++ [(i, c, verdictIn own c drafted checkSuggestions)]
   return out
 
 /-- A comment's status as a job's answer shows it (`checks.suggestions`): its place in the review
@@ -311,57 +382,46 @@ def verdictJson (i : Nat) (c : InlineComment) (v : Verdict) : Json :=
           ("exitCode", (v.exitCode.map fun n => (n : Json)).getD .null),
           ("at", (v.checkedAt.map Json.str).getD .null), ("withHelper", v.withHelper)]
 
-/-- The statuses of the suggestions of `review`, job `job`'s, whose repository checks suggestions
-    when `checkSuggestions`: each comment with a suggestion that an agent drafted, by its index,
-    with its `Verdict`. -/
-def verdicts (job : Job) (review : Review) (checkSuggestions : Bool) :
-    IO (List (Nat × InlineComment × Verdict)) := do
-  let withSuggestion := review.comments.filter (·.suggestion.isSome)
-  if withSuggestion.isEmpty then return []
-  let mut reports : List (String × Array Recorded) := []
-  let mut out := []
-  for (i, o) in ← origins job review.comments do
-    let some c := review.comments[i]? | continue
-    let some text := c.suggestion | continue
-    if !sameSuggestion c o.drafted then
-      out := out ++ [(i, c, { status := .edited })]
-      continue
-    if !checkSuggestions then
-      out := out ++ [(i, c, { status := .unknown })]
-      continue
-    let recorded ← match reports.lookup o.jobId with
-      | some r => pure r
-      | none => do
-        let r ← ofJob o.jobId
-        reports := (o.jobId, r) :: reports
-        pure r
-    out := out ++ [(i, c, verdictOf (gateOf recorded o.subRun) c.file c.range.startLine
-      c.range.endLine text)]
-  return out
-
 /-- How many of `vs` have each status, every status named. -/
 def statusCounts (vs : List (Nat × InlineComment × Verdict)) : Json :=
   .mkObj (Status.all.map fun s => (s.toString, (vs.filter (·.2.2.status == s)).length))
 
-/-- `checks` of `job`, whose repository checks suggestions when `checkSuggestions`: what its
-    reports say (`summaryJson`), whether an agent ran it (`agentRan`), and, with `suggestions`,
-    each suggestion's status in its review as it is now (`verdicts`) and how many have each
-    (`statuses`); or `null` where there is nothing to say — a job of another kind than a review, or
-    one with no report and no suggestion an agent drafted that its repository does not check
-    suggestions on, or that no agent ran. -/
-def jobJson (job : Job) (checkSuggestions : Bool) (suggestions := true) : IO Json := do
-  unless job.isReview do return .null
-  let recorded ← ofJob job.id
+/-- `jobJson` of `job`, from its reports `recorded` and its suggestions' statuses `vs`. -/
+def checksJson (job : Job) (checkSuggestions suggestions : Bool) (recorded : Array Recorded)
+    (vs : List (Nat × InlineComment × Verdict)) : Json := Id.run do
+  let recorded := ofHead job recorded
   let ran := job.attempts > 0 || job.queueEntry.isSome
-  let vs ← if suggestions then
-      match job.review? with
-      | some (.ok r) => verdicts job r checkSuggestions
-      | _ => pure []
-    else pure []
   if recorded.isEmpty && !(checkSuggestions && ran) && vs.isEmpty then return .null
   let base := summaryJson recorded |>.setObjVal! "agentRan" (ran || !recorded.isEmpty)
   unless suggestions do return base
   return base.setObjVal! "suggestions" (.arr (vs.map fun (i, c, v) => verdictJson i c v).toArray)
     |>.setObjVal! "statuses" (statusCounts vs)
+
+/-- `checks` of `job`, whose repository checks suggestions when `checkSuggestions`: what its
+    reports of its head say (`ofHead`, `summaryJson`), whether an agent ran it (`agentRan`), and,
+    with `suggestions`, each suggestion's status in its review as it is now (`fetchVerdicts`) and
+    how many have each (`statuses`); or `null` where there is nothing to say — a job of another
+    kind than a review, or one with no report and no suggestion an agent drafted that its
+    repository does not check suggestions on, or that no agent ran. One use of the store. -/
+def jobJson (job : Job) (checkSuggestions : Bool) (suggestions := true) : IO Json := do
+  unless job.isReview do return .null
+  let review := if suggestions then match job.review? with
+      | some (.ok r) => some r
+      | _ => none
+    else none
+  let (recorded, vs) ← Store.run do
+    let recorded ← fetchOfJob job.id
+    let vs ← match review with
+      | some r => fetchVerdicts job recorded r checkSuggestions
+      | none => pure []
+    return (recorded, vs)
+  return checksJson job checkSuggestions suggestions recorded vs
+
+/-- `jobJson` of each of `jobs` without `suggestions` (a job's list of agent runs), in one use of
+    the store. -/
+def runsJson (jobs : Array Job) (checkSuggestions : Bool) : IO (Array Json) := do
+  let recorded ← Store.run (jobs.mapM (fetchOfJob ·.id))
+  return (jobs.zip recorded).map fun (j, r) =>
+    if j.isReview then checksJson j checkSuggestions false r [] else .null
 
 end DiffReviewer.Checks

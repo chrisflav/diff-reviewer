@@ -843,8 +843,11 @@ structure CheckOutcomeRow where
   /-- `fetch-build`'s: whether its CLI hashes the suggestions it checks
       (`Outcome.Report.hashesSuggestions`). -/
   hashes_suggestions : Option Bool
-  /-- `try-suggestion`'s: whether it checked with a helper inserted (`--with`), `0021`. -/
-  with_helper : Option Bool
+  /-- `try-suggestion`'s: the hash of the helper it inserted (`--with`), `0021`. -/
+  helper_hash : Option String
+  /-- The head of the job when the report was kept, `0021`: a report of another head than the
+      job's now judges none of its suggestions. -/
+  head_sha : Option String
   deriving Repr
 
 /-- A discovery rule of a repository (`0019`, `DiffReviewer.Discovery`): which open pull requests
@@ -1600,11 +1603,12 @@ def migration0020 : Db.Migration.Migration where
     .addColumn "check_outcome" "suggestion_hash" { type := .text, nullable := true },
     .addColumn "check_outcome" "hashes_suggestions" { type := .bool, nullable := true }]
 
-/-- `0021_check_helpers`: whether a check of a suggestion inserted a helper above it
-    (`try-suggestion --with`). -/
+/-- `0021_check_scope`: the helper a check of a suggestion inserted above it
+    (`try-suggestion --with`), and the head each report was kept at. -/
 def migration0021 : Db.Migration.Migration where
-  name := "0021_check_helpers"
-  steps := [.addColumn "check_outcome" "with_helper" { type := .bool, nullable := true }]
+  name := "0021_check_scope"
+  steps := [.addColumn "check_outcome" "helper_hash" { type := .text, nullable := true },
+            .addColumn "check_outcome" "head_sha" { type := .text, nullable := true }]
 
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=

@@ -795,9 +795,10 @@ def checkingInstructions (check : Bool) : String :=
   again after any change.
 - When the comment writes out a lemma that the suggestion uses (a lemma the pull request should
   add, in a ```lean block of the `body`), the suggestion cannot compile without it: add
-  `--with <file>`, the file holding that lemma exactly as the comment writes it. It is inserted
-  above the declaration the lines are in, and the check counts as one with the lemma from the
-  comment. Use `--with` for this case only.
+  `--with <file>`, the file holding exactly the contents of that ```lean block. It is inserted
+  above the declaration the lines are in. The check counts only while the comment's body has that
+  block as it was checked, and a lemma or suggestion with `sorry`, `admit` or an `axiom` fails it.
+  Use `--with` for this case only.
 - When it failed (exit 1 or 2), check nothing.
 - When `fetch-build` says the pull request's CI produced no usable build of its head, say so in
   one sentence of the review's summary (`body`), not in an inline comment, as `fetch-build`

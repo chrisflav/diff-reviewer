@@ -5,7 +5,8 @@ import { buildLines, statusesText, suggestionsText } from "../checks";
 /**
  * The facts of a review's build and suggestion checks, for the job's `dl.facts`: each fetch of
  * the build and what came of it, with its last lines for a failed one, and how the suggestions'
- * checks came out, and what each suggestion's last check came to (API 1.18.0). The lines are the
+ * checks came out, and what each suggestion's last check came to (API 1.18.0): where the job has
+ * suggestion statuses, they alone, with the count of check runs in their title. The lines are the
  * pull request's to write: shown as text.
  */
 export function ChecksFacts({ checks }: { checks: SuggestionChecks }) {
@@ -29,17 +30,18 @@ export function ChecksFacts({ checks }: { checks: SuggestionChecks }) {
             </dd>
           </Fragment>
         ))}
-      {ran && (
-        <>
-          <dt>Suggestions checked</dt>
-          <dd>{suggestionsText(checks)}</dd>
-        </>
-      )}
-      {statuses !== null && (
+      {statuses !== null ? (
         <>
           <dt>Suggestions</dt>
-          <dd>{statuses}</dd>
+          <dd title={ran ? `Check runs: ${suggestionsText(checks)}` : undefined}>{statuses}</dd>
         </>
+      ) : (
+        ran && (
+          <>
+            <dt>Suggestions checked</dt>
+            <dd>{suggestionsText(checks)}</dd>
+          </>
+        )
       )}
     </>
   );

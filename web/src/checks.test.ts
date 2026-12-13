@@ -8,6 +8,7 @@ import {
   durationText,
   statusesText,
   suggestionsText,
+  normaliseSuggestion,
   verdictFor,
 } from "./checks";
 
@@ -121,9 +122,18 @@ describe("suggestion checks", () => {
     const same = { ...stored.comments[0]!, body: "Reworded." };
     expect(verdictFor(c, stored, same)?.status).toBe("compiled");
     expect(verdictFor(c, stored, { ...same, suggestion: "y" })?.status).toBe("edited");
+    expect(verdictFor(c, stored, { ...same, suggestion: `${same.suggestion}\n` })?.status).toBe(
+      "compiled",
+    );
     expect(verdictFor(c, stored, { ...same, id: "mine" })).toBeNull();
     const { suggestion: _, ...plain } = same;
     expect(verdictFor(c, stored, plain)).toBeNull();
+  });
+
+  it("normalises a suggestion as the server does", () => {
+    expect(normaliseSuggestion("a\r\nb\r\n")).toBe("a\nb");
+    expect(normaliseSuggestion("a\n\n")).toBe("a\n");
+    expect(normaliseSuggestion("a")).toBe("a");
   });
 
   it("counts the statuses that have any", () => {

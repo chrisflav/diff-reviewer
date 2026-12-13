@@ -906,7 +906,8 @@ def suggestionsAreJudgedByTheirChecks : Test := do
 
 /-- A fetch that left no build of the pull request's head (`no-build`, exit 1) is a failed fetch:
     every suggestion has no build, whatever was checked after it. A check with a helper (`--with`)
-    says so. -/
+    says so, and counts only while the comment's body writes the helper out as it was checked: else
+    the suggestion is edited, or not checked where the body is as the agent drafted it. -/
 def aFetchWithNoBuildIsNoBuild : Test := do
   let h (line : Nat) (text : String) := some (Outcome.suggestionHash "A.lean" line line text)
   let noBuild : Checks.Recorded :=
@@ -915,9 +916,14 @@ def aFetchWithNoBuildIsNoBuild : Test := do
   let gate := Checks.gateOf #[noBuild, recorded none .trySuggestion 0 2 (h 3 "x")] none
   let helped : Checks.Recorded :=
     let r := recorded none .trySuggestion 0 2 (h 3 "x")
-    { r with report := { r.report with withHelper := true } }
-  let withHelper := Checks.verdictOf (Checks.gateOf #[recorded none .fetchBuild 0 1, helped] none)
-    "A.lean" 3 3 "x"
+    { r with report := { r.report with
+        helperHash := some (Outcome.helperHash "lemma h : True :=\n  trivial") } }
+  let helpedGate := Checks.gateOf #[recorded none .fetchBuild 0 1, helped] none
+  let body := "Use this:\n```lean\nlemma h : True :=\n  trivial   \n```"
+  let withHelper := Checks.verdictOf helpedGate "A.lean" 3 3 "x" body
+  let otherLemma := Checks.verdictOf helpedGate "A.lean" 3 3 "x" "```lean\nlemma h : True := by\n\
+  sorry\n```"
+  let edited := Checks.verdictOf helpedGate "A.lean" 3 3 "x" "No lemma." body
   return checkEq (Checks.verdictOf gate "A.lean" 3 3 "x").status .noBuild
       "no build, though checked"
     ++ checkEq (Checks.verdictOf gate "A.lean" 4 4 "y").status .noBuild "no build, unchecked"
@@ -925,6 +931,8 @@ def aFetchWithNoBuildIsNoBuild : Test := do
       "a class of the shape, and known"
     ++ checkEq (withHelper.status, withHelper.withHelper) (.compiled, true)
       "compiled with the lemma from the comment"
+    ++ checkEq otherLemma.status .notChecked "a lemma the body does not write out: not checked"
+    ++ checkEq edited.status .edited "the lemma edited out of the body"
 
 /-- A run is judged from its last fetch: one fetched again after a successful fetch counts only
     the checks since; one whose fetch again failed after a successful one has no build. A run at
@@ -959,8 +967,46 @@ private noncomputable def bar := 1\n\nopen Y\n\n#check foo\n"
   let (withHelper, added) := Agent.insertHelper file 5 "lemma helper : True := trivial\n"
   let r : Outcome.Report := { kind := .trySuggestion, exitCode := 0, durationMs := 1
                               suggestionHash := some (Outcome.suggestionHash "A.lean" 1 1 "x")
-                              withHelper := true }
-  return checkEq (Agent.helperLine file 10) 5 "in a proof: above the doc comment"
+                              helperHash := some (Outcome.helperHash "lemma h : True := trivial") }
+  -- Each shape: the file, a line in it, and the line the helper goes before.
+  let shapes : List (String × String × Nat × Nat) := [
+    ("`open … in` and `set_option … in` above",
+      "namespace X\n\nopen Y in\nset_option maxHeartbeats 0 in\n/-- Doc. -/\n\
+theorem t :\n    True := by\n  trivial\n", 8, 3),
+    ("a plain comment above, an earlier doc comment outside the namespace",
+      "/-- A. -/\ndef a := 1\n\nnamespace X\n\n/- Plain. -/\n\
+theorem t : True := by\n  trivial\n", 8, 7),
+    ("a doc comment above a plain one is not the declaration's",
+      "namespace X\n/-- Of the namespace? -/\n/- Plain. -/\n\
+theorem t : True := by\n  trivial\n", 5, 4),
+    ("an unindented `where`",
+      "namespace X\n\ndef f : Nat → Nat := g\nwhere\n  g n := n\n", 5, 3),
+    ("`termination_by` and `decreasing_by`",
+      "def f : Nat → Nat\n  | 0 => 0\n  | n + 1 => f n\ntermination_by n => n\n\
+decreasing_by\n  omega\n", 7, 1),
+    ("match arms at column 0",
+      "theorem t : ∀ n : Nat, n = n\n| 0 => rfl\n| n + 1 => by\n  rfl\n", 4, 1),
+    ("attributes over two lines",
+      "section\n\n@[simp,\n  norm_cast]\ntheorem t : True := by\n  trivial\n", 6, 3),
+    ("`scoped`", "namespace X\n\nscoped instance : Inhabited Nat :=\n  ⟨0⟩\n", 4, 3),
+    ("`local`", "section\n\nlocal notation \"ℕ\" =>\n  Nat\n", 4, 3),
+    ("`irreducible_def`", "namespace X\n\nirreducible_def c : Nat :=\n  1\n", 4, 3),
+    ("`abbrev`", "namespace X\n\nabbrev N :=\n  Nat\n", 4, 3),
+    ("`opaque`", "namespace X\n\nopaque o :\n  Nat\n", 4, 3),
+    ("`structure`", "namespace X\n\nstructure S where\n  a : Nat\n  b : Nat\n", 5, 3),
+    ("`class`", "namespace X\n\nclass C (α : Type) where\n  op : α\n", 4, 3),
+    ("`inductive`", "namespace X\n\ninductive I\n  | a\n  | b\n", 5, 3),
+    ("`alias`", "namespace X\n\nalias b :=\n  a\n", 4, 3),
+    ("`notation`", "namespace X\n\nnotation \"⊤\" =>\n  True\n", 4, 3),
+    ("`macro`", "namespace X\n\nmacro \"t\" : tactic =>\n  `(tactic| trivial)\n", 4, 3),
+    ("an unknown command: above the block",
+      "namespace X\n\nfoo_command t :\n  True\n", 4, 3),
+    ("in no declaration: above the lines",
+      "namespace X\n\nvariable (n : Nat)\n\n#check n\nopen Y\n", 6, 6)]
+  let shaped := shapes.foldl (fun acc (what, contents, line, want) =>
+    acc ++ checkEq (Agent.helperLine contents line) want what) #[]
+  return shaped
+    ++ checkEq (Agent.helperLine file 10) 5 "in a proof: above the doc comment"
     ++ checkEq (Agent.helperLine file 12) 5 "past a match arm"
     ++ checkEq (Agent.helperLine file 8) 5 "on the declaration's first line"
     ++ checkEq (Agent.helperLine file 14) 14 "a declaration with modifiers"
@@ -973,14 +1019,56 @@ private noncomputable def bar := 1\n\nopen Y\n\n#check foo\n"
 trivial\n\n/-- Doc,") s!"inserted: {withHelper}"
     ++ checkEq (Agent.trySuggestionFlags ["--start", "3", "--end", "4", "--suggestion", "s",
         "--with", "h", "--timeout", "9"]) (some (3, 4, "s", 9, some "h")) "--with and --timeout"
+    ++ checkEq (Agent.trySuggestionFlags ["--start", "3", "--end", "4", "--suggestion", "s",
+        "--timeout", "9", "--with", "h"]) (some (3, 4, "s", 9, some "h")) "in the other order"
+    ++ checkEq (Agent.trySuggestionFlags ["--start", "3", "--end", "4", "--suggestion", "s",
+        "--timeout", "9"]) (some (3, 4, "s", 9, none)) "--timeout alone"
+    ++ checkEq (Agent.trySuggestionFlags ["--start", "3", "--end", "4", "--suggestion", "s",
+        "--with", "h", "--with", "g"]) none "--with twice"
     ++ checkEq (Agent.trySuggestionFlags ["--start", "3", "--end", "4", "--suggestion", "s"])
       (some (3, 4, "s", 300, none)) "neither"
     ++ checkEq (Agent.trySuggestionFlags ["--start", "3", "--end", "4", "--suggestion", "s",
         "--with"]) none "--with without a file"
     ++ checkEq (Outcome.Report.ofJson r.toJson).toOption (some r) "the report says so"
-    ++ checkEq ((Json.parse "{\"kind\": \"try-lean\", \"exitCode\": 0, \"durationMs\": 1, \
-\"withHelper\": true}").toOption.bind (Outcome.Report.ofJson · |>.toOption)) none
+    ++ checkEq (Outcome.Report.ofJson ((Json.mkObj [("kind", "try-lean"), ("exitCode", (0 : Nat)),
+        ("durationMs", (1 : Nat)), ("helperHash", Outcome.helperHash "x")])) |>.toOption) none
       "only a check of a suggestion's"
+    ++ checkEq (Outcome.helperHash "lemma h :\r\n  True := trivial  \n\n")
+      (Outcome.helperHash "\nlemma h :\n  True := trivial") "the helper's hash, normalised"
+    ++ checkEq (Outcome.codeBlocks "See:\n```lean\nlemma h : True :=\n  trivial\n```\nand\n\
+```\nx\n```") ["lemma h : True :=\n  trivial", "x"] "a body's code blocks"
+    ++ checkEq (Agent.unsound "  exact foo" none) none "a suggestion without `sorry`"
+    ++ check (Agent.unsound "  sorry" none).isSome "one with `sorry`"
+    ++ checkEq (Agent.unsound "  exact sorry_free -- no sorry" none) none
+      "`sorry` in a name or a comment is no `sorry`"
+    ++ check (Agent.unsound "  exact h" (some "lemma h : True := by admit")).isSome
+      "a lemma with `admit`"
+    ++ check (Agent.unsound "  exact h" (some "axiom h : False")).isSome "a lemma that is an axiom"
+    ++ checkEq (Agent.unsound "  exact h" (some "lemma h : True := trivial")) none "a good lemma"
+
+/-- `try-suggestion`'s messages name the file's own lines: a line of the patched copy below the
+    suggestion by the line it was, one of the suggestion or of the helper as such; and a
+    declaration of theirs that uses `sorry` is told. -/
+def messagesNameTheFilesLines : Test := do
+  -- The helper's 3 lines (with the blank) before line 4; lines 6-7 replaced by 1.
+  let m : Agent.LineMap := { helper := some (4, 3), replaced := some (6, 7, 1) }
+  let said := "A.lean:2:0: error: a\nA.lean:5:2: error: b\nA.lean:8:0: error: c\n\
+A.lean:9:4: error: d\nA.lean:10:0: warning: e\nother"
+  let mapped := Agent.mapLines m "A.lean" said
+  let original : Agent.LineMap := { helper := some (4, 3) }
+  return checkEq mapped "A.lean:2:0: error: a\nA.lean:4:2: (lemma line 2) error: b\n\
+A.lean:5:0: error: c\nA.lean:6:4: (suggestion line 1) error: d\nA.lean:8:0: warning: e\nother"
+      "the patched copy's lines"
+    ++ checkEq (Agent.mapLines original "A.lean" "A.lean:9:0: error: x")
+      "A.lean:6:0: error: x" "the file's own copy, with the helper"
+    ++ checkEq (Agent.mapLines {} "A.lean" said) said "nothing inserted, nothing moved"
+    ++ check (Agent.usesSorry "A.lean"
+        "A.lean:6:0: (suggestion line 1) warning: declaration uses 'sorry'")
+      "a suggestion's declaration with `sorry`"
+    ++ check (!Agent.usesSorry "A.lean" "A.lean:12:0: warning: declaration uses 'sorry'")
+      "the file's own `sorry` is not the suggestion's"
+    ++ checkEq (Agent.mapLines m "A.lean" "A.lean:3: error: no column")
+      "A.lean:3: error: no column" "a place without a column"
 
 /-- The cap is per run and per class: a run's `try-lean` reports never take the room of its
     suggestion checks, and one sub-run's never another's; past it, a report is refused. -/
@@ -1062,6 +1150,7 @@ def all : List (String × Test) :=
    ("suggestionsAreHashed", suggestionsAreHashed),
    ("suggestionsAreJudgedByTheirChecks", suggestionsAreJudgedByTheirChecks),
    ("aHelperGoesAboveTheDeclaration", aHelperGoesAboveTheDeclaration),
+   ("messagesNameTheFilesLines", messagesNameTheFilesLines),
    ("refetchesAndTheCap", refetchesAndTheCap),
    ("reportsAreCappedPerRun", reportsAreCappedPerRun),
    ("suggestionsAreNormalised", suggestionsAreNormalised),

@@ -742,7 +742,8 @@ def checksAreReported : Test := withTempDb do
     the run's reports (`checks.suggestions`, and their counts in `checks.statuses`): compiled
     (a CRLF suggestion too, by the CLI's hash), failed, could not check, not checked; a suggestion
     a person changed is `edited`, and a person's own has none. A repository that no longer checks
-    suggestions shows them unknown. -/
+    suggestions shows them unknown. A `fromRun` that names no run of the job — here the job
+    itself — is the person's to write, and gives their comment no status. -/
 def suggestionsShowTheirChecks : Test := withTempDb do
   let (svc, st, _, _) ← setUp "{\"mode\": \"staged\", \"checkSuggestions\": true}"
   let opened ← openReview st
@@ -788,8 +789,12 @@ def suggestionsShowTheirChecks : Test := withTempDb do
   -- The person edits one suggestion and writes one of their own.
   let edited := m.comments.map fun (c : InlineComment) =>
     if c.range.startLine == 4 then { c with suggestion := some "def u := 2" } else c
+  let drafted := (m.comments.find? (·.range.startLine == 3)).bind fun c =>
+    (c.extra.find? (·.1 == Runs.fromRunField)).bind (·.2.getStr?.toOption)
+  let forged := s!"{id}/" ++ ((drafted.getD "").splitOn "/").getLastD ""
   let mine : InlineComment := { file := "A.lean", range := { startLine := 3, endLine := 3 }
-                                body := "Mine.", suggestion := some "def m := 0" }
+                                body := "Mine.", suggestion := some "def z := 40"
+                                extra := [(Runs.fromRunField, Json.str forged)] }
   let put ← route st (req .put s!"/api/v1/jobs/{id}/review"
     (reviewBody (versionOf merged) { m with comments := edited ++ [mine] }.toJson.compress))
   let after ← route st (req .get s!"/api/v1/jobs/{id}")
@@ -804,9 +809,11 @@ def suggestionsShowTheirChecks : Test := withTempDb do
       "each suggestion the run proposed, by the run's checks; the CRLF one by the CLI's hash"
     ++ checkEq ((checksOf merged).getObjValAs? Bool "agentRan").toOption (some false)
       "the draft itself no agent ran"
+    ++ check drafted.isSome "the run's comments name it"
     ++ checkStatus put 200 "the person's edit"
     ++ checkEq (statuses after) [(2, "failed"), (3, "couldNotCheck"), (4, "edited"),
-        (5, "notChecked"), (1, "compiled")] "the edited one edited; the person's own, none"
+        (5, "notChecked"), (1, "compiled")]
+      "the edited one edited; the person's own, none, though its `fromRun` names the job"
     ++ checkEq (count after "compiled", count after "edited", count after "noBuild")
       (some 1, some 1, some 0) "counted by status"
     ++ checkEq ((verdict.getObjValAs? Nat "exitCode").toOption,
@@ -815,6 +822,45 @@ def suggestionsShowTheirChecks : Test := withTempDb do
     ++ check ((verdict.getObjValAs? String "at").toOption.isSome) "and when"
     ++ checkEq (statuses off) [(2, "unknown"), (3, "unknown"), (4, "edited"), (5, "unknown"),
         (1, "unknown")] "a repository that no longer checks suggestions: unknown"
+
+/-- A job's own agent, not fanned out, drafts its suggestions: each shows its check, by the reports
+    of the head the job is at — reports from an attempt at an earlier head (its fetch and its
+    checks) count for nothing, though the same text was checked then. -/
+def theJobsOwnAgentsSuggestions : Test := withTempDb do
+  let (svc, st, _, _) ← setUp "{\"mode\": \"staged\", \"checkSuggestions\": true}"
+  let made ← route st (req .post "/api/v1/jobs"
+    s!"\{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7, \"headSha\": \"{headA}\"}")
+  let id := (field made "id").getD ""
+  Workers.queuePending svc
+  let _ ← route st (asRun id .get "")
+  let hash (line : Nat) (text : String) := Outcome.suggestionHash "A.lean" line line text
+  -- An earlier attempt's, at another head: its fetch, and a check of line 3's text.
+  let old (r : Outcome.Report) := Checks.record id none r (headSha := some "0123456789abcdef")
+  let _ ← old { kind := .fetchBuild, exitCode := 0, durationMs := 1, errorClass := some "ok"
+                hashesSuggestions := true }
+  let _ ← old { kind := .trySuggestion, exitCode := 0, durationMs := 1
+                suggestionHash := some (hash 3 "def z := 40") }
+  let report (body : String) : IO Unit := do
+    let _ ← route st (asRun id .post "/outcomes" body)
+  report "{\"kind\": \"fetch-build\", \"exitCode\": 0, \"durationMs\": 1, \
+\"errorClass\": \"ok\", \"hashesSuggestions\": true}"
+  report s!"\{\"kind\": \"try-suggestion\", \"exitCode\": 0, \"durationMs\": 1, \
+\"suggestionHash\": \"{hash 2 "def y := 30"}\"}"
+  let sugg (line : Nat) (text : String) : String :=
+    s!"\{\"file\": \"A.lean\", \"start_line\": {line}, \"end_line\": {line}, \
+\"body\": \"\", \"suggestion\": \"{text}\"}"
+  let taken ← route st (asRun id .post "/review" (submission headA (review "comment" "Two."
+    [sugg 2 "def y := 30", sugg 3 "def z := 40"])))
+  let job ← route st (req .get s!"/api/v1/jobs/{id}")
+  let checks := ((bodyJson job).getObjVal? "checks").toOption.getD .null
+  let statuses := ((checks.getObjValAs? (Array Json) "suggestions").toOption.getD #[]).toList.map
+    fun v => ((v.getObjValAs? Nat "startLine").toOption.getD 0,
+      (v.getObjValAs? String "status").toOption.getD "")
+  return checkStatus taken 200 "the agent's review"
+    ++ checkEq statuses [(2, "compiled"), (3, "notChecked")]
+      "by the job's own agent's checks, of its head only"
+    ++ checkEq ((checks.getObjValAs? (Array Json) "builds").toOption.map (·.size)) (some 1)
+      "and its build of this head only"
 
 def all : List (String × Test) :=
   [("aPersonReviewsWithoutTheAgent", aPersonReviewsWithoutTheAgent),
@@ -834,6 +880,7 @@ def all : List (String × Test) :=
    ("agentShowLearnsTheHeadRepo", agentShowLearnsTheHeadRepo),
    ("reopeningLearnsTheHeadRepo", reopeningLearnsTheHeadRepo),
    ("checksAreReported", checksAreReported),
+   ("theJobsOwnAgentsSuggestions", theJobsOwnAgentsSuggestions),
    ("suggestionsShowTheirChecks", suggestionsShowTheirChecks)]
 
 end DiffReviewerTest.Runs

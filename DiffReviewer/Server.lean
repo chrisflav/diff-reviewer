@@ -622,9 +622,9 @@ private def oneJobJson (job : Job) : IO Json := do
   let j ← jobJson job (← Fanout.current job.id) runs
   -- What its agent's build and suggestion checks came to, and each agent run's (`Checks`).
   let checkSuggestions := (← Platform.findRepo job.owner job.name).any (·.checkSuggestions)
-  let shown ← (runs.extract 0 Runs.maxRunsShown).mapM fun r => do
-    return (Runs.runJson r).setObjVal! "checks"
-      (← Checks.jobJson r checkSuggestions (suggestions := false))
+  let listed := runs.extract 0 Runs.maxRunsShown
+  let shown := (listed.zip (← Checks.runsJson listed checkSuggestions)).map fun (r, c) =>
+    (Runs.runJson r).setObjVal! "checks" c
   let j ← if job.kind? == some .picker then
       pure (j.setObjVal! "picker" (← Discovery.pickerJson job))
     else pure j
@@ -2521,7 +2521,7 @@ are reported" .notFound
   let report ← match Outcome.Report.ofJson j with
     | .ok r => pure r
     | .error e => return .error e .badRequest
-  match ← Checks.record job.id (sub.map (·.1.key)) report with
+  match ← Checks.record job.id (sub.map (·.1.key)) report (headSha := job.headSha) with
   | .ok () => return .json (.mkObj [("jobId", job.id), ("recorded", true)]) .created
   | .error why => return .error why .tooManyRequests
 

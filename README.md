@@ -231,14 +231,28 @@ a review of a head whose draft has none.
 A comment that writes out a lemma the pull request should add (in a fenced `lean` block) and
 whose suggestion uses it cannot be checked as it is: the lemma does not exist. For exactly this,
 `try-suggestion --with <file>` inserts the file's contents — the lemma as the comment writes it, and
-a blank line — above the declaration the suggestion's lines are in: the nearest line at or above
-them that begins one (`theorem`, `lemma`, `def`, `instance`, … after `@[…]` and modifiers such as
-`private` or `noncomputable`), with the attribute lines and the doc comment right above it; where
-they are in no declaration (another unindented line, such as `namespace` or `open`, comes first),
-directly above the lines. It is inserted in both runs, with and without the suggestion, and the
-messages say where. The report's hash is of the suggestion alone, as for any check, and says it
-was checked with a helper (`withHelper`): the review's page shows "compiled, with the lemma from the
-comment". The instructions ask for `--with` in this case only.
+a blank line — above the declaration the suggestion's lines are in. Going up from the lines, over
+indented lines, comments, and unindented lines that go on with a declaration (`|` arms, `where`,
+`termination_by`, `decreasing_by`, `deriving`), the first other unindented line decides: one that
+begins a declaration (`theorem`, `lemma`, `def`, `instance`, `abbrev`, `structure`, `class`,
+`inductive`, `opaque`, `irreducible_def`, `alias`, `notation`, `macro`, … after `@[…]` and
+modifiers such as `private`, `noncomputable`, `scoped` or `local`) puts it above that
+declaration's head — its attribute lines (over several lines too), a doc comment ending right
+above them (a plain `/- … -/` comment is not the declaration's), and the `open … in` and
+`set_option … in` lines above; a command that is no declaration (`namespace`, `open`, `variable`,
+…) puts it directly above the lines, which are in none; any other line, above that line. It is
+inserted in both runs, with and without the suggestion. A suggestion (with `--with` or without) or
+a lemma with `sorry` or `admit`, or a lemma with an `axiom`, fails the check (exit 1, with why), and so does a message that
+a declaration of the suggestion or of the lemma uses `sorry`. `lean`'s messages name the file's own
+lines, with or without `--with`: the suggestion's line `i` as line `start + i - 1`, marked
+`(suggestion line i)` after the place, and a line of the lemma as the line it was inserted before,
+marked `(lemma line i)`; a note on stderr says so. The report's `suggestionHash` is of the
+suggestion alone, as for any check, and `helperHash` is the SHA-256 of the lemma, each `\r\n` made
+`\n`, without whitespace at the ends of its lines or blank lines first and last. Such a check
+counts only while the comment's body has a fenced code block whose contents hash the same: the
+review's page then shows "compiled, with the lemma from the comment"; else the suggestion is
+`edited` when the body changed since the agent drafted it, and `notChecked` when it did not. The
+instructions ask for `--with` in this case only.
 
 **What the checks came to** is reported to the platform: `agent fetch-build`, `agent try-suggestion`
 and `agent try-lean`, once done, send a small outcome to `POST
@@ -441,24 +455,27 @@ read, so that an edit shows at once, never stored, and never sent to GitHub:
   that run (`fromRun`, which must name a run of the job); for any other, the job's own agent, when
   the job's first draft by the agent has a comment of its id. A comment of neither is the person's
   own, and is not listed. Of a job, or a run, fanned out, the sub-run whose partial review holds
-  the suggestion as it is — the same file, lines and text — drafted it (the first, in the sub-runs'
-  order, should two have drafted the same);
+  the suggestion as it is — the same file, lines and text — drafted it (the best status of theirs,
+  compiled before failed, could not check and not checked, should several have drafted the same);
 - `edited` when its suggestion, file or lines are no longer those the agent drafted: a person
   changed it, and nothing checked what it is now;
-- else from that run's reports, from its last fetch on: `noBuild` when the fetch failed (any class,
+- else from that run's reports of the head it is at now (a report keeps the head its job was at;
+  one from an attempt at an earlier head counts for nothing, and neither the job's `checks` nor
+  its builds show it), from its last fetch on: `noBuild` when the fetch failed (any class,
   `no-build` too), with its exit code; after a fetch that succeeded, the last `try-suggestion` of
   the same file, lines and text — `compiled` (exit 0), `failed` (1) or `couldNotCheck` (2), with its
   exit code, when it was kept (`at`) and whether it was checked with a helper (`withHelper`,
-  below) — or `notChecked` when there is none (a check of an earlier text or of other lines does
-  not count); `unknown` when the run reported no fetch, its CLI hashes no suggestion (the agent
-  image 0.8.2's), it has as many reports as a run keeps (400), or the repository does not check
-  suggestions (now).
+  above, which counts only while the body writes the helper out) — or `notChecked` when there is
+  none (a check of an earlier text or of other lines does not count); `unknown` when the run
+  reported no fetch, its CLI hashes no suggestion (the agent image 0.8.2's), it has as many reports
+  as a run keeps (400), or the repository does not check suggestions (now).
 
 `checks.agentRan` says whether an agent ran the job itself: a person's draft shows its merged
 suggestions' statuses, but no build of its own. The job's page gives each suggestion a small badge —
 "compiled", "failed to compile", "could not check", "not checked", "no build" or "edited" — with
 the exit code, the time and "with the lemma from the comment" in its tooltip, none for `unknown`,
-and a line beside the build's, "Suggestions: 5 compiled, 1 failed, 1 not checked". A comment edited
+and a line beside the build's, "Suggestions: 5 compiled, 1 failed, 1 not checked", with the number
+of check runs in its tooltip. A comment edited
 in the page and not yet saved shows "edited" at once. An agent run in the job's list of runs shows
 its build and checks, without the statuses.
 
