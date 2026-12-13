@@ -169,6 +169,7 @@ def openForHead (repo : Repo) (p : GitHub.Pull) : IO (Bool × Job) := do
     { id := ← randomHex 8, owner := repo.owner, name := repo.name, prNumber := p.number
     , headSha := some p.headSha, baseSha := some p.baseSha, title := some p.title
     , prBody := some p.body, labelsRaw := some (Platform.labelsString p.labels)
+    , headRepo := if p.headRepo.isEmpty then none else some p.headRepo
     , statusRaw := JobStatus.draft.toString, reviewRaw := some emptyReview.toJson.compress
     , startedBy := some "person", createdAt := now, updatedAt := now }
   Store.transact do
@@ -235,7 +236,8 @@ one review may have; the next may be started 24 hours after {first}")
     let run : Job :=
       { id := runId, owner := job.owner, name := job.name, prNumber := job.prNumber
       , headSha := some head, baseSha := job.baseSha, title := job.title, prBody := job.prBody
-      , labelsRaw := job.labelsRaw, runFor := some id, createdAt := now, updatedAt := now }
+      , labelsRaw := job.labelsRaw, runFor := some id, headRepo := job.headRepo
+      , createdAt := now, updatedAt := now }
     HasModel.save run.toRow
     Notes.bindIn id runId
     return .ok run

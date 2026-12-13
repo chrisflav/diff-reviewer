@@ -636,6 +636,28 @@ def shortSuggestionsAreShownToThePerson : Test := withTempDb do
           (j.getObjValAs? (Array Json) "suggestionWarnings").toOption.isSome)
       "the list of jobs carries them too"
 
+/-- The head repository GitHub names is kept on the job when it is queued, and `agent show`
+    gives it as `headRepo`; a pull request whose head repository is not known has `null`. -/
+def theHeadRepoIsShown : Test := withTempDb do
+  let gh ← FakeGitHub.new #[{ pull7 with headRepo := "someone/widgets" }]
+  let orch ← FakeOrchestra.new
+  let logs ← IO.mkRef #[]
+  let svc ← services gh orch logs
+  let st ← State.new cfg svc
+  putRepo st "{\"mode\": \"staged\"}"
+  let _ ← route st (req .post "/api/v1/jobs"
+    "{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7}")
+  Workers.queuePending svc
+  let shown ← routeAgent st (agentReq .get "")
+  let jobs ← Platform.jobsOfPull "acme" "widgets" 7
+  let known : Job :=
+    { id := "j", owner := "acme", name := "widgets", prNumber := 7
+      headRepo := some "someone/widgets", createdAt := "", updatedAt := "" }
+  return checkEq (field shown "headRepo") (some "someone/widgets") "agent show's headRepo"
+    ++ checkEq (jobs.map (·.headRepo)) #[some "someone/widgets"] "kept on the job"
+    ++ checkEq (Workers.setPull known pull7).headRepo none
+      "none once GitHub names none (a deleted fork)"
+
 /-- `checkSuggestions` is a setting, off by default: only on do the agent's instructions name
     `agent try-suggestion`; off, they ask for "Untested." on what the agent cannot be confident
     of. -/
@@ -666,9 +688,23 @@ def checkSuggestionsIsASetting : Test := withTempDb do
     ++ checkEq (flag on) (some true) "turned on"
     ++ checkEq (flag kept) (some true) "kept by a write that leaves it out"
     ++ check (says onShown "diff-reviewer agent try-suggestion") "on, they name it"
-    ++ check (says onShown "Do not download a cache or build anything")
-      "and forbid building for it"
-    ++ check (says onShown "as when the build lacks a module the pull request adds")
+    ++ check (says onShown "diff-reviewer agent fetch-build --repo <headRepo>")
+      "and fetch the build first, from the head repository"
+    ++ check (says onShown "When it fails (exit 1 or 2), check nothing")
+      "and check nothing when the fetch fails"
+    ++ check (says onShown "Build nothing else (no `lake build`") "and build nothing else"
+    ++ check (says onShown "run it in the\n  background (the Bash tool's `run_in_background`)")
+      "the fetch in the background, past the Bash tool's time limit"
+    ++ check (says onShown "with the Bash tool's timeout at its maximum (600000 ms)")
+      "each check under it"
+    ++ check (says onShown "run `diff-reviewer agent cleanup` in the checkout\n  as your last step")
+      "and clean up at the end"
+    ++ check (!says onShown "Do not download a cache") "the cache is no longer forbidden"
+    ++ check (!says offShown "fetch-build" && !says offShown "agent cleanup")
+      "off, neither is named"
+    ++ check ((bodyJson onShown).getObjVal? "headRepo" matches .ok .null)
+      "a head repository GitHub did not name is null"
+    ++ check (says onShown "as when the build\n  lacks a module the pull request adds")
       "and say that a build without the pull request's modules cannot check"
     ++ checkEq (Workers.instructionsFor none "") (Workers.instructionsWith false)
       "the default is off"
@@ -1110,6 +1146,7 @@ def all : List (String × Test) :=
    ("aSuggestionNeedsNoBody", aSuggestionNeedsNoBody),
    ("aSummaryIsNeededOnlyWithoutComments", aSummaryIsNeededOnlyWithoutComments),
    ("checkSuggestionsIsASetting", checkSuggestionsIsASetting),
+   ("theHeadRepoIsShown", theHeadRepoIsShown),
    ("suggestionsAreApplied", suggestionsAreApplied),
    ("suggestionsNeedAProject", suggestionsNeedAProject),
    ("suggestionsAreTriedInASandbox", suggestionsAreTriedInASandbox),

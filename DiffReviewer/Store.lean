@@ -171,6 +171,10 @@ structure JobRow where
   /-- The post-review actions picked when the review was approved, and what became of each, as a
       JSON array of `PostActions.Run` (`0015`). None when none was picked. -/
   post_actions : Option String
+  /-- The repository the pull request's head branch is of, `owner/name` in lower case, as GitHub
+      gave it when the job was queued (`0017`): where Mathlib's CI keeps the cache of a fork's
+      head. None until then, and for a job of no pull request's head. -/
+  head_repo : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -1412,11 +1416,17 @@ def migration0016 : Db.Migration.Migration where
            ("created_at", { type := .text, nullable := false })],
         primaryKey := ["owner", "name", "version", "sample_id", "comment_id"] }]
 
+/-- `0017_head_repo`: the repository of a job's head branch. The column is nullable: a job
+    written before has none until it is queued again. -/
+def migration0017 : Db.Migration.Migration where
+  name := "0017_head_repo"
+  steps := [.addColumn "review_job" "head_repo" { type := .text, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
-   migration0013, migration0014, migration0015, migration0016]
+   migration0013, migration0014, migration0015, migration0016, migration0017]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")
