@@ -988,6 +988,31 @@ details.pr-body .body {
   overflow-wrap: anywhere;
 }
 
+/* What a suggestion's check came to: small, beside the severity and the category. */
+.tag.check {
+  margin-left: 4px;
+  white-space: nowrap;
+}
+
+.tag.check-ok {
+  color: var(--accent);
+  border-color: currentColor;
+}
+
+.tag.check-bad {
+  color: var(--danger);
+  border-color: currentColor;
+}
+
+.tag.check-warn {
+  color: var(--warn);
+  border-color: currentColor;
+}
+
+.tag.check-none {
+  border-style: dashed;
+}
+
 .counts-sev.has-blocker {
   color: var(--danger);
   font-weight: 700;

@@ -843,6 +843,11 @@ structure CheckOutcomeRow where
   /-- `fetch-build`'s: whether its CLI hashes the suggestions it checks
       (`Outcome.Report.hashesSuggestions`). -/
   hashes_suggestions : Option Bool
+  /-- `try-suggestion`'s: the hash of the helper it inserted (`--with`), `0021`. -/
+  helper_hash : Option String
+  /-- The head of the job when the report was kept, `0021`: a report of another head than the
+      job's now judges none of its suggestions. -/
+  head_sha : Option String
   deriving Repr
 
 /-- A discovery rule of a repository (`0019`, `DiffReviewer.Discovery`): which open pull requests
@@ -1598,12 +1603,19 @@ def migration0020 : Db.Migration.Migration where
     .addColumn "check_outcome" "suggestion_hash" { type := .text, nullable := true },
     .addColumn "check_outcome" "hashes_suggestions" { type := .bool, nullable := true }]
 
+/-- `0021_check_scope`: the helper a check of a suggestion inserted above it
+    (`try-suggestion --with`), and the head each report was kept at. -/
+def migration0021 : Db.Migration.Migration where
+  name := "0021_check_scope"
+  steps := [.addColumn "check_outcome" "helper_hash" { type := .text, nullable := true },
+            .addColumn "check_outcome" "head_sha" { type := .text, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
-   migration0018, migration0019, migration0020]
+   migration0018, migration0019, migration0020, migration0021]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

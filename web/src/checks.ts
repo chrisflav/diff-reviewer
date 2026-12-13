@@ -1,4 +1,11 @@
-import type { BuildOutcome, SuggestionChecks } from "./api";
+import type {
+  BuildOutcome,
+  InlineComment,
+  Review,
+  SuggestionChecks,
+  SuggestionStatus,
+  SuggestionVerdict,
+} from "./api";
 
 /**
  * What a review's agent reported of the pull request's build and of its suggestion checks (API
@@ -50,4 +57,110 @@ export function checksSummary(c: SuggestionChecks): string {
     .map((l) => `${l.label.toLowerCase()} ${l.text}`)
     .join("; ");
   return `${builds}; suggestions checked: ${suggestionsText(c)}`;
+}
+
+/** A suggestion's badge: its words, its class (which colours it), and its tooltip. */
+export interface CheckBadge {
+  text: string;
+  className: string;
+  title: string;
+}
+
+type BadgeWords = { text: string; className: string; title: string };
+
+const badgeWords: Record<SuggestionStatus, BadgeWords> = {
+  compiled: { text: "compiled", className: "check-ok", title: "The agent's check compiled it" },
+  failed: {
+    text: "failed to compile",
+    className: "check-bad",
+    title: "The agent's last check of it did not compile",
+  },
+  couldNotCheck: {
+    text: "could not check",
+    className: "check-warn",
+    title: "The agent's check could not elaborate the file",
+  },
+  notChecked: {
+    text: "not checked",
+    className: "check-none",
+    title: "The agent did not check this suggestion as it is",
+  },
+  noBuild: {
+    text: "no build",
+    className: "check-warn",
+    title: "The agent had no build of the pull request to check it against",
+  },
+  edited: {
+    text: "edited",
+    className: "check-none",
+    title: "Changed since the agent drafted it: nothing checked it as it is",
+  },
+  unknown: { text: "", className: "", title: "" },
+};
+
+/** The badge of verdict `v`, or null where nothing is shown (`unknown`, or a status not known). */
+export function checkBadge(v: SuggestionVerdict): CheckBadge | null {
+  const words = (badgeWords as Partial<Record<string, BadgeWords>>)[v.status];
+  if (words === undefined || v.status === "unknown") return null;
+  const details = [
+    v.withHelper ? "with the lemma from the comment" : null,
+    v.exitCode === null ? null : `exit ${v.exitCode}`,
+    v.at === null ? null : v.at,
+  ].filter((d): d is string => d !== null);
+  const text = v.withHelper && v.status === "compiled" ? "compiled, with the lemma" : words.text;
+  return {
+    text,
+    className: words.className,
+    title: details.length === 0 ? words.title : `${words.title} (${details.join(", ")})`,
+  };
+}
+
+/**
+ * The verdict of comment `c` as the page shows it: the server's for its id, unless the page holds
+ * an edit of its suggestion, file or lines not yet saved (`stored`, the review as the server has
+ * it), which makes it `edited`. Null for a comment the server lists none of (a person's own, or
+ * new).
+ */
+export function verdictFor(
+  checks: SuggestionChecks | null | undefined,
+  stored: Review | null | undefined,
+  c: InlineComment,
+): SuggestionVerdict | null {
+  if (c.id === undefined || c.suggestion === undefined) return null;
+  const v = checks?.suggestions?.find((s) => s.id === c.id);
+  if (v === undefined) return null;
+  const was = stored?.comments.find((s) => s.id === c.id);
+  const same =
+    was !== undefined &&
+    was.file === c.file &&
+    was.start_line === c.start_line &&
+    was.end_line === c.end_line &&
+    was.suggestion !== undefined &&
+    normaliseSuggestion(was.suggestion) === normaliseSuggestion(c.suggestion);
+  return same ? v : { ...v, status: "edited", exitCode: null, at: null, withHelper: false };
+}
+
+/**
+ * A suggestion as the server compares it: `\r\n` made `\n`, and one newline after its last line
+ * dropped.
+ */
+export function normaliseSuggestion(s: string): string {
+  const t = s.split("\r\n").join("\n");
+  return t.endsWith("\n") ? t.slice(0, -1) : t;
+}
+
+/** "5 compiled, 1 failed, 1 not checked": the statuses that have any, or null when none has. */
+export function statusesText(c: SuggestionChecks): string | null {
+  const s = c.statuses;
+  if (s === undefined) return null;
+  const words: [SuggestionStatus, string][] = [
+    ["compiled", "compiled"],
+    ["failed", "failed"],
+    ["couldNotCheck", "could not check"],
+    ["notChecked", "not checked"],
+    ["noBuild", "no build"],
+    ["edited", "edited"],
+  ];
+  const parts = words.flatMap(([k, w]) => ((s[k] ?? 0) > 0 ? [`${s[k]} ${w}`] : []));
+  return parts.length === 0 ? null : parts.join(", ");
 }

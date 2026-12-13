@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
-import type { BuildOutcome, SuggestionChecks } from "./api";
-import { buildLines, buildText, checksSummary, durationText, suggestionsText } from "./checks";
+import type { BuildOutcome, Review, SuggestionChecks, SuggestionVerdict } from "./api";
+import {
+  buildLines,
+  buildText,
+  checkBadge,
+  checksSummary,
+  durationText,
+  statusesText,
+  suggestionsText,
+  normaliseSuggestion,
+  verdictFor,
+} from "./checks";
 
 const build = (b: Partial<BuildOutcome>): BuildOutcome => ({
   subRun: null,
@@ -61,5 +71,76 @@ describe("checks", () => {
     expect(checksSummary(checks({ builds: [build({})], compiled: 1 }))).toBe(
       "build fetched in 4m12s; suggestions checked: 1 compiled, 0 failed, 0 could not check",
     );
+  });
+});
+
+const verdict = (v: Partial<SuggestionVerdict>): SuggestionVerdict => ({
+  comment: 1,
+  id: "c1",
+  file: "A.lean",
+  startLine: 4,
+  endLine: 4,
+  status: "compiled",
+  exitCode: 0,
+  at: "2026-12-13T12:48:00Z",
+  withHelper: false,
+  ...v,
+});
+
+describe("suggestion checks", () => {
+  it("gives each status its badge, and none for unknown", () => {
+    expect(checkBadge(verdict({}))?.text).toBe("compiled");
+    expect(checkBadge(verdict({}))?.className).toBe("check-ok");
+    expect(checkBadge(verdict({ status: "failed", exitCode: 1 }))?.text).toBe("failed to compile");
+    expect(checkBadge(verdict({ status: "failed" }))?.className).toBe("check-bad");
+    expect(checkBadge(verdict({ status: "couldNotCheck" }))?.text).toBe("could not check");
+    expect(checkBadge(verdict({ status: "notChecked", exitCode: null }))?.text).toBe("not checked");
+    expect(checkBadge(verdict({ status: "noBuild" }))?.className).toBe("check-warn");
+    expect(checkBadge(verdict({ status: "edited" }))?.text).toBe("edited");
+    expect(checkBadge(verdict({ status: "unknown" }))).toBeNull();
+    expect(checkBadge(verdict({ status: "a newer one" }))).toBeNull();
+  });
+
+  it("says in the tooltip how it was checked", () => {
+    const b = checkBadge(verdict({ withHelper: true }));
+    expect(b?.text).toBe("compiled, with the lemma");
+    expect(b?.title).toBe(
+      "The agent's check compiled it " +
+        "(with the lemma from the comment, exit 0, 2026-12-13T12:48:00Z)",
+    );
+  });
+
+  it("shows a suggestion edited on the page, not yet saved, as edited", () => {
+    const stored: Review = {
+      decision: "comment",
+      body: "",
+      comments: [
+        { id: "c1", file: "A.lean", start_line: 4, end_line: 4, body: "", suggestion: "x" },
+      ],
+    };
+    const c = checks({ suggestions: [verdict({})] });
+    const same = { ...stored.comments[0]!, body: "Reworded." };
+    expect(verdictFor(c, stored, same)?.status).toBe("compiled");
+    expect(verdictFor(c, stored, { ...same, suggestion: "y" })?.status).toBe("edited");
+    expect(verdictFor(c, stored, { ...same, suggestion: `${same.suggestion}\n` })?.status).toBe(
+      "compiled",
+    );
+    expect(verdictFor(c, stored, { ...same, id: "mine" })).toBeNull();
+    const { suggestion: _, ...plain } = same;
+    expect(verdictFor(c, stored, plain)).toBeNull();
+  });
+
+  it("normalises a suggestion as the server does", () => {
+    expect(normaliseSuggestion("a\r\nb\r\n")).toBe("a\nb");
+    expect(normaliseSuggestion("a\n\n")).toBe("a\n");
+    expect(normaliseSuggestion("a")).toBe("a");
+  });
+
+  it("counts the statuses that have any", () => {
+    expect(
+      statusesText(checks({ statuses: { compiled: 5, failed: 1, notChecked: 1, unknown: 3 } })),
+    ).toBe("5 compiled, 1 failed, 1 not checked");
+    expect(statusesText(checks({ statuses: { compiled: 0, unknown: 2 } }))).toBeNull();
+    expect(statusesText(checks({}))).toBeNull();
   });
 });

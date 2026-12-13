@@ -622,8 +622,9 @@ private def oneJobJson (job : Job) : IO Json := do
   let j ← jobJson job (← Fanout.current job.id) runs
   -- What its agent's build and suggestion checks came to, and each agent run's (`Checks`).
   let checkSuggestions := (← Platform.findRepo job.owner job.name).any (·.checkSuggestions)
-  let shown ← (runs.extract 0 Runs.maxRunsShown).mapM fun r => do
-    return (Runs.runJson r).setObjVal! "checks" (← Checks.jobJson r checkSuggestions)
+  let listed := runs.extract 0 Runs.maxRunsShown
+  let shown := (listed.zip (← Checks.runsJson listed checkSuggestions)).map fun (r, c) =>
+    (Runs.runJson r).setObjVal! "checks" c
   let j ← if job.kind? == some .picker then
       pure (j.setObjVal! "picker" (← Discovery.pickerJson job))
     else pure j
@@ -2327,14 +2328,6 @@ def submittedJson (job : Job) (message : String) : List (String × Json) :=
    ("error", (job.error.map Json.str).getD .null),
    ("postedUrl", (job.postedUrl.map Json.str).getD .null), ("message", message)]
 
-/-- Whether the suggestions of `review`, submitted by the run `subRun` of `job`, were checked as
-    the repository asks (`Checks.enforce`): the agent is told which were not, and what to do, while
-    it can still do it. -/
-private def checkedSuggestions (job : Job) (subRun : Option String) (review : Review) :
-    IO (Except String Unit) := do
-  let on := (← Platform.findRepo job.owner job.name).any (·.checkSuggestions)
-  Checks.enforce job on subRun review
-
 /-- A sub-run's partial review, checked as the agent's review is — against the rubric commit its
     job fanned out under, with `prType` the job's (or left out) — and, for a category's sub-run,
     with every comment of its category. It is kept on the sub-run, not the job: once every sub-run
@@ -2373,8 +2366,6 @@ give every comment the category '{c}'" .badRequest
     if let .error e := review.checkCategories (doc.categoriesFor job.prType) then
       return .error s!"'review': {e}" .badRequest
   if let .error e ← Workers.checkDiffs st.services job review then
-    return .error s!"'review': {e}" .badRequest
-  if let .error e ← checkedSuggestions job (some sub.key) review then
     return .error s!"'review': {e}" .badRequest
   let assessments ← match ← assessmentsOf st job sub.category j with
     | .ok a => pure a
@@ -2476,8 +2467,6 @@ private def agentSubmit (st : State) (job : Job) (sub : Option (Fanout.SubRun ×
   -- since its previous review; the agent is told now, while it can still fix it.
   if let .error e ← Workers.checkDiffs st.services job review then
     return .error s!"'review': {e}" .badRequest
-  if let .error e ← checkedSuggestions job none review then
-    return .error s!"'review': {e}" .badRequest
   let assessments ← match ← assessmentsOf st job none j with
     | .ok a => pure a
     | .error e => return .error e .badRequest
@@ -2518,9 +2507,9 @@ private def agentReference (st : State) (job : Job) (name : String) : IO Reply :
 
 /-- A report of `agent fetch-build`, `agent try-suggestion` or `agent try-lean`
     (`DiffReviewer.Outcome`), kept with the review job the agent runs, and its sub-run
-    (`Checks.record`): for the operator, on the job's page, and for `agent submit`, which holds
-    the run's suggestions to their checks (`Checks.enforce`). The command prints nothing of the
-    answer. -/
+    (`Checks.record`): for the operator, on the job's page, and for the person reading the review,
+    shown what each suggestion's check came to (`Checks.verdicts`). The command prints nothing of
+    the answer. -/
 private def agentOutcome (job : Job) (sub : Option (Fanout.SubRun × Nat)) (body : String) :
     IO Reply := do
   unless job.isReview do
@@ -2532,7 +2521,7 @@ are reported" .notFound
   let report ← match Outcome.Report.ofJson j with
     | .ok r => pure r
     | .error e => return .error e .badRequest
-  match ← Checks.record job.id (sub.map (·.1.key)) report with
+  match ← Checks.record job.id (sub.map (·.1.key)) report (headSha := job.headSha) with
   | .ok () => return .json (.mkObj [("jobId", job.id), ("recorded", true)]) .created
   | .error why => return .error why .tooManyRequests
 

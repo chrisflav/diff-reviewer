@@ -134,6 +134,33 @@ def hex (bytes : ByteArray) : String :=
 def suggestionHash (file : String) (start stop : Nat) (text : String) : String :=
   hex (Oidc.sha256 (Json.arr #[file, start, stop, text]).compress.toUTF8)
 
+/-- A helper's text as it is hashed and compared (`try-suggestion --with`): `\n` line ends, no
+    whitespace at the end of a line, and no blank line first or last. -/
+def normaliseHelper (text : String) : String :=
+  let lines := (text.replace "\r\n" "\n").splitOn "\n" |>.map (·.trimAsciiEnd.toString)
+  let lines := lines.dropWhile (·.isEmpty)
+  "\n".intercalate (lines.reverse.dropWhile (·.isEmpty)).reverse
+
+/-- What `try-suggestion --with` reports of its helper: the SHA-256, in lower-case hexadecimal, of
+    its text `normaliseHelper`d. -/
+def helperHash (text : String) : String := hex (Oidc.sha256 (normaliseHelper text).toUTF8)
+
+/-- The contents of the fenced code blocks of a comment's body (`` ``` `` or `` ```lean ``, at
+    the start of a line, to the next fence), in order: where a comment writes out a lemma. -/
+def codeBlocks (body : String) : List String := Id.run do
+  let mut out : List String := []
+  let mut current : Option (List String) := none
+  for line in (body.replace "\r\n" "\n").splitOn "\n" do
+    let fence := line.trimAsciiStart.toString.startsWith "```"
+    match current with
+    | none => if fence then current := some []
+    | some acc =>
+      if fence then
+        out := out ++ ["\n".intercalate acc]
+        current := none
+      else current := some (acc ++ [line])
+  return out
+
 /-- Whether `h` has the shape of a `suggestionHash`: 64 lower-case hexadecimal digits. -/
 def hashOk (h : String) : Bool :=
   h.length == 64 && h.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
@@ -149,9 +176,12 @@ structure Report where
   lines : List String := []
   /-- `try-suggestion`'s: `suggestionHash` of what it checked; none from an older CLI. -/
   suggestionHash : Option String := none
-  /-- `fetch-build`'s: whether its CLI sends `suggestionHash` with every check, which makes
-      `agent submit` hold the run's suggestions to their checks; false from an older CLI. -/
+  /-- `fetch-build`'s: whether its CLI sends `suggestionHash` with every check, by which each
+      suggestion of the run's review is shown what its check came to; false from an older CLI. -/
   hashesSuggestions : Bool := false
+  /-- `try-suggestion`'s: `helperHash` of the helper it inserted above the suggestion (`--with`):
+      the lemma the comment writes out, which the suggestion uses; none without one. -/
+  helperHash : Option String := none
   deriving Repr, BEq
 
 def Report.toJson (r : Report) : Json :=
@@ -164,13 +194,16 @@ def Report.toJson (r : Report) : Json :=
     (match r.suggestionHash with
      | some h => [("suggestionHash", Json.str h)]
      | none => []) ++
-    (if r.hashesSuggestions then [("hashesSuggestions", Json.bool true)] else []))
+    (if r.hashesSuggestions then [("hashesSuggestions", Json.bool true)] else []) ++
+    (match r.helperHash with
+     | some h => [("helperHash", Json.str h)]
+     | none => []))
 
 /-- A report as the platform takes it: a known `kind`, an `exitCode` up to 255, a `durationMs` up
     to a day, and for `fetch-build` an `errorClass` of `classOk`'s shape and at most `maxLines`
     `lines`, each kept as `cleanLine` keeps it, and perhaps `hashesSuggestions`. `try-suggestion`
-    carries none of them, but perhaps a `suggestionHash` (`hashOk`); `try-lean` carries
-    nothing more. -/
+    carries none of them, but perhaps a `suggestionHash` and a `helperHash` (`hashOk`); `try-lean`
+    carries nothing more. -/
 def Report.ofJson (j : Json) : Except String Report := do
   let some kind := (j.getObjValAs? String "kind").toOption.bind Kind.ofString?
     | throw "'kind' must be \"fetch-build\", \"try-suggestion\" or \"try-lean\""
@@ -204,12 +237,18 @@ def Report.ofJson (j : Json) : Except String Report := do
     | .ok _ => throw "'hashesSuggestions' must be true or false"
   if kind != .fetchBuild && (errorClass.isSome || !lines.isEmpty || hashesSuggestions) then
     throw s!"a {kind} report carries no 'errorClass', 'lines' or 'hashesSuggestions'"
-  if kind != .trySuggestion && suggestionHash.isSome then
-    throw s!"a {kind} report carries no 'suggestionHash'"
+  let helperHash ← match j.getObjVal? "helperHash" with
+    | .error _ | .ok .null => pure none
+    | .ok (.str h) =>
+      unless hashOk h do throw "'helperHash' must be 64 lower-case hexadecimal digits"
+      pure (some h)
+    | .ok _ => throw "'helperHash' must be a string"
+  if kind != .trySuggestion && (suggestionHash.isSome || helperHash.isSome) then
+    throw s!"a {kind} report carries no 'suggestionHash' or 'helperHash'"
   if kind == .fetchBuild && errorClass.isNone then
     throw "a fetch-build report names its 'errorClass'"
   return { kind, exitCode, durationMs, errorClass, lines := boundLines lines, suggestionHash
-           hashesSuggestions }
+           hashesSuggestions, helperHash }
 
 /-- What a `try-suggestion` exit code says of the suggestion: `compiled` (0), `failed` (1) or
     `could not check` (2, or anything else). -/

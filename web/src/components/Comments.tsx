@@ -7,7 +7,15 @@ import {
   useState,
   type FormEvent,
 } from "react";
-import { severities, type InlineComment, type Severity, type SuggestionWarning } from "../api";
+import {
+  severities,
+  type InlineComment,
+  type Review,
+  type Severity,
+  type SuggestionChecks,
+  type SuggestionWarning,
+} from "../api";
+import { checkBadge, verdictFor } from "../checks";
 import { numberDigits } from "../diff";
 import {
   commentExcerpt,
@@ -54,6 +62,28 @@ export const CategoryContext = createContext<CategoryRules>({
  * person approving the draft.
  */
 export const SuggestionWarningsContext = createContext<SuggestionWarning[]>([]);
+
+/**
+ * What each suggestion's check came to (`checks.suggestions`, API 1.18.0), and the review as the
+ * server has it, by which a suggestion edited on the page and not yet saved shows "edited".
+ */
+export const SuggestionChecksContext = createContext<{
+  checks: SuggestionChecks | null;
+  stored: Review | null;
+}>({ checks: null, stored: null });
+
+/** The small badge of what comment `comment`'s suggestion's check came to, if anything. */
+export function CheckBadgeTag({ comment }: { comment: InlineComment }) {
+  const { checks, stored } = useContext(SuggestionChecksContext);
+  const v = verdictFor(checks, stored, comment);
+  const badge = v === null ? null : checkBadge(v);
+  if (badge === null) return null;
+  return (
+    <span className={`tag check ${badge.className}`} title={badge.title}>
+      {badge.text}
+    </span>
+  );
+}
 
 /**
  * Where focus goes when `el`, a comment, leaves: the comment next to it, else the line it was
@@ -203,6 +233,7 @@ export function CommentCard({
           {proposed && <span className="tag agent-tag">proposed by the agent</span>}
           <SeverityBadge severity={comment.severity} />
           <CategoryTag category={comment.category} />
+          <CheckBadgeTag comment={comment} />
         </span>
         {shut && split && <span className="tag warn">range split across hunks</span>}
         {shut && <span className="excerpt">{commentExcerpt(comment)}</span>}

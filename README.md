@@ -213,18 +213,46 @@ On, they ask it to fetch the pull request's build once with `agent fetch-build`,
 finish and read its exit code before any check and before submitting, then to check every code
 suggestion with `agent try-suggestion` (checking nothing when the fetch failed), to build nothing
 else, to mark "Untested." only a suggestion whose `try-suggestion` exited 2, or every one when the
-fetch failed, and to run `agent cleanup` as its last step, after `agent submit`. They also ask it to
-test with `agent try-lean` (below) every claim Lean can decide before making it — that a declaration
-or instance is not visible downstream, that an instance does not apply, that a lemma is missing or
-exists, that a proof can be shorter, that something does not compile — and to make it only once Lean
-confirms it, asking one it could not test as a question, never as a blocker. Off, such a claim needs
-the definitions read, and is a question unless reading confirms it. `agent show` names the pull
-request's head repository, `headRepo` (`owner/name` in lower case, `null` when GitHub did not name
-one), which the agent passes to `agent fetch-build --repo`. A job learns it from GitHub when it is
-queued; one that has none at `agent show` — queued by a build from before the platform kept it, or a
-run of a job written before — reads it from GitHub then, and it is kept on the job and on the job it
-is a run of (without a new version), as it is when a person opens a review of a head whose draft has
-none.
+fetch failed, to check a suggestion that uses a lemma its comment writes out with `try-suggestion
+--with` (below), and to run `agent cleanup` as its last step, after `agent submit`; they tell it
+that the review's page shows the person reading it what each suggestion's check came to.
+They also ask it to test with `agent try-lean` (below) every claim Lean can decide before making
+it — that a declaration or instance is not visible downstream, that an instance does not apply, that
+a lemma is missing or exists, that a proof can be shorter, that something does not compile — and to
+make it only once Lean confirms it, asking one it could not test as a question, never as a blocker.
+Off, such a claim needs the definitions read, and is a question unless reading confirms it.
+`agent show` names the pull request's head repository, `headRepo` (`owner/name` in lower case,
+`null` when GitHub did not name one), which the agent passes to `agent fetch-build --repo`. A job
+learns it from GitHub when it is queued; one that has none at `agent show` — queued by a build from
+before the platform kept it, or a run of a job written before — reads it from GitHub then, and it is
+kept on the job and on the job it is a run of (without a new version), as it is when a person opens
+a review of a head whose draft has none.
+
+A comment that writes out a lemma the pull request should add (in a fenced `lean` block) and
+whose suggestion uses it cannot be checked as it is: the lemma does not exist. For exactly this,
+`try-suggestion --with <file>` inserts the file's contents — the lemma as the comment writes it, and
+a blank line — above the declaration the suggestion's lines are in. Going up from the lines, over
+indented lines, comments, and unindented lines that go on with a declaration (`|` arms, `where`,
+`termination_by`, `decreasing_by`, `deriving`), the first other unindented line decides: one that
+begins a declaration (`theorem`, `lemma`, `def`, `instance`, `abbrev`, `structure`, `class`,
+`inductive`, `opaque`, `irreducible_def`, `alias`, `notation`, `macro`, … after `@[…]` and
+modifiers such as `private`, `noncomputable`, `scoped` or `local`) puts it above that
+declaration's head — its attribute lines (over several lines too), a doc comment ending right
+above them (a plain `/- … -/` comment is not the declaration's), and the `open … in` and
+`set_option … in` lines above; a command that is no declaration (`namespace`, `open`, `variable`,
+…) puts it directly above the lines, which are in none; any other line, above that line. It is
+inserted in both runs, with and without the suggestion. A suggestion (with `--with` or without) or
+a lemma with `sorry` or `admit`, or a lemma with an `axiom`, fails the check (exit 1, with why), and so does a message that
+a declaration of the suggestion or of the lemma uses `sorry`. `lean`'s messages name the file's own
+lines, with or without `--with`: the suggestion's line `i` as line `start + i - 1`, marked
+`(suggestion line i)` after the place, and a line of the lemma as the line it was inserted before,
+marked `(lemma line i)`; a note on stderr says so. The report's `suggestionHash` is of the
+suggestion alone, as for any check, and `helperHash` is the SHA-256 of the lemma, each `\r\n` made
+`\n`, without whitespace at the ends of its lines or blank lines first and last. Such a check
+counts only while the comment's body has a fenced code block whose contents hash the same: the
+review's page then shows "compiled, with the lemma from the comment"; else the suggestion is
+`edited` when the body changed since the agent drafted it, and `notChecked` when it did not. The
+instructions ask for `--with` in this case only.
 
 **What the checks came to** is reported to the platform: `agent fetch-build`, `agent try-suggestion`
 and `agent try-lean`, once done, send a small outcome to `POST
@@ -332,8 +360,9 @@ really is, and deleted only when that lies strictly inside the checkout — for 
 deletes a link as a link and follows none. It kills nothing: no process of the fetch's outlives
 its sandbox (below).
 
-`agent try-suggestion <file> --start <n> --end <m> --suggestion <file | -> [--timeout <s>]`
-writes `<file>` with lines `n`..`m` replaced by the suggestion to a scratch directory and
+`agent try-suggestion <file> --start <n> --end <m> --suggestion <file | -> [--with <file>]
+[--timeout <s>]` writes `<file>` with lines `n`..`m` replaced by the suggestion to a scratch
+directory and
 elaborates it with the `lean` of the toolchain the Lake project holding `<file>` pins, with
 `LEAN_PATH` that project's build (`.lake/build/lib/lean` and each package's, as `lake env` would
 set it, without elaborating a `lakefile.lean` into `.lake/`). It prints what `lean` says, the
@@ -407,31 +436,58 @@ included when the build is the one CI made of its head, and changes none. It exi
 toolchain, no sandbox, out of time, or an import the build has no object file of (no module of the
 checkout has that name, or the build lacks it), which it names.
 
-**`agent submit` is held to the checks** (API 1.16.0) where the repository checks suggestions.
-`try-suggestion` reports the SHA-256 of what it checked, `suggestionHash` — of the JSON array
-`[file, start, end, suggestion]`, the file's path from the repository's root as a comment names it —
-and `fetch-build` that its CLI does (`hashesSuggestions`). A run — the job's own, or one fan-out
-sub-run's — is held from its last fetch on: when that fetch succeeded, every comment with a
-`suggestion` must be one whose last `try-suggestion` since, of the same file, lines and text, exited
-0, or exited 2 with "Untested." in the comment's `body`; when it failed, every such comment says
-"Untested.". Otherwise `agent submit` is a `400` naming each comment and why — never checked as
-submitted (a check of an earlier text or other lines does not count), its last check failed, or
-"Untested." missing — and saying what to do: check it, fix it, or drop its suggestion, and submit
-again. A suggestion is taken as `try-suggestion` reads it from its file and as `agent submit` keeps
-and posts it: each `\r\n` made `\n`, and no newline after its last line, so that what was checked is
-what GitHub shows. A report that does not reach the platform cannot count: the CLI tries each report
-3 times (again after a network failure or a `5xx`), and says on stderr when a fetch's or a check's
-report still was not kept, so that the agent checks again; the refusal says so too. A second `agent
-fetch-build` in a checkout whose build an earlier fetch left (recorded in
-`~/.cache/diff-reviewer/fetch-build.json`) says so, exits 0, fetches nothing and reports nothing, so
-that the checks made against it keep counting; `--force` fetches it again, and then only the checks
-after it count, which the refusal says. A run that has as many reports of the build and of
-suggestion checks as it keeps (400) is held to nothing more, and the platform logs it: one past the
-cap is refused, and could not be held against. A run whose fetch came of an older CLI (the agent
-image 0.8.2's, which reports no hash), or that reported no fetch, is held to nothing: its
-suggestions are taken as before. An incremental re-review is a job of its own, held to its own
-checks; a fan-out's sub-runs each to theirs. The reports are the agent's to send, so this keeps an
-agent to its instructions rather than guarding against one that forges them.
+**Each suggestion shows what its check came to** (API 1.18.0) where the repository checks
+suggestions; `agent submit` is not held to the checks (as it was from 1.16.0 to 1.17.0), and takes a
+review whatever they came to. `try-suggestion` reports the SHA-256 of what it checked,
+`suggestionHash` — of the JSON array `[file, start, end, suggestion]`, the file's path from the
+repository's root as a comment names it — and `fetch-build` that its CLI does
+(`hashesSuggestions`). A suggestion is taken as `try-suggestion` reads it from its file and as
+`agent submit` keeps and posts it: each `\r\n` made `\n`, and no newline after its last line, so
+that what was checked is what GitHub shows.
+
+`GET /api/v1/jobs/{id}` answers, in `checks.suggestions`, the status of each comment of the job's
+review that has a `suggestion` an agent drafted — `{"comment": 2, "id": "…", "file": "A.lean",
+"startLine": 4, "endLine": 4, "status": "compiled", "exitCode": 0, "at": "…", "withHelper":
+false}` — and in `checks.statuses` how many have each status. It is worked out as the review is
+read, so that an edit shows at once, never stored, and never sent to GitHub:
+
+- the run that drafted the comment: for a comment an agent run's merge added to a person's draft,
+  that run (`fromRun`, which must name a run of the job); for any other, the job's own agent, when
+  the job's first draft by the agent has a comment of its id. A comment of neither is the person's
+  own, and is not listed. Of a job, or a run, fanned out, the sub-run whose partial review holds
+  the suggestion as it is — the same file, lines and text — drafted it (the best status of theirs,
+  compiled before failed, could not check and not checked, should several have drafted the same);
+- `edited` when its suggestion, file or lines are no longer those the agent drafted: a person
+  changed it, and nothing checked what it is now;
+- else from that run's reports of the head it is at now (a report keeps the head its job was at;
+  one from an attempt at an earlier head counts for nothing, and neither the job's `checks` nor
+  its builds show it), from its last fetch on: `noBuild` when the fetch failed (any class,
+  `no-build` too), with its exit code; after a fetch that succeeded, the last `try-suggestion` of
+  the same file, lines and text — `compiled` (exit 0), `failed` (1) or `couldNotCheck` (2), with its
+  exit code, when it was kept (`at`) and whether it was checked with a helper (`withHelper`,
+  above, which counts only while the body writes the helper out) — or `notChecked` when there is
+  none (a check of an earlier text or of other lines does not count); `unknown` when the run
+  reported no fetch, its CLI hashes no suggestion (the agent image 0.8.2's), it has as many reports
+  as a run keeps (400), or the repository does not check suggestions (now).
+
+`checks.agentRan` says whether an agent ran the job itself: a person's draft shows its merged
+suggestions' statuses, but no build of its own. The job's page gives each suggestion a small badge —
+"compiled", "failed to compile", "could not check", "not checked", "no build" or "edited" — with
+the exit code, the time and "with the lemma from the comment" in its tooltip, none for `unknown`,
+and a line beside the build's, "Suggestions: 5 compiled, 1 failed, 1 not checked", with the number
+of check runs in its tooltip. A comment edited
+in the page and not yet saved shows "edited" at once. An agent run in the job's list of runs shows
+its build and checks, without the statuses.
+
+A report that does not reach the platform cannot count: the CLI tries each report 3 times (again
+after a network failure or a `5xx`), and says on stderr when a fetch's or a check's report still was
+not kept, so that the agent checks again. A second `agent fetch-build` in a checkout whose build an
+earlier fetch left (recorded in `~/.cache/diff-reviewer/fetch-build.json`) says so, exits 0,
+fetches nothing and reports nothing, so that the checks made against it keep counting; `--force`
+fetches it again, and then only the checks after it count. An incremental re-review is a job of its
+own, judged by its own checks; a fan-out's sub-runs each by theirs. The reports are the agent's to
+send: the statuses tell a person what the agent said it checked, not what a forged report could
+claim.
 
 Head commits are always whole commit ids (40 or 64 hex digits); `POST /api/v1/jobs` refuses an
 abbreviation.
