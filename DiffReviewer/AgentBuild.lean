@@ -19,11 +19,10 @@ request's to steer, so:
   network shared, the checkout read-only, and only the checkout's `.lake`, a scratch `HOME` and
   the Mathlib cache directory (`MATHLIB_CACHE_DIR`) writable — the last two in the task's home,
   under `~/.cache/diff-reviewer/fetch-build/`. Its environment is `PATH`, `HOME`, `ELAN_HOME`,
-  `MATHLIB_CACHE_DIR`, `LANG`, and the proxy and CA variables (`passedVars`) where they are set,
-  each CA file bound read-only: nothing else of the agent's, no token of the platform or of
-  GitHub. The proxy's URL carries the task's kleis token where the pod's does: the sandbox can
-  reach what the task can through kleis. bubblewrap reads all of it on its standard input, never
-  from its command line.
+  `MATHLIB_CACHE_DIR` and `LANG`, and nothing of the agent's: above all no proxy variable, whose
+  URL carries the task's kleis token, nor kleis's CA bundle. The sandbox reaches the network
+  directly, as a runner pod may, trusting the system's CA bundle (`/etc/ssl`, bound read-only).
+  bubblewrap reads all of it on its standard input, never from its command line.
 
 `--repo <owner/name>` is the head repository `agent show` names (`headRepo`): Mathlib's cache
 reads the fork container only for a repository other than `leanprover-community/mathlib4`, and
@@ -36,17 +35,6 @@ and never through a link: each path is taken as its parent really is.
 -/
 
 namespace DiffReviewer.Agent
-
-/-- The CA variables passed into the fetch's sandbox (`passedVars`): their files are bound
-    read-only. -/
-def caVars : List String :=
-  ["SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"]
-
-/-- The variables passed from the agent's environment into the fetch's sandbox, when set: the
-    proxy, without which a pod reaches nothing, and the CA bundle it is trusted by. -/
-def passedVars : List String :=
-  ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "NO_PROXY", "no_proxy",
-   "ALL_PROXY", "all_proxy"] ++ caVars
 
 /-- What a fetch was: the checkout, the toolchain, and whether the fetch installed it. -/
 structure FetchState where
@@ -87,25 +75,23 @@ def fetchCommand (toolchain : System.FilePath) (repo : Option String) : Array St
   #[(toolchain / "bin" / "lake").toString, "exe", "cache", "get"] ++
     (repo.map (s!"--repo={·}")).toArray
 
-/-- The sandbox's environment: its own `PATH`, `HOME`, `ELAN_HOME`, `MATHLIB_CACHE_DIR` and
-    `LANG`, then of `outer` (the agent's) only the `passedVars` that are set. -/
-def fetchEnv (toolchain scratchHome cache : System.FilePath) (outer : List (String × String)) :
-    List (String × String) :=
+/-- The sandbox's whole environment: `PATH`, `HOME`, `ELAN_HOME`, `MATHLIB_CACHE_DIR` and `LANG`,
+    and nothing of the agent's — no proxy (its URL carries the task's kleis token), no token, no
+    CA bundle of kleis's. -/
+def fetchEnv (toolchain scratchHome cache : System.FilePath) : List (String × String) :=
   [("PATH", s!"{toolchain / "bin"}:/usr/local/bin:/usr/bin:/bin"),
    ("HOME", scratchHome.toString),
    ("ELAN_HOME", ((toolchain.parent.bind (·.parent)).getD toolchain).toString),
-   ("MATHLIB_CACHE_DIR", cache.toString), ("LANG", "C.UTF-8")] ++
-  outer.filter fun (k, v) => passedVars.contains k && !v.isEmpty
+   ("MATHLIB_CACHE_DIR", cache.toString), ("LANG", "C.UTF-8")]
 
-/-- The sandbox of the fetch: the toolchain, the checkout and the CA files read-only; the
-    checkout's `.lake`, the scratch `HOME` and the cache dir writable; the network shared. -/
+/-- The sandbox of the fetch: the toolchain, the checkout, the resolver's files and the system's
+    CA bundle read-only; the checkout's `.lake`, the scratch `HOME` and the cache dir writable; the
+    network shared. -/
 def fetchSandbox (toolchain root scratchHome cache : System.FilePath)
     (env : List (String × String)) (proc : ProcMode) : Sandbox :=
-  let caFiles := env.filterMap fun (k, v) =>
-    if caVars.contains k && v.startsWith "/" then some (System.FilePath.mk v) else none
   { readOnly := [toolchain, root]
     readOnlyTry := ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/ssl",
-      "/etc/ca-certificates"] ++ (caFiles.map (·.toString)).eraseDups
+      "/etc/ca-certificates"]
     writable := [root / ".lake", scratchHome, cache]
     env, chdir := root, network := true, proc }
 
@@ -125,17 +111,17 @@ private def cannot (msg : String) : IO UInt32 := do
   IO.eprintln s!"cannot fetch the build: {msg}; check no suggestion, and mark each \"Untested.\""
   return 2
 
-/-- `agent fetch-build`: in the Lake project holding the working directory, install the pinned
-    toolchain and run `lake exe cache get` in the sandbox, for at most `timeoutSecs`. Exits 0 when
-    the build is there, 1 when the fetch failed, 2 when it cannot be run here. `outerEnv` adds to
-    the environment the sandbox is started from, which it never sees: for the tests. -/
-def fetchBuild (repo : Option String) (timeoutSecs : Nat := 1200)
-    (outerEnv : Array (String × Option String) := #[]) : IO UInt32 := do
+/-- Install the toolchain the Lake project `root` (a real path) pins, with elan's home `elan`,
+    and run `lake exe cache get` there in the sandbox, for at most `timeoutSecs`, keeping what it
+    fetched under `home`. Answers 0 when the build is there, 1 when the fetch failed, 2 when it
+    cannot be run here. `outerEnv` adds to the environment the sandbox is started from, which it
+    never sees: for the tests. -/
+def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
+    (timeoutSecs : Nat := 1200) (outerEnv : Array (String × Option String) := #[]) :
+    IO UInt32 := do
   if let some r := repo then
     unless repoSlugOk r do return ← cannot s!"'{r}' is not a repository's owner/name"
-  let some home ← IO.getEnv "HOME" | return ← cannot "HOME is not set"
-  let some root ← findLakeRoot (← IO.FS.realPath (← IO.currentDir))
-    | return ← cannot "the working directory is in no Lake project"
+  let some bwrap ← findBwrap | return ← cannot "bubblewrap (bwrap) is not installed"
   let name ← match ← pinnedToolchainName root with
     | .ok n => pure n
     | .error e => return ← cannot e
@@ -144,7 +130,6 @@ def fetchBuild (repo : Option String) (timeoutSecs : Nat := 1200)
     unless (← IO.FS.realPath lake) == lake do
       return ← cannot s!"{lake} links out of the checkout"
   else IO.FS.createDirAll lake
-  let some bwrap ← findBwrap | return ← cannot "bubblewrap (bwrap) is not installed"
   let (stateFile, scratchHome, cache) := fetchDirs home
   -- What an earlier fetch of this task installed stays recorded as installed.
   let earlier : Option FetchState ← do
@@ -152,7 +137,7 @@ def fetchBuild (repo : Option String) (timeoutSecs : Nat := 1200)
       pure ((Json.parse (← IO.FS.readFile stateFile)).toOption.bind
         (FetchState.ofJson · |>.toOption))
     else pure none
-  let dir := toolchainDir (← elanHome) name
+  let dir := toolchainDir elan name
   let mut installed := earlier.any fun e => e.toolchain == name && e.installedToolchain
   unless ← (dir / "bin" / "lean").pathExists do
     IO.eprintln s!"installing the toolchain {name}"
@@ -172,10 +157,7 @@ def fetchBuild (repo : Option String) (timeoutSecs : Nat := 1200)
   IO.FS.createDirAll cache
   let scratchHome ← IO.FS.realPath scratchHome
   let cache ← IO.FS.realPath cache
-  let mut outer : List (String × String) := []
-  for k in passedVars do
-    if let some v ← IO.getEnv k then outer := outer ++ [(k, v)]
-  let env := fetchEnv toolchain scratchHome cache outer
+  let env := fetchEnv toolchain scratchHome cache
   let sandbox := fetchSandbox toolchain root scratchHome cache env (← procMode bwrap)
   let cmd := fetchCommand toolchain repo
   IO.eprintln s!"running `{" ".intercalate (cmd.toList.drop 1 |>.cons "lake")}` in {root}, \
@@ -198,6 +180,14 @@ and mark each \"Untested.\""
 the project's own) after {secs} s:\n{lastLines (out.stdout ++ "\n" ++ out.stderr) 30}\n\
 check no suggestion, and mark each \"Untested.\""
   return 1
+
+/-- `agent fetch-build`: `fetchBuildIn` the Lake project holding the working directory, with
+    `$HOME` and elan's home. -/
+def fetchBuild (repo : Option String) (timeoutSecs : Nat := 1200) : IO UInt32 := do
+  let some home ← IO.getEnv "HOME" | return ← cannot "HOME is not set"
+  let some root ← findLakeRoot (← IO.FS.realPath (← IO.currentDir))
+    | return ← cannot "the working directory is in no Lake project"
+  fetchBuildIn root home (← elanHome) repo timeoutSecs
 
 /-- What may be deleted of `target`, whose parent really is `parentReal`: the path itself, as it
     lies in that real parent, when it is strictly inside one of `allowed` (real paths) and names a

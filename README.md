@@ -222,13 +222,12 @@ other than `leanprover-community/mathlib4`, and the checkout's origin is not the
   `lakefile.lean` and runs its `Cache` tool, runs in the bubblewrap sandbox below, but with the
   network (`--share-net`), the checkout read-only except its `.lake`, and writable only that `.lake`,
   a scratch `HOME` and `MATHLIB_CACHE_DIR`, both under `~/.cache/diff-reviewer/fetch-build/`. Its
-  environment is `PATH` (the toolchain first), `HOME`, `ELAN_HOME`, `MATHLIB_CACHE_DIR`, `LANG`,
-  and of the agent's only the proxy and CA variables that are set (`HTTPS_PROXY`, `HTTP_PROXY`,
-  `NO_PROXY`, `ALL_PROXY` in both spellings, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GIT_SSL_CAINFO`,
-  `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`), each CA file bound read-only, with `/etc/resolv.conf`,
-  `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/ssl` and `/etc/ca-certificates`. The proxy's URL
-  carries the task's kleis token: what runs in the sandbox can reach what the task reaches
-  through kleis;
+  environment is `PATH` (the toolchain first), `HOME`, `ELAN_HOME`, `MATHLIB_CACHE_DIR` and
+  `LANG`, and nothing of the agent's: no proxy variable in either spelling (`HTTPS_PROXY`,
+  `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`), whose URL carries the task's kleis token, no CA bundle
+  of kleis's, no token. It reaches the network directly — a runner pod has direct public egress
+  — trusting the system's CA bundle: `/etc/ssl` and `/etc/ca-certificates` are bound read-only,
+  with `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf`;
 - a `.lake` that links out of the checkout is refused; the fetch is killed after `--timeout`
   seconds (1200), and the elan install after 900.
 
@@ -255,8 +254,11 @@ and the file is the pull request author's, so `lean` runs only in a bubblewrap (
   shows only the sandbox's processes. Where bubblewrap cannot mount a `/proc` (in a container,
   "Can't mount proc on /newroot/proc"), probed once per process, the machine's is bound read-only
   instead, and the pid namespace is the machine's (`lean` and `lake` find themselves through
-  `/proc/<pid>/exe`): the sandbox then sees the pod's processes and their command lines and may
-  signal its user's, but reads no other process's environment;
+  `/proc/<pid>/exe`). Being of a user namespace of its own, the sandbox still cannot read another
+  process's `environ` or `mem`, nor `ptrace` it (`EPERM`, checked in the agent image). The
+  residual risk, accepted: it sees the pod's processes and their command lines, and may signal
+  (kill) the processes of its user — the agent's own — so a malicious pull request can disrupt
+  its own review;
 - started from an empty environment (`env -i`, then `--clearenv`): only `PATH`, `LEAN_PATH`,
   `HOME` (a tmpfs), `ELAN_HOME` and `LANG`, none of the agent's tokens. bubblewrap reads its
   options on standard input (`bwrap --args 0 -- <command>`), so nothing they set is in a command

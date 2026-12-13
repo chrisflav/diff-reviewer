@@ -72,34 +72,28 @@ def toolchainsAreChecked : Test := do
     writes only the checkout's `.lake`, the scratch `HOME` and the cache directory, and is given
     nothing of the agent's environment but the proxy and the CA bundle — whose file it reads. -/
 def theFetchIsSandboxed : Test := do
-  let outer := [("DIFF_REVIEWER_TOKEN", "kleis"), ("GH_TOKEN", "ghp_secret"),
-    ("ANTHROPIC_API_KEY", "sk-secret"), ("CLAUDE_CODE_OAUTH_TOKEN", "oauth-secret"),
-    ("HTTPS_PROXY", "http://task:tok@kleis:8080"), ("https_proxy", "http://task:tok@kleis:8080"),
-    ("NO_PROXY", "localhost"), ("SSL_CERT_FILE", "/data/ca.pem"), ("CURL_CA_BUNDLE", ""),
-    ("HOME", "/task/home"), ("PATH", "/home/agent/.elan/bin:/usr/bin")]
   let tc : System.FilePath := "/h/.elan/toolchains/leanprover--lean4---v4.31.0"
-  let env := Agent.fetchEnv tc "/h/scratch" "/h/cache" outer
+  let env := Agent.fetchEnv tc "/h/scratch" "/h/cache"
   let s := Agent.fetchSandbox tc "/work" "/h/scratch" "/h/cache" env .fresh
   let args := s.args
   let hostArgs := (Agent.fetchSandbox tc "/work" "/h/scratch" "/h/cache" env .host).args
   let keys := env.map (·.1)
-  return checkEq keys ["PATH", "HOME", "ELAN_HOME", "MATHLIB_CACHE_DIR", "LANG", "HTTPS_PROXY",
-      "https_proxy", "NO_PROXY", "SSL_CERT_FILE"] "the environment's variables"
+  return checkEq keys ["PATH", "HOME", "ELAN_HOME", "MATHLIB_CACHE_DIR", "LANG"]
+      "the environment's variables, and no other"
     ++ checkEq (env.lookup "HOME") (some "/h/scratch") "a scratch HOME"
     ++ checkEq (env.lookup "MATHLIB_CACHE_DIR") (some "/h/cache") "the cache directory"
     ++ checkEq (env.lookup "ELAN_HOME") (some "/h/.elan") "elan's home"
     ++ checkEq (env.lookup "PATH") (some s!"{tc}/bin:/usr/local/bin:/usr/bin:/bin")
       "the toolchain first on the PATH"
-    ++ check (!(args.any fun a => ["kleis", "ghp_secret", "sk-secret", "oauth-secret"].any
-        fun x => (a.splitOn x).length > 1 && a != "http://task:tok@kleis:8080"))
-      "no token of the agent's among the options"
     ++ checkEq (after args "--bind") [["/work/.lake", "/work/.lake"],
         ["/h/scratch", "/h/scratch"], ["/h/cache", "/h/cache"]] "the writable paths"
     ++ check ((after args "--ro-bind").contains ["/work", "/work"] &&
         (after args "--ro-bind").contains [tc.toString, tc.toString]) "the checkout read-only"
-    ++ check ((after args "--ro-bind-try").contains ["/data/ca.pem", "/data/ca.pem"] &&
+    ++ check ((after args "--ro-bind-try").contains ["/etc/ssl", "/etc/ssl"] &&
         (after args "--ro-bind-try").contains ["/etc/resolv.conf", "/etc/resolv.conf"])
-      "the CA bundle and the resolver read-only"
+      "the system's CA bundle and the resolver read-only"
+    ++ check (!(args.any fun a => (a.toLower.splitOn "proxy").length > 1))
+      "no proxy among the options"
     ++ check (has args "--share-net" && has args "--unshare-all" && has args "--clearenv")
       "the network, and every other namespace its own"
     ++ check ((after hostArgs "--ro-bind").contains ["/proc", "/proc"] &&
@@ -225,6 +219,20 @@ def reviewsArePinnedToANode : Test := do
     ++ checkEq (({ r with node := some "other" }.onNode (some "lana")).node) (some "other")
       "a request's own node wins"
 
+/-- What the agent's environment may hold that the fetch's sandbox must never see: the proxy, in
+    every spelling, whose URL carries the task's kleis token, kleis's CA bundle, and tokens. -/
+private def planted : Array (String × Option String) :=
+  #[("HTTPS_PROXY", some "http://task:planted-secret@kleis:8080"),
+    ("https_proxy", some "http://task:planted-secret@kleis:8080"),
+    ("HTTP_PROXY", some "http://task:planted-secret@kleis:8080"),
+    ("http_proxy", some "http://task:planted-secret@kleis:8080"),
+    ("ALL_PROXY", some "http://task:planted-secret@kleis:8080"),
+    ("all_proxy", some "http://task:planted-secret@kleis:8080"),
+    ("NO_PROXY", some "planted-secret.local"), ("no_proxy", some "planted-secret.local"),
+    ("SSL_CERT_FILE", some "/planted-secret/ca.pem"), ("GIT_SSL_CAINFO", some "/planted-secret"),
+    ("CURL_CA_BUNDLE", some "/planted-secret"), ("GH_TOKEN", some "planted-secret"),
+    ("DIFF_REVIEWER_TOKEN", some "planted-secret")]
+
 /-- The fetch's sandbox, run for real with `/proc` as `proc` gives it: it writes only where it
     may, sees only its environment, and runs the toolchain. -/
 private def fetchSandboxRuns (proc : Agent.ProcMode) : Test := do
@@ -237,20 +245,18 @@ private def fetchSandboxRuns (proc : Agent.ProcMode) : Test := do
     IO.FS.writeFile (root / "lakefile.toml") "name = \"a\"\n"
     let tc ← IO.FS.realPath ((← Agent.elanHome) / "toolchains" /
       Agent.toolchainDirName (← IO.FS.readFile "lean-toolchain").trimAscii.toString)
-    let env := Agent.fetchEnv tc scratch cache [("HTTPS_PROXY", "http://proxy.invalid:1"),
-      ("GH_TOKEN", "planted-secret")]
+    let env := Agent.fetchEnv tc scratch cache
     let s := Agent.fetchSandbox tc root scratch cache env proc
     let some bwrap ← Agent.findBwrap | return #["no bwrap on the PATH"]
     let script := "env | sort; for p in .lake/ok \"$HOME/ok\" \"$MATHLIB_CACHE_DIR/ok\" ok \
 /tmp/ok; do touch \"$p\" 2>/dev/null && echo \"wrote $p\"; done; lean --version"
     let some out ← Agent.runBounded bwrap s.args #["sh", "-c", script] 60000
-      #[("GH_TOKEN", some "planted-secret")]
+      planted
       | return #["the fetch's sandbox ran out of time"]
     let said := out.stdout ++ out.stderr
     return check (out.exitCode == 0) s!"the fetch's sandbox ran: {said}"
       ++ check ((said.splitOn "planted-secret").length == 1) s!"no token: {said}"
-      ++ check ((said.splitOn "HTTPS_PROXY=http://proxy.invalid:1").length > 1)
-        s!"the proxy: {said}"
+      ++ check ((said.toLower.splitOn "proxy").length == 1) s!"no proxy: {said}"
       ++ check ((said.splitOn "Lean (version").length > 1) s!"the toolchain runs: {said}"
       ++ check (← (root / ".lake" / "ok").pathExists) "the checkout's .lake is written"
       ++ check (← (scratch / "ok").pathExists) "the scratch HOME is written"
@@ -279,6 +285,67 @@ def theFetchSandboxRuns : Test := do
   let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
   fetchSandboxRuns .fresh
 
+/-- `agent fetch-build` end to end, on a project whose `cache` executable writes the environment
+    it was run with into its build: started from an environment holding the proxy, its token and
+    kleis's CA bundle, the pull request's code sees none of them. Skipped without `bwrap`. -/
+def theFetchSeesNoProxy : Test := do
+  let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+  let base ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let root := base / "work"
+    IO.FS.createDirAll root
+    IO.FS.writeFile (root / "lean-toolchain") (← IO.FS.readFile "lean-toolchain")
+    IO.FS.writeFile (root / "lakefile.lean")
+      "import Lake\nopen Lake DSL\n\npackage smoke\n\nlean_exe cache where\n  root := `Cache\n"
+    IO.FS.writeFile (root / "lake-manifest.json") "{\"version\": \"1.1.0\", \"packagesDir\": \
+\".lake/packages\", \"packages\": [], \"name\": \"smoke\", \"lakeDir\": \".lake\"}\n"
+    IO.FS.writeFile (root / "Cache.lean") "def main (args : List String) : IO Unit := do
+  let env ← IO.Process.output { cmd := \"env\" }
+  IO.FS.createDirAll \".lake/build/lib/lean\"
+  IO.FS.writeFile \".lake/build/lib/lean/Env.olean\" (toString args ++ \"\\n\" ++ env.stdout)
+"
+    let code ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome) (some "someone/mathlib4")
+      300 planted
+    let said ← IO.FS.readFile (root / ".lake" / "build" / "lib" / "lean" / "Env.olean")
+    return checkEq code 0 "the fetch"
+      ++ check ((said.splitOn "[get, --repo=someone/mathlib4]").length > 1)
+        s!"`cache get` with the head repository: {said}"
+      ++ check ((said.splitOn "planted-secret").length == 1) s!"no token: {said}"
+      ++ check ((said.toLower.splitOn "proxy").length == 1) s!"no proxy variable: {said}"
+      ++ check (["SSL_CERT_FILE", "GIT_SSL_CAINFO", "CURL_CA_BUNDLE"].all
+          fun v => (said.splitOn v).length == 1)
+        s!"no CA bundle of kleis's: {said}"
+  finally IO.FS.removeDirAll base
+
+/-- With the machine's `/proc` (the container's fallback), the sandbox cannot read or trace a
+    process of its own user outside it: its `environ` and `mem` are denied, and so is
+    `PTRACE_ATTACH` (with Python, where the machine has it). It can signal it: the residual risk,
+    which the README states. Skipped without `bwrap`. -/
+def theHostProcHidesOtherProcesses : Test := do
+  let some bwrap ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+  let victim ← IO.Process.spawn { cmd := "sleep", args := #["60"] }
+  try
+    let pid := victim.pid
+    let script := s!"cat /proc/{pid}/environ >/dev/null 2>&1 && echo environ-read \
+|| echo environ-denied; head -c 1 /proc/{pid}/mem >/dev/null 2>/tmp/e; \
+grep -q 'Permission denied' /tmp/e && echo mem-denied || echo mem-open; \
+if command -v python3 >/dev/null; then python3 -c 'import ctypes; \
+l = ctypes.CDLL(None, use_errno=True); r = l.ptrace(16, {pid}, 0, 0); \
+print(\"ptrace-denied\" if r != 0 else \"ptrace-attached\", ctypes.get_errno())'; \
+else echo ptrace-denied no-python; fi; cat /proc/{pid}/cmdline | tr -d '\\0'; echo"
+    let args := Agent.Sandbox.args { env := [("PATH", "/usr/bin:/bin")], chdir := "/"
+                                     proc := .host }
+    let some out ← Agent.runBounded bwrap args #["sh", "-c", script] 30000
+      | return #["the sandbox ran out of time"]
+    let said := out.stdout ++ out.stderr
+    return check ((said.splitOn "environ-denied").length > 1) s!"environ: {said}"
+      ++ check ((said.splitOn "mem-denied").length > 1) s!"mem: {said}"
+      ++ check ((said.splitOn "ptrace-denied").length > 1) s!"ptrace: {said}"
+      ++ check ((said.splitOn "sleep60").length > 1) s!"its command line, visible: {said}"
+  finally
+    victim.kill
+    let _ ← victim.wait
+
 def all : List (String × Test) :=
   [("procModes", procModes),
    ("toolchainsAreChecked", toolchainsAreChecked),
@@ -289,6 +356,8 @@ def all : List (String × Test) :=
    ("cleanupKeepsAToolchainItFound", cleanupKeepsAToolchainItFound),
    ("reviewsArePinnedToANode", reviewsArePinnedToANode),
    ("theFetchSandboxRuns", theFetchSandboxRuns),
-   ("theHostProcSandboxWorks", theHostProcSandboxWorks)]
+   ("theHostProcSandboxWorks", theHostProcSandboxWorks),
+   ("theFetchSeesNoProxy", theFetchSeesNoProxy),
+   ("theHostProcHidesOtherProcesses", theHostProcHidesOtherProcesses)]
 
 end DiffReviewerTest.Build

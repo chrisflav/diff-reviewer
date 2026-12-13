@@ -68,8 +68,8 @@ USAGE:
       `lake exe cache get [--repo=<owner/name>]` in a bubblewrap sandbox with
       the network, the checkout read-only but for its .lake, a scratch HOME
       and MATHLIB_CACHE_DIR under ~/.cache/diff-reviewer/fetch-build, and no
-      environment but PATH, HOME, ELAN_HOME, MATHLIB_CACHE_DIR, LANG and the
-      proxy and CA variables, for at most --timeout seconds (1200). --repo is
+      environment but PATH, HOME, ELAN_HOME, MATHLIB_CACHE_DIR and LANG (no
+      proxy: it goes direct), for at most --timeout seconds (1200). --repo is
       the pull request's head repository (`headRepo` of `agent show`). Exits
       0 with a build, 1 when the fetch failed, 2 when it cannot be run here.
 

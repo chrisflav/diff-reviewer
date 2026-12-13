@@ -209,7 +209,8 @@ author's, so `lean` runs only in a bubblewrap sandbox, never outside one:
   `/proc` shows the sandbox alone, not the agent's processes — where bubblewrap cannot mount a
   `/proc` of its own (in a container it often cannot), the machine's is bound read-only instead,
   and the pid namespace is the machine's (`ProcMode`): the sandbox then sees the processes and
-  their command lines, and may signal its user's, but never reads another process's environment;
+  their command lines, and may signal its user's, but never reads another process's environment
+  or memory, nor traces it;
 - started from an empty environment (`env -i`, then `--clearenv`), with only `PATH`, `LEAN_PATH`,
   `HOME` (a tmpfs), `ELAN_HOME` and `LANG` set: none of the agent's tokens. bubblewrap reads its
   options from standard input (`--args 0`), not from its command line, which every process of the
