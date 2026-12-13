@@ -60,7 +60,14 @@ structure QueueRequest where
   /-- The commit to check the task's repository out at (`checkout`), rather than its default
       branch: a review's head; `none` for a rubric proposal, which reads the default branch. -/
   checkout    : Option Checkout := none
+  /-- The cluster node to run the task on (`node`), which the client's `queue_policy.nodes` must
+      list; `none` sends nothing, and the task runs where orchestra's configuration puts it. -/
+  node        : Option String := none
   deriving Repr
+
+/-- `r` pinned to `node`, unless it names a node itself. -/
+def QueueRequest.onNode (r : QueueRequest) (node : Option String) : QueueRequest :=
+  { r with node := r.node <|> node }
 
 def QueueRequest.toJson (r : QueueRequest) : Json :=
   let fields : List (String × Json) :=
@@ -69,9 +76,10 @@ def QueueRequest.toJson (r : QueueRequest) : Json :=
     [("external_id", (r.externalId : Json))]
   let fields := if r.kleisNarrow.isEmpty then fields
     else fields ++ [("kleis_narrow", .arr (r.kleisNarrow.map Json.str).toArray)]
-  .mkObj (match r.checkout with
+  let fields := match r.checkout with
     | some c => fields ++ [("checkout", c.toJson)]
-    | none => fields)
+    | none => fields
+  .mkObj (fields ++ (r.node.map fun n => [("node", (n : Json))]).getD [])
 
 /-- What the platform reads of a queue entry. -/
 structure Entry where
@@ -136,8 +144,9 @@ private def errorOf (r : Http.Response) : String :=
 
 /-- The client that talks to orchestra at `url` with `token`, through curl. Orchestra is reached
     directly, never through `HTTPS_PROXY`: the proxy is kleis, there for GitHub, and the orchestra
-    token is the platform's own, not one kleis should see. -/
-def Client.curl (url token : String) : Client :=
+    token is the platform's own, not one kleis should see. With `node`, every task it queues is
+    pinned to that node, unless the request names one itself. -/
+def Client.curl (url token : String) (node : Option String := none) : Client :=
   let url := (url.dropEndWhile (· == '/')).toString
   -- A refusal of the request itself (`400`) is told apart: asking again would be refused again.
   let send (method path : String) (body : Option Json) :
@@ -155,7 +164,8 @@ def Client.curl (url token : String) : Client :=
     return (← send method path body).bind fun r =>
       (Json.parse r.body).bind Entry.ofJson |>.mapError
         (.failed <| s!"orchestra's answer is not a queue entry: " ++ ·)
-  { queue := fun req => call "POST" "/api/v1/queue" (some req.toJson)
+  { queue := fun req =>
+      call "POST" "/api/v1/queue" (some (req.onNode node).toJson)
     entry := fun id => return (← call "GET" s!"/api/v1/queue/{id}" none).mapError toString
     cancel := fun id => do
       return (← send "POST" s!"/api/v1/queue/{id}/cancel" (some (.mkObj []))).map (fun _ => ())

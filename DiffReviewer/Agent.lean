@@ -206,9 +206,14 @@ Lean file runs its code — `#eval`, `run_cmd`, any `IO` — and the file is the
 author's, so `lean` runs only in a bubblewrap sandbox, never outside one:
 
 - every namespace of its own (`--unshare-all`): no network, and a pid namespace of its own, whose
-  `/proc` shows the sandbox alone, not the agent's processes;
+  `/proc` shows the sandbox alone, not the agent's processes — where bubblewrap cannot mount a
+  `/proc` of its own (in a container it often cannot), the machine's is bound read-only instead,
+  and the pid namespace is the machine's (`ProcMode`): the sandbox then sees the processes and
+  their command lines, and may signal its user's, but never reads another process's environment;
 - started from an empty environment (`env -i`, then `--clearenv`), with only `PATH`, `LEAN_PATH`,
-  `HOME` (a tmpfs), `ELAN_HOME` and `LANG` set: none of the agent's tokens;
+  `HOME` (a tmpfs), `ELAN_HOME` and `LANG` set: none of the agent's tokens. bubblewrap reads its
+  options from standard input (`--args 0`), not from its command line, which every process of the
+  machine can read: nothing of the environment it sets is ever in an argument list;
 - the system's libraries, the toolchain, the checkout and its build bound read-only, and the
   scratch directory the only writable path; nothing else of the machine — no `$HOME`. A build
   entry is a link the pull request may have committed: one leading out of the checkout is bound
@@ -283,20 +288,34 @@ def toolchainNameOk (name : String) : Bool :=
   !(toolchainDirName name).startsWith "." &&
   (name.splitOn "/" |>.all fun p => (p.splitOn ":").all (fun q => q != "." && q != ".."))
 
-/-- The installed toolchain the project at `root` pins, or why there is none to run. Its
-    `lean-toolchain` is the pull request's: read only where it lies in the checkout, and named back
-    only when it is a toolchain's name. -/
-def pinnedToolchain (root : System.FilePath) : IO (Except String System.FilePath) := do
+/-- The toolchain the project at `root` pins, by name. Its `lean-toolchain` is the pull request's:
+    read only where it lies in the checkout, and named back only when it is a toolchain's name. -/
+def pinnedToolchainName (root : System.FilePath) : IO (Except String String) := do
   let file := root / "lean-toolchain"
   unless ← file.pathExists do return .error s!"{root} has no lean-toolchain"
   unless (← IO.FS.realPath file).toString.startsWith (root.toString ++ "/") do
     return .error s!"{file} links out of the checkout"
   let name := (← IO.FS.readFile file).trimAscii.toString
   unless toolchainNameOk name do return .error s!"{file} does not name a toolchain"
-  let elanHome : System.FilePath ← match ← IO.getEnv "ELAN_HOME" with
-    | some h => pure (System.FilePath.mk h)
-    | none => pure (System.FilePath.mk ((← IO.getEnv "HOME").getD "/") / ".elan")
-  let dir := elanHome / "toolchains" / toolchainDirName name
+  return .ok name
+
+/-- elan's home: `ELAN_HOME`, or else `~/.elan`. -/
+def elanHome : IO System.FilePath := do
+  match ← IO.getEnv "ELAN_HOME" with
+  | some h => pure (System.FilePath.mk h)
+  | none => pure (System.FilePath.mk ((← IO.getEnv "HOME").getD "/") / ".elan")
+
+/-- Where elan keeps toolchain `name` (one `toolchainNameOk` accepts). -/
+def toolchainDir (elan : System.FilePath) (name : String) : System.FilePath :=
+  elan / "toolchains" / toolchainDirName name
+
+/-- The installed toolchain the project at `root` pins, or why there is none to run
+    (`pinnedToolchainName`). -/
+def pinnedToolchain (root : System.FilePath) : IO (Except String System.FilePath) := do
+  let name ← match ← pinnedToolchainName root with
+    | .ok n => pure n
+    | .error e => return .error e
+  let dir := toolchainDir (← elanHome) name
   unless ← (dir / "bin" / "lean").pathExists do
     return .error s!"the toolchain {name} is not installed ({dir}), and there is no network in \
 the sandbox to fetch it"
@@ -355,20 +374,65 @@ inductive TryOutcome where
   | unchecked (why : String) (errors : String) (withSuggestion : String := "")
   deriving Repr, BEq
 
-/-- The `bwrap` arguments that run `cmd` in the sandbox: `root` (the project) and `readable` (its
-    build, where it lies outside `root`) bound read-only, `scratch` writable, and the environment
-    `env` alone. -/
-def sandboxArgs (toolchain root scratch : System.FilePath) (readable : List System.FilePath)
-    (env : List (String × String)) (cmd : Array String) : Array String :=
+/-- How the sandbox gets its `/proc`. -/
+inductive ProcMode where
+  /-- A procfs of the sandbox's own pid namespace (`--proc /proc`): its own processes alone. -/
+  | fresh
+  /-- The machine's, bound read-only (`--ro-bind /proc /proc`), where bubblewrap cannot mount one
+      — in a container, as a rule. The pid namespace is then the machine's too: `lean` and `lake`
+      find themselves through `/proc/<their pid>/exe`, which a pid of a namespace of its own
+      would not name. The sandbox sees the other processes and their command lines, and may
+      signal those of its user, but cannot read their environments or trace them, being of a
+      user namespace of its own. -/
+  | host
+  deriving Repr, BEq
+
+def ProcMode.args : ProcMode → Array String
+  | .fresh => #["--proc", "/proc"]
+  | .host => #["--ro-bind", "/proc", "/proc"]
+
+/-- What a sandbox is given: what it reads and writes, its environment, where it starts, and
+    whether it has the network. -/
+structure Sandbox where
+  /-- Bound read-only where they lie. -/
+  readOnly : List System.FilePath := []
+  /-- Files of the machine bound read-only where they exist (`--ro-bind-try`). -/
+  readOnlyTry : List String := []
+  /-- Bound writable where they lie: the only paths the sandbox writes, besides its `/tmp` and
+      `/home/sandbox`, which are its own and go with it. -/
+  writable : List System.FilePath := []
+  /-- The whole environment. -/
+  env : List (String × String) := []
+  chdir : System.FilePath
+  /-- Whether the network namespace is the machine's (`--share-net`); none of its own otherwise,
+      and so no network. -/
+  network : Bool := false
+  proc : ProcMode := .fresh
+
+/-- The `bwrap` options of `s`, the command left out: bubblewrap reads them from its standard
+    input (`runBounded`). -/
+def Sandbox.args (s : Sandbox) : Array String :=
   let ro (p : System.FilePath) : Array String := #["--ro-bind", p.toString, p.toString]
-  #["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"] ++
-  (#["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"].flatMap fun p =>
-    #["--ro-bind-try", p, p]) ++
-  #["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/home/sandbox"] ++
-  ro toolchain ++ ro root ++ readable.toArray.flatMap ro ++
-  #["--bind", scratch.toString, scratch.toString] ++
-  env.toArray.flatMap (fun (k, v) => #["--setenv", k, v]) ++
-  #["--chdir", root.toString, "--"] ++ cmd
+  (match s.proc with
+    | .fresh => #["--unshare-all"] ++ (if s.network then #["--share-net"] else #[])
+    | .host => #["--unshare-user", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"] ++
+      (if s.network then #[] else #["--unshare-net"])) ++
+  #["--die-with-parent", "--new-session", "--clearenv"] ++
+  ((#["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"] ++ s.readOnlyTry.toArray).flatMap
+    fun p => #["--ro-bind-try", p, p]) ++
+  #["--dev", "/dev"] ++ s.proc.args ++ #["--tmpfs", "/tmp", "--tmpfs", "/home/sandbox"] ++
+  s.readOnly.toArray.flatMap ro ++
+  s.writable.toArray.flatMap (fun p => #["--bind", p.toString, p.toString]) ++
+  s.env.toArray.flatMap (fun (k, v) => #["--setenv", k, v]) ++
+  #["--chdir", s.chdir.toString]
+
+/-- The `bwrap` options that run `lean` in the sandbox: `root` (the project) and `readable` (its
+    build, where it lies outside `root`) bound read-only, `scratch` writable, no network, and the
+    environment `env` alone. -/
+def sandboxArgs (toolchain root scratch : System.FilePath) (readable : List System.FilePath)
+    (env : List (String × String)) (proc : ProcMode := .fresh) : Array String :=
+  Sandbox.args { readOnly := [toolchain, root] ++ readable, writable := [scratch], env
+                 chdir := root, proc }
 
 /-- `bwrap` on the `PATH`, if it is there. -/
 def findBwrap : IO (Option System.FilePath) := do
@@ -405,15 +469,33 @@ def printable (bytes : ByteArray) : String :=
   String.ofList (text.toList.filter fun c =>
     c == '\n' || c == '\t' || !(c.toNat < 32 || (127 ≤ c.toNat && c.toNat < 160)))
 
-/-- Run `bwrap` with `args` from an empty environment (`env -i`) — the outer one only adds
-    `outerEnv`, which the sandbox never sees — for at most `limitMs`: its output, or `none` once
-    killed for the time. Each stream is kept to `maxOutput` bytes (`readCapped`), and the output
-    says `… (truncated)` where it was cut. -/
-def runBounded (bwrap : System.FilePath) (args : Array String) (limitMs : Nat)
-    (outerEnv : Array (String × Option String) := #[]) : IO (Option IO.Process.Output) := do
-  let child ← IO.Process.spawn { cmd := "env", args := #["-i", bwrap.toString] ++ args
+/-- `args` as `bwrap --args` reads them: each ended by a NUL. -/
+def nulSeparated (args : Array String) : ByteArray :=
+  args.foldl (fun acc a => acc ++ a.toUTF8 ++ ByteArray.mk #[0]) .empty
+
+/-- Write `bytes` to `child`'s standard input and close it: the handle goes when this returns. -/
+private def feed (child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .piped })
+    (bytes : ByteArray) :
+    IO (IO.Process.Child { stdin := .null, stdout := .piped, stderr := .piped }) := do
+  let (stdin, child) ← child.takeStdin
+  stdin.write bytes
+  stdin.flush
+  return child
+
+/-- Run `cmd` in a sandbox of `bwrap` with options `args`, from an empty environment (`env -i`) —
+    the outer one only adds `outerEnv`, which the sandbox never sees — for at most `limitMs`: its
+    output, or `none` once killed for the time. The options go to bubblewrap on its standard input
+    (`--args 0`), so that what they set — the environment above all — is in no process's command
+    line; the command line is `env -i bwrap --args 0 -- cmd…`. Each stream is kept to `maxOutput`
+    bytes (`readCapped`), and the output says `… (truncated)` where it was cut. -/
+def runBounded (bwrap : System.FilePath) (args : Array String) (cmd : Array String)
+    (limitMs : Nat) (outerEnv : Array (String × Option String) := #[]) :
+    IO (Option IO.Process.Output) := do
+  let child ← IO.Process.spawn { cmd := "env"
+                                 args := #["-i", bwrap.toString, "--args", "0", "--"] ++ cmd
                                  env := outerEnv
-                                 stdin := .null, stdout := .piped, stderr := .piped }
+                                 stdin := .piped, stdout := .piped, stderr := .piped }
+  let child ← feed child (nulSeparated args)
   let out ← IO.asTask (readCapped child.stdout maxOutput) .dedicated
   let err ← IO.asTask (readCapped child.stderr maxOutput) .dedicated
   let deadline := (← IO.monoMsNow) + limitMs
@@ -433,6 +515,27 @@ def runBounded (bwrap : System.FilePath) (args : Array String) (limitMs : Nat)
     printable r.1 ++ (if r.2 then "\n… (truncated)\n" else "")
   return some { exitCode, stdout := text (← IO.ofExcept out.get)
                 stderr := text (← IO.ofExcept err.get) }
+
+/-- The `ProcMode` this process's sandboxes use, once `procMode` has probed for it. -/
+initialize procModeRef : IO.Ref (Option ProcMode) ← IO.mkRef none
+
+/-- Which `/proc` a sandbox can have here: a fresh one where bubblewrap can mount it, and else the
+    machine's, read-only, where that runs (`ProcMode`). Probed once a process, with `true` in a
+    sandbox holding nothing of anybody's; where neither runs, `fresh`, whose failure the caller's
+    own run then reports. -/
+def procMode (bwrap : System.FilePath) : IO ProcMode := do
+  if let some m ← procModeRef.get then return m
+  let runs (m : ProcMode) : IO Bool := do
+    let args := Sandbox.args { env := [("PATH", "/usr/bin:/bin")], chdir := "/", proc := m }
+    try
+      let some o ← runBounded bwrap args #["true"] 30000 | return false
+      return o.exitCode == 0
+    catch _ => return false
+  let m ← if ← runs .fresh then pure ProcMode.fresh
+    else if ← runs .host then pure ProcMode.host
+    else pure ProcMode.fresh
+  procModeRef.set (some m)
+  return m
 
 /-- The modules `lean`'s output `said` names as missing from the build, each once: the `M` of an
     `object file '…' of module M does not exist`, and of an `unknown module prefix 'M'`. -/
@@ -495,11 +598,11 @@ private def runLean (dir root toolchain : System.FilePath)
     ("LEAN_PATH", System.SearchPath.toString leanPath), ("HOME", "/home/sandbox"),
     ("ELAN_HOME", (toolchain.parent.bind (·.parent)).getD toolchain |>.toString),
     ("LANG", "C.UTF-8")]
-  let args (cmd : Array String) := sandboxArgs toolchain root dir readable env cmd
   let some bwrap ← findBwrap
     | return .cannot "cannot check safely here: bubblewrap (bwrap) is not installed"
+  let args := sandboxArgs toolchain root dir readable env (← procMode bwrap)
   -- The sandbox, tried first with nothing of the pull request's in it.
-  let probe ← try runBounded bwrap (args #[lean, "--version"]) 60000 outerEnv
+  let probe ← try runBounded bwrap args #[lean, "--version"] 60000 outerEnv
     catch e => return .cannot s!"cannot check safely here: bwrap did not run: {e}"
   match probe with
   | some o => unless o.exitCode == 0 do
@@ -508,7 +611,7 @@ private def runLean (dir root toolchain : System.FilePath)
   | none => return .cannot "cannot check safely here: the sandbox did not start in time"
   let elaborate (contents : String) : IO (Option (Bool × String)) := do
     IO.FS.writeFile copy contents
-    let some out ← runBounded bwrap (args #[lean, copy.toString]) limitMs outerEnv
+    let some out ← runBounded bwrap args #[lean, copy.toString] limitMs outerEnv
       | return none
     let said := replaceAll (out.stdout ++ out.stderr) copy.toString file
     let said := if said.utf8ByteSize ≤ maxOutput then said

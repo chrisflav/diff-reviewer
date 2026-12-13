@@ -152,6 +152,7 @@ ignored.
 | `DIFF_REVIEWER_AGENT_REFERENCES` | How `agent show` gives an agent the rubric's [references](#concerns-and-references): `inline` (the default), each with its text; `on-request`, listed by name, description and size, each read with `diff-reviewer agent reference`. Set `on-request` only once the agent image in use has that command and kleis's `reviewer` spec allows its route (see [Behind kleis](#behind-kleis)); an older image cannot read them. |
 | `DIFF_REVIEWER_RUBRICS_MAPPING` | An export's mapping of old rubric versions to commits, loaded on start-up (see [Moving the rubrics out of the database](#moving-the-rubrics-out-of-the-database)). |
 | `DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE` | The platform's second API client token on orchestra, which rubric proposals are queued with (see [On orchestra](#on-orchestra)). Unset, proposal jobs stay `pending`, with why in their `error`. |
+| `DIFF_REVIEWER_ORCHESTRA_NODE` | The cluster node every review task is queued on (`--orchestra-node` wins), sent as the queue request's `node`: the client file's `queue_policy.nodes` must list it. Unset, no node is named. Rubric proposals never name one. |
 | `DIFF_REVIEWER_ORCHESTRA_URL`, `DIFF_REVIEWER_ORCHESTRA_TOKEN_FILE` | Orchestra, and the platform's API client token on it. Without both, jobs stay `pending` (and the log says so once). Orchestra is always reached directly, never through `HTTPS_PROXY` (its host is curl's `noproxy`): the proxy is kleis, there for GitHub, and the orchestra token is not one kleis should see. Add the host to `NO_PROXY` too, for anything else in the environment. |
 | `DIFF_REVIEWER_OIDC_ISSUER` | Turns on single sign-on with OpenID Connect: the provider's issuer, exactly as it names itself (`https://id.example`). Unset, there is none, and every other `DIFF_REVIEWER_OIDC_*` must be unset too. See [Signing in with OpenID Connect](#signing-in-with-openid-connect). |
 | `DIFF_REVIEWER_OIDC_CLIENT_ID`, `DIFF_REVIEWER_OIDC_CLIENT_SECRET_FILE` | The platform's client at the provider, and the file holding its secret (at least 16 characters, sent only to the token endpoint, as `client_secret_basic`). Required with the issuer. |
@@ -201,8 +202,46 @@ page shows the `message` beside the comment, for the person approving it.
 **Checking suggestions** is a repository's setting, `checkSuggestions`, off by default
 (`PUT /api/v1/repos/{owner}/{name}` with `"checkSuggestions": true`, or the settings page). Off,
 the agent's instructions only ask it to mark "Untested." a suggestion it cannot be confident
-compiles. On, they ask it to check each code suggestion with `agent try-suggestion`, to download
-no cache and build nothing for it, and to mark "Untested." one the command could not check.
+compiles. On, they ask it to fetch the pull request's build once with `agent fetch-build`
+(checking nothing, every suggestion "Untested.", when that fails), to check each code suggestion
+with `agent try-suggestion`, to build nothing else, to mark "Untested." one the command could not
+check, and to run `agent cleanup` as its last step, after `agent submit`. `agent show` names the
+pull request's head repository, `headRepo` (`owner/name` in lower case, `null` when GitHub did not
+name one), which the agent passes to `agent fetch-build --repo`.
+
+`agent fetch-build [--repo <owner/name>] [--timeout <s>]`, run in the checkout, gives
+`try-suggestion` a build: the Mathlib cache CI made of the pull request's head. Mathlib's cache
+tool reads the `forks` container, where CI puts the build of a fork's head, only for a repository
+other than `leanprover-community/mathlib4`, and the checkout's origin is not the fork: hence
+`--repo`. The pull request steers both steps, so:
+
+- the toolchain its `lean-toolchain` names is installed by the image's elan, outside the sandbox,
+  and only when the name is a toolchain's (`leanprover/lean4:v4.31.0`, letters, digits and
+  `.-_+:/`, no `..`); one installed already is used as it is;
+- `lake exe cache get [--repo=<owner/name>]`, which elaborates the pull request's
+  `lakefile.lean` and runs its `Cache` tool, runs in the bubblewrap sandbox below, but with the
+  network (`--share-net`), the checkout read-only except its `.lake`, and writable only that `.lake`,
+  a scratch `HOME` and `MATHLIB_CACHE_DIR`, both under `~/.cache/diff-reviewer/fetch-build/`. Its
+  environment is `PATH` (the toolchain first), `HOME`, `ELAN_HOME`, `MATHLIB_CACHE_DIR`, `LANG`,
+  and of the agent's only the proxy and CA variables that are set (`HTTPS_PROXY`, `HTTP_PROXY`,
+  `NO_PROXY`, `ALL_PROXY` in both spellings, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GIT_SSL_CAINFO`,
+  `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`), each CA file bound read-only, with `/etc/resolv.conf`,
+  `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/ssl` and `/etc/ca-certificates`. The proxy's URL
+  carries the task's kleis token: what runs in the sandbox can reach what the task reaches
+  through kleis;
+- a `.lake` that links out of the checkout is refused; the fetch is killed after `--timeout`
+  seconds (1200), and the elan install after 900.
+
+It exits 0 when the build is there (`lake exe cache get` succeeded and the project's
+`.lake/build/lib/lean` holds object files), 1 when the fetch failed, and 2 when it cannot be run:
+no Lake project, no toolchain's name, elan failing, no `bwrap`, a bad `--repo`. What it installed
+is recorded in `~/.cache/diff-reviewer/fetch-build.json`, which the sandbox cannot write.
+`agent submit` reminds the agent of `agent cleanup` while that file is there.
+
+`agent cleanup`, run in the checkout, deletes `.lake/build`, `.lake/packages`,
+`~/.cache/diff-reviewer/fetch-build/`, the record, and the toolchain the fetch installed (never one
+it found installed). Each path is taken as its parent really is, and deleted only when that lies
+strictly inside the checkout or `$HOME`; `rm -rf` deletes a link as a link and follows none.
 
 `agent try-suggestion <file> --start <n> --end <m> --suggestion <file | -> [--timeout <s>]`
 writes `<file>` with lines `n`..`m` replaced by the suggestion to a scratch directory and
@@ -213,9 +252,15 @@ scratch copy named as `<file>`. Elaborating runs the file's code — `#eval`, `r
 and the file is the pull request author's, so `lean` runs only in a bubblewrap (`bwrap`) sandbox:
 
 - its own namespaces (`--unshare-all`): no network, and its own pid namespace, whose `/proc`
-  shows only the sandbox's processes;
+  shows only the sandbox's processes. Where bubblewrap cannot mount a `/proc` (in a container,
+  "Can't mount proc on /newroot/proc"), probed once per process, the machine's is bound read-only
+  instead, and the pid namespace is the machine's (`lean` and `lake` find themselves through
+  `/proc/<pid>/exe`): the sandbox then sees the pod's processes and their command lines and may
+  signal its user's, but reads no other process's environment;
 - started from an empty environment (`env -i`, then `--clearenv`): only `PATH`, `LEAN_PATH`,
-  `HOME` (a tmpfs), `ELAN_HOME` and `LANG`, none of the agent's tokens;
+  `HOME` (a tmpfs), `ELAN_HOME` and `LANG`, none of the agent's tokens. bubblewrap reads its
+  options on standard input (`bwrap --args 0 -- <command>`), so nothing they set is in a command
+  line another process can read;
 - the system's libraries, the toolchain, the checkout and its build read-only, the scratch
   directory the only writable path, nothing else of the machine (no `$HOME`);
 - a build entry (`.lake/build/lib/lean`, a package's) is a link the pull request may have

@@ -147,6 +147,9 @@ structure Config where
       but checked with the others, so that no two credentials are one. -/
   orchestraToken : Option String := none
   proposerToken : Option String := none
+  /-- The cluster node reviews are queued on (`--orchestra-node`, `DIFF_REVIEWER_ORCHESTRA_NODE`):
+      sent as each review task's `node`; none sends nothing. Never a rubric proposal's. -/
+  orchestraNode : Option String := none
   port : UInt16 := 8090
   /-- Loopback by default: the API is plain HTTP, so anything wider is a deliberate choice. -/
   host : String := "127.0.0.1"
@@ -1898,6 +1901,7 @@ private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
   .mkObj [("jobId", job.id), ("owner", job.owner), ("name", job.name), ("prNumber", job.prNumber),
           ("headSha", (job.headSha.map Json.str).getD .null),
           ("baseSha", (job.baseSha.map Json.str).getD .null),
+          ("headRepo", (job.headRepo.map Json.str).getD .null),
           ("title", job.title.getD ""),
           ("body", Workers.stripHtmlComments (job.prBody.getD "")),
           ("status", job.statusRaw),

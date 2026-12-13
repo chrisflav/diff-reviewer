@@ -601,19 +601,27 @@ def stripHtmlComments (body : String) : String := Id.run do
   return "\n".intercalate lines.toList
 
 /-- What the instructions say of checking a code suggestion. With `check` (the repository's
-    `checkSuggestions`), to check each with `agent try-suggestion`, which elaborates the pull
-    request's code in a sandbox, and to build nothing for it; without, only to mark what the agent
-    cannot be confident of. -/
+    `checkSuggestions`), to fetch the pull request's build once with `agent fetch-build`, to check
+    each suggestion with `agent try-suggestion`, which elaborates the pull request's code in a
+    sandbox, to build nothing else, and to delete the build with `agent cleanup` at the end;
+    without, only to mark what the agent cannot be confident of. -/
 def checkingInstructions (check : Bool) : String :=
   if check then
-"- Check every code suggestion before you submit it:
-  `diff-reviewer agent try-suggestion <file> --start <n> --end <m> --suggestion <file>`
-  elaborates the file with lines `n`..`m` replaced by the suggestion, in a sandbox, against the
-  checkout's build, and prints the errors. Do not download a cache or build anything for it: when
-  it exits 2 (no build, no sandbox, out of time, or the file has errors without the suggestion
-  too, as when the build lacks a module the pull request adds or changes), it could not check,
-  and the suggestion's `body` says \"Untested.\". A suggestion that fails (exit 1), you fix or
-  drop.
+"- Check every code suggestion before you submit it. First, once, in the checkout:
+  `diff-reviewer agent fetch-build --repo <headRepo>`, with the `headRepo` `agent show` printed
+  (leave `--repo` out when it is null). It installs the pull request's toolchain and downloads the
+  build CI made of its head, in a sandbox, and may take up to 20 minutes. When it fails (exit 1
+  or 2), check nothing: every code suggestion's `body` says \"Untested.\". Otherwise check each
+  with `diff-reviewer agent try-suggestion <file> --start <n> --end <m> --suggestion <file>`,
+  which elaborates the file with lines `n`..`m` replaced by the suggestion, in a sandbox, against
+  that build, and prints the errors. Build nothing else (no `lake build`, no
+  `lake exe cache get`): when it exits 2 (no build, no sandbox, out of time, or the file has
+  errors without the suggestion too, as when the build lacks a module the pull request adds or
+  changes), it could not check, and the suggestion's `body` says \"Untested.\". A suggestion
+  that fails (exit 1), you fix or drop.
+- After `agent submit` has accepted the review, run `diff-reviewer agent cleanup` in the checkout
+  as your last step, whether `agent fetch-build` succeeded or not: it deletes the build, the cache
+  and the toolchain the fetch downloaded.
 "
   else
 "- When you cannot be confident that a code suggestion compiles — a proof you have not run, above
@@ -780,7 +788,8 @@ def scopesOf (s : Services) (job : Job) (subs : Array Fanout.SubRun) (next := tr
 
 private def setPull (job : Job) (p : GitHub.Pull) : Job :=
   { job with headSha := job.headSha <|> some p.headSha, baseSha := job.baseSha <|> some p.baseSha
-             title := job.title <|> some p.title, prBody := job.prBody <|> some p.body }
+             title := job.title <|> some p.title, prBody := job.prBody <|> some p.body
+             headRepo := if p.headRepo.isEmpty then job.headRepo else some p.headRepo }
 
 /-- Record `p`'s labels on `job`, as they are now: whenever the platform reads a pull request, its
     jobs' labels follow it. Never a GitHub request of its own, and no write when `job` as read
@@ -1662,7 +1671,7 @@ default and {plan.categories.length} categories), more than {repo.slug}'s maxFan
           else Fanout.reviewChargeIn job plan.size s.limits.maxJobsPerDay since
         let learnt (j : Job) : Job :=
           { j with headSha := job.headSha, baseSha := job.baseSha, title := job.title
-                   prBody := job.prBody, previousJob := job.previousJob
+                   prBody := job.prBody, headRepo := job.headRepo, previousJob := job.previousJob
                    incrementalSince := job.incrementalSince
                    incrementalCommitsRaw := job.incrementalCommitsRaw
                    fullReviewReason := job.fullReviewReason }
@@ -1692,7 +1701,8 @@ default and {plan.categories.length} categories), more than {repo.slug}'s maxFan
       let r ← Platform.updateJob job.id fun j => do
         unless j.status? == some .pending do throw (.conflict "moved on")
         return { j with headSha := job.headSha, baseSha := job.baseSha, title := job.title
-                        prBody := job.prBody, statusRaw := JobStatus.queued.toString
+                        prBody := job.prBody, headRepo := job.headRepo
+                        statusRaw := JobStatus.queued.toString
                         queueEntry := some entry.id, attempts := j.attempts + 1, error := none
                         fanoutRound := none, rubricSha := job.rubricSha
                         rubricVersion := job.rubricVersion

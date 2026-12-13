@@ -485,6 +485,9 @@ structure Job where
   /-- The post-review actions picked when the review was approved, and what became of each: a
       JSON array of `PostActions.Run`. -/
   postActionsRaw : Option String := none
+  /-- The repository the pull request's head branch is of, `owner/name` in lower case, when the
+      platform has read it: a fork's, or the repository's own. -/
+  headRepo : Option String := none
 
 /-- The post-review actions of `j`, in the order they run. -/
 def Job.postActions (j : Job) : Array PostActions.Run := PostActions.runsOfRaw j.postActionsRaw
@@ -607,7 +610,8 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , incrementalHead := row.incremental_head, isolated := row.isolated
   , rubricSha := row.rubric_sha, labelsRaw := row.labels
   , previousCommentsRaw := row.previous_comments, previousOfferedRaw := row.previous_offered
-  , runFor := row.run_for, startedBy := row.started_by, postActionsRaw := row.post_actions }
+  , runFor := row.run_for, startedBy := row.started_by, postActionsRaw := row.post_actions
+  , headRepo := row.head_repo }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -627,7 +631,8 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , incremental_head := j.incrementalHead, isolated := j.isolated
   , rubric_sha := j.rubricSha, labels := j.labelsRaw
   , previous_comments := j.previousCommentsRaw, previous_offered := j.previousOfferedRaw
-  , run_for := j.runFor, started_by := j.startedBy, post_actions := j.postActionsRaw }
+  , run_for := j.runFor, started_by := j.startedBy, post_actions := j.postActionsRaw
+  , head_repo := j.headRepo }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647

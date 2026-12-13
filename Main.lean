@@ -21,7 +21,7 @@ USAGE:
                       [--trusted-proxy <ip>] [--max-jobs-per-day <n>]
                       [--max-diff-bytes <n>] [--max-calibration-jobs-per-day <n>]
                       [--github-reserve <n>] [--max-proposals-per-day <n>]
-                      [--max-eval-jobs-per-day <n>]
+                      [--max-eval-jobs-per-day <n>] [--orchestra-node <name>]
       Run the review platform: the HTTP API, the front-end built into <dir>
       (web/dist), and the workers that find pull requests, queue reviews on
       orchestra and follow them, every --interval seconds. Configured by the
@@ -33,6 +33,8 @@ USAGE:
       person may ask for per repository), --max-eval-jobs-per-day 100 (eval
       reviews, judges and curators per repository). --trusted-proxy is the reverse proxy whose
       X-Forwarded-For names the client, for the login rate limit.
+      --orchestra-node (or $DIFF_REVIEWER_ORCHESTRA_NODE) is the cluster node
+      every review task is queued on; without it, none is named.
 
   diff-reviewer agent show   <owner/repo> <pr-number> --job <id>
   diff-reviewer agent diff   <owner/repo> <pr-number> [--since <sha>] --job <id>
@@ -59,6 +61,22 @@ USAGE:
       a build that lacks what it imports, above all; then it elaborates
       <file> as it is too, a second run, so at worst about twice --timeout);
       it never runs `lean` outside the sandbox.
+
+  diff-reviewer agent fetch-build [--repo <owner/name>] [--timeout <s>]
+      In the checkout: install the toolchain its lean-toolchain names (with
+      elan, outside the sandbox, once the name is checked), then run
+      `lake exe cache get [--repo=<owner/name>]` in a bubblewrap sandbox with
+      the network, the checkout read-only but for its .lake, a scratch HOME
+      and MATHLIB_CACHE_DIR under ~/.cache/diff-reviewer/fetch-build, and no
+      environment but PATH, HOME, ELAN_HOME, MATHLIB_CACHE_DIR, LANG and the
+      proxy and CA variables, for at most --timeout seconds (1200). --repo is
+      the pull request's head repository (`headRepo` of `agent show`). Exits
+      0 with a build, 1 when the fetch failed, 2 when it cannot be run here.
+
+  diff-reviewer agent cleanup
+      In the checkout: delete what fetch-build made — .lake/build,
+      .lake/packages, ~/.cache/diff-reviewer/fetch-build and the toolchain it
+      installed — and nothing outside the checkout and $HOME.
 
   diff-reviewer rubrics check <dir>
       Check a checkout of the rubrics repository: every <owner>/<name>/
@@ -178,6 +196,10 @@ private def serveFlags : List String → Except String (Server.Config → Server
     let some n := v.toNat? | .error s!"--github-reserve: '{v}' is not a number of requests"
     let f ← serveFlags rest
     return fun c => f { c with limits.githubReserve := n }
+  | "--orchestra-node" :: v :: rest => do
+    if v.isEmpty then .error "--orchestra-node: the node's name is empty"
+    let f ← serveFlags rest
+    return fun c => f { c with orchestraNode := some v }
   | flag :: _ => .error s!"unknown flag '{flag}'"
 
 /-- The token in the file `var` names, if it is set. -/
@@ -240,10 +262,14 @@ every request"
   if let .error e := cfg.check then
     IO.eprintln s!"error: {e}"
     IO.Process.exit 1
-  let client (tok? : Option String) : Option Orchestra.Client := do
-    return Orchestra.Client.curl (← orchestraUrl) (← tok?)
-  let orchestra := client orchestraToken
-  let proposer := client proposerToken
+  let node := cfg.orchestraNode <|>
+    (← IO.getEnv "DIFF_REVIEWER_ORCHESTRA_NODE").filter (!·.isEmpty)
+  let client (tok? : Option String) (node : Option String) : Option Orchestra.Client := do
+    return Orchestra.Client.curl (← orchestraUrl) (← tok?) node
+  let orchestra := client orchestraToken node
+  let proposer := client proposerToken none
+  if let some n := node then
+    if orchestra.isSome then log s!"reviews are queued on orchestra's node {n}"
   if orchestra.isSome && proposer.isNone then
     log "no DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE: rubric proposals stay pending"
   let rubrics ← match ← Rubrics.Source.ofEnv with
@@ -331,9 +357,18 @@ def main (args : List String) : IO Unit := do
       | IO.eprintln Agent.trySuggestionUsage; IO.Process.exit 1
     IO.Process.exit (← Agent.trySuggestion file start stop sg t).toUInt8
   | ["agent", "try-suggestion"] => IO.eprintln Agent.trySuggestionUsage; IO.Process.exit 1
+  | "agent" :: "fetch-build" :: rest =>
+    let some (repo, t) := Agent.fetchBuildFlags rest
+      | IO.eprintln "usage: diff-reviewer agent fetch-build [--repo <owner/name>] [--timeout <s>]"
+        IO.Process.exit 1
+    IO.Process.exit (← Agent.fetchBuild repo t).toUInt8
+  | ["agent", "cleanup"] => IO.Process.exit (← Agent.cleanup).toUInt8
   | "agent" :: "submit" :: repo :: pr :: path :: rest =>
     let some job := Agent.jobFlag rest | IO.print usage; IO.Process.exit 1
-    IO.Process.exit (← Agent.submit repo pr path job).toUInt8
+    let code ← Agent.submit repo pr path job
+    if code == 0 then
+      if let some line ← Agent.cleanupReminder then IO.eprintln line
+    IO.Process.exit code.toUInt8
   | _ =>
     IO.print usage
     IO.Process.exit 1
