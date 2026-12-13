@@ -812,6 +812,24 @@ structure EvalChargeRow where
   charged_at : String
   deriving Repr
 
+/-- What `agent fetch-build` or `agent try-suggestion` reported of one run of it (`0018`), for the
+    job it ran for — and the fan-out sub-run, by its key, when a sub-run's agent ran it
+    (`DiffReviewer.Outcome`). The agent is shown none of it. -/
+@[model (dbName := "check_outcome") (primaryKey := ["id"]) reviewdb]
+structure CheckOutcomeRow where
+  id : String
+  job_id : String
+  sub_run : Option String
+  /-- `fetch-build` or `try-suggestion`. -/
+  kind : String
+  exit_code : Int
+  duration_ms : Int
+  /-- `fetch-build`'s: its error class and the last lines of its output, a JSON array. -/
+  error_class : Option String
+  lines : Option String
+  created_at : String
+  deriving Repr
+
 /-- Calibration's jobs are found by their kind, among every review the platform has made. -/
 def jobKindIndex : TableIndex String :=
   { name := "idx_review_job_kind", keys := [{ column := "kind" }] }
@@ -825,10 +843,15 @@ def notePullIndex : TableIndex String :=
   { name := "idx_agent_note_pull"
   , keys := [{ column := "owner" }, { column := "name" }, { column := "pr_number" }] }
 
+/-- A job's reported check outcomes are found by the job. -/
+def checkOutcomeJobIndex : TableIndex String :=
+  { name := "idx_check_outcome_job", keys := [{ column := "job_id" }] }
+
 def target : DatabaseRecipe :=
   (%database reviewdb).recipe.withIndexes "review_job" [jobKindIndex]
     |>.withIndexes "fanout_run" [subRunJobIndex]
     |>.withIndexes "agent_note" [notePullIndex]
+    |>.withIndexes "check_outcome" [checkOutcomeJobIndex]
 
 /-- `0001_initial`: the repositories and the review jobs. -/
 def migration0001 : Db.Migration.Migration where
@@ -1422,11 +1445,31 @@ def migration0017 : Db.Migration.Migration where
   name := "0017_head_repo"
   steps := [.addColumn "review_job" "head_repo" { type := .text, nullable := true }]
 
+/-- `0018_check_outcomes`: what `agent fetch-build` and `agent try-suggestion` reported of each
+    run of them (`CheckOutcomeRow`). -/
+def migration0018 : Db.Migration.Migration where
+  name := "0018_check_outcomes"
+  steps := [
+    .createTable "check_outcome"
+      { columns := .ofList
+          [("id", { type := .text, nullable := false }),
+           ("job_id", { type := .text, nullable := false }),
+           ("sub_run", { type := .text, nullable := true }),
+           ("kind", { type := .text, nullable := false }),
+           ("exit_code", { type := .int, nullable := false }),
+           ("duration_ms", { type := .int, nullable := false }),
+           ("error_class", { type := .text, nullable := true }),
+           ("lines", { type := .text, nullable := true }),
+           ("created_at", { type := .text, nullable := false })],
+        primaryKey := ["id"] },
+    .createIndex "check_outcome" checkOutcomeJobIndex]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
-   migration0013, migration0014, migration0015, migration0016, migration0017]
+   migration0013, migration0014, migration0015, migration0016, migration0017,
+   migration0018]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

@@ -601,28 +601,30 @@ def stripHtmlComments (body : String) : String := Id.run do
   return "\n".intercalate lines.toList
 
 /-- What the instructions say of checking a code suggestion. With `check` (the repository's
-    `checkSuggestions`), to fetch the pull request's build once with `agent fetch-build`, to check
-    each suggestion with `agent try-suggestion`, which elaborates the pull request's code in a
-    sandbox, to build nothing else, and to delete the build with `agent cleanup` at the end;
+    `checkSuggestions`), to fetch the pull request's build once with `agent fetch-build` and wait
+    for its exit code, to check every suggestion with `agent try-suggestion` (which elaborates the
+    pull request's code in a sandbox) once it succeeded, to mark "Untested." only what could not
+    be checked, to build nothing else, and to delete the build with `agent cleanup` at the end;
     without, only to mark what the agent cannot be confident of. -/
 def checkingInstructions (check : Bool) : String :=
   if check then
-"- Check every code suggestion before you submit it. First, once, in the checkout:
+"- Check every code suggestion before you submit it. First, once, in the checkout, run
   `diff-reviewer agent fetch-build --repo <headRepo>`, with the `headRepo` `agent show` printed
   (leave `--repo` out when it is null). It installs the pull request's toolchain and downloads the
   build CI made of its head, in a sandbox, and may take up to 20 minutes: run it in the
-  background (the Bash tool's `run_in_background`), never in the foreground, where the tool's
-  time limit would kill it, and wait for it to finish before you check anything; read the diff
-  meanwhile. When it fails (exit 1 or 2), check nothing: every code suggestion's `body` says
-  \"Untested.\". Otherwise check each with
-  `diff-reviewer agent try-suggestion <file> --start <n> --end <m> --suggestion <file>`, adding
-  `--timeout 240`, with the Bash tool's timeout at its maximum (600000 ms): it elaborates the
-  file with lines `n`..`m` replaced by the suggestion, in a sandbox, against that build, and
-  prints the errors.
-  Build nothing else (no `lake build`, no `lake exe cache get`): when it exits 2 (no build, no
-  sandbox, out of time, or the file has errors without the suggestion too, as when the build
-  lacks a module the pull request adds or changes), it could not check, and the suggestion's
-  `body` says \"Untested.\". A suggestion that fails (exit 1), you fix or drop.
+  background (the Bash tool's `run_in_background`), and read the diff meanwhile. Then wait for it
+  to finish and read its exit code. Run no `agent try-suggestion` before that, and never submit
+  while it is still running.
+- When it exited 0, run `diff-reviewer agent try-suggestion <file> --start <n> --end <m>
+  --suggestion <file> --timeout 240` on every code suggestion, with the Bash tool's timeout at its
+  maximum (600000 ms): it elaborates the file with lines `n`..`m` replaced by the suggestion, in a
+  sandbox, against that build, and prints the errors. A suggestion that fails (exit 1), you fix
+  and check again, or drop. Exit 2 means it could not check (no sandbox, out of time, or errors
+  without the suggestion too, as when the build lacks a module the pull request adds or changes).
+- When it failed (exit 1 or 2), check nothing.
+- A suggestion's `body` says \"Untested.\" only when its `try-suggestion` exited 2, or when
+  `fetch-build` failed; never otherwise.
+- Build nothing else (no `lake build`, no `lake exe cache get`).
 - After `agent submit` has accepted the review, run `diff-reviewer agent cleanup` in the checkout
   as your last step, whether `agent fetch-build` succeeded or not: it deletes the build, the cache
   and the toolchain the fetch downloaded.
@@ -1610,6 +1612,9 @@ commit, base and title"
               retire s job .stale s!"the pull request moved on to {p.headSha}"
               continue
             job := setPull job p
+            -- The job it is a run of learns its head repository too, when it was written before
+            -- the platform kept it: its next run copies it.
+            if job.runFor.isSome then discard <| Platform.setHeadRepo job.id p.headRepo
         match ← diffOf s job with
         | .ok _ => pure ()
         | .error (.tooLarge why) =>

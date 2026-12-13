@@ -1,5 +1,6 @@
 import DiffReviewer.Types
 import DiffReviewer.Http
+import DiffReviewer.Outcome
 import Lean.Data.Json
 
 open Lean (Json)
@@ -104,7 +105,8 @@ def submittedLines (answer : Json) : List String :=
 /-- Make one request and print its answer; answers the exit code. With `summary`, an accepted
     answer is also said in a line on standard error (`submittedLines`). -/
 private def call (method slug pr suffix : String) (body : Option String) (pretty : Bool)
-    (job : Option String) (summary := false) : IO UInt32 := do
+    (job : Option String) (summary := false) (onOk : Http.Response → IO Unit := fun _ => pure ()) :
+    IO UInt32 := do
   let cfg ← match ← loadConfig with
     | .ok c => pure c
     | .error e => return ← fail e
@@ -119,11 +121,84 @@ private def call (method slug pr suffix : String) (body : Option String) (pretty
       if summary then
         if let .ok j := Json.parse r.body then
           for line in submittedLines j do IO.eprintln line
+      onOk r
       return 0
     fail s!"the platform answered {r.status}: {shown}"
 
+/-! ## Reporting what the checks came to
+
+`agent fetch-build` and `agent try-suggestion` report their outcome to the platform
+(`DiffReviewer.Outcome`) for the job `agent show` last showed: `agent show` keeps which job that
+is, and its head repository, in `~/.cache/diff-reviewer/job.json` (`JobContext`). The report is
+sent quietly — nothing of it, nor of the answer, is printed — within `reportTimeout`, and any
+failure is ignored: no job shown, an older platform (`404`), a proxy that does not route it. -/
+
+/-- The job `agent show` last showed. -/
+structure JobContext where
+  slug : String
+  pr : String
+  job : Option String
+  headRepo : Option String := none
+  deriving Repr, BEq
+
+def JobContext.toJson (c : JobContext) : Json :=
+  .mkObj [("slug", c.slug), ("pr", c.pr), ("job", (c.job.map Json.str).getD .null),
+          ("headRepo", (c.headRepo.map Json.str).getD .null)]
+
+def JobContext.ofJson (j : Json) : Except String JobContext := do
+  return { slug := ← j.getObjValAs? String "slug", pr := ← j.getObjValAs? String "pr"
+           job := (j.getObjValAs? String "job").toOption
+           headRepo := (j.getObjValAs? String "headRepo").toOption }
+
+/-- Where `agent show` keeps the job it showed, in `home`. -/
+def jobContextPath (home : System.FilePath) : System.FilePath :=
+  home / ".cache" / "diff-reviewer" / "job.json"
+
+/-- The job `agent show` last showed, when it is recorded. -/
+def readJobContext : IO (Option JobContext) := do
+  let some home ← IO.getEnv "HOME" | return none
+  let p := jobContextPath home
+  try
+    unless ← p.pathExists do return none
+    return (Json.parse (← IO.FS.readFile p) >>= JobContext.ofJson).toOption
+  catch _ => return none
+
+/-- Seconds a report may take before it is given up. -/
+def reportTimeout : Nat := 15
+
+/-- The request that reports `r` for the job `ctx` names, with the configuration `cfg`; none
+    where `ctx` does not name a pull request. -/
+def outcomeRequest (cfg : Config) (ctx : JobContext) (r : Outcome.Report) :
+    Option Http.Request := do
+  let (owner, name) ← splitSlug ctx.slug
+  let _ ← ctx.pr.toNat?
+  let headers := [("Authorization", s!"Bearer {cfg.token}"), ("Accept", "application/json"),
+    ("Content-Type", "application/json")] ++
+    (ctx.job.map (fun j => ("X-Diff-Reviewer-Job", j))).toList
+  let url := s!"{cfg.url}/api/agent/v1/repos/{owner}/{name}/pulls/{ctx.pr}/outcomes"
+  return { method := "POST", url, headers, body := some r.toJson.compress, timeout := reportTimeout
+           maxBytes := some 65536 }
+
+/-- Report `r` for the job `agent show` last showed, quietly; whatever comes of it is ignored. -/
+def reportOutcome (r : Outcome.Report) : IO Unit := do
+  try
+    let some ctx ← readJobContext | return
+    let .ok cfg ← loadConfig | return
+    let some req := outcomeRequest cfg ctx r | return
+    let _ ← Http.send req
+  catch _ => pure ()
+
 def showPull (slug pr : String) (job : Option String := none) : IO UInt32 :=
-  call "GET" slug pr "" none true job
+  call "GET" slug pr "" none true job (onOk := fun r => do
+    -- Which job this is, for the reports of `fetch-build` and `try-suggestion`: never in the way.
+    try
+      let some home ← IO.getEnv "HOME" | return
+      let headRepo := (Json.parse r.body).toOption.bind
+        (·.getObjValAs? String "headRepo" |>.toOption)
+      let p := jobContextPath home
+      if let some d := p.parent then IO.FS.createDirAll d
+      IO.FS.writeFile p ({ slug, pr, job, headRepo } : JobContext).toJson.compress
+    catch _ => pure ())
 
 /-- Print the diff under review; with `since`, an incremental re-review's diff of the changes since
     its previous review, which the platform answers only for the head that review was of. -/
@@ -708,17 +783,25 @@ def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
     else IO.FS.readFile suggestionPath
   -- A suggestion holds no newline after its last line, which an editor's file does.
   let suggestion := (suggestion.dropSuffix "\n").toString
-  match ← checkSuggestion file start stop suggestion (timeoutSecs * 1000) with
+  let start₀ ← IO.monoMsNow
+  let outcome ← checkSuggestion file start stop suggestion (timeoutSecs * 1000)
+  -- What the check came to, for the operator; a mistake of the input is no check.
+  let report (code : UInt32) : IO Unit := do
+    reportOutcome { kind := .trySuggestion, exitCode := code.toNat
+                    durationMs := (← IO.monoMsNow) - start₀ }
+  match outcome with
   | .error e => fail e
   | .ok (.cannot why) =>
     let why := if why.startsWith "cannot check" then why else s!"cannot check: {why}"
     IO.eprintln s!"{why}; submit the suggestion marked \"Untested.\""
+    report 2
     return 2
   | .ok (.unchecked why errors withSuggestion) =>
     let patched := if withSuggestion.isEmpty then ""
       else s!"With the suggestion, `lean` says:\n{withSuggestion}\n"
     IO.eprintln s!"cannot check: {why}. Without the suggestion, `lean` says:\n{errors}\n\
 {patched}submit the suggestion marked \"Untested.\""
+    report 2
     return 2
   | .ok (.checked ok said) =>
     IO.print said
@@ -730,7 +813,9 @@ def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
 its line {(stop + 1 : Int) + shift}"
     if ok then
       IO.eprintln s!"{file}: no errors with the suggestion for lines {start}-{stop}"
+      report 0
       return 0
+    report 1
     return 1
 
 /-- What `agent try-suggestion` prints when its arguments are wrong: its own usage, not the whole

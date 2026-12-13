@@ -2,6 +2,7 @@ import DiffReviewerTest.Basic
 import DiffReviewerTest.Workers
 import DiffReviewer.AgentBuild
 import DiffReviewer.Orchestra
+import DiffReviewer.Checks
 
 /-!
 # Fetching a pull request's build, and deleting it
@@ -14,6 +15,7 @@ queued on.
 namespace DiffReviewerTest.Build
 
 open DiffReviewer
+open Lean (Json)
 
 /-- The values that follow `flag` in `args`, each `n` long. -/
 private def after (args : Array String) (flag : String) (n : Nat := 2) : List (List String) :=
@@ -345,10 +347,14 @@ def theFetchSeesNoProxy : Test := do
   IO.FS.createDirAll \".lake/build/lib/lean\"
   IO.FS.writeFile \".lake/build/lib/lean/Env.olean\" (toString args ++ \"\\n\" ++ env.stdout)
 "
-    let code ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome) (some "someone/mathlib4")
-      300 planted
+    let fetched ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome)
+      (some "someone/mathlib4") 300 planted
+    let code := fetched.code
     let said ← IO.FS.readFile (root / ".lake" / "build" / "lib" / "lean" / "Env.olean")
     return checkEq code 0 "the fetch"
+      ++ checkEq fetched.errorClass "ok" "reported ok"
+      ++ check (fetched.lines.all (·.startsWith "probe: ")) s!"with the probe's lines: \
+{fetched.lines}"
       ++ check ((said.splitOn "[get, --repo=someone/mathlib4]").length > 1)
         s!"`cache get` with the head repository: {said}"
       ++ check ((said.splitOn "planted-secret").length == 1) s!"no token: {said}"
@@ -453,20 +459,23 @@ def nothingOutlivesTheSandbox : Test := withShim fun host => do
   IO.FS.writeFile \".lake/build/lib/lean/A.olean\" \"x\"
 "
         let t3 ← IO.monoMsNow
-        let code ← Agent.fetchBuildIn root (base / "f1" / "home") (← Agent.elanHome) none 120
+        let code :=
+          (← Agent.fetchBuildIn root (base / "f1" / "home") (← Agent.elanHome) none 120).code
         let t4 ← IO.monoMsNow
         let m4 ← marker
         let root2 ← toyProject (base / "f2") s!"def main : IO Unit := do
   ({detached m4} : IO Unit)
   IO.sleep 300000
 "
-        let code2 ← Agent.fetchBuildIn root2 (base / "f2" / "home") (← Agent.elanHome) none 25
+        let out2 ← Agent.fetchBuildIn root2 (base / "f2" / "home") (← Agent.elanHome) none 25
+        let code2 := out2.code
         let t5 ← IO.monoMsNow
         out := out
           ++ checkEq code 0 s!"{repr mode}: the fetch"
           ++ check (t4 - t3 < 60000) s!"{repr mode}: returned in {t4 - t3} ms"
           ++ check (!(← running m3)) s!"{repr mode}: the fetch's child is gone"
           ++ checkEq code2 1 s!"{repr mode}: a fetch out of time"
+          ++ checkEq out2.errorClass "timeout" s!"{repr mode}: reported as a timeout"
           ++ check (t5 - t4 < 40000) s!"{repr mode}: returned in {t5 - t4} ms"
           ++ check (!(← running m4)) s!"{repr mode}: its child is gone too"
       finally IO.FS.removeDirAll base
@@ -500,6 +509,106 @@ def toolchainOriginsAreLeans : Test := do
     ++ check (!(["attacker/lean4:v4.31.0", "leanprover/lean4-evil:v1", "leanprover/lean4",
       "a:b:c", "leanprover/lean4:v4/x", "", "../x"].any Agent.toolchainOriginOk)) "no other"
 
+/-- A report's lines are kept as text: escape sequences, control characters and bidirectional
+    overrides dropped, a progress bar's last state kept, each line cut, the last lines kept. -/
+def reportLinesAreText : Test := do
+  let long := String.ofList (List.replicate 500 'x')
+  let many := (List.range 40).map toString
+  return checkEq (Outcome.cleanLine "\x1b[1;31merror:\x1b[0m bad\x07") "error: bad"
+      "escapes and a bell dropped"
+    ++ checkEq (Outcome.cleanLine "10%\r50%\r100% done") "100% done" "a progress bar's last state"
+    ++ checkEq (Outcome.cleanLine "\x1b]0;title\x07text") "text" "an OSC sequence dropped"
+    ++ checkEq (Outcome.cleanLine "a‮b") "ab" "a bidirectional override dropped"
+    ++ checkEq (Outcome.cleanLine long).length Outcome.maxLineChars "a line cut"
+    ++ checkEq (Outcome.boundLines many) ((List.range 40).drop 25 |>.map toString)
+      "the last lines kept"
+    ++ checkEq (Outcome.boundLines ["", "  ", "a"]) ["a"] "empty ones dropped"
+
+/-- A report goes as JSON and comes back as it went; one the platform would not keep is refused
+    before it is kept. -/
+def reportsAreChecked : Test := do
+  let r : Outcome.Report := { kind := .fetchBuild, exitCode := 1, durationMs := 5000
+                              errorClass := some "network", lines := ["probe: x unreachable"] }
+  let t : Outcome.Report := { kind := .trySuggestion, exitCode := 2, durationMs := 1 }
+  let parse (s : String) := (Json.parse s).toOption.bind (Outcome.Report.ofJson · |>.toOption)
+  return checkEq (Outcome.Report.ofJson r.toJson).toOption (some r) "a fetch, round trip"
+    ++ checkEq (Outcome.Report.ofJson t.toJson).toOption (some t) "a check, round trip"
+    ++ check ((["{\"kind\": \"fetch-build\", \"exitCode\": 256, \"durationMs\": 1, \
+\"errorClass\": \"ok\"}", "{\"kind\": \"fetch-build\", \"exitCode\": 0, \"durationMs\": \
+86400001, \"errorClass\": \"ok\"}", "{\"kind\": \"fetch-build\", \"exitCode\": 0, \
+\"durationMs\": 1, \"errorClass\": \"\"}", "{\"kind\": \"fetch-build\", \"exitCode\": 0, \
+\"durationMs\": 1, \"errorClass\": \"ok\", \"lines\": [1]}"].map parse).all (·.isNone))
+      "out of bounds, refused"
+    ++ check (Outcome.errorClasses.all Outcome.classOk) "every class has the shape"
+
+/-- A failed fetch is told by what the probe found and what the cache tool said; the operator's
+    lines are the probe's first, then the last of the output. -/
+def fetchFailuresAreClassed : Test := do
+  let resolves := ["probe: github.com answers HTTPS (200)"]
+  return checkEq (Agent.failureClass ["probe: github.com does not resolve"] "error") "dns"
+      "a host that does not resolve"
+    ++ checkEq (Agent.failureClass resolves "curl: (6) Could not resolve host: x") "dns"
+      "or the tool said so"
+    ++ checkEq (Agent.failureClass ["probe: x unreachable (curl exit 7): …"] "") "network"
+      "a host out of reach"
+    ++ checkEq (Agent.failureClass resolves "bwrap: Creating new namespace failed") "no-sandbox"
+      "bubblewrap's own failure"
+    ++ checkEq (Agent.failureClass resolves "uncaught exception: …") "cache-get-failed"
+      "anything else"
+    ++ checkEq (Agent.reportLines ["probe: a", "probe: b"]
+        ("\n".intercalate ((List.range 30).map toString))).length Outcome.maxLines
+      "at most the lines a report carries"
+    ++ checkEq ((Agent.reportLines ["probe: a"] "x\ny").take 3) ["probe: a", "x", "y"]
+      "the probe's first"
+    ++ check ((Agent.probeScript Agent.probeHosts).endsWith "exit 0\n")
+      "the probe exits 0 whatever it finds"
+
+/-- `agent show` keeps the job it showed, and a report goes to it: the job's route, the job named
+    as every agent request names it, and nothing printed. A report with nowhere to go, or none
+    answering, is given up quietly. -/
+def reportsGoToTheShownJob : Test := do
+  let ctx : Agent.JobContext :=
+    { slug := "acme/widgets", pr := "7", job := some "abc.general", headRepo := some "a/b" }
+  let cfg : Agent.Config := { url := "https://reviews.example", token := "kleis" }
+  let r : Outcome.Report := { kind := .trySuggestion, exitCode := 0, durationMs := 10 }
+  let req := Agent.outcomeRequest cfg ctx r
+  let home ← IO.FS.createTempDir
+  try
+    -- No job shown: nothing is sent, and nothing thrown.
+    Agent.reportOutcome r
+    return checkEq (Agent.JobContext.ofJson ctx.toJson).toOption (some ctx) "the job, kept"
+      ++ checkEq (req.map (·.url))
+        (some "https://reviews.example/api/agent/v1/repos/acme/widgets/pulls/7/outcomes")
+        "the job's route"
+      ++ checkEq (req.bind (·.headers.lookup "X-Diff-Reviewer-Job")) (some "abc.general")
+        "the job named"
+      ++ checkEq (req.map (·.method)) (some "POST") "posted"
+      ++ checkEq (req.map (·.timeout)) (some Agent.reportTimeout) "within a bound"
+      ++ check (Agent.outcomeRequest cfg { ctx with slug := "nowhere" } r).isNone
+        "no request without a pull request"
+      ++ checkEq (Agent.jobContextPath home) (home / ".cache" / "diff-reviewer" / "job.json")
+        "kept beside the fetch's state"
+  finally IO.FS.removeDirAll home
+
+/-- A job's checks: its last fetch and each sub-run's, the job's first, and the checks counted. -/
+def checksAreSummed : Test := do
+  let rec_ (sub : Option String) (kind : Outcome.Kind) (code : Nat) (at_ : String)
+      (cls : Option String := none) : Checks.Recorded :=
+    { report := { kind, exitCode := code, durationMs := 1, errorClass := cls }, subRun := sub
+      createdAt := at_ }
+  let s := Checks.summaryJson #[
+    rec_ (some "b") .fetchBuild 1 "1" (some "timeout"), rec_ none .fetchBuild 1 "2" (some "dns"),
+    rec_ none .fetchBuild 0 "3" (some "ok"), rec_ (some "a") .fetchBuild 0 "4" (some "ok"),
+    rec_ none .trySuggestion 0 "5", rec_ (some "a") .trySuggestion 7 "6"]
+  let builds := (s.getObjValAs? (Array Json) "builds").toOption.getD #[]
+  let of (j : Json) := ((j.getObjValAs? String "subRun").toOption,
+    (j.getObjValAs? String "errorClass").toOption)
+  return checkEq (builds.map of)
+      #[(none, some "ok"), (some "a", some "ok"), (some "b", some "timeout")]
+      "the last fetch of each, the job's first"
+    ++ checkEq ((s.getObjValAs? Nat "compiled").toOption, (s.getObjValAs? Nat "couldNotCheck"
+      ).toOption) (some 1, some 1) "an exit other than 0 or 1 could not check"
+
 def all : List (String × Test) :=
   [("procModes", procModes),
    ("toolchainsAreChecked", toolchainsAreChecked),
@@ -515,6 +624,11 @@ def all : List (String × Test) :=
    ("theHostProcHidesOtherProcesses", theHostProcHidesOtherProcesses),
    ("nothingOutlivesTheSandbox", nothingOutlivesTheSandbox),
    ("cleanupRefusesALinkedLake", cleanupRefusesALinkedLake),
-   ("toolchainOriginsAreLeans", toolchainOriginsAreLeans)]
+   ("toolchainOriginsAreLeans", toolchainOriginsAreLeans),
+   ("reportLinesAreText", reportLinesAreText),
+   ("reportsAreChecked", reportsAreChecked),
+   ("fetchFailuresAreClassed", fetchFailuresAreClassed),
+   ("reportsGoToTheShownJob", reportsGoToTheShownJob),
+   ("checksAreSummed", checksAreSummed)]
 
 end DiffReviewerTest.Build

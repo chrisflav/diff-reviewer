@@ -932,6 +932,27 @@ def setLabels (id : String) (labels : Array GitHub.Label) : IO Bool := do
     HasModel.save { job with labelsRaw := some raw }.toRow
     return true
 
+/-- Record `repo`, the repository of the pull request's head branch as GitHub names it, on job
+    `id` — and on the job it is an agent run of, when it is one — where it has none: a job written
+    before the platform kept it (`0017`), or a run of such a job, which copied none. Like
+    `setLabels`, without a new version: a person editing the draft is not told it changed. Answers
+    whether anything was written. -/
+def setHeadRepo (id repo : String) : IO Bool := do
+  if repo.isEmpty then return false
+  Store.transact do
+    let some job ← fetchJob id | return false
+    let mut wrote := false
+    if job.headRepo.isNone then
+      HasModel.save { job with headRepo := some repo }.toRow
+      wrote := true
+    if let some parent := job.runFor then
+      if let some p ← fetchJob parent then
+        if p.headRepo.isNone && p.owner == job.owner && p.name == job.name &&
+            p.prNumber == job.prNumber then
+          HasModel.save { p with headRepo := some repo }.toRow
+          wrote := true
+    return wrote
+
 /-- Record `raw`, what the general sub-run of fan-out job `id` said of the operator's earlier
     comments, on the job: a sub-run's submission is kept on the sub-run, and this is the one part of
     it the merge does not carry. Shown, never acted on, so written without a new version, as

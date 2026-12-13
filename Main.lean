@@ -73,8 +73,13 @@ USAGE:
       proxy: it goes direct), the install and the fetch together for at most
       --timeout seconds (1200); what the sandbox started is killed with it. Long:
       an agent runs it in the background. --repo is
-      the pull request's head repository (`headRepo` of `agent show`). Exits
+      the pull request's head repository (`headRepo` of `agent show`; left
+      out, the one the last `agent show` named). Exits
       0 with a build, 1 when the fetch failed, 2 when it cannot be run here.
+      Before the fetch it probes the network from the sandbox, and once done
+      it reports its outcome (exit code, duration, error class, last lines)
+      for the job the last `agent show` showed, as try-suggestion reports its
+      exit code and duration; quietly, and ignoring any failure.
 
   diff-reviewer agent cleanup
       In the checkout: delete what fetch-build made — .lake/build,

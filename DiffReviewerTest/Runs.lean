@@ -607,6 +607,127 @@ def aRunLeavesThePlatformsJob : Test := withTempDb do
     ++ checkStatus done 200 "the platform's job takes its review"
     ++ checkStatus runDone 200 "and the run its"
 
+/-- A run of a job made before the platform kept head repositories (`0017`) learns its head
+    repository from GitHub when it is queued, and so does the job it is a run of: `agent show`
+    names it, which `agent fetch-build --repo` needs. -/
+def aRunLearnsItsHeadRepo : Test := withTempDb do
+  let (svc, st, _, gh) ← setUp
+  gh.pulls.set #[{ pull7 headA with headRepo := "someone/widgets" }]
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  -- As a job written before `0017` reads: no head repository.
+  let old ← Platform.updateJob id fun j => return { j with headRepo := none }
+  let version := match old with | .ok j => j.version | .error _ => 0
+  let started ← route st (req .post s!"/api/v1/jobs/{id}/runs" s!"\{\"version\": {version}}")
+  let run := (field started "id").getD ""
+  let before ← Platform.findJob run
+  Workers.queuePending svc
+  let shown ← route st (asRun run .get "")
+  let after ← Platform.findJob run
+  let parent ← Platform.findJob id
+  return checkStatus started 201 "a run started"
+    ++ checkEq (before.bind (·.headRepo)) none "the run copies none from its job"
+    ++ checkEq (after.map (·.statusRaw)) (some "running") "queued and shown"
+    ++ checkEq (after.bind (·.headRepo)) (some "someone/widgets") "learnt when it was queued"
+    ++ checkEq (field shown "headRepo") (some "someone/widgets") "and shown to its agent"
+    ++ checkEq (parent.bind (·.headRepo)) (some "someone/widgets") "the job it is a run of too"
+
+/-- A run queued without its head repository — by a build that did not keep it, before the job
+    it is a run of had one — learns it when its agent reads the job: `agent show` names it, and
+    both jobs keep it. -/
+def agentShowLearnsTheHeadRepo : Test := withTempDb do
+  let (svc, st, _, gh) ← setUp
+  gh.pulls.set #[{ pull7 headA with headRepo := "someone/widgets" }]
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let started ← route st (req .post s!"/api/v1/jobs/{id}/runs"
+    s!"\{\"version\": {versionOf opened}}")
+  let run := (field started "id").getD ""
+  Workers.queuePending svc
+  for j in [run, id] do
+    let _ ← Platform.updateJob j fun r => return { r with headRepo := none }
+  let shown ← route st (asRun run .get "")
+  let after ← Platform.findJob run
+  let parent ← Platform.findJob id
+  return checkStatus shown 200 "shown"
+    ++ checkEq (field shown "headRepo") (some "someone/widgets") "agent show names it"
+    ++ checkEq (after.bind (·.headRepo)) (some "someone/widgets") "the run keeps it"
+    ++ checkEq (parent.bind (·.headRepo)) (some "someone/widgets") "and its job"
+
+/-- A person's draft written before the platform kept head repositories learns its own when the
+    person opens a review of its head again: its next run copies it. -/
+def reopeningLearnsTheHeadRepo : Test := withTempDb do
+  let (_, st, _, gh) ← setUp
+  gh.pulls.set #[{ pull7 headA with headRepo := "someone/widgets" }]
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let _ ← Platform.updateJob id fun r => return { r with headRepo := none }
+  let again ← openReview st
+  let job ← Platform.findJob id
+  return checkStatus again 200 "the draft under way is opened"
+    ++ checkEq (field again "id") (some id) "the same job"
+    ++ checkEq (job.bind (·.headRepo)) (some "someone/widgets") "with its head repository"
+
+/-- What `agent fetch-build` and `agent try-suggestion` report is kept with the run and shown on
+    it, and on the job it is a run of (`checks`): the fetch, its class and lines as text, and the
+    checks counted. A run of a repository that checks suggestions with no report yet shows no
+    build; the person's draft shows nothing of its own. A report that is not one is refused, and
+    so is one for a job not being run. -/
+def checksAreReported : Test := withTempDb do
+  let (svc, st, _, _) ← setUp "{\"mode\": \"staged\", \"checkSuggestions\": true}"
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let started ← route st (req .post s!"/api/v1/jobs/{id}/runs"
+    s!"\{\"version\": {versionOf opened}}")
+  let run := (field started "id").getD ""
+  Workers.queuePending svc
+  let notRun ← route st (req .get s!"/api/v1/jobs/{run}")
+  let _ ← route st (asRun run .get "")
+  let report (body : String) : IO Reply := route st (asRun run .post "/outcomes" body)
+  let fetched ← report "{\"kind\": \"fetch-build\", \"exitCode\": 1, \"durationMs\": 252000, \
+\"errorClass\": \"dns\", \"lines\": [\"probe: github.com does not resolve\", \
+\"\\u001b[31m<b>boom</b>\\u001b[0m\\u0007\", \"\"]}"
+  let checked ← [0, 1, 2, 0].mapM fun c =>
+    report s!"\{\"kind\": \"try-suggestion\", \"exitCode\": {c}, \"durationMs\": 9000}"
+  let withLines ← report "{\"kind\": \"try-suggestion\", \"exitCode\": 0, \"durationMs\": 1, \
+\"lines\": [\"x\"]}"
+  let badClass ← report "{\"kind\": \"fetch-build\", \"exitCode\": 1, \"durationMs\": 1, \
+\"errorClass\": \"DNS failed!\"}"
+  let noClass ← report "{\"kind\": \"fetch-build\", \"exitCode\": 1, \"durationMs\": 1}"
+  let badKind ← report "{\"kind\": \"lake-build\", \"exitCode\": 0, \"durationMs\": 1}"
+  let sixteen := (Json.arr ((List.replicate 16 (Json.str "l")).toArray)).compress
+  let tooMany ← report s!"\{\"kind\": \"fetch-build\", \"exitCode\": 1, \"durationMs\": 1, \
+\"errorClass\": \"network\", \"lines\": {sixteen}}"
+  let other ← route st (asRun "0123456789abcdef" .post "/outcomes"
+    "{\"kind\": \"try-suggestion\", \"exitCode\": 0, \"durationMs\": 1}")
+  let got ← route st (req .get s!"/api/v1/jobs/{run}")
+  let parent ← route st (req .get s!"/api/v1/jobs/{id}")
+  let _ ← route st (asRun run .post "/review" (submission headA fine))
+  let late ← report "{\"kind\": \"try-suggestion\", \"exitCode\": 0, \"durationMs\": 1}"
+  let checksOf (j : Json) : Json := (j.getObjVal? "checks").toOption.getD .null
+  let checks := checksOf (bodyJson got)
+  let build := ((checks.getObjValAs? (Array Json) "builds").toOption.getD #[])[0]?.getD .null
+  let count (k : String) := (checks.getObjValAs? Nat k).toOption
+  let runShown := (((bodyJson parent).getObjValAs? (Array Json) "agentRuns").toOption.getD #[]
+    )[0]?.getD .null
+  return checkStatus fetched 201 "a fetch reported"
+    ++ checkEq (checked.map (·.status.toCode.toNat)) [201, 201, 201, 201] "and four checks"
+    ++ checkEq ((checksOf (bodyJson notRun)).getObjValAs? (Array Json) "builds").toOption
+      (some #[]) "before, the run shows no build: not run"
+    ++ checkEq (build.getObjValAs? String "errorClass").toOption (some "dns") "the fetch's class"
+    ++ checkEq (build.getObjValAs? Nat "durationMs").toOption (some 252000) "and duration"
+    ++ checkEq (build.getObjValAs? (Array String) "lines").toOption
+      (some #["probe: github.com does not resolve", "<b>boom</b>"])
+      "its lines, without escapes or control characters, the empty one dropped"
+    ++ checkEq (count "compiled", count "failed", count "couldNotCheck") (some 2, some 1, some 1)
+      "the checks counted by what they came to"
+    ++ checkEq (checksOf runShown) checks "the job it is a run of shows them on the run"
+    ++ checkEq (checksOf (bodyJson parent)) .null "and nothing of its own: no agent ran it"
+    ++ checkEq ([withLines, badClass, noClass, badKind, tooMany].map (·.status.toCode.toNat))
+      [400, 400, 400, 400, 400] "a report that is not one is refused"
+    ++ checkStatus other 404 "one for no job being run"
+    ++ checkStatus late 404 "and one once the run's review is in"
+
 def all : List (String × Test) :=
   [("aPersonReviewsWithoutTheAgent", aPersonReviewsWithoutTheAgent),
    ("theMergeKeepsThePersons", theMergeKeepsThePersons),
@@ -620,6 +741,10 @@ def all : List (String × Test) :=
    ("runsFailAndAreCapped", runsFailAndAreCapped),
    ("notesOnDoneJobsAndUnreadDiffs", notesOnDoneJobsAndUnreadDiffs),
    ("aRunOutlivesAPush", aRunOutlivesAPush),
-   ("aRunLeavesThePlatformsJob", aRunLeavesThePlatformsJob)]
+   ("aRunLeavesThePlatformsJob", aRunLeavesThePlatformsJob),
+   ("aRunLearnsItsHeadRepo", aRunLearnsItsHeadRepo),
+   ("agentShowLearnsTheHeadRepo", agentShowLearnsTheHeadRepo),
+   ("reopeningLearnsTheHeadRepo", reopeningLearnsTheHeadRepo),
+   ("checksAreReported", checksAreReported)]
 
 end DiffReviewerTest.Runs

@@ -13,6 +13,8 @@ import DiffReviewer.Inbox
 import DiffReviewer.InboxSync
 import DiffReviewer.Agent
 import DiffReviewer.AgentBuild
+import DiffReviewer.Outcome
+import DiffReviewer.Checks
 import DiffReviewer.GitHub
 import DiffReviewer.Git
 import DiffReviewer.Store

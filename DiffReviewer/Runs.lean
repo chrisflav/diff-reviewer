@@ -184,7 +184,14 @@ def openForHead (repo : Repo) (p : GitHub.Pull) : IO (Bool × Job) := do
     let under := (rows.map Job.ofRow).find? fun j =>
       j.isReview && j.byPerson && j.headSha == some p.headSha &&
         j.status?.any (openStatuses.contains ·)
-    if let some j := under then return (false, j)
+    if let some j := under then
+      -- A job written before the platform kept head repositories (`0017`) learns its own now,
+      -- without a new version (`Platform.setHeadRepo`): its agent runs copy it.
+      if j.headRepo.isNone && !p.headRepo.isEmpty then
+        let j := { j with headRepo := some p.headRepo }
+        HasModel.save j.toRow
+        return (false, j)
+      return (false, j)
     HasModel.save job.toRow
     return (true, job)
 
