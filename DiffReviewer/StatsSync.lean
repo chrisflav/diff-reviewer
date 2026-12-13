@@ -18,11 +18,16 @@ Every review read is kept by its id (`Stats.saveReviews`), so reading one twice 
   * **Then incremental**: every `everySeconds`, a walk down to the newest `updatedAt` the last
     walk read (`syncedThrough`), the pull requests updated since; a review submitted, or
     dismissed, moves its pull request's `updatedAt`. A pull request updated while a walk is under
-    way moves to the top, before its cursor: the next walk reads it.
+    way moves to the top, before its cursor: the next walk reads it. A review the platform posts
+    asks for a walk at the next pass (`Stats.syncSoon`).
   * **Restartable.** The walk's cursor is kept after each page, once the page and every further
     review of its pull requests are kept: a pass cut short — by a restart, a rate limit or a failure
     — reads the page again, and nothing is lost or counted twice. A cursor GitHub no longer takes
     starts the walk again from the top, still down to where it stops.
+  * **A page that keeps failing** — an answer in part, no answer — is read smaller after every
+    two failures in a row: 10 pull requests, then one, then one without its reviews, which steps
+    past it; the pull requests stepped past are kept in the state and shown. A refusal is not
+    retried smaller: it would be refused the same.
   * **Within GitHub's limits.** At most `pagesPerPass` pages a pass over all repositories. The
     statistics are the least urgent of GraphQL's readers: they pause, until the limit resets,
     once fewer than `reserve` points are left — what the query answers in `rateLimit`, or what
@@ -38,7 +43,7 @@ namespace DiffReviewer.StatsSync
 /-- How the statistics are kept. -/
 structure Settings where
   /-- Seconds between the end of a walk and the start of the next. -/
-  everySeconds   : Nat := 6 * 3600
+  everySeconds   : Nat := 30 * 60
   /-- Pages of pull requests read on one pass, over all repositories; `0` keeps no statistics. -/
   pagesPerPass   : Nat := 2
   pullsPerPage   : Nat := 50
@@ -109,8 +114,19 @@ token can read" false)
       cursor := if next == cursor then none else next
   return .ok (all, cost)
 
-/-- Whether `e` says the cursor it was given is not one GitHub takes. -/
-def badCursor (why : String) : Bool := (why.toLower.splitOn "cursor").length > 1
+/-- Whether `why` is GitHub saying the cursor it was given is not one it takes: in GitHub's own
+    words, and not the proxy's, whose refusal may quote the document. -/
+def badCursor (why : String) : Bool :=
+  (why.splitOn "does not appear to be a valid cursor").length > 1 &&
+    (why.splitOn "the GitHub proxy refused").length == 1
+
+/-- The size of page the walk reads after a failure of a page of `size`, with how many of them
+    cover it: 10, then 1, then `0` — one pull request without its reviews, to step past it. -/
+def shrink (size : Nat) : Nat × Nat :=
+  if size > 10 then (10, (size + 9) / 10) else if size > 1 then (1, size) else (0, 1)
+
+/-- Failures in a row of one page, not refusals, after which a smaller page is read. -/
+def failuresToShrink : Nat := 2
 
 /-- `s` as a walk is started at `now`: from the top, down to where the last walk began or, for the
     backfill, to the horizon. -/
@@ -127,8 +143,11 @@ def startWalk (settings : Settings) (s : Stats.SyncState) (now : Int) : Stats.Sy
 def readPage (gh : GitHub.Client) (settings : Settings) (owner name : String)
     (s : Stats.SyncState) (now : Int) : IO (Except Stop (Stats.SyncState × Nat × Stats.Rate)) := do
   let some until_ := s.walkUntil | return .ok (s, 0, {})
-  match ← gh.graphql Stats.pullsQuery
-      (Stats.pullsVariables owner name settings.pullsPerPage settings.reviewsPerPull s.cursor) with
+  let size := s.pageSize.getD settings.pullsPerPage
+  -- Stepping past a pull request GitHub would not answer for: it alone, without its reviews.
+  let skip := size == 0
+  match ← gh.graphql Stats.pullsQuery (Stats.pullsVariables owner name (if skip then 1 else size)
+      (if skip then 0 else settings.reviewsPerPull) s.cursor) with
   | .error (.rateLimited why) =>
     return .error (← limitedStop gh why ((← gh.graphqlRateLimit).map (·.resetAt)))
   | .error e => return .error (failure e "reading the pull requests' reviews")
@@ -138,10 +157,10 @@ def readPage (gh : GitHub.Client) (settings : Settings) (owner name : String)
 {"; ".intercalate a.errors.toList}" false)
     let some page := Stats.pageOf? owner name a.data
       | return .error (.failed s!"GitHub has no repository {owner}/{name} the token can read" false)
-    let mut reviews := page.pulls.flatMap (·.reviews)
+    let mut reviews := if skip then #[] else page.pulls.flatMap (·.reviews)
     let mut cost := page.rate.cost
     for p in page.pulls do
-      if p.more.isNone then continue
+      if skip || p.more.isNone then continue
       match ← moreReviews gh settings owner name p with
       | .error stop => return .error stop
       | .ok (rs, c) =>
@@ -151,8 +170,16 @@ def readPage (gh : GitHub.Client) (settings : Settings) (owner name : String)
     let top := s.walkTop <|> page.pulls[0]?.map (·.updatedAt)
     let oldest := page.pulls.back?.map (·.updatedAt)
     let reached := if s.backfilled then s.backfilledThrough else oldest <|> s.backfilledThrough
+    let skipped := if skip then
+        (s.skipped ++ page.pulls.map fun p => (p.number, p.updatedAt)).toList.reverse.take
+          Stats.maxSkipped |>.reverse.toArray
+      else s.skipped
+    -- Back to the full size once the smaller pages covered the one that failed.
+    let (pageSize, pageSizeLeft) := match s.pageSize with
+      | some k => if k == 0 || s.pageSizeLeft ≤ 1 then (none, 0) else (some k, s.pageSizeLeft - 1)
+      | none => (none, 0)
     let ok := { s with error := none, refused := false, failures := 0, retryAt := none
-                     , resetAt := none }
+                     , resetAt := none, skipped, pageSize, pageSizeLeft }
     if page.next.isNone || oldest.all (· < until_) then
       -- The walk is done: everything updated up to its top is read.
       let s' := { ok with cursor := none, walkUntil := none, walkTop := none
@@ -164,15 +191,24 @@ def readPage (gh : GitHub.Client) (settings : Settings) (owner name : String)
     return .ok ({ ok with cursor := page.next, walkTop := top, backfilledThrough := reached },
       reviews.size, { page.rate with cost })
 
-/-- `s` after `stop`, at `now`: a rate limit waits for its reset; anything else waits longer with
-    each failure in a row, and a cursor GitHub no longer takes is dropped. -/
-def stopped (s : Stats.SyncState) (stop : Stop) (now : Int) : Stats.SyncState :=
+/-- `s` after `stop`, at `now`, its pages of `full` pull requests: a rate limit waits for its
+    reset; anything else waits longer with each failure in a row. A cursor GitHub no longer takes
+    is dropped. A page that fails otherwise than by a refusal, `failuresToShrink` times in a row, is
+    read again smaller (`shrink`), down to stepping past one pull request, which the state keeps. -/
+def stopped (s : Stats.SyncState) (stop : Stop) (now : Int) (full : Nat := 50) :
+    Stats.SyncState :=
   match stop with
-  | .limited why reset => { s with error := some why, resetAt := reset }
+  | .limited why reset => { s with error := some why, refused := false, resetAt := reset }
   | .failed why refused =>
-    let s := if s.cursor.isSome && badCursor why then { s with cursor := none } else s
-    { s with error := some why, refused, failures := s.failures + 1, resetAt := none
-           , retryAt := some (isoOfEpoch (now + InboxSync.backoff (s.failures + 1))) }
+    let failures := s.failures + 1
+    let s := if s.cursor.isSome && badCursor why then
+        { s with cursor := none, pageSize := none, pageSizeLeft := 0 }
+      else if !refused && failures % failuresToShrink == 0 then
+        let (k, left) := shrink (s.pageSize.getD full)
+        { s with pageSize := some k, pageSizeLeft := left }
+      else s
+    { s with error := some why, refused, failures, resetAt := none
+           , retryAt := some (isoOfEpoch (now + InboxSync.backoff failures)) }
 
 /-- One pass of keeping the statistics, over every registered repository (see the module's
     comment). -/
@@ -186,15 +222,16 @@ def step (gh : GitHub.Client) (log : String → IO Unit) (settings : Settings) :
     let mut s ← Stats.findSync repo.owner repo.name
     if s.resetAt.any (nowS < ·) || s.retryAt.any (nowS < ·) then continue
     if !s.walking then
-      if s.backfilled && s.syncedAt.any (· > isoOfEpoch (now - settings.everySeconds)) then
+      if s.backfilled && !s.due &&
+          s.syncedAt.any (· > isoOfEpoch (now - settings.everySeconds)) then
         continue
-      s := startWalk settings s now
+      s := { startWalk settings s now with due := false }
     let mut pages := 0
     let mut kept := 0
     let mut cost := 0
     while budget > 0 && s.walking do
       if let some stop ← paused gh settings.reserve rate now then
-        Stats.saveSync (stopped s stop now)
+        Stats.saveSync (stopped s stop now settings.pullsPerPage)
         return
       match ← readPage gh settings repo.owner repo.name s now with
       | .ok (s', n, r) =>
@@ -206,7 +243,7 @@ def step (gh : GitHub.Client) (log : String → IO Unit) (settings : Settings) :
         cost := cost + r.cost
         Stats.saveSync s
       | .error stop =>
-        Stats.saveSync (stopped s stop now)
+        Stats.saveSync (stopped s stop now settings.pullsPerPage)
         if stop matches .limited _ _ then return
         break
     if pages > 0 then

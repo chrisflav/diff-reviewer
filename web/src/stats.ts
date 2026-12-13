@@ -105,9 +105,20 @@ export function yearWeeks(daily: StatsDay[], today: string, n = 365): (MapDay | 
   return weeks;
 }
 
-/** What the sync of a repository says, in a line, and whether it is a warning. */
-export function syncText(sync: StatsSync): { text: string; warn: boolean } {
+/** What the sync of a repository says, in a line, and whether it is a warning; `syncOn` whether
+ *  the workers keep the statistics at all. */
+export function syncText(sync: StatsSync, syncOn = true): { text: string; warn: boolean } {
   const kept = counted(sync.reviewsKept, "review", "reviews");
+  const skipped = sync.skipped ?? [];
+  const steppedPast =
+    skipped.length === 0
+      ? ""
+      : ` GitHub would not answer for ${counted(skipped.length, "pull request", "pull requests")}, stepped past without their reviews: ${skipped.map((p) => `#${p.number}`).join(", ")}.`;
+  if (!syncOn)
+    return {
+      text: `The sync is off (no GitHub token, or --stats-pages-per-pass 0): the numbers are those of ${kept} read before.`,
+      warn: true,
+    };
   if (sync.error !== null) {
     if (sync.refused)
       return {
@@ -115,7 +126,13 @@ export function syncText(sync: StatsSync): { text: string; warn: boolean } {
         warn: true,
       };
     if (sync.resetAt !== null)
-      return { text: `Paused until ${sync.resetAt}: ${sync.error}`, warn: true };
+      return {
+        // The reserve's pause says until when itself.
+        text: sync.error.startsWith("paused until")
+          ? `P${sync.error.slice(1)}`
+          : `Paused until ${sync.resetAt}: ${sync.error}`,
+        warn: true,
+      };
     return {
       text: `The last read failed${sync.retryAt === null ? "" : `, tried again at ${sync.retryAt}`}: ${sync.error}`,
       warn: true,
@@ -125,17 +142,38 @@ export function syncText(sync: StatsSync): { text: string; warn: boolean } {
     if (sync.backfilledThrough === null)
       return { text: "Not read from GitHub yet: the last year is read a few pages a minute.", warn: false };
     return {
-      text: `Reading the last year from GitHub: back to ${sync.backfilledThrough.slice(0, 10)} so far, ${kept}. Until it is done, the longer windows count less than there was.`,
+      text: `Reading the last year from GitHub: back to ${sync.backfilledThrough.slice(0, 10)} so far, ${kept}. Until it is done, the longer windows count less than there was.${steppedPast}`,
       warn: false,
     };
   }
   return {
-    text: `From GitHub, ${kept}, up to date as of ${sync.syncedAt ?? "—"}${sync.walking ? "; reading what changed since" : ""}.`,
-    warn: false,
+    text: `From GitHub, ${kept}, up to date as of ${sync.syncedAt ?? "—"}${sync.walking ? "; reading what changed since" : ""}.${steppedPast}`,
+    warn: skipped.length > 0,
   };
 }
 
 /** The operator's place in a window: `#3 of 41`, or `—` when they reviewed nothing in it. */
 export function rankText(me: StatsEntry | null, reviewers: number): string {
   return me === null ? "—" : `#${me.rank} of ${reviewers}`;
+}
+
+/** The tile's last line: the operator's place by what the leaderboard ranks by, and everybody's
+ *  count of it. */
+export function tileRank(w: StatsWindow, by: "reviews" | "pulls"): string {
+  const me = by === "pulls" ? w.byPulls.me : w.byReviews.me;
+  const all =
+    by === "pulls"
+      ? counted(w.total.pulls, "pull request", "pull requests")
+      : counted(w.total.reviews, "review", "reviews");
+  return me === null ? `of ${all}` : `${rankText(me, w.total.reviewers)} · of ${all}`;
+}
+
+/** The year in a sentence, for those who do not see its squares: the reviews, on how many days,
+ *  and the busiest day. */
+export function yearSummary(daily: StatsDay[], today: string, n = 365): string {
+  const days = lastDays(daily, today, n).filter((d) => d.reviews > 0);
+  if (days.length === 0) return `No reviews of yours in the last ${n} days.`;
+  const total = days.reduce((a, d) => a + d.reviews, 0);
+  const busiest = days.reduce((a, d) => (d.reviews > a.reviews ? d : a));
+  return `${counted(total, "review", "reviews")} in the last ${n} days, on ${counted(days.length, "day", "days")}; the busiest, ${busiest.date}, with ${busiest.reviews}.`;
 }

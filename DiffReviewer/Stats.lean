@@ -146,7 +146,8 @@ def exclusion? (n : Json) (prAuthor : String) : Option String :=
     let total := (nat? cs "totalCount").getD read.size
     if str? n "state" != some "COMMENTED" || !((str? n "body").getD "").trimAscii.isEmpty then none
     else if total == 0 then some "empty"
-    else if read.size == total &&
+    -- Of more comments than were read, the first 10 all replies: replies, as one of fewer.
+    else if read.size > 0 &&
         read.all (fun c => (c.getObjVal? "replyTo").toOption.any (· != .null)) then some "reply"
     else none
 
@@ -263,7 +264,24 @@ structure SyncState where
   resetAt          : Option String := none
   failures         : Nat := 0
   retryAt          : Option String := none
+  due              : Bool := false
+  pageSize         : Option Nat := none
+  pageSizeLeft     : Nat := 0
+  /-- The pull requests stepped past, `(number, updatedAt)`, oldest first. -/
+  skipped          : Array (Nat × String) := #[]
   deriving Repr, Inhabited
+
+/-- The most pull requests stepped past that are kept. -/
+def maxSkipped : Nat := 100
+
+def skippedOfRaw (raw : Option String) : Array (Nat × String) :=
+  match raw.bind (Json.parse · |>.toOption) |>.bind (·.getArr?.toOption) with
+  | some xs => xs.filterMap fun x => do
+      return (← nat? x "number", ← str? x "updatedAt")
+  | none => #[]
+
+def skippedJson (xs : Array (Nat × String)) : Json :=
+  .arr (xs.map fun (n, t) => .mkObj [("number", n), ("updatedAt", t)])
 
 /-- Whether a walk is under way. -/
 def SyncState.walking (s : SyncState) : Bool := s.walkUntil.isSome
@@ -280,7 +298,8 @@ def findSync (owner name : String) : IO SyncState := do
                 , backfilled := r.backfilled, backfilledThrough := r.backfilled_through
                 , syncedThrough := r.synced_through, syncedAt := r.synced_at, error := r.error
                 , refused := r.refused, resetAt := r.reset_at, failures := r.failures.toNat
-                , retryAt := r.retry_at }
+                , retryAt := r.retry_at, due := r.due, pageSize := r.page_size.map (·.toNat)
+                , pageSizeLeft := r.page_size_left.toNat, skipped := skippedOfRaw r.skipped }
     | none => { owner, name }
 
 def saveSync (s : SyncState) : IO Unit := do
@@ -290,7 +309,15 @@ def saveSync (s : SyncState) : IO Unit := do
      , walk_top := s.walkTop, walk_started_at := s.walkStartedAt, backfilled := s.backfilled
      , backfilled_through := s.backfilledThrough, synced_through := s.syncedThrough
      , synced_at := s.syncedAt, error := s.error, refused := s.refused, reset_at := s.resetAt
-     , failures := s.failures, retry_at := s.retryAt, updated_at := now } : Store.StatsSyncRow)
+     , failures := s.failures, retry_at := s.retryAt, due := s.due
+     , page_size := s.pageSize.map Int.ofNat, page_size_left := s.pageSizeLeft
+     , skipped := if s.skipped.isEmpty then none else some (skippedJson s.skipped).compress
+     , updated_at := now } : Store.StatsSyncRow)
+
+/-- Ask for a walk of `owner/name` at the next pass, its period up or not: the platform posted a
+    review there. One under way is followed by another. -/
+def syncSoon (owner name : String) : IO Unit := do
+  saveSync { (← findSync owner name) with due := true }
 
 private def optJson : Option String → Json
   | some s => .str s
@@ -302,7 +329,8 @@ def SyncState.toJson (s : SyncState) (kept : Nat) : Json :=
           ("walking", s.walking), ("walkStartedAt", optJson s.walkStartedAt),
           ("walkUntil", optJson s.walkUntil), ("error", optJson s.error),
           ("refused", s.refused), ("resetAt", optJson s.resetAt),
-          ("retryAt", optJson s.retryAt), ("reviewsKept", kept)]
+          ("retryAt", optJson s.retryAt), ("reviewsKept", kept),
+          ("skipped", skippedJson s.skipped)]
 
 /-! ## What is counted -/
 
@@ -494,14 +522,16 @@ def repoJson (owner name : String) (me : Option String) (now : Int) : IO Json :=
   return .mkObj [("owner", owner), ("name", name), ("windows", .arr ws),
                  ("daily", .arr (raw.days.map (·.toJson))), ("sync", sync.toJson raw.kept)]
 
-/-- `GET /api/v1/stats`: every registered repository's statistics at `now`, for operator `me`. -/
-def statsJson (me : Option String) (now : Int) : IO Json := do
+/-- `GET /api/v1/stats`: every registered repository's statistics at `now`, for operator `me`;
+    `syncOn` whether the workers keep them. -/
+def statsJson (me : Option String) (now : Int) (syncOn : Bool := true) : IO Json := do
   let mut repos := #[]
   for repo in ← Platform.listRepos do
     repos := repos.push (← repoJson repo.owner repo.name me now)
   let fields : List (String × Json) :=
     [("login", optJson (me.map String.toLower)), ("now", isoOfEpoch now), ("timeZone", "UTC"),
-     ("today", (windowSince now 1).take 10 |>.toString), ("repos", .arr repos)]
+     ("today", (windowSince now 1).take 10 |>.toString), ("syncOn", syncOn),
+     ("repos", .arr repos)]
   return .mkObj <| fields ++ match me with
     | some _ => []
     | none => [("note", Json.str "DIFF_REVIEWER_GITHUB_LOGIN is not set: there is nobody's \

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { StatsBoard, StatsEntry, StatsSync } from "./api";
+import type { StatsBoard, StatsEntry, StatsSync, StatsWindow } from "./api";
 import {
   boardRows,
   daysBefore,
@@ -7,6 +7,8 @@ import {
   lastDays,
   rankText,
   syncText,
+  tileRank,
+  yearSummary,
   yearWeeks,
 } from "./stats";
 
@@ -114,9 +116,26 @@ describe("the sync", () => {
     expect(s.text).toContain("1234 reviews");
   });
 
-  it("says a pause until GitHub's reset", () => {
-    const s = syncText(sync({ error: "paused", resetAt: "2026-12-13T11:00:00Z" }));
-    expect(s.text).toBe("Paused until 2026-12-13T11:00:00Z: paused");
+  it("says a pause until GitHub's reset, once", () => {
+    const s = syncText(sync({ error: "GitHub's rate limit (…)", resetAt: "2026-12-13T11:00:00Z" }));
+    expect(s.text).toBe("Paused until 2026-12-13T11:00:00Z: GitHub's rate limit (…)");
+    const reserve = syncText(
+      sync({ error: "paused until 2026-12-13T11:00:00Z: points left", resetAt: "2026-12-13T11:00:00Z" }),
+    );
+    expect(reserve.text).toBe("Paused until 2026-12-13T11:00:00Z: points left");
+  });
+
+  it("says the sync is off", () => {
+    const s = syncText(sync({ backfilled: false, backfilledThrough: null }), false);
+    expect(s.warn).toBe(true);
+    expect(s.text).toContain("The sync is off");
+    expect(s.text).not.toContain("a few pages");
+  });
+
+  it("names the pull requests stepped past", () => {
+    const s = syncText(sync({ skipped: [{ number: 7, updatedAt: "2026-12-01T00:00:00Z" }] }));
+    expect(s.warn).toBe(true);
+    expect(s.text).toContain("1 pull request, stepped past without their reviews: #7.");
   });
 
   it("says how far the backfill has got", () => {
@@ -130,5 +149,35 @@ describe("the sync", () => {
     expect(syncText(sync({ backfilled: false, backfilledThrough: null })).text).toContain(
       "Not read from GitHub yet",
     );
+  });
+});
+
+describe("the tiles", () => {
+  const w = (byReviews: StatsEntry | null, byPulls: StatsEntry | null): StatsWindow => ({
+    id: "7d",
+    days: 7,
+    since: "2026-12-07T00:00:00Z",
+    mine: { reviews: 4, pulls: 3 },
+    total: { reviews: 200, pulls: 100, reviewers: 25 },
+    byReviews: { top: [], me: byReviews },
+    byPulls: { top: [], me: byPulls },
+  });
+
+  it("follow what the leaderboard ranks by", () => {
+    const x = w(entry(14, "chrisflav", 4), entry(2, "chrisflav", 4));
+    expect(tileRank(x, "reviews")).toBe("#14 of 25 · of 200 reviews");
+    expect(tileRank(x, "pulls")).toBe("#2 of 25 · of 100 pull requests");
+    expect(tileRank(w(null, null), "pulls")).toBe("of 100 pull requests");
+  });
+
+  it("say the year in a sentence", () => {
+    const daily = [
+      { date: "2026-12-12", reviews: 3, pulls: 2, allReviews: 9, allPulls: 5 },
+      { date: "2026-11-02", reviews: 5, pulls: 1, allReviews: 9, allPulls: 5 },
+    ];
+    expect(yearSummary(daily, "2026-12-13")).toBe(
+      "8 reviews in the last 365 days, on 2 days; the busiest, 2026-11-02, with 5.",
+    );
+    expect(yearSummary([], "2026-12-13")).toBe("No reviews of yours in the last 365 days.");
   });
 });

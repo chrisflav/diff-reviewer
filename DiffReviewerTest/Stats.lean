@@ -174,7 +174,9 @@ def upsertsAreIdempotent : Test := withTempDb do
 /-! ## The sync, against a fake GitHub -/
 
 /-- GitHub's GraphQL over in-memory pull requests: each `(number, updatedAt, author, reviews)`.
-    A cursor is the index to go on from. -/
+    The pull requests' cursor is a key, as GitHub's is: the `updatedAt` and number of the last
+    pull request given, so that one updated meanwhile moves above it and nothing below shifts. A
+    pull request's reviews' cursor is an index. -/
 structure Hub where
   pulls     : IO.Ref (Array (Nat × String × String × Array Json))
   /-- Each query asked: whether it was the pull requests' (or a pull request's reviews'), and its
@@ -182,13 +184,19 @@ structure Hub where
   queries   : IO.Ref (Array (Bool × Json))
   refuse    : IO.Ref (Option GitHub.Error)
   remaining : IO.Ref Nat
+  /-- Pull requests whose reviews GitHub fails to answer: a page of them, with their reviews, is
+      answered in part. -/
+  broken    : IO.Ref (List Nat)
 
 def Hub.new : IO Hub :=
   return { pulls := ← IO.mkRef #[], queries := ← IO.mkRef #[], refuse := ← IO.mkRef none
-         , remaining := ← IO.mkRef 5000 }
+         , remaining := ← IO.mkRef 5000, broken := ← IO.mkRef [] }
 
-private def pageInfo (more : Bool) (next : Nat) : Json :=
-  .mkObj [("hasNextPage", more), ("endCursor", toString next)]
+private def pageInfo (more : Bool) (next : String) : Json :=
+  .mkObj [("hasNextPage", more), ("endCursor", next)]
+
+/-- Whether `a` comes before `b`, most recently updated first, then by number, highest first. -/
+private def before (a b : String × Nat) : Bool := a.1 > b.1 || (a.1 == b.1 && a.2 > b.2)
 
 def Hub.client (h : Hub) : GitHub.Client where
   listOpenPulls _ _ := return .ok #[]
@@ -202,25 +210,38 @@ def Hub.client (h : Hub) : GitHub.Client where
     if let some e ← h.refuse.get then return .error e
     let rate := Json.mkObj [("cost", (1 : Nat)), ("remaining", ← h.remaining.get),
                             ("resetAt", "2099-01-01T00:00:00Z")]
-    let start := ((vars.getObjValAs? String "cursor").toOption.bind (·.toNat?)).getD 0
+    let cursor := (vars.getObjValAs? String "cursor").toOption
     let m := (vars.getObjValAs? Nat "reviews").toOption.getD 100
-    let ps := (← h.pulls.get).qsort (fun a b => a.2.1 > b.2.1)
+    let ps : Array (Nat × String × String × Array Json) :=
+      (← h.pulls.get).qsort fun a b => before (a.2.1, a.1) (b.2.1, b.1)
     if isPulls then
       let n := (vars.getObjValAs? Nat "pulls").toOption.getD 100
-      let page := ps.extract start (start + n)
-      let nodes := page.map fun (num, at_, author, rs) =>
+      let after : Array (Nat × String × String × Array Json) :=
+        match cursor.map (·.splitOn "|") with
+        | some [at_, num] => ps.filter fun (n', at', _) => before (at_, num.toNat!) (at', n')
+        | _ => ps
+      let page := after.extract 0 n
+      let broken ← h.broken.get
+      if m > 0 && page.any (broken.contains ·.1) then
+        return .ok { data := .mkObj [("rateLimit", rate), ("repository", .mkObj
+          [("pullRequests", .null)])], errors := #["Timeout"] }
+      let nodes := page.map fun ((num, at_, author, rs) : Nat × String × String × Array Json) =>
         Json.mkObj [("number", num), ("updatedAt", at_), ("author", account author),
-          ("reviews", .mkObj [("pageInfo", pageInfo (rs.size > m) m),
+          ("reviews", .mkObj [("pageInfo", pageInfo (rs.size > m) (toString m)),
                               ("nodes", .arr (rs.extract 0 m))])]
+      let next := match page.back? with
+        | some (num, at_, _, _) => s!"{at_}|{num}"
+        | none => cursor.getD ""
       return .ok { data := .mkObj [("rateLimit", rate), ("repository", .mkObj [("pullRequests",
-        .mkObj [("pageInfo", pageInfo (start + n < ps.size) (start + n)),
-                ("nodes", .arr nodes)])])] }
+        .mkObj [("pageInfo", pageInfo (after.size > n) next), ("nodes", .arr nodes)])])] }
     else
+      let start := (cursor.bind (·.toNat?)).getD 0
       let num := (vars.getObjValAs? Nat "number").toOption.getD 0
       let some (_, _, _, rs) := ps.find? (·.1 == num)
         | return .ok { data := .mkObj [("repository", .mkObj [("pullRequest", .null)])] }
       return .ok { data := .mkObj [("rateLimit", rate), ("repository", .mkObj [("pullRequest",
-        .mkObj [("reviews", .mkObj [("pageInfo", pageInfo (start + m < rs.size) (start + m)),
+        .mkObj [("reviews", .mkObj [("pageInfo", pageInfo (start + m < rs.size)
+                                       (toString (start + m))),
                                     ("nodes", .arr (rs.extract start (start + m)))])])])] }
 
 def settings : StatsSync.Settings :=
@@ -229,66 +250,130 @@ def settings : StatsSync.Settings :=
 
 def nowE : IO Int := return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
 
+/-- The ids of the reviews kept of `acme/widgets`, in order. -/
+def keptIds : IO (List Nat) := do
+  return ((← Stats.reviewsOf "acme" "widgets").map (·.id)).qsort (· < ·) |>.toList
+
 /-- The backfill reads a page a pass, from the cursor kept, a pull request's further reviews with
-    it, and stops at the horizon; then nothing until the next walk is due, which reads only what
-    moved since. -/
+    it, and stops at the horizon though GitHub has more; a pull request updated while it walks is
+    read by the next walk. Then nothing until the next walk is due, which reads what moved since,
+    going on past a page whose oldest pull request was updated exactly where it stops. -/
 def theSyncWalksAndResumes : Test := withTempDb do
   let h ← Hub.new
   let gh := h.client
   let log (_ : String) : IO Unit := pure ()
   let _ ← Platform.putRepo "acme" "widgets" {}
   let now ← nowE
-  let ago (hours : Nat) : String := isoOfEpoch (now - hours * 3600)
-  let pr (n : Nat) (hours : Nat) (rs : Array Json) := (n, ago hours, "bob", rs)
+  let ago (minutes : Nat) : String := isoOfEpoch (now - minutes * 60)
+  let day := 24 * 60
+  let pr (n : Nat) (minutes : Nat) (rs : Array Json) := (n, ago minutes, "bob", rs)
   h.pulls.set #[
-    pr 1 1 #[reviewNode 11 me (ago 1)],
-    pr 2 2 #[reviewNode 21 "alice" (ago 2)],
-    pr 3 3 #[reviewNode 31 me (ago 5), reviewNode 32 "alice" (ago 4),
-             reviewNode 33 "carol" (ago 3)],
-    pr 4 4 #[], pr 5 5 #[reviewNode 51 me (ago 5)], pr 6 6 #[],
-    pr 7 7 #[reviewNode 71 "alice" (ago 7)],
-    pr 8 (400 * 24) #[reviewNode 81 me (ago (400 * 24))],
-    pr 9 (401 * 24) #[reviewNode 91 me (ago (401 * 24))]]
+    pr 1 60 #[reviewNode 11 me (ago 60)],
+    pr 2 120 #[reviewNode 21 "alice" (ago 120)],
+    pr 3 180 #[reviewNode 31 me (ago 300), reviewNode 32 "alice" (ago 240),
+               reviewNode 33 "carol" (ago 180)],
+    pr 4 240 #[], pr 5 300 #[reviewNode 51 me (ago 300)], pr 6 360 #[],
+    pr 7 420 #[reviewNode 71 "alice" (ago 420)],
+    pr 8 (400 * day) #[reviewNode 81 me (ago (400 * day))],
+    pr 9 (401 * day) #[reviewNode 91 me (ago (401 * day))],
+    pr 10 (402 * day) #[reviewNode 101 me (ago (402 * day))],
+    pr 11 (403 * day) #[reviewNode 111 me (ago (403 * day))]]
   StatsSync.step gh log settings
   let s1 ← Stats.findSync "acme" "widgets"
   let q1 ← h.queries.get
-  -- A pass with settings of its own, as after a restart: it goes on from the kept cursor.
-  StatsSync.step gh log { settings with pullsPerPage := 3 }
+  -- #6, below the cursor, is reviewed and moves to the top while the backfill walks.
+  h.pulls.modify (·.map fun p => if p.1 == 6 then pr 6 10 #[reviewNode 61 me (ago 10)] else p)
+  -- Settings of a process of its own, as after a restart: only the database has the cursor.
+  StatsSync.step gh log { settings with reviewsPerPage := 5 }
   let s2 ← Stats.findSync "acme" "widgets"
   let q2 ← h.queries.get
   StatsSync.step gh log settings
   let s3 ← Stats.findSync "acme" "widgets"
-  let kept3 ← Stats.reviewsOf "acme" "widgets"
+  let kept3 ← keptIds
   let n3 := (← h.queries.get).size
   StatsSync.step gh log settings
   let n4 := (← h.queries.get).size
-  -- #5 is reviewed again, and moves to the top.
-  h.pulls.modify (·.map fun p => if p.1 == 5 then
-    (5, ago 0, "bob", p.2.2.2.push (reviewNode 52 "alice" (ago 0))) else p)
   StatsSync.step gh log { settings with everySeconds := 0 }
   let s5 ← Stats.findSync "acme" "widgets"
   let q5 ← h.queries.get
-  let kept5 ← Stats.reviewsOf "acme" "widgets"
+  let kept5 ← keptIds
+  -- #4 and #5 move; #0 is updated in the very second the last walk's newest was (#6's), and
+  -- comes after it: the page ending at #6 is not where the walk stops.
+  h.pulls.modify fun ps => (ps.map fun p =>
+      if p.1 == 4 then pr 4 5 #[reviewNode 41 "alice" (ago 5)]
+      else if p.1 == 5 then pr 5 7 (p.2.2.2.push (reviewNode 52 "alice" (ago 7))) else p)
+    |>.push (pr 0 10 #[reviewNode 1 "alice" (ago 10)])
+  StatsSync.step gh log { settings with everySeconds := 0, pagesPerPass := 5 }
+  let s6 ← Stats.findSync "acme" "widgets"
+  let n6 := (← h.queries.get).size
+  let kept6 ← keptIds
   let cursorOf (q : Bool × Json) := (q.2.getObjVal? "cursor").toOption
   return checkEq (q1.map (·.1)).toList [true, false] "a page, and #3's further reviews"
     ++ checkEq (q1[1]?.bind fun q => (q.2.getObjValAs? Nat "number").toOption) (some 3)
         "asked of #3"
     ++ checkEq (q1[0]?.bind cursorOf) (some Json.null) "the backfill from the top"
-    ++ checkEq s1.cursor (some "3") "the cursor kept"
+    ++ checkEq s1.cursor (some s!"{ago 180}|3") "the cursor kept"
     ++ check (s1.walking && !s1.backfilled) "the backfill under way"
-    ++ checkEq s1.backfilledThrough (some (ago 3)) "back as far as the page"
-    ++ checkEq (q2.back?.bind cursorOf) (some (Json.str "3")) "the next pass from the cursor kept"
-    ++ checkEq s2.cursor (some "6") "and on"
+    ++ checkEq s1.backfilledThrough (some (ago 180)) "back as far as the page"
+    ++ checkEq (q2.back?.bind cursorOf) (some (Json.str s!"{ago 180}|3"))
+        "the next pass from the cursor kept"
+    ++ checkEq s2.cursor (some s!"{ago 420}|7") "past #6, now above it"
     ++ check (!s3.walking && s3.backfilled) "the backfill done"
-    ++ checkEq s3.syncedThrough (some (ago 1)) "through the newest pull request"
-    ++ checkEq ((kept3.map (·.id)).qsort (· < ·)).toList [11, 21, 31, 32, 33, 51, 71, 81, 91]
-        "every review of the year's pull requests, and those of the page past it"
+    ++ checkEq n3 (q2.size + 1) "at the horizon, with a page more on GitHub"
+    ++ checkEq s3.syncedThrough (some (ago 60)) "through the newest when it began"
+    ++ checkEq kept3 [11, 21, 31, 32, 33, 51, 71, 81, 91, 101]
+        "the year's reviews and the page past it, not #6's moved above the cursor nor beyond"
     ++ checkEq n4 n3 "nothing asked until the next walk is due"
     ++ checkEq (q5.size - n4) 1 "the walk after: one page"
     ++ checkEq (q5.back?.bind cursorOf) (some Json.null) "from the top"
-    ++ check (kept5.any (·.id == 52)) "the new review kept"
-    ++ checkEq kept5.size (kept3.size + 1) "the rest once"
-    ++ checkEq s5.syncedThrough (some (ago 0)) "through the newest now"
+    ++ checkEq kept5 [11, 21, 31, 32, 33, 51, 61, 71, 81, 91, 101] "#6's review read by it"
+    ++ checkEq s5.syncedThrough (some (ago 10)) "through the newest now"
+    ++ checkEq (n6 - q5.size) 2 "a page ending where the walk stops, then one more"
+    ++ check (!s6.walking) "and done"
+    ++ checkEq kept6 [1, 11, 21, 31, 32, 33, 41, 51, 52, 61, 71, 81, 91, 101]
+        "the one updated in the same second read"
+
+/-- A page GitHub keeps failing to answer is read smaller every two failures, down to one pull
+    request, which is then stepped past without its reviews and kept as stepped past; the walk
+    goes on at the full size. -/
+def aFailingPageIsSteppedPast : Test := withTempDb do
+  let h ← Hub.new
+  let gh := h.client
+  let log (_ : String) : IO Unit := pure ()
+  let _ ← Platform.putRepo "acme" "widgets" {}
+  let now ← nowE
+  let ago (minutes : Nat) : String := isoOfEpoch (now - minutes * 60)
+  h.pulls.set ((List.range 5).toArray.map fun i =>
+    (i + 1, ago (60 * (i + 1)), "bob", #[reviewNode (10 * (i + 1)) me (ago (60 * (i + 1)))]))
+  h.broken.set [2]
+  let pass : IO Stats.SyncState := do
+    StatsSync.step gh log settings
+    let s ← Stats.findSync "acme" "widgets"
+    -- Not waiting out the backoff.
+    Stats.saveSync { s with retryAt := none }
+    return s
+  let s1 ← pass
+  let s2 ← pass
+  let s3 ← pass
+  let _ ← pass
+  let s5 ← pass
+  let s6 ← pass
+  let s7 ← pass
+  let qs ← h.queries.get
+  let sizes := qs.toList.map fun q =>
+    ((q.2.getObjValAs? Nat "pulls").toOption.getD 0,
+     (q.2.getObjValAs? Nat "reviews").toOption.getD 0)
+  return checkEq (s1.failures, s1.pageSize) (1, none) "a failure: the same page again"
+    ++ checkEq s2.pageSize (some 1) "two: one pull request a page"
+    ++ check (!s2.refused) "an answer in part is no refusal"
+    ++ checkEq (s3.pageSize, s3.failures) (some 1, 0) "#1 alone read"
+    ++ checkEq s5.pageSize (some 0) "#2 alone fails twice: stepped past"
+    ++ checkEq (s6.skipped.map (·.1)).toList [2] "and kept as stepped past"
+    ++ checkEq s6.pageSize none "the full size again"
+    ++ check (!s7.walking && s7.backfilled) "the walk done"
+    ++ checkEq sizes [(3, 2), (3, 2), (1, 2), (1, 2), (1, 2), (1, 0), (3, 2)]
+        "three, three, one, one, one, one without its reviews, three"
+    ++ checkEq (← keptIds) [10, 30, 40, 50] "every review but #2's"
 
 /-- kleis refusing the query is kept with why and waited on; a rate limit under the reserve pauses
     until GitHub's reset; the API says both. -/
@@ -352,18 +437,31 @@ def aRefusedSyncSaysWhy : Test := withTempDb do
     ++ checkEq (natAt (windowOf gadgets "today") ["mine", "reviews"]) (some 1)
         "the review read before the pause"
 
-/-- A cursor GitHub no longer takes starts the walk again from the top; any other failure keeps
-    it. -/
+/-- A cursor GitHub says is not one it takes starts the walk again from the top, and only then:
+    not the proxy's refusal quoting the document, nor any other failure. A refusal is not read
+    smaller. A rate limit is no refusal. -/
 def aBadCursorStartsAgain : Test := do
   let s : Stats.SyncState := { owner := "acme", name := "widgets", cursor := some "Y3Vyc29y"
                              , walkUntil := some "2026-01-01T00:00:00Z" }
-  let bad := StatsSync.stopped s (.failed "GitHub refused the query: `after` cursor is invalid"
-    true) 0
+  let bad := StatsSync.stopped s (.failed "GitHub answered the pull requests' reviews in part: \
+`Y3Vyc29y` does not appear to be a valid cursor." false) 0
+  let proxy := StatsSync.stopped s (.failed "reading the pull requests' reviews: the GitHub proxy \
+refused the request (403): kleis: no rule for `$cursor: String` does not appear to be a valid \
+cursor" true) 0
   let other := StatsSync.stopped s (.failed "GitHub answered 502" false) 0
+  let refusedTwice := StatsSync.stopped { proxy with retryAt := none } (.failed "kleis" true) 0
+  let limited := StatsSync.stopped { s with refused := true }
+    (.limited "paused until 2099-01-01T00:00:00Z: …" (some "2099-01-01T00:00:00Z")) 0
   return checkEq bad.cursor none "dropped"
     ++ check bad.walking "the walk still under way, down to where it stops"
+    ++ checkEq proxy.cursor (some "Y3Vyc29y") "the proxy's refusal keeps it"
     ++ checkEq other.cursor (some "Y3Vyc29y") "kept"
     ++ checkEq other.retryAt (some (isoOfEpoch 60)) "waiting a minute"
+    ++ checkEq refusedTwice.pageSize none "a refusal twice: not read smaller"
+    ++ check (!limited.refused) "a rate limit is no refusal"
+    ++ checkEq (StatsSync.shrink 50) (10, 5) "fifty: ten, five times"
+    ++ checkEq (StatsSync.shrink 10) (1, 10) "ten: one, ten times"
+    ++ checkEq (StatsSync.shrink 1) (0, 1) "one: stepped past"
 
 def all : List (String × Test) :=
   [("reviewsAreClassified", reviewsAreClassified),
@@ -371,6 +469,7 @@ def all : List (String × Test) :=
    ("theOperatorOutsideTheTopTen", theOperatorOutsideTheTopTen),
    ("upsertsAreIdempotent", upsertsAreIdempotent),
    ("theSyncWalksAndResumes", theSyncWalksAndResumes),
+   ("aFailingPageIsSteppedPast", aFailingPageIsSteppedPast),
    ("aRefusedSyncSaysWhy", aRefusedSyncSaysWhy),
    ("aBadCursorStartsAgain", aBadCursorStartsAgain)]
 

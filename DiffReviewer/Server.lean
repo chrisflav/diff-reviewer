@@ -1813,7 +1813,9 @@ import is cancelled"), ("import", i.toJson)]) .conflict
   | ["pulls", owner, name, number], .get => pullReply st owner name number
   | ["pulls", owner, name, number, "changes"], .get => changesReply st owner name number
   | ["pulls", owner, name, number, "refresh"], .post => refreshReply st owner name number
-  | ["stats"], .get => return .json (← Stats.statsJson (operator st) (← st.clock))
+  | ["stats"], .get =>
+    let syncOn := st.services.github.isSome && st.services.limits.statsPagesPerPass > 0
+    return .json (← Stats.statsJson (operator st) (← st.clock) syncOn)
   | ["inbox"], _ | ["pulls", _, _, _], _ | ["pulls", _, _, _, "changes"], _
   | ["pulls", _, _, _, "refresh"], _ | ["stats"], _ =>
     return .error "method not allowed" .methodNotAllowed

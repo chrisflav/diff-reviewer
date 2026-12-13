@@ -950,6 +950,8 @@ export interface StatsSync {
   resetAt: string | null;
   retryAt: string | null;
   reviewsKept: number;
+  /** Pull requests GitHub would not answer for, stepped past without their reviews. */
+  skipped?: { number: number; updatedAt: string }[];
 }
 
 export interface StatsRepo {
@@ -968,6 +970,8 @@ export interface ReviewStats {
   timeZone: string;
   /** Today's date in UTC, `YYYY-MM-DD`. */
   today: string;
+  /** Whether the workers keep the statistics: a GitHub token, and pages to read a pass. */
+  syncOn?: boolean;
   repos: StatsRepo[];
   note?: string;
 }

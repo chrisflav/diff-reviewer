@@ -941,6 +941,7 @@ function statsReply() {
     now: now.toISOString().replace(/\.\d+Z$/, "Z"),
     timeZone: "UTC",
     today,
+    syncOn: true,
     repos: [...repos.values()].map((r, i) => ({
       owner: r.owner,
       name: r.name,
@@ -961,6 +962,7 @@ function statsReply() {
               resetAt: null,
               retryAt: null,
               reviewsKept: 48213,
+              skipped: [],
             }
           : {
               syncedAt: null,
@@ -976,6 +978,7 @@ function statsReply() {
               resetAt: null,
               retryAt: hoursAgo(-0.5),
               reviewsKept: 5120,
+              skipped: [{ number: 21007, updatedAt: hoursAgo(24 * 90) }],
             },
     })),
   };

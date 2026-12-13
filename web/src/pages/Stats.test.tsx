@@ -57,6 +57,7 @@ describe("the charts", () => {
   it("draws a square for each day of the year", () => {
     const html = renderToStaticMarkup(<YearMap daily={daily} today="2026-12-13" />);
     expect(html.match(/class="day l/g)).toHaveLength(365);
-    expect(html).toContain("2026-12-12: 3 reviews");
+    expect(html).toContain("3 reviews in the last 365 days, on 1 day; the busiest, 2026-12-12");
+    expect(html).toContain("The days with reviews as a table");
   });
 });

@@ -163,9 +163,9 @@ structure Limits where
   /-- Seconds between the searches of a discovery rule without a picker; and between the attempts
       of one with a picker whose last went wrong. -/
   ruleSearchSeconds : Nat := 300
-  /-- Hours between the review statistics' walks of a repository's pull requests, once its
-      backfill is done (`DiffReviewer.StatsSync`). -/
-  statsSyncHours : Nat := 6
+  /-- Minutes between the review statistics' walks of a repository's pull requests, once its
+      backfill is done (`DiffReviewer.StatsSync`); a review posted asks for one at once. -/
+  statsSyncMinutes : Nat := 30
   /-- Pages of pull requests the statistics read through GraphQL in one pass, over all
       repositories; `0` keeps no statistics. -/
   statsPagesPerPass : Nat := 2
@@ -178,7 +178,7 @@ def Limits.inbox (l : Limits) (login : String) : InboxSync.Settings :=
 /-- How the review statistics are kept under `limits`: the least urgent of GraphQL's readers,
     pausing with three times `githubReserve` left. -/
 def Limits.stats (l : Limits) : StatsSync.Settings :=
-  { everySeconds := l.statsSyncHours * 3600, pagesPerPass := l.statsPagesPerPass
+  { everySeconds := l.statsSyncMinutes * 60, pagesPerPass := l.statsPagesPerPass
   , reserve := 3 * l.githubReserve }
 
 structure Services where
@@ -1323,6 +1323,8 @@ its review is posted")
 private def recordPosted (s : Services) (job : Job) (r : GitHub.PostedReview)
     (note : Option String) (event : Option Decision := none) : IO (Except PostError Job) := do
   s.log s!"posted the review of {job.owner}/{job.name}#{job.prNumber} (job {job.id}): {r.url}"
+  -- The statistics read what changed at the next pass, the review with it.
+  try Stats.syncSoon job.owner job.name catch e => s.log s!"statistics: {e}"
   let revision (j : Job) : Option (Author × String) := some (.github, postedRevision j r event)
   match ← Platform.updateJob job.id (revision := revision) fun j =>
       return { j with statusRaw := JobStatus.posted.toString, error := none

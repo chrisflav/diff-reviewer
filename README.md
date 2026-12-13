@@ -133,7 +133,7 @@ the GitHub requests calibration imports leave for discovery and posting, `--max-
 (default 2) the rubric proposals a person may ask for per repository, `--max-eval-jobs-per-day`
 (default 100) the [eval](#evaluation) reviews, judges and curators per repository, apart from
 calibration's, `--max-picker-jobs-per-day` (default 4) the [picker](#pickers) jobs per repository,
-`--stats-sync-hours` (default 6) the hours between the [review statistics](#review-statistics)'
+`--stats-sync-minutes` (default 30) the minutes between the [review statistics](#review-statistics)'
 reads of what changed, `--stats-pages-per-pass` (default 2; `0` keeps no statistics) the pages of
 50 pull requests they read a pass, and `--max-diff-bytes`
 (default 5242880) the largest diff the platform reads: the diff a job reviews, and each of the
@@ -2036,7 +2036,8 @@ page, and `GET /api/v1/stats`.
   as [the inbox](#the-inbox) has it: GitHub makes one of each reply, and on mathlib4 more than half
   of all reviews are such replies, so a discussion would count as many reviews as it has answers.
   Nor an empty one, commenting with no body and no comment. A review of one new comment counts: it
-  opened a thread. A pull request is counted once in a window however many times it was reviewed.
+  opened a thread. Only a review's first 10 comments are read: one of more, those 10 all replies,
+  is taken for replies too, though a new comment after them would make it a review. A pull request is counted once in a window however many times it was reviewed.
 - **The windows** are whole days in UTC: today from midnight, and the last 7, 30 and 365 days, each
   ending with today. Per repository and window: the operator's reviews and pull requests reviewed;
   everybody's, the reviews and the pull requests anyone reviewed; and the reviewers ranked by
@@ -2063,13 +2064,23 @@ page, and `GET /api/v1/stats`.
   widest window's start; mathlib4 has about 16 500 pull requests updated in a year, some 330 pages
   and about 10 000 points with the pull requests of more than 50 reviews, which at the default 2
   pages a pass (`--stats-pages-per-pass`, a pass every `--interval`, 60 seconds) is about 3 hours
-  and some 3100 points an hour. Then every `--stats-sync-hours` (6) a walk from the top down to the
-  newest `updatedAt` the last walk read: a review submitted or dismissed moves its pull request's
-  `updatedAt`, so that is what changed; on mathlib4, about 90 pull requests and 50 points. The
+  and some 3100 points an hour. Then every `--stats-sync-minutes` (30) a walk from the top down to
+  the newest `updatedAt` the last walk read — and at the next pass after the platform posts a
+  review, so that it is counted at once: a review submitted or dismissed moves its pull request's
+  `updatedAt`, so that is what changed; on mathlib4, about 8 pull requests, one page and 26 points,
+  some 50 points an hour. The walk stops at the first page whose oldest pull request was updated
+  before that `updatedAt`, not at it: another of the same second may follow. The
   walk's cursor is kept after each page, once every review of it is kept: a restart, a rate limit
   or a failure reads the page again, and nothing is lost or counted twice. A pull request updated
-  while a walk is under way moves above its cursor, and the next walk reads it. A cursor GitHub no
-  longer takes starts the walk again from the top.
+  while a walk is under way moves above its cursor, and the next walk reads it. A cursor GitHub
+  says, in its own words, it no longer takes ("does not appear to be a valid cursor") starts the
+  walk again from the top; the proxy's refusal never does.
+- **A page that keeps failing** — answered in part, or not answered — is read smaller after every
+  two failures in a row: 10 pull requests, until those pages have covered the one that failed;
+  then one; then that one without its reviews (`reviews` `0`), which steps past it. The pull
+  requests stepped past are kept in the sync's state (`skipped`, the latest 100) and the page names
+  them; their reviews are not counted. A refusal is not read smaller: it would be refused the
+  same.
 - **Within GitHub's limits.** The statistics are the least urgent of GraphQL's readers: they pause
   once fewer than three times `--github-reserve` points (1500) are left, by the `rateLimit` the
   query answers or GitHub's headers, until the limit resets, and say so. Any other failure is kept
@@ -2083,7 +2094,8 @@ page, and `GET /api/v1/stats`.
 
 **What kleis must allow.** Both `POST /graphql`, both read-only, with the variables named and
 nothing else: `owner` and `name` a registered repository, in lower case (as the inbox's queries);
-`pulls` `50`, `reviews` `50` and `cursor` `null` or a cursor GitHub gave for the first;
+`pulls` `50`, `10` or `1`, `reviews` `50` (or `0` with `pulls` `1`, stepping past a pull request)
+and `cursor` `null` or a cursor GitHub gave for the first;
 `number` a pull request, `reviews` `100` and `cursor` likewise for the second. The documents, as
 sent (`Stats.pullsQuery`, `Stats.reviewsQuery`):
 

@@ -957,6 +957,16 @@ structure StatsSyncRow where
   reset_at : Option String
   failures : Int
   retry_at : Option String
+  /-- Whether a walk is wanted before its period is up: after the platform posted a review. -/
+  due : Bool
+  /-- The smaller page the walk goes on with after failures of a page: `0` reads one pull request
+      without its reviews, to step past it; and how many pages of it are left before the full
+      size again. -/
+  page_size : Option Int
+  page_size_left : Int
+  /-- The pull requests stepped past so, a JSON array of `{"number", "updatedAt"}`, the latest
+      100. -/
+  skipped : Option String
   updated_at : String
   deriving Repr
 
@@ -1708,6 +1718,10 @@ def migration0022 : Db.Migration.Migration where
            ("reset_at", { type := .text, nullable := true }),
            ("failures", { type := .int, nullable := false }),
            ("retry_at", { type := .text, nullable := true }),
+           ("due", { type := .bool, nullable := false }),
+           ("page_size", { type := .int, nullable := true }),
+           ("page_size_left", { type := .int, nullable := false }),
+           ("skipped", { type := .text, nullable := true }),
            ("updated_at", { type := .text, nullable := false })],
         primaryKey := ["owner", "name"] }]
 

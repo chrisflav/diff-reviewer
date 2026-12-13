@@ -6,9 +6,9 @@ import {
   boardRows,
   counted,
   formatShare,
-  rankText,
   statsWindows,
   syncText,
+  tileRank,
   windowOf,
 } from "../stats";
 import { useLoad } from "../useLoad";
@@ -49,13 +49,12 @@ export function StatsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
         <p className="mute">No repository is registered.</p>
       ) : (
         <>
-          <div className="tabs" role="tablist" aria-label="Leaderboard window">
+          <div className="tabs" role="group" aria-label="Window of the leaderboards">
             {statsWindows.map((w) => (
               <button
                 key={w.id}
                 type="button"
-                role="tab"
-                aria-selected={win === w.id}
+                aria-pressed={win === w.id}
                 className={win === w.id ? "tab active" : "tab"}
                 onClick={() => set("window", w.id === "30d" ? null : w.id)}
               >
@@ -77,6 +76,7 @@ export function StatsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
             <RepoStats
               key={`${r.owner}/${r.name}`}
               repo={r}
+              syncOn={data.syncOn ?? true}
               login={data.login}
               today={data.today}
               win={win}
@@ -91,18 +91,20 @@ export function StatsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
 
 function RepoStats({
   repo,
+  syncOn,
   login,
   today,
   win,
   by,
 }: {
   repo: StatsRepo;
+  syncOn: boolean;
   login: string | null;
   today: string;
   win: StatsWindowId;
   by: RankBy;
 }) {
-  const sync = syncText(repo.sync);
+  const sync = syncText(repo.sync, syncOn);
   const w = windowOf(repo.windows, win);
   return (
     <section className="stats-repo">
@@ -119,11 +121,7 @@ function RepoStats({
               <dt>{label}</dt>
               <dd className="big">{counted(x.mine.reviews, "review", "reviews")}</dd>
               <dd>on {counted(x.mine.pulls, "pull request", "pull requests")}</dd>
-              <dd className="mute small-text">
-                {x.byReviews.me === null
-                  ? `of ${counted(x.total.reviews, "review", "reviews")}`
-                  : `${rankText(x.byReviews.me, x.total.reviewers)} · of ${counted(x.total.reviews, "review", "reviews")}`}
-              </dd>
+              <dd className="mute small-text">{tileRank(x, by)}</dd>
             </div>
           );
         })}

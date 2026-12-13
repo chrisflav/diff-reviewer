@@ -1,6 +1,6 @@
 import { useId, useState } from "react";
 import type { StatsDay } from "../api";
-import { counted, lastDays, yearWeeks } from "../stats";
+import { counted, lastDays, yearSummary, yearWeeks } from "../stats";
 
 const W = 720;
 const H = 160;
@@ -115,7 +115,10 @@ const GAP = 2;
 /** The operator's year, a square a day as GitHub draws one: darker, more reviews that day. */
 export function YearMap({ daily, today }: { daily: StatsDay[]; today: string }) {
   const weeks = yearWeeks(daily, today);
+  const busy = lastDays(daily, today, 365).filter((d) => d.reviews > 0);
+  const summary = yearSummary(daily, today);
   const titleId = useId();
+  const descId = useId();
   const [hover, setHover] = useState<{ date: string; reviews: number } | null>(null);
   const w = weeks.length * (CELL + GAP);
   const h = 7 * (CELL + GAP);
@@ -123,16 +126,15 @@ export function YearMap({ daily, today }: { daily: StatsDay[]; today: string }) 
     <figure className="stats-year">
       <div className="table-scroll">
         <svg viewBox={`0 0 ${w} ${h}`} width={w} height={h} className="year-map" role="img"
-          aria-labelledby={titleId} onMouseLeave={() => setHover(null)}>
+          aria-labelledby={titleId} aria-describedby={descId} onMouseLeave={() => setHover(null)}>
           <title id={titleId}>Your reviews per day over the last 365 days, a column a week</title>
+          <desc id={descId}>{summary}</desc>
           {weeks.map((week, x) =>
             week.map((d, yi) =>
               d === null ? null : (
                 <rect key={d.date} x={x * (CELL + GAP)} y={yi * (CELL + GAP)} width={CELL}
                   height={CELL} rx={2} className={`day l${d.level}`}
-                  onMouseEnter={() => setHover(d)}>
-                  <title>{`${d.date}: ${counted(d.reviews, "review", "reviews")}`}</title>
-                </rect>
+                  onMouseEnter={() => setHover(d)} />
               ),
             ),
           )}
@@ -147,6 +149,32 @@ export function YearMap({ daily, today }: { daily: StatsDay[]; today: string }) 
           </>
         )}
       </p>
+      <p className="small-text">{summary}</p>
+      {busy.length > 0 && (
+        <details className="chart-table">
+          <summary>The days with reviews as a table</summary>
+          <div className="table-scroll">
+            <table className="stats">
+              <thead>
+                <tr>
+                  <th scope="col">Day</th>
+                  <th scope="col">Your reviews</th>
+                  <th scope="col">Your pull requests</th>
+                </tr>
+              </thead>
+              <tbody>
+                {busy.map((d) => (
+                  <tr key={d.date}>
+                    <th scope="row" className="data">{d.date}</th>
+                    <td className="data">{d.reviews}</td>
+                    <td className="data">{d.pulls}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
     </figure>
   );
 }
