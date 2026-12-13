@@ -1756,9 +1756,11 @@ def agentSegments (path : String) : Option (List String) :=
     An eval review's agent names its pull request by `Workers.hiddenPr` (`0`), as its prompt does:
     that number is resolved to the pull request of the job the request names, which must be an eval
     review (`Eval.isEvalJob`) of `owner/name`; for any other job, or none, it is refused (`404`) as
-    a pull request with no such job is. Nothing else is looser: the job must still be active, and
-    a review of that pull request, and kleis still binds the path's number to the task's
-    (`task_issue`), which for an eval review is `0` too. Its real number is still taken, as for a
+    a pull request with no such job is. The job must still be active, and a review of that pull
+    request. One thing is looser: kleis binds the path's number to the task's (`task_issue`), which
+    for every eval review is `0`, so it no longer keeps an eval review's agent to its own pull
+    request's jobs, only to its repository's eval reviews. Naming another of them takes its job id,
+    which is random and never shown to another agent. Its real number is still taken, as for a
     task queued before numbers were withheld. Replies name the pull request as the request did. -/
 private def activeJob (owner name : String) (pr : Nat) (jobId : Option String) :
     IO (Except Reply (Job × Option (Fanout.SubRun × Nat))) := do

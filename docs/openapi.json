@@ -5564,7 +5564,7 @@
           },
           "body": {
             "type": "string",
-            "description": "The pull request's description, without its HTML comments; an eval review's without its links to the pull request itself either (its URLs, `owner/name#n` and `#n`, each replaced by `(this pull request)`)."
+            "description": "The pull request's description, without its HTML comments; an eval review's without its links to the pull request itself either (its URLs as a pull request and as an issue, on GitHub and in its API, `owner/name#n`, `PR#n`, `GH-n` and `#n`, each replaced by `(this pull request)`)."
           },
           "status": {
             "type": "string",

@@ -613,7 +613,7 @@ def calibrationJobsAreNeverPosted : Test := withTempDb do
     ++ check ((reviewPrompt.splitOn Workers.noLookingRule).length == 1)
       "a review's prompt does not"
     ++ check ((shownText.splitOn "# What you review from").length > 1)
-      "nor do its instructions"
+      "and its instructions say it too"
     ++ checkStatus asZero 404 "the withheld number names no job but an eval review"
     ++ check (human.all fun t => (prompt.splitOn t).length == 1)
       "the prompt says nothing of alice's"

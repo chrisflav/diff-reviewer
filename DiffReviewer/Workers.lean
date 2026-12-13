@@ -469,7 +469,12 @@ def calibrationNarrowing : List String := ["services: diff-reviewer"]
     pull request's head no longer reaches the commit (`isolated` is `false`, `isolationOf`), which
     orchestra would refuse to check out: that job runs on the default branch, from the diff. A
     rubric proposal is of the repository, and reads its default branch: none. Nor is there one for
-    a job that does not know its head yet, which is not queued. -/
+    a job that does not know its head yet, which is not queued.
+
+    An eval review's real number is in its `fetch_ref`: GitHub serves a fork's head only by that
+    ref. Orchestra fetches it on the daemon's side, into a repository apart from the task's, and the
+    task's tree holds it only until its commit is checked out (`Repo.buildCheckoutTree`), so the
+    agent never reads it. -/
 def checkoutFor (job : Job) : Option Orchestra.Checkout :=
   if job.kind? == some .proposal || job.kind? == some .curation then none else
   let past := job.kind? == some .calibration || job.kind? == some .judge
@@ -643,9 +648,10 @@ private def matchesAt (cs : Array Char) (i : Nat) (p : String) : Bool :=
   i + p.length ≤ cs.size && p.toList.zipIdx.all fun (c, k) => cs[i + k]! == c
 
 /-- `text` with every reference to pull request `pr` of `owner/name` replaced by `ownLinkText`:
-    its links on GitHub (`…/pull/<pr>` and `…/pulls/<pr>`, with whatever of the link follows),
-    `owner/name#<pr>` and a bare `#<pr>` — not `#<pr>` as the start of a longer number, nor as part
-    of a word or a link. The owner and name are matched in any case, as GitHub matches them. What an
+    its links on GitHub (`…/pull/<pr>`, `…/pulls/<pr>` and `…/issues/<pr>`, which GitHub redirects
+    to it, on the site and in its API, with whatever of the link follows), `owner/name#<pr>`,
+    `PR#<pr>`, `GH-<pr>` and a bare `#<pr>` — not as the start of a longer number, nor as part of a
+    word or a link. The owner and name are matched in any case, as GitHub matches them. What an
     eval review's agent reads of its pull request's title and description (`hiddenPr`): a
     description rarely names its own pull request, but where it does, it would say which it is. -/
 def withoutOwnLinks (owner name : String) (pr : Nat) (text : String) : String := Id.run do
@@ -653,9 +659,12 @@ def withoutOwnLinks (owner name : String) (pr : Nat) (text : String) : String :=
   let lower := cs.map Char.toLower
   let n := toString pr
   let slug := s!"{owner}/{name}".toLower
-  let links := ["https://www.", "http://www.", "https://", "http://", "www.", ""].flatMap fun pre =>
-    ["pull", "pulls"].map fun p => s!"{pre}github.com/{slug}/{p}/{n}"
-  let refs := [s!"{slug}#{n}", s!"#{n}"]
+  let sites := ["https://www.", "http://www.", "https://", "http://", "www.", ""].map
+    (· ++ s!"github.com/{slug}")
+  let apis := ["https://", "http://", ""].map (· ++ s!"api.github.com/repos/{slug}")
+  let links := (apis ++ sites).flatMap fun pre =>
+    ["pull", "pulls", "issues"].map fun p => s!"{pre}/{p}/{n}"
+  let refs := [s!"{slug}#{n}", s!"pr#{n}", s!"gh-{n}", s!"#{n}"]
   let digitAt (j : Nat) : Bool := (lower[j]?).any Char.isDigit
   let wordBefore (i : Nat) : Bool :=
     i > 0 && (lower[i - 1]?).any fun c => c.isAlphanum || "-_./&#".contains c

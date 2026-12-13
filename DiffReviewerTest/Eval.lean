@@ -602,17 +602,22 @@ def aFanoutUsesItsReservationOnce : Test := withTempDb do
     ++ checkEq again 9 "a second fan-out of 4, nothing left reserved: 4 more"
 
 /-- What an eval review's job says of its pull request: a title of its own and a description
-    that names the pull request, #13, four ways — and two others. -/
+    that names the pull request, #13, eight ways — and four others. -/
 private def ownTitle : String := "Generalise the widget lemma"
 
 private def ownBody : String :=
   "Generalises it.<!-- a comment -->\n\nSee https://github.com/Acme/Widgets/pull/13/files#diff-1, \
-[the PR](http://github.com/acme/widgets/pulls/13), acme/widgets#13 and #13. Not #130, \
-acme/widgets#12 or https://github.com/acme/widgets/pull/131."
+[the PR](http://github.com/acme/widgets/pulls/13), acme/widgets#13 and #13; \
+https://github.com/acme/widgets/issues/13. https://api.github.com/repos/acme/widgets/pulls/13, \
+PR#13 and GH-13. Not #130, acme/widgets#12, PR#130, GH-131 or \
+https://github.com/acme/widgets/pull/131."
 
 private def ownBodyShown : String :=
   "Generalises it.\n\nSee (this pull request), [the PR]((this pull request)), (this pull request) \
-and (this pull request). Not #130, acme/widgets#12 or https://github.com/acme/widgets/pull/131."
+and (this pull request); \
+(this pull request). (this pull request), (this pull request) \
+and (this pull request). Not #130, acme/widgets#12, PR#130, GH-131 or \
+https://github.com/acme/widgets/pull/131."
 
 /-- A frozen run of #13's sample whose review job has `ownTitle` and `ownBody`, queued: answers
     the review job's id. -/
