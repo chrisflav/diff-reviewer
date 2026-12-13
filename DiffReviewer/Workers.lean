@@ -232,6 +232,20 @@ def agentRef (job : Job) (scope : Option Scope) : String :=
   | some sc => sc.ref
   | none => job.id
 
+/-- The number an eval review's agent names its pull request by — in its prompt, its commands, the
+    task's `issue_number` and `agent show` — in place of the real one. An eval review is judged
+    against what a trusted reviewer wrote of that public pull request, and an agent that knew which
+    pull request it was could read that review. The agent CLI takes any whole number (0.2.0 on);
+    GitHub numbers no pull request `0`. The platform resolves it from the job a request names
+    (`X-Diff-Reviewer-Job`), which must be an eval review of that repository (`Server.activeJob`),
+    and kleis's binding of the pull request to the task's `task_issue` holds as it did: the task is
+    queued with this number too. -/
+def hiddenPr : Nat := 0
+
+/-- The number `job`'s agent names its pull request by: `hiddenPr` when `hidden` — an eval review
+    (`Eval.isEvalJob`) — its own otherwise. -/
+def shownPr (job : Job) (hidden : Bool) : Nat := if hidden then hiddenPr else job.prNumber
+
 /-- What the prompt of an incremental re-review adds to its second step: what it follows up, and
     that it reviews the changes since, without repeating what the earlier review said. -/
 private def incrementalNote (job : Job) (ref : String) : String :=
@@ -257,10 +271,10 @@ say in the summary which of its points the new commits resolve."
     its agent reviews from the platform's diff, reads files at the commit with `git show` where the
     clone has it, and is told to read no other ref. What was said of the pull request on GitHub,
     and GitHub itself, its token's narrowing (`calibrationNarrowing`) keeps from it. -/
-private def checkoutStep (job : Job) (ref : String) : String :=
+private def checkoutStep (job : Job) (ref : String) (hidden : Bool) : String :=
   let slug := s!"{job.owner}/{job.name}"
-  let diff := s!"`diff-reviewer agent diff {slug} {job.prNumber} --job {ref}` prints the diff \
-under review."
+  let diff := s!"`diff-reviewer agent diff {slug} {shownPr job hidden} --job {ref}` prints the \
+diff under review."
   let noGitHub := "Do not fetch anything, and do not use GitHub in any way, not even anonymously: \
 the pull request's later commits, reviews and comments must stay unread."
   if job.kind? == some .calibration then
@@ -279,9 +293,19 @@ history and nothing after it: read its files for the context of a changed file. 
     s!"2. The repository is checked out read-only in your working directory, at the head commit \
 it names (a detached `HEAD`): read the change in context. {diff}{incrementalNote job ref}"
 
-/-- The prompt's last line: who posts the review, which for a calibration job is nobody. -/
+/-- What every calibration job's prompt — an eval review's too — says of the pull request's
+    history: its review is scored, or judged, against what a trusted reviewer wrote of it, which an
+    agent that looked could read. The runners reach the public internet, so the prompt says it. -/
+def noLookingRule : String :=
+  "Do not look for existing reviews, comments or discussion of this pull request, on GitHub or \
+anywhere else, and do not try to find out which pull request it is: review it only from what the \
+platform gives you."
+
+/-- The prompt's last line: who posts the review, which for a calibration job is nobody, with the
+    rule against looking (`noLookingRule`) before it. -/
 private def postingLine (job : Job) : String :=
   if job.kind? == some .calibration then
+    noLookingRule ++ "\n\n" ++
     "Do not comment on, review or otherwise write to the pull request on GitHub: the review is \
 kept by the platform, and never posted."
   else
@@ -397,8 +421,9 @@ a `category`: one of the type's `categories`, or, when it lists none, a word or 
     prompt never disagrees with the job. A calibration job's differs only in how the commit is
     read (`checkoutStep`) and in who posts the review (`postingLine`), and says nothing of the
     review it is scored against. A sub-run's names it by `<job>.<key>`, and narrows the review to
-    its category (`reviewStep`). -/
-def prompt (job : Job) (scope : Option Scope := none) : String :=
+    its category (`reviewStep`). With `hidden`, an eval review's, it names the pull request by
+    `hiddenPr` alone. -/
+def prompt (job : Job) (scope : Option Scope := none) (hidden := false) : String :=
   if job.kind? == some .proposal then proposalPrompt job else
   if job.kind? == some .curation then curationPrompt job else
   if job.kind? == some .judge then judgePrompt job else
@@ -406,16 +431,20 @@ def prompt (job : Job) (scope : Option Scope := none) : String :=
   let ref := agentRef job scope
   let prTypeLine := if scope.isSome then "`prType` the type `agent show` names (null when it \
 names none)" else "`prType` the name of the type you picked (or null when there are no `prTypes`)"
-  s!"Review pull request #{job.prNumber} of {slug} for the diff-reviewer platform (job {ref}).
+  let pr := shownPr job hidden
+  let opening := if hidden then s!"Review a pull request of {slug} for the diff-reviewer \
+platform (job {ref}). Its number is withheld: the commands below name it `{pr}`."
+    else s!"Review pull request #{pr} of {slug} for the diff-reviewer platform (job {ref})."
+  s!"{opening}
 
-1. Run `diff-reviewer agent show {slug} {job.prNumber} --job {ref}`. It prints the pull \
+1. Run `diff-reviewer agent show {slug} {pr} --job {ref}`. It prints the pull \
 request — its head and base commits, title and description — and the instructions for the \
 review; follow them.
-{checkoutStep job ref}
+{checkoutStep job ref hidden}
 {reviewStep scope}
 4. Write the review as a JSON file `\{\"headSha\": …, \"prType\": …, \"review\": …}`, with \
 {prTypeLine}, and submit it with \
-`diff-reviewer agent submit {slug} {job.prNumber} <file> --job {ref}`. Fix what it reports and \
+`diff-reviewer agent submit {slug} {pr} <file> --job {ref}`. Fix what it reports and \
 submit again until it is accepted.
 
 A review may carry at most {maxInlineComments} inline comments; merge or drop the least \
@@ -454,8 +483,8 @@ def checkoutFor (job : Job) : Option Orchestra.Checkout :=
 def narrowingFor (job : Job) : List String :=
   if job.isReview then [] else calibrationNarrowing
 
-/-- The checkable sentence the run is held to. -/
-def goal (job : Job) : String :=
+/-- The checkable sentence the run is held to; with `hidden`, of `hiddenPr`. -/
+def goal (job : Job) (hidden := false) : String :=
   if job.kind? == some .proposal then
     s!"`diff-reviewer agent proposal submit {job.owner}/{job.name}` accepted a rubric proposal."
   else if job.kind? == some .curation then
@@ -463,8 +492,8 @@ def goal (job : Job) : String :=
   else if job.kind? == some .judge then
     s!"`diff-reviewer agent submit {job.owner}/{job.name} {job.prNumber}` accepted a judgement."
   else
-  s!"`diff-reviewer agent submit {job.owner}/{job.name} {job.prNumber}` accepted a review of the \
-pull request."
+  s!"`diff-reviewer agent submit {job.owner}/{job.name} {shownPr job hidden}` accepted a review \
+of the pull request."
 
 /-! ## The description as the agent reads it -/
 
@@ -599,6 +628,56 @@ def stripHtmlComments (body : String) : String := Id.run do
         lines := lines.push line
   while fence.isNone && lines.back? == some "" do lines := lines.pop
   return "\n".intercalate lines.toList
+
+/-- What stands for a reference to the pull request itself in what an eval review's agent reads
+    of it (`withoutOwnLinks`). -/
+def ownLinkText : String := "(this pull request)"
+
+/-- Whether `c` may continue a link past its pull request's number: a link to its files, one of
+    its comments or one of its commits names it as well. -/
+private def urlChar (c : Char) : Bool :=
+  c.isAlphanum || "-._~/?#&=%+:@!$*,;".contains c
+
+/-- Whether `p` is in `cs` at `i`. -/
+private def matchesAt (cs : Array Char) (i : Nat) (p : String) : Bool :=
+  i + p.length ≤ cs.size && p.toList.zipIdx.all fun (c, k) => cs[i + k]! == c
+
+/-- `text` with every reference to pull request `pr` of `owner/name` replaced by `ownLinkText`:
+    its links on GitHub (`…/pull/<pr>` and `…/pulls/<pr>`, with whatever of the link follows),
+    `owner/name#<pr>` and a bare `#<pr>` — not `#<pr>` as the start of a longer number, nor as part
+    of a word or a link. The owner and name are matched in any case, as GitHub matches them. What an
+    eval review's agent reads of its pull request's title and description (`hiddenPr`): a
+    description rarely names its own pull request, but where it does, it would say which it is. -/
+def withoutOwnLinks (owner name : String) (pr : Nat) (text : String) : String := Id.run do
+  let cs := text.toList.toArray
+  let lower := cs.map Char.toLower
+  let n := toString pr
+  let slug := s!"{owner}/{name}".toLower
+  let links := ["https://www.", "http://www.", "https://", "http://", "www.", ""].flatMap fun pre =>
+    ["pull", "pulls"].map fun p => s!"{pre}github.com/{slug}/{p}/{n}"
+  let refs := [s!"{slug}#{n}", s!"#{n}"]
+  let digitAt (j : Nat) : Bool := (lower[j]?).any Char.isDigit
+  let wordBefore (i : Nat) : Bool :=
+    i > 0 && (lower[i - 1]?).any fun c => c.isAlphanum || "-_./&#".contains c
+  let mut out : Array Char := #[]
+  let mut i := 0
+  -- Every pass moves on by a character at least, and tries a fixed number of patterns.
+  while i < cs.size do
+    if let some l := links.find? fun l => matchesAt lower i l && !digitAt (i + l.length) then
+      let mut j := i + l.length
+      while j < cs.size && urlChar cs[j]! do j := j + 1
+      -- Punctuation that ends a sentence ends the link.
+      while j > i + l.length && ".,;:!?".contains cs[j - 1]! do j := j - 1
+      out := out ++ ownLinkText.toList.toArray
+      i := j
+    else if let some r := refs.find? fun r =>
+        matchesAt lower i r && !digitAt (i + r.length) && !wordBefore i then
+      out := out ++ ownLinkText.toList.toArray
+      i := i + r.length
+    else
+      out := out.push cs[i]!
+      i := i + 1
+  return String.ofList out.toList
 
 /-- What the instructions say of checking a code suggestion. With `check` (the repository's
     `checkSuggestions`), to fetch the pull request's build once with `agent fetch-build` and wait
@@ -1500,12 +1579,14 @@ it to be fixed"
 def queueSubRuns (s : Services) (job : Job) : IO Unit := do
   let some orch := s.orchestraFor job | return
   let subs ← Fanout.current job.id
+  let hidden ← Eval.isEvalJob job
   for scope in ← scopesOf s job subs do
     let sub := scope.sub
     unless sub.status == "pending" do continue
     let req : Orchestra.QueueRequest :=
-      { prompt := prompt job (some scope), goal := goal job, upstream := s!"{job.owner}/{job.name}"
-      , issueNumber := some job.prNumber, externalId := sub.externalId
+      { prompt := prompt job (some scope) hidden, goal := goal job hidden
+      , upstream := s!"{job.owner}/{job.name}"
+      , issueNumber := some (shownPr job hidden), externalId := sub.externalId
       , kleisNarrow := narrowingFor job, checkout := checkoutFor job }
     match ← orch.queue req with
     | .error (.refused why) =>
@@ -1704,9 +1785,12 @@ default and {plan.categories.length} categories), more than {repo.slug}'s maxFan
           s.log s!"fanned job {job.id} out to {subs.size} sub-runs"
           queueSubRuns s j
         continue
+    -- An eval review's task names its pull request by `hiddenPr` alone (`prompt`).
+    let hidden ← Eval.isEvalJob job
     let req : Orchestra.QueueRequest :=
-      { prompt := prompt job, goal := goal job, upstream := s!"{job.owner}/{job.name}"
-      , issueNumber := if ofRepo then none else some job.prNumber
+      { prompt := prompt job none hidden, goal := goal job hidden
+      , upstream := s!"{job.owner}/{job.name}"
+      , issueNumber := if ofRepo then none else some (shownPr job hidden)
       , externalId := externalId job.id job.attempts
       , kleisNarrow := narrowingFor job, checkout := checkoutFor job }
     match ← orch.queue req with

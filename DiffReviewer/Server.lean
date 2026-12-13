@@ -1751,7 +1751,15 @@ def agentSegments (path : String) : Option (List String) :=
     a job asked for again by hand — is refused rather than let take over the newer one, and a run
     never shares its sample with another (`Calibration.createRun`). A job of another commit of the
     same pull request can still be named; closing that needs kleis to bind the header to a fact of
-    the task (its orchestra `external_id`), which it does not have. -/
+    the task (its orchestra `external_id`), which it does not have.
+
+    An eval review's agent names its pull request by `Workers.hiddenPr` (`0`), as its prompt does:
+    that number is resolved to the pull request of the job the request names, which must be an eval
+    review (`Eval.isEvalJob`) of `owner/name`; for any other job, or none, it is refused (`404`) as
+    a pull request with no such job is. Nothing else is looser: the job must still be active, and
+    a review of that pull request, and kleis still binds the path's number to the task's
+    (`task_issue`), which for an eval review is `0` too. Its real number is still taken, as for a
+    task queued before numbers were withheld. Replies name the pull request as the request did. -/
 private def activeJob (owner name : String) (pr : Nat) (jobId : Option String) :
     IO (Except Reply (Job × Option (Fanout.SubRun × Nat))) := do
   let some ref := jobId
@@ -1763,12 +1771,20 @@ the prompt gives it)" .badRequest)
     | [i, k, n] => (i, some k, n.toNat?.getD 0)
     | i :: k :: _ => (i, some k, 0)
     | _ => (ref, none, 1)
-  let active := (← Platform.jobsOfPull owner.toLower name.toLower pr).filter fun j =>
+  let notRun : Except Reply (Job × Option (Fanout.SubRun × Nat)) :=
+    .error (Reply.error s!"job {id} is not a review of {owner}/{name}#{pr} being run" .notFound)
+  -- The withheld number names the pull request of the eval review named, and of nothing else.
+  let real ← if pr != Workers.hiddenPr then pure (some pr) else do
+    match ← Platform.findJob id with
+    | some j =>
+      let ours := j.owner == owner.toLower && j.name == name.toLower
+      pure (if ours && (← Eval.isEvalJob j) then some j.prNumber else none)
+    | none => pure none
+  let some real := real | return notRun
+  let active := (← Platform.jobsOfPull owner.toLower name.toLower real).filter fun j =>
     (j.status? == some .queued || j.status? == some .running) &&
       (j.isReview || j.kind? == some .calibration || j.kind? == some .judge)
-  let some j := active.find? (·.id == id)
-    | return .error (Reply.error s!"job {id} is not a review of {owner}/{name}#{pr} being run"
-        .notFound)
+  let some j := active.find? (·.id == id) | return notRun
   -- Made later, to the second: two jobs made in one second are both answered. Only a review is
   -- superseded by a newer review of its commit, within its lineage: a person's agent run
   -- (`runFor`) of a draft at this head neither supersedes the platform's own review of it nor is
@@ -1904,15 +1920,22 @@ structure RunRubric where
   references : List Reference := []
   onRequest  : Bool := false
 
+/-- What `agent show` answers of `job`. With `hidden`, an eval review's (`Workers.hiddenPr`): the
+    pull request's number is the withheld one, and its title and description say nothing of which
+    it is (`Workers.withoutOwnLinks`). -/
 private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
-    (examples : Array Style.Example) (checkSuggestions := false) (run : RunRubric := {}) : Json :=
+    (examples : Array Style.Example) (checkSuggestions := false) (run : RunRubric := {})
+    (hidden := false) : Json :=
   let doc := rubric.rubric
-  .mkObj [("jobId", job.id), ("owner", job.owner), ("name", job.name), ("prNumber", job.prNumber),
+  let own (text : String) : String :=
+    if hidden then Workers.withoutOwnLinks job.owner job.name job.prNumber text else text
+  .mkObj [("jobId", job.id), ("owner", job.owner), ("name", job.name),
+          ("prNumber", Workers.shownPr job hidden),
           ("headSha", (job.headSha.map Json.str).getD .null),
           ("baseSha", (job.baseSha.map Json.str).getD .null),
-          ("headRepo", (job.headRepo.map Json.str).getD .null),
-          ("title", job.title.getD ""),
-          ("body", Workers.stripHtmlComments (job.prBody.getD "")),
+          ("headRepo", (if hidden then none else job.headRepo).map Json.str |>.getD .null),
+          ("title", own (job.title.getD "")),
+          ("body", own (Workers.stripHtmlComments (job.prBody.getD ""))),
           ("status", job.statusRaw),
           ("instructions",
             Workers.instructionsFor doc rubric.styleNotes checkSuggestions run.extra),
@@ -1924,9 +1947,11 @@ private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
 /-- What a run of `job` is given of the rubric beyond the default rubric (`RunRubric`): a sub-run,
     its concern and the references it and the type point to; a run of a fixed type `fixed`, the
     type's concerns and their references; a run of no type, every concern and every reference a
-    type points to. `ref` is what its agent names the job by. -/
+    type points to. `ref` is what its agent names the job by, and `hidden` whether it names the pull
+    request by `Workers.hiddenPr`. -/
 private def runRubric (st : State) (job : Job) (doc : Option Rubric)
-    (scope : Option Workers.Scope) (fixed : Option String) (ref : String) : RunRubric :=
+    (scope : Option Workers.Scope) (fixed : Option String) (ref : String) (hidden := false) :
+    RunRubric :=
   match doc with
   | none => {}
   | some d =>
@@ -1937,7 +1962,8 @@ private def runRubric (st : State) (job : Job) (doc : Option Rubric)
       | none => (d.concernsMarkdown fixed, fixed, (d.concernsFor fixed).map Prod.fst)
     let references := d.referencesFor prType concerns
     let refs := if references.isEmpty then "" else
-      Workers.referencesInstructions s!"{job.owner}/{job.name}" job.prNumber ref onRequest
+      Workers.referencesInstructions s!"{job.owner}/{job.name}" (Workers.shownPr job hidden) ref
+        onRequest
     let concernsMd := if concernsMd.isEmpty then "" else "\n\n" ++ concernsMd
     { extra := concernsMd ++ refs, references, onRequest }
 
@@ -2018,9 +2044,16 @@ private def agentShow (st : State) (job : Job) (named : Option (Fanout.SubRun ×
         |>.find? (·.sub.id == s.id)).map fun sc => { sc with ref := s.agentIdFor n })
     | none => pure none
   let fixed := fixedType repo rubric.rubric
-  let run := runRubric st job rubric.rubric scope fixed ((scope.map (·.ref)).getD job.id)
+  -- An eval review is told nothing of which pull request it is (`Workers.hiddenPr`).
+  let hidden ← Eval.isEvalJob job
+  let run := runRubric st job rubric.rubric scope fixed ((scope.map (·.ref)).getD job.id) hidden
+  -- A calibration job, an eval review's too, is scored against what a trusted reviewer wrote of
+  -- its pull request: its instructions say not to look, as its prompt does, before the style
+  -- notes, which end them.
+  let run := if job.kind? != some .calibration then run else
+    { run with extra := run.extra ++ s!"\n\n# What you review from\n\n{Workers.noLookingRule}" }
   let answer (j : Job) :=
-    let a := agentJobJson j rubric examples repo.checkSuggestions run
+    let a := agentJobJson j rubric examples repo.checkSuggestions run hidden
     match scope, fixed with
     | some sc, _ => withScope a j sc
     | none, some t =>
