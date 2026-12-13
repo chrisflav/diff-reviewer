@@ -11,6 +11,7 @@ import DiffReviewer.InboxSync
 import DiffReviewer.Interdiff
 import DiffReviewer.Notes
 import DiffReviewer.Runs
+import DiffReviewer.Checks
 
 open Lean (Json)
 open Std.Net
@@ -617,8 +618,15 @@ private def jobJson (job : Job) (subs : Array Fanout.SubRun) (runs : Array Job) 
 /-- `job` as `GET /api/v1/jobs/{id}` answers it, with whether its run is an eval run
     (`evalRun`): a review of one, or a judge. -/
 private def oneJobJson (job : Job) : IO Json := do
-  let j ← jobJson job (← Fanout.current job.id) (← Runs.runsOf job.id)
+  let runs ← Runs.runsOf job.id
+  let j ← jobJson job (← Fanout.current job.id) runs
+  -- What its agent's build and suggestion checks came to, and each agent run's (`Checks`).
+  let checkSuggestions := (← Platform.findRepo job.owner job.name).any (·.checkSuggestions)
+  let shown ← (runs.extract 0 Runs.maxRunsShown).mapM fun r => do
+    return (Runs.runJson r).setObjVal! "checks" (← Checks.jobJson r checkSuggestions)
   return j.setObjVal! "evalRun" (job.kind? == some .judge || (← Eval.isEvalJob job))
+    |>.setObjVal! "checks" (← Checks.jobJson job checkSuggestions)
+    |>.setObjVal! "agentRuns" (.arr shown)
 
 /-- A review a person starts without the agent (`"agent": false`): the pull request is read from
     GitHub, which must have it open, at `headSha` when that is named; the review job of its head
@@ -1716,6 +1724,7 @@ def agentRoutes : Array (String × Array String) :=
     ("repos/{owner}/{name}/pulls/{pr}/diff",   #["get"]),
     ("repos/{owner}/{name}/pulls/{pr}/review", #["post"]),
     ("repos/{owner}/{name}/pulls/{pr}/references/{reference}", #["get"]),
+    ("repos/{owner}/{name}/pulls/{pr}/outcomes", #["post"]),
     ("repos/{owner}/{name}/proposals/{jobId}", #["get", "post"])]
 
 /-- The segments of an `/api/agent/v1/…` path, checked as `apiSegments` checks them. -/
@@ -1974,6 +1983,23 @@ private def judgeShow (st : State) (job : Job) : IO Reply := do
     | .ok j => return .json (answer.setObjVal! "status" j.statusRaw)
     | .error _ => return .error "not found" .notFound
 
+/-- `job`, a review, with the repository of its pull request's head branch, which `agent show`
+    names (`headRepo`) for `agent fetch-build --repo`: read from GitHub where the job has none — a
+    job queued before the platform kept it (`0017`), or a run of a job written before — and kept
+    on the job and the job it is a run of (`Platform.setHeadRepo`). Where GitHub cannot be read,
+    the job as it is. -/
+private def withHeadRepo (st : State) (job : Job) : IO Job := do
+  unless job.isReview && job.headRepo.isNone do return job
+  let some gh := st.services.github | return job
+  match ← gh.getPull job.owner job.name job.prNumber with
+  | .ok p =>
+    if p.headRepo.isEmpty then return job
+    discard <| Platform.setHeadRepo job.id p.headRepo
+    return { job with headRepo := some p.headRepo }
+  | .error e =>
+    st.services.log s!"reading the head repository of job {job.id}: {e.message}"
+    return job
+
 /-- The first read of a queued job is the run starting: it moves to `running`; so does a sub-run,
     and its job with it. The examples of the repository's review style leave out every sample of
     the job's pull request (`Style.examplesFor`). A sub-run is shown the rubric its job fanned out
@@ -1981,6 +2007,7 @@ private def judgeShow (st : State) (job : Job) : IO Reply := do
 private def agentShow (st : State) (job : Job) (named : Option (Fanout.SubRun × Nat)) :
     IO Reply := do
   if job.kind? == some .judge then return ← judgeShow st job
+  let job ← withHeadRepo st job
   let rubric ← match ← jobRubric st job with
     | .ok r => pure r
     | .error reply => return reply
@@ -2319,6 +2346,24 @@ private def agentReference (st : State) (job : Job) (name : String) : IO Reply :
   return { status := .ok, body := (head ++ x.text ++ "\n").toUTF8
          , contentType := "text/markdown; charset=utf-8" }
 
+/-- A report of `agent fetch-build` or `agent try-suggestion` (`DiffReviewer.Outcome`), kept with
+    the review job the agent runs, and its sub-run (`Checks.record`): for the operator, on the
+    job's page. The command prints nothing of the answer. -/
+private def agentOutcome (job : Job) (sub : Option (Fanout.SubRun × Nat)) (body : String) :
+    IO Reply := do
+  unless job.isReview do
+    return .error s!"job {job.id} is a {job.kindRaw.getD "review"} job; only a review's checks \
+are reported" .notFound
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let report ← match Outcome.Report.ofJson j with
+    | .ok r => pure r
+    | .error e => return .error e .badRequest
+  match ← Checks.record job.id (sub.map (·.1.key)) report with
+  | .ok () => return .json (.mkObj [("jobId", job.id), ("recorded", true)]) .created
+  | .error why => return .error why .tooManyRequests
+
 private def agentRoute (st : State) (r : Req) : IO Reply := do
   -- A rubric proposal's routes take the proposals' agent token, and every other the agent token.
   let proposalRoute := match agentSegments r.path with
@@ -2347,12 +2392,14 @@ private def agentRoute (st : State) (r : Req) : IO Reply := do
   | ["repos", o, n, "pulls", pr, "review"], .post => pull o n pr (agentSubmit st · · r.body)
   | ["repos", o, n, "pulls", pr, "references", x], .get =>
     pull o n pr fun job _ => agentReference st job x
+  | ["repos", o, n, "pulls", pr, "outcomes"], .post => pull o n pr (agentOutcome · · r.body)
   | ["repos", o, n, "proposals", id], .get => proposal o n id (agentProposalShow st)
   | ["repos", o, n, "proposals", id], .post =>
     proposal o n id (agentProposalSubmit st · · r.body)
   | ["repos", _, _, "pulls", _], _ | ["repos", _, _, "pulls", _, "diff"], _
   | ["repos", _, _, "pulls", _, "review"], _ | ["repos", _, _, "proposals", _], _
-  | ["repos", _, _, "pulls", _, "references", _], _ =>
+  | ["repos", _, _, "pulls", _, "references", _], _
+  | ["repos", _, _, "pulls", _, "outcomes"], _ =>
     return .error "method not allowed" .methodNotAllowed
   | _, _ => return .error "not found" .notFound
 

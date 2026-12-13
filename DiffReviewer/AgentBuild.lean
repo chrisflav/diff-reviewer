@@ -28,6 +28,13 @@ request's to steer, so:
 reads the fork container only for a repository other than `leanprover-community/mathlib4`, and
 the checkout's origin is not the fork. Without it, the cache tool picks the repository itself.
 
+Left out, it is the head repository the last `agent show` named (`JobContext`).
+
+Before the fetch, a probe in the same sandbox looks at whether the hosts the fetch needs resolve and
+answer HTTPS (`probeScript`), and a sandbox that does not start is told from bubblewrap's own exit.
+What it finds is not printed: with the class of the outcome (`FetchOutcome`) and the fetch's last
+lines it is reported to the platform for the operator (`reportOutcome`), never shown to the agent.
+
 What it installed is recorded in `~/.cache/diff-reviewer/fetch-build.json`, outside the
 sandbox's reach. `agent cleanup` deletes the build (`.lake/build`, `.lake/packages`), the scratch
 directory and the toolchain the fetch installed, never a path outside the checkout and `$HOME`,
@@ -121,31 +128,89 @@ def countOleans (dir : System.FilePath) : IO Nat := do
     "-name", "*.olean", "-printf", "x"] }
   return o.stdout.length
 
-private def cannot (msg : String) : IO UInt32 := do
+/-- What a fetch came to: its exit code — 0 when the build is there, 1 when the fetch failed, 2
+    when it cannot be run here — its error class (`Outcome.errorClasses`), and what the operator
+    is shown of it (`Outcome.boundLines`): never printed, so the agent reads nothing of it but what
+    it was told anyway. -/
+structure FetchOutcome where
+  code : UInt32
+  errorClass : String
+  lines : List String := []
+  deriving Repr, BEq
+
+/-- Say on standard error that the build cannot be fetched, and why, and answer it as an outcome
+    of class `cls`, with `extra` lines for the operator alone. -/
+private def cannot (cls msg : String) (extra : List String := []) : IO FetchOutcome := do
   IO.eprintln s!"cannot fetch the build: {msg}; check no suggestion, and mark each \"Untested.\""
-  return 2
+  return { code := 2, errorClass := cls, lines := Outcome.boundLines (msg.splitOn "\n" ++ extra) }
+
+/-- The hosts the probe before `lake exe cache get` tries: GitHub, which Lake clones the pull
+    request's dependencies from, and the Mathlib caches, the one Mathlib reads now and the one it
+    read before. -/
+def probeHosts : List String :=
+  ["github.com", "cache.mathlib.org", "lakecache.blob.core.windows.net"]
+
+/-- What the probe runs in the fetch's sandbox: for each of `hosts`, whether it resolves (where
+    `getent` is there) and whether HTTPS reaches it (where `curl` is), one line each, at most 5 s a
+    host. It exits 0 whatever it finds: another exit is bubblewrap's, which did not start. -/
+def probeScript (hosts : List String) : String :=
+  "probe() {
+  h=$1
+  if command -v getent >/dev/null 2>&1 && ! getent hosts \"$h\" >/dev/null 2>&1; then
+    echo \"probe: $h does not resolve\"; return
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    c=$(curl -sS -o /dev/null -m 5 -w '%{http_code}' \"https://$h/\" 2>&1); r=$?
+    if [ $r -eq 0 ]; then echo \"probe: $h answers HTTPS ($c)\"
+    else echo \"probe: $h unreachable (curl exit $r): $c\"; fi
+  else echo \"probe: $h resolves; no curl to try HTTPS\"; fi
+}
+" ++ String.join (hosts.map (s!"probe {·}\n")) ++ "exit 0\n"
+
+/-- The error class of a `lake exe cache get` that failed, from what the probe before it found
+    (`probe`) and what it said (`said`): `dns` where a host does not resolve, `network` where one
+    cannot be reached, `no-sandbox` where bubblewrap did not start it, `cache-get-failed`
+    otherwise. -/
+def failureClass (probe : List String) (said : String) : String :=
+  let has (t s : String) : Bool := (t.splitOn s).length > 1
+  if said.startsWith "bwrap:" || has said "\nbwrap:" then "no-sandbox"
+  else if probe.any (has · "does not resolve") || has said "Could not resolve host" ||
+    has said "Temporary failure in name resolution" then "dns"
+  else if probe.any (has · "unreachable") || has said "Failed to connect" ||
+    has said "Connection refused" || has said "Network is unreachable" then "network"
+  else "cache-get-failed"
+
+/-- The lines the operator is shown of a fetch: the probe's first, then the last of the output. -/
+def reportLines (probe : List String) (said : String) : List String :=
+  let probe := Outcome.boundLines (probe.take 5)
+  let out := Outcome.lastLinesOf said
+  let room := Outcome.maxLines - probe.length
+  probe ++ out.drop (out.length - room)
 
 /-- Install the toolchain the Lake project `root` (a real path) pins, with elan's home `elan`,
     and run `lake exe cache get` there in the sandbox, for at most `timeoutSecs`, keeping what it
-    fetched under `home`. Answers 0 when the build is there, 1 when the fetch failed, 2 when it
-    cannot be run here. `outerEnv` adds to the environment the sandbox is started from, which it
-    never sees: for the tests. -/
+    fetched under `home`. Before the fetch, the probe (`probeScript`) looks in the same sandbox
+    at whether the network reaches the hosts the fetch needs, for the operator. Answers the
+    outcome: its code 0 when the build is there, 1 when the fetch failed, 2 when it cannot be run
+    here. `outerEnv` adds to the environment the sandbox is started from, which it never sees: for
+    the tests. -/
 def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
     (timeoutSecs : Nat := 1200) (outerEnv : Array (String × Option String) := #[]) :
-    IO UInt32 := do
+    IO FetchOutcome := do
   let deadline := (← IO.monoMsNow) + timeoutSecs * 1000
   if let some r := repo then
-    unless repoSlugOk r do return ← cannot s!"'{r}' is not a repository's owner/name"
-  let some bwrap ← findBwrap | return ← cannot "bubblewrap (bwrap) is not installed"
+    unless repoSlugOk r do return ← cannot "setup" s!"'{r}' is not a repository's owner/name"
+  let some bwrap ← findBwrap | return ← cannot "no-sandbox" "bubblewrap (bwrap) is not installed"
   let name ← match ← pinnedToolchainName root with
     | .ok n => pure n
-    | .error e => return ← cannot e
+    | .error e => return ← cannot "toolchain" e
   unless toolchainOriginOk name do
-    return ← cannot s!"the toolchain {name} is not of {", ".intercalate allowedOrigins}"
+    return ← cannot "toolchain" s!"the toolchain {name} is not of \
+{", ".intercalate allowedOrigins}"
   let lake := root / ".lake"
   if ← lake.pathExists then
     unless (← IO.FS.realPath lake) == lake do
-      return ← cannot s!"{lake} links out of the checkout"
+      return ← cannot "setup" s!"{lake} links out of the checkout"
   else IO.FS.createDirAll lake
   let (stateFile, scratchHome, cache) := fetchDirs home
   -- What an earlier fetch of this task installed stays recorded as installed.
@@ -165,15 +230,17 @@ def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
   unless ← (dir / "bin" / "lean").pathExists do
     IO.eprintln s!"installing the toolchain {name}"
     let left := (deadline - (← IO.monoMsNow)) / 1000
-    if left == 0 then return ← cannot "no time is left to install the toolchain"
+    if left == 0 then return ← cannot "timeout" "no time is left to install the toolchain"
     IO.FS.createDirAll home
     let install : IO.Process.SpawnArgs :=
       { cmd := "timeout", args := #[toString left, "elan", "toolchain", "install", "--", name]
         cwd := some home }
     let o ← try IO.Process.output install
-      catch e => return ← cannot s!"elan did not run: {e}"
+      catch e => return ← cannot "toolchain" s!"elan did not run: {e}"
     unless o.exitCode == 0 && (← (dir / "bin" / "lean").pathExists) do
-      return ← cannot s!"elan could not install {name}: {lastLines (o.stderr ++ o.stdout) 10}"
+      let cls := if o.exitCode == 124 then "timeout"
+        else failureClass [] (o.stderr ++ o.stdout) |>.replace "cache-get-failed" "toolchain"
+      return ← cannot cls s!"elan could not install {name}: {lastLines (o.stderr ++ o.stdout) 10}"
   let toolchain ← IO.FS.realPath dir
   IO.FS.createDirAll scratchHome
   IO.FS.createDirAll cache
@@ -181,35 +248,64 @@ def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
   let cache ← IO.FS.realPath cache
   let env := fetchEnv toolchain scratchHome cache
   let sandbox := fetchSandbox toolchain root scratchHome cache env (← procMode bwrap)
+  -- The probe, in the fetch's own sandbox, for a quarter of the time left at most. Nothing of it
+  -- is printed.
+  let probeMs := min 30000 ((deadline - (← IO.monoMsNow)) / 4)
+  let probeCmd := #["/bin/sh", "-c", probeScript probeHosts]
+  let probed ← try runBounded bwrap sandbox.args probeCmd probeMs outerEnv
+    catch e => return ← cannot "no-sandbox" s!"bwrap did not run: {e}"
+  let probe ← match probed with
+    | none => pure ["probe: out of time"]
+    | some o =>
+      if o.exitCode != 0 then
+        -- bubblewrap's own failure, the sandbox never started: the fetch would not either.
+        IO.eprintln s!"cannot fetch the build: the sandbox did not start: \
+{lastLines (o.stderr ++ o.stdout) 10}; check no suggestion, and mark each \"Untested.\""
+        return { code := 2, errorClass := "no-sandbox"
+                 lines := reportLines [] (o.stderr ++ "\n" ++ o.stdout) }
+      pure (Outcome.lastLinesOf o.stdout)
   let cmd := fetchCommand toolchain repo
   IO.eprintln s!"running `{" ".intercalate (cmd.toList.drop 1 |>.cons "lake")}` in {root}, \
 in a sandbox, for at most {(deadline - (← IO.monoMsNow)) / 1000} s"
   let start ← IO.monoMsNow
   let out ← try runBounded bwrap sandbox.args cmd (deadline - start) outerEnv
-    catch e => return ← cannot s!"bwrap did not run: {e}"
+    catch e => return ← cannot "no-sandbox" s!"bwrap did not run: {e}" probe
   let secs := ((← IO.monoMsNow) - start) / 1000
   let some out := out | do
     IO.eprintln s!"`lake exe cache get` ran out of time ({timeoutSecs} s); check no suggestion, \
 and mark each \"Untested.\""
-    return 1
+    return { code := 1, errorClass := "timeout", lines := probe }
   let oleans ← countOleans (root / ".lake" / "build" / "lib" / "lean")
+  let said := out.stdout ++ "\n" ++ out.stderr
   if out.exitCode == 0 && oleans > 0 then
-    IO.eprintln (lastLines (out.stdout ++ "\n" ++ out.stderr) 10)
+    IO.eprintln (lastLines said 10)
     IO.println s!"fetched the build of {root} in {secs} s: {oleans} object files, toolchain \
 {name}, cache of {repo.getD "the repository the cache tool picked"}"
-    return 0
+    return { code := 0, errorClass := "ok", lines := probe }
   IO.eprintln s!"`lake exe cache get` failed (exit {out.exitCode}, {oleans} object files of \
-the project's own) after {secs} s:\n{lastLines (out.stdout ++ "\n" ++ out.stderr) 30}\n\
+the project's own) after {secs} s:\n{lastLines said 30}\n\
 check no suggestion, and mark each \"Untested.\""
-  return 1
+  let cls := if out.exitCode == 0 then "no-oleans" else failureClass probe said
+  return { code := 1, errorClass := cls, lines := reportLines probe said }
 
 /-- `agent fetch-build`: `fetchBuildIn` the Lake project holding the working directory, with
-    `$HOME` and elan's home. -/
+    `$HOME` and elan's home, of the head repository `repo` — or, left out, the one `agent show`
+    named (`JobContext`). Its outcome is reported for the job `agent show` showed
+    (`reportOutcome`), quietly. -/
 def fetchBuild (repo : Option String) (timeoutSecs : Nat := 1200) : IO UInt32 := do
-  let some home ← IO.getEnv "HOME" | return ← cannot "HOME is not set"
-  let some root ← findLakeRoot (← IO.FS.realPath (← IO.currentDir))
-    | return ← cannot "the working directory is in no Lake project"
-  fetchBuildIn root home (← elanHome) repo timeoutSecs
+  let start ← IO.monoMsNow
+  let repo ← match repo with
+    | some r => pure (some r)
+    | none => pure ((← readJobContext).bind (·.headRepo))
+  let outcome ← do
+    let some home ← IO.getEnv "HOME" | cannot "setup" "HOME is not set"
+    let some root ← findLakeRoot (← IO.FS.realPath (← IO.currentDir))
+      | cannot "setup" "the working directory is in no Lake project"
+    fetchBuildIn root home (← elanHome) repo timeoutSecs
+  reportOutcome { kind := .fetchBuild, exitCode := outcome.code.toNat
+                  durationMs := (← IO.monoMsNow) - start, errorClass := some outcome.errorClass
+                  lines := outcome.lines }
+  return outcome.code
 
 /-- What may be deleted of `target`, whose parent really is `parentReal`: the path itself, as it
     lies in that real parent, when it is strictly inside one of `allowed` (real paths) and names a

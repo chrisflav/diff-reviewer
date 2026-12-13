@@ -37,6 +37,7 @@ import {
   withoutSummary,
 } from "../agentRuns";
 import { NoteCard, NoteForm, NotesPanel, RunPanel } from "../components/AgentPanel";
+import { ChecksFacts } from "../components/Checks";
 import { ActionResults, ApprovePanel } from "../components/PostActionsPanel";
 import { CommentList } from "../components/CommentList";
 import { LabelChips, PullRef } from "../components/PullRef";
@@ -725,6 +726,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
         <dd className="data">{job.attempts}</dd>
         <dt>Queue entry</dt>
         <dd className="data">{job.queueEntry ?? "—"}</dd>
+        {job.checks != null && <ChecksFacts checks={job.checks} />}
         <dt>Updated</dt>
         <dd className="data">{job.updatedAt}</dd>
       </dl>

@@ -453,6 +453,8 @@ export interface Job {
   postActions?: PostActionRun[];
   /** Picked actions this build does not read: kept, never run (API 1.8.0). */
   invalidPostActions?: InvalidPostAction[];
+  /** On `GET /jobs/{id}`: what its agent reported of its build and checks (API 1.12.0). */
+  checks?: SuggestionChecks | null;
 }
 
 /**
@@ -496,6 +498,38 @@ export interface PostActionRun extends PostAction {
 }
 
 /** An agent run of a job, as the job lists it (API 1.7.0). */
+/**
+ * A fetch of the pull request's build by `agent fetch-build`, as its agent reported it (API
+ * 1.12.0). `lines` are the pull request's to write: shown as text, never as markup.
+ */
+export interface BuildOutcome {
+  /** The fan-out sub-run whose agent fetched it, by key; null for the job's own. */
+  subRun: string | null;
+  /** 0 when the build is there, 1 when the fetch failed, 2 when it could not be run. */
+  exitCode: number;
+  durationMs: number;
+  /** `ok`, `setup`, `no-sandbox`, `toolchain`, `dns`, `network`, `timeout`, `cache-get-failed`,
+   * `no-oleans`, or one a newer agent sent. */
+  errorClass: string | null;
+  /** The last lines of its output, and what the probe before it found of the network. */
+  lines: string[];
+  at: string;
+}
+
+/**
+ * What a review's agent reported of its build and of its suggestion checks (API 1.12.0): why a
+ * suggestion is "Untested.". Null where there is nothing to say: no agent ran the job, or its
+ * repository does not check suggestions and nothing was reported.
+ */
+export interface SuggestionChecks {
+  /** The last fetch of the job, and of each sub-run that fetched; empty when none was reported. */
+  builds: BuildOutcome[];
+  /** Runs of `agent try-suggestion` that compiled, failed, or could not check (exit 2). */
+  compiled: number;
+  failed: number;
+  couldNotCheck: number;
+}
+
 export interface AgentRun {
   id: string;
   /** `pending`, `queued`, `running`, `draft` until merged, `merged`; or `failed`, `stale`. */
@@ -506,6 +540,8 @@ export interface AgentRun {
   queueEntry: string | null;
   createdAt: string;
   updatedAt: string;
+  /** What its agent reported of its build and checks (API 1.12.0). */
+  checks?: SuggestionChecks | null;
 }
 
 /**

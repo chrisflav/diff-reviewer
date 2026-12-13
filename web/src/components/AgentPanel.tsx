@@ -11,6 +11,7 @@ import {
   runStateLabel,
 } from "../agentRuns";
 import type { AgentNote, Job, NoteAnchorInput, NoteInput, NoteScope } from "../api";
+import { checksSummary } from "../checks";
 
 /** The most runs listed; the job carries at most 20. */
 const RUNS_SHOWN = 5;
@@ -53,6 +54,9 @@ export function RunPanel({
               <span className="mute small-text">
                 {runStateLabel(r.status)}, {r.updatedAt}
               </span>
+              {r.checks != null && (
+                <span className="mute small-text"> · {checksSummary(r.checks)}</span>
+              )}
               {r.error !== null && (r.status === "failed" || r.status === "stale") && (
                 <span className="error small-text">
                   {" "}

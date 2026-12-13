@@ -202,12 +202,45 @@ page shows the `message` beside the comment, for the person approving it.
 **Checking suggestions** is a repository's setting, `checkSuggestions`, off by default
 (`PUT /api/v1/repos/{owner}/{name}` with `"checkSuggestions": true`, or the settings page). Off,
 the agent's instructions only ask it to mark "Untested." a suggestion it cannot be confident
-compiles. On, they ask it to fetch the pull request's build once with `agent fetch-build`
-(checking nothing, every suggestion "Untested.", when that fails), to check each code suggestion
-with `agent try-suggestion`, to build nothing else, to mark "Untested." one the command could not
-check, and to run `agent cleanup` as its last step, after `agent submit`. `agent show` names the
-pull request's head repository, `headRepo` (`owner/name` in lower case, `null` when GitHub did not
-name one), which the agent passes to `agent fetch-build --repo`.
+compiles. On, they ask it to fetch the pull request's build once with `agent fetch-build`, to
+wait for it to finish and read its exit code before any check and before submitting, then to
+check every code suggestion with `agent try-suggestion` (checking nothing when the fetch failed),
+to build nothing else, to mark "Untested." only a suggestion whose `try-suggestion` exited 2, or
+every one when the fetch failed, and to run `agent cleanup` as its last step, after `agent
+submit`. `agent show` names the pull request's head repository, `headRepo` (`owner/name` in lower
+case, `null` when GitHub did not name one), which the agent passes to `agent fetch-build --repo`.
+A job learns it from GitHub when it is queued; one that has none at `agent show` — queued by a
+build from before the platform kept it, or a run of a job written before — reads it from GitHub
+then, and it is kept on the job and on the job it is a run of (without a new version), as it is
+when a person opens a review of a head whose draft has none.
+
+**What the checks came to** is reported to the platform: `agent fetch-build` and `agent
+try-suggestion`, once done, send a small outcome to `POST
+/api/agent/v1/repos/{owner}/{name}/pulls/{pr}/outcomes`, for the job `agent show` last showed
+(which it keeps, with its `headRepo`, in `~/.cache/diff-reviewer/job.json`; `fetch-build` without
+`--repo` takes the head repository from there). `fetch-build` sends its exit code, duration, an
+error class — `ok`, `setup`, `no-sandbox`, `toolchain`, `dns`, `network`, `timeout`,
+`cache-get-failed` or `no-oleans` — and its last lines; `try-suggestion` its exit code and
+duration. The report is sent quietly, within 15 s: the agent is shown nothing of it, and any
+failure — no job shown, a platform from before (`404`), a proxy that does not route it — is
+ignored. The route is bound to the job like the other agent routes, so kleis must route it to an
+operation of the `reviewer` spec, as it does `…/review`. The platform keeps the reports per job
+(`check_outcome`, at most 400) and answers them on `GET /api/v1/jobs/{id}` as `checks`, for the
+job and for each of its agent runs: the job's page says "Build: fetched in 4m12s", "Build:
+failed: dns, after 38s" (with the lines under "What it said") or "Build: not run", and
+"Suggestions checked: 3 compiled, 1 failed, 1 could not check" — why a suggestion is "Untested.".
+A sub-run of a fan-out has a line of its own, `Build (<key>)`. Only a review that an agent ran on a
+repository that checks suggestions, or one with reports, shows them.
+
+Before `lake exe cache get`, `fetch-build` probes the network from inside its own sandbox, for the
+operator alone: whether `github.com` (which Lake clones the pull request's dependencies from) and
+the Mathlib caches (`cache.mathlib.org`, `lakecache.blob.core.windows.net`) resolve (`getent`) and
+answer HTTPS (`curl`, 5 s each), within a quarter of the time left and 30 s at most. A sandbox
+that does not start is told from bubblewrap's exit, and its stderr reported (`no-sandbox`); a failed
+fetch is `dns` or `network` when the probe or the cache tool's output says a host does not resolve
+or cannot be reached. The lines are the pull request's code's to write: both sides keep the last 15,
+each cut to 240 characters, without escape sequences, control characters or bidirectional
+overrides, and the page shows them as text.
 
 `agent fetch-build [--repo <owner/name>] [--timeout <s>]`, run in the checkout, gives
 `try-suggestion` a build: the Mathlib cache CI made of the pull request's head. Mathlib's cache
@@ -1772,7 +1805,11 @@ suggestions: applied as GitHub applies them; tried in the sandbox, where the pul
 reads no variable of the agent's environment, no network, no process of the agent's through
 `/proc` and nothing of its `$HOME`, writes nothing of the checkout and is stopped in time (skipped
 without `bwrap`), builds and toolchains linked out of the checkout refused, the output cut;
-checking them a setting, off by default; and a short one shown on the job, not to the agent —
+checking them a setting, off by default; a short one shown on the job, not to the agent; the
+fetch's and each check's outcome reported for the job `agent show` showed, kept and shown on the
+job and its runs as `checks`, its lines as text, a report that is not one refused, a failed fetch
+classed by its probe; and a run's head repository learnt from GitHub when it is queued or shown,
+the job it is a run of with it —
 evaluation: the pre-filter's verdicts and ranks, a judgement checked comment by comment, recall
 counting a partial half overall and by category and severity, flips between two judgements, the
 leak check; the curator queued through the proposals' client, narrowed, reading its candidates and

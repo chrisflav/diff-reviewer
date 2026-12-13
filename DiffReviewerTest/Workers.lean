@@ -690,12 +690,20 @@ def checkSuggestionsIsASetting : Test := withTempDb do
     ++ check (says onShown "diff-reviewer agent try-suggestion") "on, they name it"
     ++ check (says onShown "diff-reviewer agent fetch-build --repo <headRepo>")
       "and fetch the build first, from the head repository"
-    ++ check (says onShown "When it fails (exit 1 or 2), check nothing")
+    ++ check (says onShown "When it failed (exit 1 or 2), check nothing")
       "and check nothing when the fetch fails"
     ++ check (says onShown "Build nothing else (no `lake build`") "and build nothing else"
     ++ check (says onShown "run it in the\n  background (the Bash tool's `run_in_background`)")
       "the fetch in the background, past the Bash tool's time limit"
-    ++ check (says onShown "with the Bash tool's timeout at its maximum (600000 ms)")
+    ++ check (says onShown "Then wait for it\n  to finish and read its exit code. Run no \
+`agent try-suggestion` before that, and never submit\n  while it is still running.")
+      "wait for the fetch's exit code before any check, and before submitting"
+    ++ check (says onShown "When it exited 0, run `diff-reviewer agent try-suggestion")
+      "check once the fetch succeeded"
+    ++ check (says onShown "on every code suggestion") "every one"
+    ++ check (says onShown "says \"Untested.\" only when its `try-suggestion` exited 2, or when\n  \
+`fetch-build` failed; never otherwise.") "and \"Untested.\" only for what could not be checked"
+    ++ check (says onShown "with the Bash tool's timeout at its\n  maximum (600000 ms)")
       "each check under it"
     ++ check (says onShown "run `diff-reviewer agent cleanup` in the checkout\n  as your last step")
       "and clean up at the end"
@@ -704,7 +712,7 @@ def checkSuggestionsIsASetting : Test := withTempDb do
       "off, neither is named"
     ++ check ((bodyJson onShown).getObjVal? "headRepo" matches .ok .null)
       "a head repository GitHub did not name is null"
-    ++ check (says onShown "as when the build\n  lacks a module the pull request adds")
+    ++ check (says onShown "as when the build lacks a module the pull request adds")
       "and say that a build without the pull request's modules cannot check"
     ++ checkEq (Workers.instructionsFor none "") (Workers.instructionsWith false)
       "the default is off"

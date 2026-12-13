@@ -1,0 +1,41 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { SuggestionChecks } from "../api";
+import { ChecksFacts } from "./Checks";
+
+const facts = (c: SuggestionChecks) =>
+  renderToStaticMarkup(
+    <dl>
+      <ChecksFacts checks={c} />
+    </dl>,
+  );
+
+describe("ChecksFacts", () => {
+  it("shows a failed fetch with its lines as text", () => {
+    const html = facts({
+      builds: [
+        {
+          subRun: null,
+          exitCode: 1,
+          durationMs: 38000,
+          errorClass: "dns",
+          lines: ["probe: github.com does not resolve", "<img src=x onerror=alert(1)>"],
+          at: "",
+        },
+      ],
+      compiled: 0,
+      failed: 0,
+      couldNotCheck: 0,
+    });
+    expect(html).toContain("<dt>Build</dt><dd>failed: dns, after 38s");
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).not.toContain("<img");
+    expect(html).toContain("<dt>Suggestions checked</dt><dd>none</dd>");
+  });
+
+  it("shows a build not run", () => {
+    const html = facts({ builds: [], compiled: 0, failed: 0, couldNotCheck: 2 });
+    expect(html).toContain("<dt>Build</dt><dd>not run</dd>");
+    expect(html).toContain("0 compiled, 0 failed, 2 could not check");
+  });
+});

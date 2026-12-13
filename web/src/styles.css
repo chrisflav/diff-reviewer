@@ -2157,3 +2157,10 @@ pre.sent {
   width: 100%;
   max-width: 80ch;
 }
+
+.build-lines pre {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  max-height: 16em;
+  overflow: auto;
+}
