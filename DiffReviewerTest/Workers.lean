@@ -740,6 +740,9 @@ when it gives none.\n  Give no reason of your own.")
       "a claim is checked in the code before it is made"
     ++ check (says offShown "Keep a suggestion's range as small as the change")
       "and a suggestion's range kept to the lines that change"
+    ++ check (says offShown "Every finding is an inline comment, on the lines it is about." &&
+        says offShown "goes on the nearest changed line of the same file")
+      "every finding is an inline comment, one outside the diff on the nearest changed line"
 
 /-- A suggestion is applied as GitHub applies it: the range replaced, an empty one deleting it,
     the file's last newline kept. -/

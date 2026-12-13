@@ -843,7 +843,7 @@ finding only what you have confirmed; what you could not confirm, ask as a quest
   \"prType\": \"<the name of the pull request type you picked, or null>\",
   \"review\": {
     \"decision\": \"comment\",
-    \"body\": \"The summary: what matters most, in a few sentences.\",
+    \"body\": \"The summary: remarks about the whole pull request, in a few sentences.\",
     \"comments\": [
       {\"file\": \"path/in/repo.lean\", \"start_line\": 10, \"end_line\": 12,
        \"body\": \"Why this is a problem, and what to do instead.\",
@@ -866,6 +866,14 @@ finding only what you have confirmed; what you could not confirm, ask as a quest
 - `decision` is `comment`, `approve` or `request_changes`.
 - A comment's lines are line numbers of the file at the head commit (the right-hand side of the
   diff), and must lie in a hunk of the diff.
+- Every finding is an inline comment, on the lines it is about. The summary (`body`) states no
+  finding of its own: only remarks about the pull request as a whole (that it should be split,
+  that a different approach would change most of it, its title or description) and which inline
+  comment matters most. A finding about lines the diff does not show (an unchanged docstring, a
+  declaration elsewhere in the file, something that should be added next to another
+  declaration) goes on the nearest changed line of the same file, saying which line or
+  declaration it is about; only what concerns a file the pull request does not change at all
+  goes in the summary.
 - `suggestion`, when given, is posted as a GitHub suggestion, which replaces the whole range
   `start_line`..`end_line` (the one line, when they are equal) with its text. So it must
   reproduce every line of that range exactly as the new file should read, the lines it leaves
