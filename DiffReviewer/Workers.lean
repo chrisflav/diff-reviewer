@@ -610,15 +610,19 @@ def checkingInstructions (check : Bool) : String :=
 "- Check every code suggestion before you submit it. First, once, in the checkout:
   `diff-reviewer agent fetch-build --repo <headRepo>`, with the `headRepo` `agent show` printed
   (leave `--repo` out when it is null). It installs the pull request's toolchain and downloads the
-  build CI made of its head, in a sandbox, and may take up to 20 minutes. When it fails (exit 1
-  or 2), check nothing: every code suggestion's `body` says \"Untested.\". Otherwise check each
-  with `diff-reviewer agent try-suggestion <file> --start <n> --end <m> --suggestion <file>`,
-  which elaborates the file with lines `n`..`m` replaced by the suggestion, in a sandbox, against
-  that build, and prints the errors. Build nothing else (no `lake build`, no
-  `lake exe cache get`): when it exits 2 (no build, no sandbox, out of time, or the file has
-  errors without the suggestion too, as when the build lacks a module the pull request adds or
-  changes), it could not check, and the suggestion's `body` says \"Untested.\". A suggestion
-  that fails (exit 1), you fix or drop.
+  build CI made of its head, in a sandbox, and may take up to 20 minutes: run it in the
+  background (the Bash tool's `run_in_background`), never in the foreground, where the tool's
+  time limit would kill it, and wait for it to finish before you check anything; read the diff
+  meanwhile. When it fails (exit 1 or 2), check nothing: every code suggestion's `body` says
+  \"Untested.\". Otherwise check each with
+  `diff-reviewer agent try-suggestion <file> --start <n> --end <m> --suggestion <file>`, adding
+  `--timeout 240`, with the Bash tool's timeout at its maximum (600000 ms): it elaborates the
+  file with lines `n`..`m` replaced by the suggestion, in a sandbox, against that build, and
+  prints the errors.
+  Build nothing else (no `lake build`, no `lake exe cache get`): when it exits 2 (no build, no
+  sandbox, out of time, or the file has errors without the suggestion too, as when the build
+  lacks a module the pull request adds or changes), it could not check, and the suggestion's
+  `body` says \"Untested.\". A suggestion that fails (exit 1), you fix or drop.
 - After `agent submit` has accepted the review, run `diff-reviewer agent cleanup` in the checkout
   as your last step, whether `agent fetch-build` succeeded or not: it deletes the build, the cache
   and the toolchain the fetch downloaded.
@@ -786,10 +790,12 @@ def scopesOf (s : Services) (job : Job) (subs : Array Fanout.SubRun) (next := tr
 
 /-! ## Pull request metadata and diffs -/
 
-private def setPull (job : Job) (p : GitHub.Pull) : Job :=
+/-- What `job` learns of its pull request `p`: its head, base, title and description where it
+    has none, and its head repository as GitHub names it now — none where it names none. -/
+def setPull (job : Job) (p : GitHub.Pull) : Job :=
   { job with headSha := job.headSha <|> some p.headSha, baseSha := job.baseSha <|> some p.baseSha
              title := job.title <|> some p.title, prBody := job.prBody <|> some p.body
-             headRepo := if p.headRepo.isEmpty then job.headRepo else some p.headRepo }
+             headRepo := if p.headRepo.isEmpty then none else some p.headRepo }
 
 /-- Record `p`'s labels on `job`, as they are now: whenever the platform reads a pull request, its
     jobs' labels follow it. Never a GitHub request of its own, and no write when `job` as read

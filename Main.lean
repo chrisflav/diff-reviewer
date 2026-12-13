@@ -64,12 +64,15 @@ USAGE:
 
   diff-reviewer agent fetch-build [--repo <owner/name>] [--timeout <s>]
       In the checkout: install the toolchain its lean-toolchain names (with
-      elan, outside the sandbox, once the name is checked), then run
+      elan, outside the sandbox, only a bare version or one of leanprover/lean4,
+      leanprover/lean4-pr-releases and leanprover/lean4-nightly), then run
       `lake exe cache get [--repo=<owner/name>]` in a bubblewrap sandbox with
       the network, the checkout read-only but for its .lake, a scratch HOME
       and MATHLIB_CACHE_DIR under ~/.cache/diff-reviewer/fetch-build, and no
       environment but PATH, HOME, ELAN_HOME, MATHLIB_CACHE_DIR and LANG (no
-      proxy: it goes direct), for at most --timeout seconds (1200). --repo is
+      proxy: it goes direct), the install and the fetch together for at most
+      --timeout seconds (1200); what the sandbox started is killed with it. Long:
+      an agent runs it in the background. --repo is
       the pull request's head repository (`headRepo` of `agent show`). Exits
       0 with a build, 1 when the fetch failed, 2 when it cannot be run here.
 

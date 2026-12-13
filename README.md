@@ -215,9 +215,12 @@ tool reads the `forks` container, where CI puts the build of a fork's head, only
 other than `leanprover-community/mathlib4`, and the checkout's origin is not the fork: hence
 `--repo`. The pull request steers both steps, so:
 
-- the toolchain its `lean-toolchain` names is installed by the image's elan, outside the sandbox,
-  and only when the name is a toolchain's (`leanprover/lean4:v4.31.0`, letters, digits and
-  `.-_+:/`, no `..`); one installed already is used as it is;
+- the toolchain its `lean-toolchain` names is installed by the image's elan, outside the sandbox
+  (`elan toolchain install -- <name>`, run in `$HOME`), and only when the name is a toolchain's
+  (letters, digits and `.-_+:/`, no `..`) of Lean's own: a bare version (`v4.31.0`), or one of
+  `leanprover/lean4`, `leanprover/lean4-pr-releases` or `leanprover/lean4-nightly` — never
+  another GitHub repository's release, which elan would download and run. One installed already
+  is used as it is;
 - `lake exe cache get [--repo=<owner/name>]`, which elaborates the pull request's
   `lakefile.lean` and runs its `Cache` tool, runs in the bubblewrap sandbox below, but with the
   network (`--share-net`), the checkout read-only except its `.lake`, and writable only that `.lake`,
@@ -228,8 +231,19 @@ other than `leanprover-community/mathlib4`, and the checkout's origin is not the
   of kleis's, no token. It reaches the network directly — a runner pod has direct public egress
   — trusting the system's CA bundle: `/etc/ssl` and `/etc/ca-certificates` are bound read-only,
   with `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf`;
-- a `.lake` that links out of the checkout is refused; the fetch is killed after `--timeout`
-  seconds (1200), and the elan install after 900.
+- a `.lake` that links out of the checkout is refused; the elan install and the fetch together
+  have `--timeout` seconds (1200), the install killed with what is left.
+
+The fetch takes minutes — the toolchain, then about 0.5 GB to download and 7 GB to unpack — and
+an agent's Bash tool kills a foreground command after 2 minutes (10 at most), so the instructions
+have the agent run it in the background (`run_in_background`) and wait for it; each
+`try-suggestion` runs in the foreground with `--timeout 240` and the tool's 10-minute limit, which
+two runs of `lean` stay within. One deadline for the whole fetch, rather than a shorter
+foreground one or a resumable fetch: a background command is not cut short, and a fetch cut short
+is better begun again than continued from a `.lake` its own sandbox wrote.
+
+What `fetch-build` prints — `lake exe cache get`'s last lines — is the pull request's code's to
+write, like what `try-suggestion` prints: text for the agent to read, never instructions.
 
 It exits 0 when the build is there (`lake exe cache get` succeeded and the project's
 `.lake/build/lib/lean` holds object files), 1 when the fetch failed, and 2 when it cannot be run:
@@ -237,10 +251,13 @@ no Lake project, no toolchain's name, elan failing, no `bwrap`, a bad `--repo`. 
 is recorded in `~/.cache/diff-reviewer/fetch-build.json`, which the sandbox cannot write.
 `agent submit` reminds the agent of `agent cleanup` while that file is there.
 
-`agent cleanup`, run in the checkout, deletes `.lake/build`, `.lake/packages`,
-`~/.cache/diff-reviewer/fetch-build/`, the record, and the toolchain the fetch installed (never one
-it found installed). Each path is taken as its parent really is, and deleted only when that lies
-strictly inside the checkout or `$HOME`; `rm -rf` deletes a link as a link and follows none.
+`agent cleanup`, run in the checkout, first kills what is left in the user namespaces of the
+fetch's sandboxes, which the record names (a fetch killed before it could), then deletes
+`.lake/build`, `.lake/packages`, `~/.cache/diff-reviewer/fetch-build/`, the record, and the
+toolchain the fetch installed (never one it found installed). Each path is taken as its parent
+really is, and deleted only when that lies strictly inside the checkout — for `.lake/build` and
+`.lake/packages`, and only through a `.lake` that is no link — or `$HOME`, for the rest; `rm -rf`
+deletes a link as a link and follows none.
 
 `agent try-suggestion <file> --start <n> --end <m> --suggestion <file | -> [--timeout <s>]`
 writes `<file>` with lines `n`..`m` replaced by the suggestion to a scratch directory and
@@ -270,7 +287,15 @@ and the file is the pull request author's, so `lean` runs only in a bubblewrap (
   operator names in `DIFF_REVIEWER_LEAN_CACHE_ROOTS` (`:`-separated absolute paths; `/lean-cache`,
   orchestra's shared cache, when unset), and any other is refused, naming it. A `lean-toolchain`
   that links out of the checkout or is no toolchain's name is refused too;
-- killed after `--timeout` seconds (300), and with the command (`--die-with-parent`);
+- killed after `--timeout` seconds (300), and with the command (`--die-with-parent`). Without a
+  pid namespace of its own (the read-only `/proc` above) nothing takes a detached child with it,
+  so every sandbox — `try-suggestion`'s and `fetch-build`'s — starts its command only past a gate
+  (a shell reading a FIFO bound at `/.dr-gate`) that diff-reviewer opens once it has recorded the
+  sandbox's user namespace; when the sandbox ends, exited or killed for the time, every process
+  left in that namespace, or in one made under it (by `lsns`'s parents), is killed, again until
+  none is left: a process cannot leave its user namespace but for one under it. With a `/proc` of
+  its own the sandbox makes no namespace either (`--disable-userns`, which the read-only `/proc`
+  refuses). Its output is read for 2 seconds at most after that;
 - what it says kept to 64 KiB per stream, read as it comes and the rest discarded (`… (truncated)`),
   with no control character but newline and tab.
 

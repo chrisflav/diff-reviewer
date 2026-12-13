@@ -650,8 +650,13 @@ def theHeadRepoIsShown : Test := withTempDb do
   Workers.queuePending svc
   let shown ← routeAgent st (agentReq .get "")
   let jobs ← Platform.jobsOfPull "acme" "widgets" 7
+  let known : Job :=
+    { id := "j", owner := "acme", name := "widgets", prNumber := 7
+      headRepo := some "someone/widgets", createdAt := "", updatedAt := "" }
   return checkEq (field shown "headRepo") (some "someone/widgets") "agent show's headRepo"
     ++ checkEq (jobs.map (·.headRepo)) #[some "someone/widgets"] "kept on the job"
+    ++ checkEq (Workers.setPull known pull7).headRepo none
+      "none once GitHub names none (a deleted fork)"
 
 /-- `checkSuggestions` is a setting, off by default: only on do the agent's instructions name
     `agent try-suggestion`; off, they ask for "Untested." on what the agent cannot be confident
@@ -685,9 +690,13 @@ def checkSuggestionsIsASetting : Test := withTempDb do
     ++ check (says onShown "diff-reviewer agent try-suggestion") "on, they name it"
     ++ check (says onShown "diff-reviewer agent fetch-build --repo <headRepo>")
       "and fetch the build first, from the head repository"
-    ++ check (says onShown "When it fails (exit 1\n  or 2), check nothing")
+    ++ check (says onShown "When it fails (exit 1 or 2), check nothing")
       "and check nothing when the fetch fails"
     ++ check (says onShown "Build nothing else (no `lake build`") "and build nothing else"
+    ++ check (says onShown "run it in the\n  background (the Bash tool's `run_in_background`)")
+      "the fetch in the background, past the Bash tool's time limit"
+    ++ check (says onShown "with the Bash tool's timeout at its maximum (600000 ms)")
+      "each check under it"
     ++ check (says onShown "run `diff-reviewer agent cleanup` in the checkout\n  as your last step")
       "and clean up at the end"
     ++ check (!says onShown "Do not download a cache") "the cache is no longer forbidden"
@@ -695,7 +704,7 @@ def checkSuggestionsIsASetting : Test := withTempDb do
       "off, neither is named"
     ++ check ((bodyJson onShown).getObjVal? "headRepo" matches .ok .null)
       "a head repository GitHub did not name is null"
-    ++ check (says onShown "as when the build lacks a module the pull request adds")
+    ++ check (says onShown "as when the build\n  lacks a module the pull request adds")
       "and say that a build without the pull request's modules cannot check"
     ++ checkEq (Workers.instructionsFor none "") (Workers.instructionsWith false)
       "the default is off"

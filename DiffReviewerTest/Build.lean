@@ -128,9 +128,12 @@ cat > {dir / "stdin"}\necho ran\n"
     let argv ← IO.FS.readFile (dir / "argv")
     let stdin ← IO.FS.readBinFile (dir / "stdin")
     return check (out.any (·.stdout == "ran\n")) s!"the fake ran: {out.map (·.stdout)}"
-      ++ checkEq argv "--args\n0\n--\nlake\nexe\ncache\nget\n" "its command line"
-      ++ checkEq stdin.toList (Agent.nulSeparated args).toList
-        "its options, on its standard input"
+      ++ check (argv.startsWith "--args\n0\n--\n/bin/sh\n-c\nread _ < /.dr-gate; exec \"$@\"\n\
+dr-sandbox-gate-" && argv.endsWith "\nlake\nexe\ncache\nget\n" &&
+          (argv.splitOn "planted").length == 1) s!"its command line, behind the gate: {argv}"
+      ++ check ((Agent.nulSeparated args).toList.isPrefixOf stdin.toList &&
+          (String.fromUTF8! stdin |>.splitOn "/.dr-gate").length > 1)
+        "its options, and the gate's, on its standard input"
       ++ checkEq (Agent.nulSeparated #["a", "b"]).toList [97, 0, 98, 0] "each ended by a NUL"
   finally IO.FS.removeDirAll dir
 
@@ -204,8 +207,10 @@ def cleanupKeepsAToolchainItFound : Test := do
   let targets := Agent.cleanupTargets "/task/work" home "/task/home/.elan" (some state)
   let bad := Agent.cleanupTargets "/task/work" home "/task/home/.elan"
     (some { state with toolchain := "../..", installedToolchain := true })
-  return check (!targets.any (isUnder · "/task/home/.elan")) "not installed by the fetch"
-    ++ check (!bad.any (isUnder · "/task/home/.elan")) "a state naming no toolchain"
+  return check (!targets.any (isUnder ·.1 "/task/home/.elan")) "not installed by the fetch"
+    ++ check (!bad.any (isUnder ·.1 "/task/home/.elan")) "a state naming no toolchain"
+    ++ checkEq (targets.filter (·.2) |>.map (·.1.toString)) ["/task/work/.lake/build",
+        "/task/work/.lake/packages"] "only the build is the checkout's"
 where isUnder (p d : System.FilePath) := Agent.isUnder p d
 
 /-- Every queue request of the reviews' client names the node, unless it names its own; without
@@ -285,6 +290,19 @@ def theFetchSandboxRuns : Test := do
   let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
   fetchSandboxRuns .fresh
 
+/-- A Lake project in `base/work`, of the repository's toolchain, whose `cache` executable is
+    `main`, the contents of `Cache.lean`. -/
+private def toyProject (base : System.FilePath) (main : String) : IO System.FilePath := do
+  let root := base / "work"
+  IO.FS.createDirAll root
+  IO.FS.writeFile (root / "lean-toolchain") (← IO.FS.readFile "lean-toolchain")
+  IO.FS.writeFile (root / "lakefile.lean")
+    "import Lake\nopen Lake DSL\n\npackage smoke\n\nlean_exe cache where\n  root := `Cache\n"
+  IO.FS.writeFile (root / "lake-manifest.json") "{\"version\": \"1.1.0\", \"packagesDir\": \
+\".lake/packages\", \"packages\": [], \"name\": \"smoke\", \"lakeDir\": \".lake\"}\n"
+  IO.FS.writeFile (root / "Cache.lean") main
+  return root
+
 /-- `agent fetch-build` end to end, on a project whose `cache` executable writes the environment
     it was run with into its build: started from an environment holding the proxy, its token and
     kleis's CA bundle, the pull request's code sees none of them. Skipped without `bwrap`. -/
@@ -292,14 +310,7 @@ def theFetchSeesNoProxy : Test := do
   let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
   let base ← IO.FS.realPath =<< IO.FS.createTempDir
   try
-    let root := base / "work"
-    IO.FS.createDirAll root
-    IO.FS.writeFile (root / "lean-toolchain") (← IO.FS.readFile "lean-toolchain")
-    IO.FS.writeFile (root / "lakefile.lean")
-      "import Lake\nopen Lake DSL\n\npackage smoke\n\nlean_exe cache where\n  root := `Cache\n"
-    IO.FS.writeFile (root / "lake-manifest.json") "{\"version\": \"1.1.0\", \"packagesDir\": \
-\".lake/packages\", \"packages\": [], \"name\": \"smoke\", \"lakeDir\": \".lake\"}\n"
-    IO.FS.writeFile (root / "Cache.lean") "def main (args : List String) : IO Unit := do
+    let root ← toyProject base "def main (args : List String) : IO Unit := do
   let env ← IO.Process.output { cmd := \"env\" }
   IO.FS.createDirAll \".lake/build/lib/lean\"
   IO.FS.writeFile \".lake/build/lib/lean/Env.olean\" (toString args ++ \"\\n\" ++ env.stdout)
@@ -346,6 +357,114 @@ else echo ptrace-denied no-python; fi; cat /proc/{pid}/cmdline | tr -d '\\0'; ec
     victim.kill
     let _ ← victim.wait
 
+/-- Whether a process whose command line holds `marker` is running. -/
+private def running (marker : String) : IO Bool := do
+  let o ← IO.Process.output { cmd := "pgrep", args := #["-f", "--", marker] }
+  return o.exitCode == 0
+
+/-- A unique `sleep` argument, to find a detached child by. -/
+private def marker : IO String := do
+  return s!"{← IO.rand 100 999}.{← IO.rand 100000 999999}"
+
+/-- Lean code that starts a detached `sleep m`, which holds the output open, and another in a
+    user namespace of its own, where it can make one, and returns. -/
+private def detached (m : String) : String :=
+  s!"show IO Unit from do\n  let _ ← IO.Process.spawn \{ cmd := \"sh\", args := #[\"-c\", \
+\"sleep {m} & unshare -U sleep {m} &\"] }"
+
+private def outOfTime : Except String Agent.TryOutcome → Bool
+  | .ok (.cannot w) => (w.splitOn "out of time").length > 1
+  | _ => false
+
+/-- What a sandbox starts dies with it, detached or not, in either `ProcMode`: a suggestion's
+    `#eval` and a fetch's `cache` executable that leave a detached `sleep` behind — and then end,
+    or run out of time — return in time, and leave no process behind. Skipped without `bwrap`. -/
+def nothingOutlivesTheSandbox : Test := do
+  let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+  let before ← Agent.procModeRef.get
+  let mut out := #[]
+  try
+    for mode in [Agent.ProcMode.fresh, .host] do
+      Agent.procModeRef.set (some mode)
+      let base ← IO.FS.realPath =<< IO.FS.createTempDir
+      try
+        -- try-suggestion: the suggestion ends, then one that runs out of time.
+        let dir := base / "s"
+        IO.FS.createDirAll (dir / ".lake" / "build" / "lib" / "lean")
+        IO.FS.writeFile (dir / "lakefile.toml") "name = \"a\"\n"
+        IO.FS.writeFile (dir / "lean-toolchain") (← IO.FS.readFile "lean-toolchain")
+        IO.FS.writeFile (dir / "A.lean") "theorem t : 1 + 1 = 2 := by\n  decide\n"
+        let m1 ← marker
+        let t0 ← IO.monoMsNow
+        let ended ← Agent.checkSuggestion (dir / "A.lean").toString 2 2
+          s!"  rfl\n\n#eval {detached m1}" (limitMs := 60000)
+        let t1 ← IO.monoMsNow
+        let m2 ← marker
+        let slow ← Agent.checkSuggestion (dir / "A.lean").toString 2 2
+          s!"  rfl\n\n#eval {detached m2}\n#eval IO.sleep 120000" (limitMs := 5000)
+        let t2 ← IO.monoMsNow
+        out := out
+          ++ check (ended matches .ok (.checked true _)) s!"{repr mode}: it ended: {repr ended}"
+          ++ check (t1 - t0 < 20000) s!"{repr mode}: and returned in {t1 - t0} ms"
+          ++ check (!(← running s!"sleep {m1}")) s!"{repr mode}: its detached child is gone"
+          ++ check (outOfTime slow) s!"{repr mode}: out of time: {repr slow}"
+          ++ check (t2 - t1 < 15000) s!"{repr mode}: and returned in {t2 - t1} ms"
+          ++ check (!(← running s!"sleep {m2}")) s!"{repr mode}: its detached child is gone too"
+        -- fetch-build: the `cache` executable ends, then one that runs out of time.
+        let m3 ← marker
+        let root ← toyProject (base / "f1") s!"def main : IO Unit := do
+  ({detached m3} : IO Unit)
+  IO.FS.createDirAll \".lake/build/lib/lean\"
+  IO.FS.writeFile \".lake/build/lib/lean/A.olean\" \"x\"
+"
+        let t3 ← IO.monoMsNow
+        let code ← Agent.fetchBuildIn root (base / "f1" / "home") (← Agent.elanHome) none 120
+        let t4 ← IO.monoMsNow
+        let m4 ← marker
+        let root2 ← toyProject (base / "f2") s!"def main : IO Unit := do
+  ({detached m4} : IO Unit)
+  IO.sleep 300000
+"
+        let code2 ← Agent.fetchBuildIn root2 (base / "f2" / "home") (← Agent.elanHome) none 25
+        let t5 ← IO.monoMsNow
+        out := out
+          ++ checkEq code 0 s!"{repr mode}: the fetch"
+          ++ check (t4 - t3 < 60000) s!"{repr mode}: returned in {t4 - t3} ms"
+          ++ check (!(← running s!"sleep {m3}")) s!"{repr mode}: the fetch's child is gone"
+          ++ checkEq code2 1 s!"{repr mode}: a fetch out of time"
+          ++ check (t5 - t4 < 40000) s!"{repr mode}: returned in {t5 - t4} ms"
+          ++ check (!(← running s!"sleep {m4}")) s!"{repr mode}: its child is gone too"
+      finally IO.FS.removeDirAll base
+    return out
+  finally Agent.procModeRef.set before
+
+/-- `agent cleanup` deletes nothing of the build through a `.lake` that is a link — not even
+    inside the checkout — and says so; what is in the home it still deletes. -/
+def cleanupRefusesALinkedLake : Test := do
+  let base ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let root := base / "work"
+    let home := base / "home"
+    let other := root / "elsewhere"
+    IO.FS.createDirAll (other / "build")
+    IO.FS.writeFile (other / "build" / "keep.txt") "keep"
+    let _ ← IO.Process.run { cmd := "ln", args := #["-s", other.toString,
+      (root / ".lake").toString] }
+    IO.FS.createDirAll (Agent.fetchWork home)
+    let ok ← Agent.cleanupIn root home (home / ".elan")
+    return check (!ok) "it says what it did not delete"
+      ++ check (← (other / "build" / "keep.txt").pathExists) "nothing through the link"
+      ++ check (!(← (Agent.fetchWork home).pathExists)) "the home's scratch directory, deleted"
+  finally IO.FS.removeDirAll base
+
+/-- The toolchains `agent fetch-build` installs: bare versions and Lean's own origins only. -/
+def toolchainOriginsAreLeans : Test := do
+  return check (["v4.31.0", "stable", "leanprover/lean4:v4.31.0",
+      "leanprover/lean4-pr-releases:pr-release-1234", "leanprover/lean4-nightly:nightly-2026-01-01"
+      ].all Agent.toolchainOriginOk) "Lean's"
+    ++ check (!(["attacker/lean4:v4.31.0", "leanprover/lean4-evil:v1", "leanprover/lean4",
+      "a:b:c", "leanprover/lean4:v4/x", "", "../x"].any Agent.toolchainOriginOk)) "no other"
+
 def all : List (String × Test) :=
   [("procModes", procModes),
    ("toolchainsAreChecked", toolchainsAreChecked),
@@ -358,6 +477,9 @@ def all : List (String × Test) :=
    ("theFetchSandboxRuns", theFetchSandboxRuns),
    ("theHostProcSandboxWorks", theHostProcSandboxWorks),
    ("theFetchSeesNoProxy", theFetchSeesNoProxy),
-   ("theHostProcHidesOtherProcesses", theHostProcHidesOtherProcesses)]
+   ("theHostProcHidesOtherProcesses", theHostProcHidesOtherProcesses),
+   ("nothingOutlivesTheSandbox", nothingOutlivesTheSandbox),
+   ("cleanupRefusesALinkedLake", cleanupRefusesALinkedLake),
+   ("toolchainOriginsAreLeans", toolchainOriginsAreLeans)]
 
 end DiffReviewerTest.Build

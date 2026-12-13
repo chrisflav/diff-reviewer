@@ -41,15 +41,34 @@ structure FetchState where
   root : String
   toolchain : String
   installedToolchain : Bool
+  /-- The user namespaces of the fetch's sandboxes, whose processes `agent cleanup` kills, should
+      a fetch have been killed before it could. -/
+  namespaces : List String := []
   deriving Repr, BEq
 
 def FetchState.toJson (s : FetchState) : Json :=
   .mkObj [("root", s.root), ("toolchain", s.toolchain),
-          ("installedToolchain", s.installedToolchain)]
+          ("installedToolchain", s.installedToolchain),
+          ("namespaces", .arr (s.namespaces.map Json.str).toArray)]
 
 def FetchState.ofJson (j : Json) : Except String FetchState := do
   return { root := ← j.getObjValAs? String "root", toolchain := ← j.getObjValAs? String "toolchain"
-           installedToolchain := ← j.getObjValAs? Bool "installedToolchain" }
+           installedToolchain := ← j.getObjValAs? Bool "installedToolchain"
+           namespaces := ((j.getObjValAs? (Array String) "namespaces").toOption.getD #[]).toList }
+
+/-- The toolchain origins `agent fetch-build` installs from: Lean's releases, its pull requests'
+    and its nightlies. A `lean-toolchain` may name any GitHub repository, whose release elan would
+    download and run. -/
+def allowedOrigins : List String :=
+  ["leanprover/lean4", "leanprover/lean4-pr-releases", "leanprover/lean4-nightly"]
+
+/-- Whether `name` (`toolchainNameOk`) is one `agent fetch-build` installs: a bare version, or
+    `<origin>:<version>` of an `allowedOrigins`. -/
+def toolchainOriginOk (name : String) : Bool :=
+  toolchainNameOk name && match name.splitOn ":" with
+    | [v] => !v.contains '/' && !v.isEmpty
+    | [o, v] => allowedOrigins.contains o && !v.isEmpty && !v.contains '/'
+    | _ => false
 
 /-- Where diff-reviewer keeps what it fetched, in `home`. -/
 def fetchDirs (home : System.FilePath) : System.FilePath × System.FilePath × System.FilePath :=
@@ -119,12 +138,15 @@ private def cannot (msg : String) : IO UInt32 := do
 def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
     (timeoutSecs : Nat := 1200) (outerEnv : Array (String × Option String) := #[]) :
     IO UInt32 := do
+  let deadline := (← IO.monoMsNow) + timeoutSecs * 1000
   if let some r := repo then
     unless repoSlugOk r do return ← cannot s!"'{r}' is not a repository's owner/name"
   let some bwrap ← findBwrap | return ← cannot "bubblewrap (bwrap) is not installed"
   let name ← match ← pinnedToolchainName root with
     | .ok n => pure n
     | .error e => return ← cannot e
+  unless toolchainOriginOk name do
+    return ← cannot s!"the toolchain {name} is not of {", ".intercalate allowedOrigins}"
   let lake := root / ".lake"
   if ← lake.pathExists then
     unless (← IO.FS.realPath lake) == lake do
@@ -138,20 +160,28 @@ def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
         (FetchState.ofJson · |>.toOption))
     else pure none
   let dir := toolchainDir elan name
-  let mut installed := earlier.any fun e => e.toolchain == name && e.installedToolchain
+  let installed := earlier.any (fun e => e.toolchain == name && e.installedToolchain) ||
+    !(← (dir / "bin" / "lean").pathExists)
+  -- Recorded before anything runs: a fetch killed midway is still cleaned up after.
+  let state : IO.Ref FetchState ← IO.mkRef
+    { root := root.toString, toolchain := name, installedToolchain := installed
+      namespaces := (earlier.map (·.namespaces)).getD [] }
+  let save : IO Unit := do
+    if let some d := stateFile.parent then IO.FS.createDirAll d
+    IO.FS.writeFile stateFile (← state.get).toJson.compress
+  save
   unless ← (dir / "bin" / "lean").pathExists do
     IO.eprintln s!"installing the toolchain {name}"
+    let left := (deadline - (← IO.monoMsNow)) / 1000
+    if left == 0 then return ← cannot "no time is left to install the toolchain"
+    IO.FS.createDirAll home
     let install : IO.Process.SpawnArgs :=
-      { cmd := "timeout", args := #["900", "elan", "toolchain", "install", name] }
+      { cmd := "timeout", args := #[toString left, "elan", "toolchain", "install", "--", name]
+        cwd := some home }
     let o ← try IO.Process.output install
       catch e => return ← cannot s!"elan did not run: {e}"
     unless o.exitCode == 0 && (← (dir / "bin" / "lean").pathExists) do
       return ← cannot s!"elan could not install {name}: {lastLines (o.stderr ++ o.stdout) 10}"
-    installed := true
-  if let some d := stateFile.parent then IO.FS.createDirAll d
-  IO.FS.writeFile stateFile
-    (FetchState.toJson { root := root.toString, toolchain := name
-                         installedToolchain := installed }).compress
   let toolchain ← IO.FS.realPath dir
   IO.FS.createDirAll scratchHome
   IO.FS.createDirAll cache
@@ -161,9 +191,12 @@ def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
   let sandbox := fetchSandbox toolchain root scratchHome cache env (← procMode bwrap)
   let cmd := fetchCommand toolchain repo
   IO.eprintln s!"running `{" ".intercalate (cmd.toList.drop 1 |>.cons "lake")}` in {root}, \
-in a sandbox, for at most {timeoutSecs} s"
+in a sandbox, for at most {(deadline - (← IO.monoMsNow)) / 1000} s"
   let start ← IO.monoMsNow
-  let out ← try runBounded bwrap sandbox.args cmd (timeoutSecs * 1000) outerEnv
+  let record (ns : String) : IO Unit := do
+    state.modify fun st => { st with namespaces := st.namespaces ++ [ns] }
+    save
+  let out ← try runBounded bwrap sandbox.args cmd (deadline - start) outerEnv record
     catch e => return ← cannot s!"bwrap did not run: {e}"
   let secs := ((← IO.monoMsNow) - start) / 1000
   let some out := out | do
@@ -208,18 +241,22 @@ private def realParent (p : System.FilePath) : IO (Option System.FilePath) := do
   return some (← IO.FS.realPath d)
 
 /-- What `agent cleanup` deletes, in the Lake project `root`, with `home` the task's home: the
-    build, the packages, the scratch directory, the state file, and the toolchain `state` says the
-    fetch installed. -/
+    build and the packages, each with `true` — only in the checkout — then the scratch directory,
+    the toolchain `state` says the fetch installed and the state file, each with `false` — only in
+    the home. -/
 def cleanupTargets (root home elan : System.FilePath) (state : Option FetchState) :
-    List System.FilePath :=
+    List (System.FilePath × Bool) :=
   let (stateFile, _, _) := fetchDirs home
-  [root / ".lake" / "build", root / ".lake" / "packages", fetchWork home] ++
-  (state.filter (·.installedToolchain) |>.filter (toolchainNameOk ·.toolchain)
-    |>.map (toolchainDir elan ·.toolchain)).toList ++ [stateFile]
+  [(root / ".lake" / "build", true), (root / ".lake" / "packages", true),
+   (fetchWork home, false)] ++
+  ((state.filter (·.installedToolchain) |>.filter (toolchainNameOk ·.toolchain)
+    |>.map (toolchainDir elan ·.toolchain)).toList.map (·, false)) ++ [(stateFile, false)]
 
 /-- Delete what `agent fetch-build` made in the Lake project `root` (a real path), with `home`
     the task's home and `elan` elan's (`cleanupTargets`), each only where `deletable` allows it —
-    inside `root` or `home`. Answers whether everything allowed is gone. -/
+    the build inside `root`, through a `.lake` that is no link, the rest inside `home` — after
+    killing what is left of the fetch's sandboxes (`killNamespace`). Answers whether everything
+    allowed is gone. -/
 def cleanupIn (root home elan : System.FilePath) : IO Bool := do
   let homeReal ← IO.FS.realPath home
   let (stateFile, _, _) := fetchDirs home
@@ -228,11 +265,21 @@ def cleanupIn (root home elan : System.FilePath) : IO Bool := do
       pure ((Json.parse (← IO.FS.readFile stateFile)).toOption.bind
         (FetchState.ofJson · |>.toOption))
     else pure none
+  let own ← ownUserNamespace
+  for ns in (state.map (·.namespaces)).getD [] do
+    let n ← killNamespace ns own
+    if n > 0 then IO.println s!"killed {n} processes left by the fetch's sandbox"
+  let lake := root / ".lake"
+  let lakeLinked := (← lake.pathExists) && (← IO.FS.realPath lake) != lake
   let mut failed := false
-  for t in cleanupTargets root home elan state do
+  for (t, inCheckout) in cleanupTargets root home elan state do
+    if inCheckout && lakeLinked then
+      IO.eprintln s!"not deleting {t}: {lake} is a link"
+      failed := true
+      continue
     let some parent ← realParent t | continue
-    let some real := deletable t parent [root, homeReal]
-      | IO.eprintln s!"not deleting {t}: it is outside the checkout and {homeReal}"
+    let some real := deletable t parent (if inCheckout then [root] else [homeReal])
+      | IO.eprintln s!"not deleting {t}: it is outside {if inCheckout then root else homeReal}"
         failed := true
         continue
     -- `rm` deletes a link as a link, and never follows one inside.
