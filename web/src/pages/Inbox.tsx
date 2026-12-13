@@ -23,7 +23,7 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const tab = tabOfParam(params.get("tab"));
   const rule = params.get("rule") ?? "";
   const fetchInbox = useCallback(() => api.inbox(rule === "" ? null : rule), [rule]);
-  const choices = useRuleChoices(false);
+  const { choices } = useRuleChoices(false);
   const { data, error, reload } = useLoad(fetchInbox, onUnauthorized);
   const now = Date.now();
 

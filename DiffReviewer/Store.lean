@@ -911,8 +911,16 @@ def notePullIndex : TableIndex String :=
 def checkOutcomeJobIndex : TableIndex String :=
   { name := "idx_check_outcome_job", keys := [{ column := "job_id" }] }
 
+/-- The jobs a discovery rule made, and its picker jobs, are found by the rule. -/
+def jobRuleIndex : TableIndex String :=
+  { name := "idx_review_job_rule", keys := [{ column := "rule_id" }] }
+
+def pickerRuleIndex : TableIndex String :=
+  { name := "idx_picker_job_rule", keys := [{ column := "rule_id" }] }
+
 def target : DatabaseRecipe :=
-  (%database reviewdb).recipe.withIndexes "review_job" [jobKindIndex]
+  (%database reviewdb).recipe.withIndexes "review_job" [jobKindIndex, jobRuleIndex]
+    |>.withIndexes "picker_job" [pickerRuleIndex]
     |>.withIndexes "fanout_run" [subRunJobIndex]
     |>.withIndexes "agent_note" [notePullIndex]
     |>.withIndexes "check_outcome" [checkOutcomeJobIndex]
@@ -1572,7 +1580,9 @@ def migration0019 : Db.Migration.Migration where
            ("summary", { type := .text, nullable := true }),
            ("settled_at", { type := .text, nullable := true }),
            ("created_at", { type := .text, nullable := false })],
-        primaryKey := ["job_id"] }]
+        primaryKey := ["job_id"] },
+    .createIndex "review_job" jobRuleIndex,
+    .createIndex "picker_job" pickerRuleIndex]
 
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=

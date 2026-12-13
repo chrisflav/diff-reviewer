@@ -539,6 +539,9 @@ export interface RulePreview {
     createdAt: string;
     updatedAt: string;
     headSha: string | null;
+    /** Open and not a draft, as GraphQL read it just now. */
+    ready?: boolean;
+    /** Within the size limit. */
     fits: boolean;
     reviewJob: string | null;
   }[];
@@ -577,7 +580,7 @@ export interface PickerCandidate {
 export interface PickerPick {
   number: number;
   reason: string;
-  outcome: "made" | "exists" | "capped" | "closed" | "draft" | "failed" | null;
+  outcome: "made" | "exists" | "capped" | "closed" | "draft" | "ruleOff" | "failed" | null;
   jobId: string | null;
   note: string | null;
 }

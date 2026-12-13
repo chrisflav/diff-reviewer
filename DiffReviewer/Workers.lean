@@ -191,6 +191,9 @@ structure Services where
   /-- What discovery rules read of pull requests (`Discovery.PullInfo`), by `owner/name#number`
       and the `updated_at` the search gave: read again only once that moves. -/
   pullInfos : IO.Ref (Array (String × String × Discovery.PullInfo))
+  /-- When each repository's rule-made jobs were last checked for heads their pull requests moved
+      on from (`retireMovedOn`), by `owner/name`. -/
+  ruleSweeps : IO.Ref (Array (String × Int))
 
 def Services.new (github : Option GitHub.Client := none)
     (orchestra : Option Orchestra.Client := none)
@@ -198,7 +201,8 @@ def Services.new (github : Option GitHub.Client := none)
     (limits : Limits := {}) (proposer : Option Orchestra.Client := none)
     (rubrics : Option Rubrics.Source := none) : IO Services := do
   return { github, orchestra, proposer, log, limits, rubrics, posting := ← IO.mkRef []
-         , logged := ← IO.mkRef [], labelsTried := ← IO.mkRef [], pullInfos := ← IO.mkRef #[] }
+         , logged := ← IO.mkRef [], labelsTried := ← IO.mkRef [], pullInfos := ← IO.mkRef #[]
+         , ruleSweeps := ← IO.mkRef #[] }
 
 /-- GitHub and the rubrics repository, when both are configured: what reading a rubric needs. -/
 def Services.rubricsAt (s : Services) : Option (GitHub.Client × Rubrics.Source) := do
@@ -1584,6 +1588,26 @@ def pullInfos (s : Services) (gh : GitHub.Client) (owner name : String)
   return .ok (hits.filterMap fun h =>
     (cached h).orElse fun _ => (read.find? (·.number == h.number)))
 
+/-- Every review job a rule made of `repo` (`Discovery.ruleMade`), under way at a head its pull
+    request has moved on from, made `stale` as `retireOlder` makes them: whether the pull request
+    still matches its rule or not — it may have grown past the size limit, lost a label, fallen
+    off the first page or been passed over by a picker — and whatever became of the rule. GitHub
+    is asked only of the pull requests with such a job, `Discovery.sizesBatch` a GraphQL query; a
+    closed or draft one's jobs are left, as autoReview leaves them. -/
+def retireMovedOn (s : Services) (gh : GitHub.Client) (repo : Repo) : IO Unit := do
+  let live := (← Platform.listJobs).filter fun j =>
+    j.owner == repo.owner && j.name == repo.name && j.isReview && Discovery.ruleMade j &&
+      !j.isRun && j.status?.any (supersedable.contains ·)
+  if live.isEmpty then return
+  let numbers := live.foldl (init := #[]) fun acc j =>
+    if acc.contains j.prNumber then acc else acc.push j.prNumber
+  match ← readPullInfos s gh repo.owner repo.name numbers with
+  | .error why => s.log s!"checking the heads of {repo.slug}'s rule-made review jobs: {why}"
+  | .ok infos =>
+    for i in infos do
+      if i.state != "open" || i.draft then continue
+      retireOlder s (live.filter (·.prNumber == i.number)) i.headSha
+
 /-- The open pull requests `rule` of `repo` matches, at most `pages` pages of 100, most recently
     updated first: of the repository, whatever GitHub says, and not drafts. Not while GitHub's
     search, 30 requests a minute, is used up. -/
@@ -1614,8 +1638,8 @@ structure RuleRun where
 
 /-- A run of `rule` of `repo`, which has no picker: a review job for every new head of the
     pull requests it matches (`Discovery.hitsPerRun` of them, most recently updated first) within
-    its size limit, while its cap and the repository's allow; and the review jobs of older heads
-    of them `stale`, as autoReview's discovery makes them. -/
+    its size limit, while its cap and the repository's allow; and the review jobs rules made of
+    older heads of them `stale` (`retireMovedOn` finds the rest). -/
 def runRule (s : Services) (gh : GitHub.Client) (repo : Repo) (rule : Discovery.Rule) :
     IO (Except String RuleRun) := do
   let hits ← match ← searchRule gh repo rule 1 with
@@ -1629,9 +1653,12 @@ def runRule (s : Services) (gh : GitHub.Client) (repo : Repo) (rule : Discovery.
   for h in hits do
     let some p := infos.find? (·.number == h.number) | continue
     if p.draft || p.state != "open" then continue
+    let jobs := (← Platform.jobsOfPull repo.owner repo.name h.number).filter (·.isReview)
+    -- The jobs rules made of older heads, whether the pull request fits now or not; a job asked
+    -- for by hand, or autoReview's, is not a rule's to retire.
+    retireOlder s (jobs.filter Discovery.ruleMade) p.headSha
     unless rule.fits (some p.lines) (some p.changedFiles) do continue
     out := { out with fit := out.fit + 1 }
-    let jobs := (← Platform.jobsOfPull repo.owner repo.name h.number).filter (·.isReview)
     if out.note.isNone && !jobs.any (·.headSha == some p.headSha) then
       match ← Discovery.createRuleJob repo rule s.limits.maxJobsPerDay h.number p.headSha
           (some p.baseSha) (some h.title) (some h.body) h.labels since with
@@ -1646,12 +1673,25 @@ def runRule (s : Services) (gh : GitHub.Client) (repo : Repo) (rule : Discovery.
       | .error .repoCap =>
         out := { out with note := some s!"{repo.slug} has spent its {s.limits.maxJobsPerDay} \
 review jobs in 24 hours (--max-jobs-per-day); the rule's other matches wait" }
-    retireOlder s jobs p.headSha
   return .ok out
 
+/-- The review jobs of `repo` under way — pending to approved, not an agent run — as a picker is
+    told of them, one a pull request, newest first, at most 100. -/
+private def reviewingOf (repo : Repo) : IO (Array Job) := do
+  let jobs := (← Platform.listJobs).filter fun j =>
+    j.owner == repo.owner && j.name == repo.name && j.isReview && !j.isRun &&
+      j.status?.any (Platform.liveStatuses.contains ·)
+  let mut out : Array Job := #[]
+  for j in jobs do
+    if out.size ≥ 100 then break
+    unless out.any (·.prNumber == j.prNumber) do out := out.push j
+  return out
+
 /-- What `rule` of `repo` matches now, and what a run would make of it, without making anything:
-    the first page of its search, each pull request with its size, whether it is within the size
-    limit and the review job its head has, if any. -/
+    the first page of its search, each pull request with its size, whether it is open and ready
+    and within the size limit, and the review job its head has, if any. What counts as new is
+    what a run would take: open and ready, within the limit, and — for a rule without a picker —
+    with no review job of its head, or — for one with — no review under way. -/
 def previewRule (s : Services) (repo : Repo) (rule : Discovery.Rule) :
     IO (Except String Json) := do
   let some gh := s.github
@@ -1665,23 +1705,27 @@ def previewRule (s : Services) (repo : Repo) (rule : Discovery.Rule) :
   let since := isoOfEpoch ((← nowEpoch) - 86400)
   let ruleToday ← Discovery.ruleJobsSince repo.owner repo.name rule.id since
   let repoToday ← Fanout.reviewSpend repo.owner repo.name since
+  let reviewing ← if rule.picks then reviewingOf repo else pure #[]
   let mut items := #[]
   let mut fresh : Nat := 0
   let mut fit : Nat := 0
   for h in hits do
     let info := infos.find? (·.number == h.number)
+    let ready := info.any fun i => i.state == "open" && !i.draft
     let fits := rule.fits (info.map (·.lines)) (info.map (·.changedFiles))
-    if fits then fit := fit + 1
+    if ready && fits then fit := fit + 1
     let reviewed := (← Platform.jobsOfPull repo.owner repo.name h.number).find? fun j =>
       j.isReview && info.any (some ·.headSha == j.headSha)
-    if fits && reviewed.isNone then fresh := fresh + 1
+    let taken := if rule.picks then reviewing.any (·.prNumber == h.number) else reviewed.isSome
+    if ready && fits && !taken then fresh := fresh + 1
     let num (f : Discovery.PullInfo → Nat) : Json := (info.map fun i => (f i : Json)).getD .null
     items := items.push (Json.mkObj [("number", h.number), ("title", h.title),
       ("author", h.author), ("labels", .arr (h.labels.map (·.toJson))),
       ("additions", num (·.additions)), ("deletions", num (·.deletions)),
       ("changedFiles", num (·.changedFiles)), ("createdAt", h.createdAt),
       ("updatedAt", h.updatedAt),
-      ("headSha", (info.map fun i => Json.str i.headSha).getD .null), ("fits", fits),
+      ("headSha", (info.map fun i => Json.str i.headSha).getD .null), ("ready", ready),
+      ("fits", fits),
       ("reviewJob", (reviewed.map fun j => Json.str j.id).getD .null)])
   let room := min (rule.maxJobsPerDay - ruleToday) (s.limits.maxJobsPerDay - repoToday)
   return .ok (.mkObj [("rule", rule.toJson (some ruleToday)),
@@ -1691,18 +1735,6 @@ def previewRule (s : Services) (repo : Repo) (rule : Discovery.Rule) :
     ("wouldPick", ((if rule.picks then min fresh (rule.pickN.getD 0) else 0 : Nat) : Json)),
     ("ruleJobsToday", ruleToday), ("repoJobsToday", repoToday),
     ("items", .arr items)])
-
-/-- The review jobs of `repo` under way — pending to approved, not an agent run — as a picker is
-    told of them, one a pull request, newest first, at most 100. -/
-private def reviewingOf (repo : Repo) : IO (Array Job) := do
-  let jobs := (← Platform.listJobs).filter fun j =>
-    j.owner == repo.owner && j.name == repo.name && j.isReview && !j.isRun &&
-      j.status?.any (Platform.liveStatuses.contains ·)
-  let mut out : Array Job := #[]
-  for j in jobs do
-    if out.size ≥ 100 then break
-    unless out.any (·.prNumber == j.prNumber) do out := out.push j
-  return out
 
 /-- A picker job of `rule` of `repo` (`DiffReviewer.Discovery`): the pull requests it matches, at
     most `Discovery.maxCandidates`, within its size limit and with no review under way, with what is
@@ -1750,9 +1782,7 @@ def createPicker (s : Services) (repo : Repo) (rule : Discovery.Rule) :
       , body := Discovery.cut (stripHtmlComments h.body).trimAscii.toString
           Discovery.maxCandidateBodyChars
       , inbox := state, involvement := (t.map (·.involvement)).getD [] }
-  if cands.isEmpty then
-    return .error (.conflict s!"rule '{rule.label}' matches no pull request to pick from: none \
-open and ready, within its size limit and not under review already")
+  if cands.isEmpty then return .error (.empty (Discovery.nothingToPick rule.label))
   let recent ← Discovery.recentOf repo.owner repo.name rule
     (isoOfEpoch (now - Discovery.recentDays * 86400))
   let context := Json.mkObj [("reviewing", .arr (reviewing.map fun j => Json.mkObj [
@@ -1770,7 +1800,7 @@ candidates)"
 /-- Why `e` was. -/
 def errorMessage : Discovery.Error → String
   | .notFound => "not found"
-  | .invalid why | .conflict why | .capped why | .failed why => why
+  | .invalid why | .conflict why | .busy why | .empty why | .capped why | .failed why => why
 
 /-- Run rule `rule` of `repo` now, as the workers do when it is due and "run now" does when asked,
     and record that it ran: without a picker, `runRule`; with one, `createPicker`. Answers what it
@@ -1783,6 +1813,8 @@ def runRuleNow (s : Services) (repo : Repo) (rule : Discovery.Rule) :
     | .ok job =>
       Discovery.markRan rule.id now none
       return .ok (.mkObj [("ruleId", rule.id), ("pickerJob", job.id), ("made", .arr #[])])
+    -- Its picker at work is not the rule's error: nothing ran.
+    | .error (.busy why) => return .error (.busy why)
     | .error e =>
       Discovery.markRan rule.id now (some (errorMessage e))
       return .error e
@@ -1798,21 +1830,41 @@ def runRuleNow (s : Services) (repo : Repo) (rule : Discovery.Rule) :
     Discovery.markRan rule.id now (some why)
     return .error (.failed why)
 
-/-- Discovery by rules: every enabled rule of every repository that is due — one without a picker
-    every `ruleSearchSeconds`, one with a picker every `pickEveryHours`, and either, when its last
-    run went wrong, again after `ruleSearchSeconds` — is run (`runRuleNow`). -/
+/-- Whether `rule` of `repo` is due at `now`. One without a picker: `ruleSearchSeconds` after its
+    last run. One with a picker: `pickEveryHours` after its last picker job was made, and after
+    its last run `ruleSearchSeconds` — or, when that run found nothing to pick from,
+    `pickEveryHours`. -/
+def ruleDue (s : Services) (repo : Repo) (rule : Discovery.Rule) (now : Int) : IO Bool := do
+  let since (at_ : Option String) (wait : Nat) : Bool :=
+    !(at_.bind epochOfIso?).any (now < · + Int.ofNat wait)
+  unless rule.picks do return since rule.ranAt s.limits.ruleSearchSeconds
+  let period := rule.pickEveryHours * 3600
+  let last ← Discovery.lastPickerAt repo.owner repo.name rule.id
+  let retry := if rule.error.any Discovery.isNothingToPick then period
+    else s.limits.ruleSearchSeconds
+  return since last period && since rule.ranAt retry
+
+/-- Discovery by rules: every enabled rule of every repository that is due (`ruleDue`) is run
+    (`runRuleNow`); and, every `ruleSearchSeconds` a repository, the review jobs rules made of
+    heads their pull requests moved on from are made `stale` (`retireMovedOn`), whatever became
+    of the rules. -/
 def runRules (s : Services) : IO Unit := do
   let now ← nowEpoch
+  let some gh := s.github
+    | do
+      for repo in ← Platform.listRepos do
+        unless (← Discovery.rulesOf repo.owner repo.name).isEmpty do
+          s.logOnce "rules-no-github" "GitHub is not configured \
+(DIFF_REVIEWER_GITHUB_TOKEN_FILE); discovery rules are not run"
+          return
   for repo in ← Platform.listRepos do
+    let swept := ((← s.ruleSweeps.get).find? (·.1 == repo.slug)).map (·.2)
+    unless swept.any (now < · + Int.ofNat s.limits.ruleSearchSeconds) do
+      s.ruleSweeps.modify fun xs => (xs.filter (·.1 != repo.slug)).push (repo.slug, now)
+      retireMovedOn s gh repo
     for rule in ← Discovery.rulesOf repo.owner repo.name do
       unless rule.enabled do continue
-      if s.github.isNone then
-        s.logOnce "rules-no-github" "GitHub is not configured (DIFF_REVIEWER_GITHUB_TOKEN_FILE); \
-discovery rules are not run"
-        return
-      let wait : Int := Int.ofNat <| if rule.picks && rule.error.isNone
-        then rule.pickEveryHours * 3600 else s.limits.ruleSearchSeconds
-      if (rule.ranAt.bind epochOfIso?).any (now < · + wait) then continue
+      unless ← ruleDue s repo rule now do continue
       match ← runRuleNow s repo rule with
       | .ok _ => pure ()
       | .error e => s.log s!"rule '{rule.label}' of {repo.slug}: {errorMessage e}"
@@ -1820,8 +1872,11 @@ discovery rules are not run"
 /-- The picks of every submitted picker job made into review jobs, each with the rule, the picker
     and the reason, while the rule's cap and the repository's allow: each pull request read again
     first, so that its review is of the head it has now — one closed or a draft since is not
-    reviewed. What became of each pick is kept on it. When GitHub cannot say, the job waits for
-    the next pass; when the rule is gone, nothing is made. -/
+    reviewed. Each job takes its title and description from GitHub when it is queued, whole: what
+    the picker was shown of them was cut. What became of each pick is kept on it, and the picker
+    job is `merged`. When GitHub cannot say, the job waits for the next pass; when the rule was
+    disabled or deleted since, nothing is made (`ruleOff`); when the repository is no longer
+    registered, the job is `failed`. -/
 def settlePicks (s : Services) : IO Unit := do
   let some gh := s.github | return
   for job in ← Discovery.allPickerJobs do
@@ -1829,11 +1884,19 @@ def settlePicks (s : Services) : IO Unit := do
     let some row ← Discovery.pickerOf job.id | continue
     if row.settled_at.isSome then continue
     let picks := Discovery.picksOfRaw row.picks
-    let some repo ← Platform.findRepo job.owner job.name | continue
-    let some rule ← Discovery.findRule row.rule_id
+    let some repo ← Platform.findRepo job.owner job.name
+      | do
+        let why := s!"{job.owner}/{job.name} is no longer registered"
+        Discovery.settlePicker job.id (picks.map fun p =>
+          { p with outcome := some "failed", note := some why }) (to := .failed) (error := some why)
+        s.log s!"picker job {job.id} is failed: {why}"
+        continue
+    let rule? := (← Discovery.findRule row.rule_id).filter (·.enabled)
+    let some rule := rule?
       | do
         Discovery.settlePicker job.id (picks.map fun p =>
-          { p with outcome := some "failed", note := some "the rule was deleted" })
+          { p with outcome := some "ruleOff"
+                   note := some "its rule was disabled or deleted after the picker was made" })
         continue
     let infos ← match ← readPullInfos s gh repo.owner repo.name (picks.map (·.number)) with
       | .ok i => pure i
@@ -1852,8 +1915,10 @@ def settlePicks (s : Services) : IO Unit := do
           if i.state != "open" then pure { p with outcome := some "closed", note := some i.state }
           else if i.draft then pure { p with outcome := some "draft" }
           else
+            -- No title nor description: the candidate's were cut for the picker; queueing reads
+            -- them whole from GitHub.
             match ← Discovery.createRuleJob repo rule s.limits.maxJobsPerDay p.number i.headSha
-                (some i.baseSha) (c.map (·.title)) (c.map (·.body))
+                (some i.baseSha) none none
                 ((c.map (·.labels)).getD #[] |>.map fun n => ({ name := n } : GitHub.Label)) since
                 (picker := some (job.id, p.reason)) with
             | .ok j =>

@@ -15,7 +15,7 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
     () => Promise.all([api.jobs(kind, rule === "" ? null : rule), api.repos()]),
     [kind, rule],
   );
-  const choices = useRuleChoices(true);
+  const { choices, loaded: rulesLoaded } = useRuleChoices(true);
   const setParam = (k: string, v: string | null) =>
     setParams(
       (p) => {
@@ -161,7 +161,7 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
                     <LabelChips labels={j.labels} />
                     {j.ruleId != null && (
                       <span className="tag rule-tag" title="The discovery rule that found it">
-                        {ruleLabel(j.ruleId, choices)}
+                        {ruleLabel(j.ruleId, choices, rulesLoaded)}
                       </span>
                     )}
                   </td>

@@ -1207,7 +1207,7 @@ job is cancelled" .conflict
 private def ruleError : Discovery.Error → Reply
   | .notFound => .error "not found" .notFound
   | .invalid why => .error why .badRequest
-  | .conflict why => .error why .conflict
+  | .conflict why | .busy why | .empty why => .error why .conflict
   | .capped why => .error why .tooManyRequests
   | .failed why => .error why .badGateway
 

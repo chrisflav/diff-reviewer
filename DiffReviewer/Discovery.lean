@@ -63,9 +63,12 @@ def maxRules : Nat := 20
 /-- The longest name of a rule, in characters. -/
 def maxNameChars : Nat := 100
 
-/-- The longest query of a rule's, in characters: GitHub takes at most 256 in all, and the
-    platform's scope takes the rest. -/
+/-- The longest query of a rule's, in characters, whatever the repository: `maxQueryCharsFor`
+    is less for a repository whose scope leaves less of GitHub's 256. -/
 def maxQueryChars : Nat := 200
+
+/-- The longest search GitHub takes, in characters. -/
+def maxSearchChars : Nat := 256
 
 /-- A rule's daily cap unless it says otherwise, and the most it may say. -/
 def defaultJobsPerDay : Nat := 10
@@ -109,20 +112,42 @@ def recentDays : Nat := 14
 /-- The `ruleId` of a job autoReview's unfiltered discovery made. -/
 def autoReviewId : String := "autoReview"
 
+/-- Whether a rule made `job`: a rule's id, not autoReview's and not none (by hand). Only such
+    jobs does a rule's pass make `stale`. -/
+def ruleMade (job : Job) : Bool := job.ruleId.any (· != autoReviewId)
+
 /-! ## The query -/
 
 /-- The qualifiers that would widen a search past the repository: GitHub ORs several scopes. -/
 def scopeQualifiers : List String := ["repo", "org", "user", "owner"]
 
-/-- Why `q` cannot be a rule's query, if it cannot: too long, a control character, an unbalanced
-    quote, a qualifier of another scope (`repo:`, `org:`, `user:`, `owner:`, negated or not), or
-    an operator (`OR`, `AND`, `NOT`, in any case, or a parenthesis), any of which could take the
-    search past the repository the platform scopes it to. -/
-def queryError? (q : String) : Option String :=
-  if q.length > maxQueryChars then
-    some s!"'query' is longer than {maxQueryChars} characters"
+/-- The qualifiers the platform's own part of the search sets, or that would change what it
+    answers or in which order: `is:` and `type:` (GitHub ORs several `is:pr`/`is:issue`, so
+    `is:issue` would add issues), `state:` and `draft:` (contradicting `is:open draft:false`), and
+    `sort:` (overriding the order by last update the runs rely on). -/
+def fixedQualifiers : List String := ["is", "type", "state", "draft", "sort"]
+
+/-- Whether `c` is a space other than the ASCII one, or a character that is invisible between
+    words: GitHub may split words at it where the platform's checks do not. -/
+def otherSpace (c : Char) : Bool :=
+  let n := c.toNat
+  n == 0x85 || n == 0xA0 || n == 0x1680 || n == 0x180E || (0x2000 ≤ n && n ≤ 0x200B) ||
+    n == 0x2028 || n == 0x2029 || n == 0x202F || n == 0x205F || n == 0x2060 || n == 0x3000 ||
+    n == 0xFEFF
+
+/-- Why `q` cannot be a rule's query, if it cannot: longer than `maxChars`, a control character
+    or a space other than the ASCII one, an unbalanced quote, a qualifier of another scope
+    (`repo:`, `org:`, `user:`, `owner:`, negated or not), an operator (`OR`, `AND`, `NOT`, in any
+    case, or a parenthesis), any of which could take the search past the repository the platform
+    scopes it to; or a qualifier the platform's own part sets or that changes the order
+    (`fixedQualifiers`). -/
+def queryError? (q : String) (maxChars : Nat := maxQueryChars) : Option String :=
+  if q.length > maxChars then
+    some s!"'query' is longer than {maxChars} characters"
   else if q.toList.any (fun c => c.toNat < 32 || c.toNat == 127) then
     some "'query' must be one line, without control characters"
+  else if q.toList.any otherSpace then
+    some "'query' may hold no space but the plain one (no non-breaking or other Unicode spaces)"
   else if (q.toList.filter (· == '"')).length % 2 == 1 then
     some "'query' has a quote that is not closed"
   else if q.toList.any (fun c => c == '(' || c == ')') then
@@ -139,6 +164,10 @@ operator could reach past it"
         scopeQualifiers.any fun k => (bare w).startsWith (k ++ ":") then
       some s!"'query' may not name a scope ('{w}'): the platform scopes the search to the \
 repository itself"
+    else if let some w := words.find? fun w =>
+        fixedQualifiers.any fun k => (bare w).startsWith (k ++ ":") then
+      some s!"'query' may not hold '{w}': the platform's own part of the search says which pull \
+requests (is:pr is:open draft:false) and in which order (the most recently updated first)"
     else none
 
 /-- The search a rule's query `q` makes of `owner/name`: its open pull requests that are not
@@ -148,10 +177,15 @@ def scopedQuery (owner name q : String) : String :=
   let q := q.trimAscii.toString
   if q.isEmpty then scope else s!"{scope} {q}"
 
+/-- The longest query of a rule of `owner/name`: what GitHub's 256 characters leave after the
+    platform's scope and a space, and at most `maxQueryChars`. -/
+def maxQueryCharsFor (owner name : String) : Nat :=
+  min maxQueryChars (maxSearchChars - ((scopedQuery owner name "").length + 1))
+
 /-- Whether a hit is of `owner/name`, by the repository GitHub says it is of; one that says none
-    is taken to be. -/
+    is not taken to be. -/
 def hitOf (owner name : String) (h : GitHub.SearchHit) : Bool :=
-  h.repositoryUrl.isEmpty ||
+  !h.repositoryUrl.isEmpty &&
     h.repositoryUrl.toLower.endsWith s!"/repos/{owner.toLower}/{name.toLower}"
 
 /-! ## Rules -/
@@ -221,6 +255,10 @@ inductive Error where
   | notFound
   | invalid (why : String)
   | conflict (why : String)
+  /-- The rule has a picker under way already. -/
+  | busy (why : String)
+  /-- The rule's picker would have no candidate. -/
+  | empty (why : String)
   | capped (why : String)
   /-- GitHub could not be asked, or did not answer. -/
   | failed (why : String)
@@ -262,7 +300,7 @@ def Rule.update (r : Rule) (j : Json) : Except String Rule := do
     | none => pure r.label
   let query ← match ← strAt j "query" with
     | some q =>
-      if let some why := queryError? q then throw why
+      if let some why := queryError? q (maxQueryCharsFor r.owner r.name) then throw why
       pure q.trimAscii.toString
     | none => pure r.query
   let maxLines := ((← optNatIn j "maxLines" 1 maxSizeLimit).getD r.maxLines)
@@ -512,7 +550,9 @@ def Candidate.ofJson? (j : Json) : Option Candidate := do
 
 /-- One pick of a picker's, and what became of it: `made` (`jobId` its review job), `exists` (its
     head had a review job, `jobId`), `capped` (the rule's or the repository's cap was spent),
-    `closed`, `draft`, or `failed` (GitHub could not say); `none` until the workers settle it. -/
+    `closed`, `draft`, `ruleOff` (its rule was disabled or deleted since), or `failed` (GitHub has
+    no such pull request, or the repository is no longer registered); `none` until the workers
+    settle it. -/
 structure Pick where
   number  : Nat
   reason  : String
@@ -603,7 +643,7 @@ def createPickerJob (repo : Repo) (rule : Rule) (n : Nat) (candidates : Array Ca
     for j in ← pickerJobsIn repo.owner repo.name do
       let row ← fetchPicker j.id
       if row.any (·.rule_id == rule.id) && isLivePicker j row then
-        return .error (.conflict s!"rule '{rule.label}' has a picker at work already, job {j.id}")
+        return .error (.busy s!"rule '{rule.label}' has a picker at work already, job {j.id}")
     let made ← pickerJobsSinceIn repo.owner repo.name since
     if made ≥ cap then
       return .error (.capped s!"{repo.slug} has had {made} picker jobs in 24 hours, the most \
@@ -749,12 +789,34 @@ candidates first, and picks are submitted once")
                              version := cur.version + 1, updatedAt := now }.toRow
     return .ok picks
 
-/-- Record what became of picker job `jobId`'s picks, and that they are settled. -/
-def settlePicker (jobId : String) (picks : Array Pick) : IO Unit := do
+/-- Record what became of picker job `jobId`'s picks, and that they are settled: the job, a
+    `draft` until now, is `merged` (its picks went into review jobs, as far as they could), or `to`
+    with `error` when it could not be settled at all. -/
+def settlePicker (jobId : String) (picks : Array Pick) (to : JobStatus := .merged)
+    (error : Option String := none) : IO Unit := do
   let now ← nowIso
   Store.transact do
     let some row ← fetchPicker jobId | return
     HasModel.save { row with picks := some (picksToRaw picks), settled_at := some now }
+    let some cur ← Platform.fetchJob jobId | return
+    if cur.status? == some .draft then
+      HasModel.save { cur with statusRaw := to.toString, error, version := cur.version + 1
+                               updatedAt := now }.toRow
+
+/-- Why a rule's picker was not made when it would have had no candidate: kept as the rule's
+    `error`, by which the workers know to wait its period before searching again. -/
+def nothingToPick (label : String) : String :=
+  s!"Nothing to pick from: rule '{label}' matches no pull request open and ready, within its size \
+limit and not under review already"
+
+def isNothingToPick (error : String) : Bool := error.startsWith "Nothing to pick from:"
+
+/-- When the newest picker job of rule `ruleId` of `owner/name` was made, if one was: a rule's
+    period (`pickEveryHours`) runs from it. -/
+def lastPickerAt (owner name ruleId : String) : IO (Option String) := do
+  for j in ← pickerJobs owner name do
+    if j.ruleId == some ruleId then return some j.createdAt
+  return none
 
 /-- What a picker of `rule` is told of what was picked lately: its rule's picker jobs since
     `since`, newest first, at most `recentPickers`, each with its picks and the candidates it

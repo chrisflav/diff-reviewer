@@ -153,13 +153,19 @@ export function ruleChoices(
   ];
 }
 
-/** What a job's `ruleId` is called, given the rules known. */
+/**
+ * What a job's `ruleId` is called, given the rules known; until they are `loaded`, a rule not
+ * among them is only "a rule", not taken for deleted.
+ */
 export function ruleLabel(
   id: string | null | undefined,
   choices: RuleChoice[],
+  loaded = true,
 ): string | null {
   if (id === null || id === undefined) return null;
-  return choices.find((c) => c.value === id)?.label ?? `a deleted rule (${id})`;
+  const known = choices.find((c) => c.value === id)?.label;
+  if (known !== undefined) return known;
+  return loaded ? `a deleted rule (${id})` : "a rule";
 }
 
 /** What became of a pick, in words. */
@@ -175,6 +181,8 @@ export function outcomeText(o: NonNullable<PickerPick["outcome"]> | string): str
       return "Not made: closed since.";
     case "draft":
       return "Not made: a draft since.";
+    case "ruleOff":
+      return "Not made: its rule was disabled or deleted since.";
     case "failed":
       return "Not made: it could not be.";
     default:

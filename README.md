@@ -1682,12 +1682,15 @@ has up to 20, each named, each enabled or not, each a GitHub search of its open 
 (`/api/v1/repos/{owner}/{name}/rules`, and the repository's settings page).
 
 - **The query** is GitHub's own syntax — `author:`, `label:`, `-label:`, `base:`, `in:title`,
-  words — at most 200 characters. The platform puts `repo:{owner}/{name} is:pr is:open
-  draft:false` in front of it, and refuses a query that names a scope (`repo:`, `org:`, `user:`,
-  `owner:`, negated or not), holds `OR`, `AND` or `NOT` (in any case), a parenthesis or an
-  unclosed quote, any of which could take the search past the repository; and a hit GitHub says is
-  of another repository is no match. An empty query matches every open pull request that is not a
-  draft.
+  words — at most 200 characters, and fewer where GitHub's 256 for the whole search leave less
+  after the scope. The platform puts `repo:{owner}/{name} is:pr is:open draft:false` in front of
+  it, and refuses a query that names a scope (`repo:`, `org:`, `user:`, `owner:`, negated or not),
+  holds `OR`, `AND` or `NOT` (in any case), a parenthesis, an unclosed quote, a control character
+  or a space other than the plain one (a non-breaking space, `U+3000`, …), any of which could take
+  the search past the repository; and one that sets what the scope sets or the order the runs rely
+  on — `is:`, `type:`, `state:`, `draft:`, `sort:` (`is:issue` would add issues, `sort:` change
+  which 100 come first). A hit GitHub says is of another repository, or of none, is no match. An
+  empty query matches every open pull request that is not a draft.
 - **A size limit**, optional: `maxLines` (additions and deletions) and `maxFiles`. GitHub's search
   cannot filter on size, so the hits' sizes and heads are read through GraphQL, 50 pull requests a
   query, and kept in memory by the `updated_at` the search gave: a pull request is read again only
@@ -1700,16 +1703,24 @@ has up to 20, each named, each enabled or not, each a GitHub search of its open 
   still shown the repository's fixed `prType`, if it has one, and submits it.
 - **Run now and preview.** `POST …/rules/{ruleId}/run` runs a rule at once rather than at its next
   turn; `POST …/rules/{ruleId}/preview` answers what it matches now — the first 100, most recently
-  updated first, each with its size, whether it is within the limit and the review job its head
-  has, if any — and how many jobs a run would make, and makes nothing. A preview's body may
+  updated first, each with its size, whether it is open and ready now (`ready`) and within the
+  limit (`fits`) and the review job its head has, if any — and how many jobs a run would make, or
+  a picker pick, counted as the run would count them, and makes nothing. A preview's body may
   carry fields the page has not saved (`{"maxLines": 80}`), which are tried as if saved.
 - **When.** The workers search a rule without a picker every 5 minutes, and look at the first 100
   of its matches, most recently updated first (a push moves a pull request to the top): a review
   job for each new head within the size limit, while the caps allow, recording the rule
-  (`ruleId`), and the review jobs of older heads of those pull requests `stale`, as autoReview
-  makes them. Searches are not made while GitHub's search, 30 requests a minute, is used up, nor
+  (`ruleId`). Searches are not made while GitHub's search, 30 requests a minute, is used up, nor
   the GraphQL reads while fewer than `--github-reserve` points are left; a rule that failed says
   why (`error`), and is tried again in 5 minutes.
+- **Stale.** A review job a rule made (any rule's id), still under way at a head its pull request
+  has moved on from, is made `stale` as autoReview makes its own — whether the pull request still
+  matches the rule or not (grown past the size limit, a label gone, off the first page, passed
+  over by a picker) and whatever became of the rule (disabled, deleted). A rule's run retires
+  them of the pull requests it finds; every 5 minutes, the workers read the heads of the pull
+  requests with such a job left (one GraphQL query of 50) and retire the rest. A rule never
+  retires a job it did not make — one asked for by hand, or autoReview's — and, as everywhere, not
+  one a person started or ran the agent on.
 
 **autoReview** keeps its meaning: an unfiltered rule with no picker and no cap but
 `--max-jobs-per-day`, listing the open pull requests as it always has. It stays a setting of the
@@ -1728,10 +1739,11 @@ A rule may say **pick the top n** (`pickN`, 1 to 50), with `criteria`, free text
 has an agent pick the `n` to review now, with a reason each, and the platform makes review jobs of
 exactly those.
 
-1. **Made** on `POST …/rules/{ruleId}/run`, and by the workers at most once every
-   `pickEveryHours` a rule (after a run that went wrong, again in 5 minutes): never one while the
-   rule has one under way — pending, queued, running, or submitted and not yet made into review
-   jobs (`409`) — and at most `--max-picker-jobs-per-day` (4 by default) a repository, every rule
+1. **Made** on `POST …/rules/{ruleId}/run`, and by the workers once `pickEveryHours` have passed
+   since the rule's last picker job was made (whatever became of it); a run that went wrong is
+   tried again in 5 minutes, one that found nothing to pick from in `pickEveryHours`. Never one
+   while the rule has one under way — pending, queued, running, or submitted and not yet made into
+   review jobs (`409`, which is not kept as the rule's error) — and at most `--max-picker-jobs-per-day` (4 by default) a repository, every rule
    together (`429`), both checked before anything is asked of GitHub. Its candidates are read
    then: the rule's matches, at most 200 (two pages of the search), within its size limit, with no
    review job under way (pending to approved) — each with its number, title, author, labels, size,
@@ -1752,10 +1764,13 @@ exactly those.
 4. **The picks become review jobs** on the workers' next pass: each pull request is read again,
    and one closed or a draft since is not reviewed; the others get a review job of the head they
    have now, recording the rule, the picker job (`pickerJob`) and the reason (`pickReason`), while
-   the rule's cap and `--max-jobs-per-day` allow. What became of each pick — `made`, `exists` (its
-   head had a review job), `capped`, `closed`, `draft` or `failed` — is kept on it. A picker that
-   fails, or is never submitted, makes nothing; a person does not move its status (`409`): run its
-   rule again for another.
+   the rule's cap and `--max-jobs-per-day` allow. Each such job reads its title and description
+   from GitHub when it is queued, whole: the picker was shown them cut. What became of each pick —
+   `made`, `exists` (its head had a review job), `capped`, `closed`, `draft`, `ruleOff` (the rule
+   was disabled or deleted since: nothing is made) or `failed` — is kept on it, and the picker job
+   is `merged`. A picker of a repository no longer registered is `failed`. A picker that fails, or
+   is never submitted, makes nothing; a person does not move its status (`409`): run its rule
+   again for another.
 
 `GET /api/v1/repos/{owner}/{name}/pickers` (paged, `?rule=` one rule's) and `…/pickers/{jobId}`
 answer a picker job with its candidates, its picks with their reasons and review jobs, and the
@@ -1943,15 +1958,21 @@ fetch's and each check's outcome reported for the job `agent show` showed, kept 
 job and its runs as `checks`, its lines as text, a report that is not one refused, a failed fetch
 classed by its probe; and a run's head repository learnt from GitHub when it is queued or shown,
 the job it is a run of with it —
-discovery rules: queries refused that name a scope or hold an operator or a group, the scope put
-in front, a hit of another repository no match; jobs made of new heads within the size limit,
-recording the rule, not of drafts nor twice, older heads made `stale`, GitHub read again only once
-a pull request moves; each rule's cap and the repository's; autoReview as the unfiltered rule and
-the jobs list by rule; a preview making nothing, with unsaved fields; rules run when due and not
-when disabled; a rule's reviews run as one run; a picker made and queued through the proposals'
-client, narrowed, its candidates read with their sizes and labels, picks refused that are no
-candidate, too many, twice or without a reason, submitted once, made into review jobs with the
-rule, the picker and the reason; a failed picker making nothing; the period and the picker cap —
+discovery rules: queries refused that name a scope, hold an operator, a group, another space or
+a qualifier the scope sets or that changes the order, the length GitHub allows, the scope put in
+front, a hit of another repository or of none no match; jobs made of new heads within the size
+limit, recording the rule, not of drafts nor twice, GitHub read again only once a pull request
+moves; rule-made jobs of older heads made `stale` when their pull request grew past the limit, left
+the search or its rule was disabled, a job asked for by hand never; each rule's cap and the
+repository's; autoReview as the unfiltered rule, the jobs list and the inbox by rule; a preview
+making nothing, with unsaved fields, counting as a run; rules run when due and not when disabled;
+a rule's reviews run as one run; a picker made and queued through the proposals' client, narrowed,
+its candidates read with their sizes and labels, picks refused that are no candidate, too many,
+twice or without a reason, or under another repository, submitted once, made into review jobs
+with the rule, the picker and the reason within the rule's cap and the repository's, closed and
+draft picks not made, nor those of a rule disabled since, the job's description whole once
+queued, the picker `merged`; a failed picker making nothing; the period from the last picker,
+after a refused run and after nothing to pick from, and the picker cap —
 evaluation: the pre-filter's verdicts and ranks, a judgement checked comment by comment, recall
 counting a partial half overall and by category and severity, flips between two judgements, the
 leak check; the curator queued through the proposals' client, narrowed, reading its candidates and

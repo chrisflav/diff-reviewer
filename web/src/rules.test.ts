@@ -82,6 +82,8 @@ describe("rule choices", () => {
     expect(ruleLabel("r1", cs)).toBe("Quick");
     expect(ruleLabel("autoReview", cs)).toBe("autoReview");
     expect(ruleLabel("gone", cs)).toBe("a deleted rule (gone)");
+    expect(ruleLabel("gone", [], false)).toBe("a rule");
+    expect(ruleLabel("autoReview", ruleChoices([], false), false)).toBe("autoReview");
     expect(ruleLabel(null, cs)).toBeNull();
   });
 

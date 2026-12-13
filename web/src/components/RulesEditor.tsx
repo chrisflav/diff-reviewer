@@ -351,8 +351,9 @@ function PreviewView({
     <div className="notice small-text">
       <p>
         <code className="data">{p.search}</code> matches {p.matched}
-        {p.matched >= 100 && " (the first 100 shown)"}; {p.fit} within the size limit, {p.new}{" "}
-        without a review of their head.{" "}
+        {p.matched >= 100 && " (the first 100 shown)"}; {p.fit} open, ready and within the size
+        limit, {p.new} of them{" "}
+        {p.rule.pickN === null ? "without a review of their head" : "not under review"}.{" "}
         {p.rule.pickN === null
           ? `A run now would make ${p.wouldMake} review job${p.wouldMake === 1 ? "" : "s"}`
           : `A picker would pick at most ${p.wouldPick}`}{" "}
@@ -374,7 +375,10 @@ function PreviewView({
             </thead>
             <tbody>
               {p.items.map((i) => (
-                <tr key={i.number} className={i.fits ? undefined : "dimmed"}>
+                <tr
+                  key={i.number}
+                  className={i.fits && i.ready !== false ? undefined : "dimmed"}
+                >
                   <td>
                     <a
                       href={`https://github.com/${owner}/${name}/pull/${i.number}`}
@@ -390,7 +394,9 @@ function PreviewView({
                     {i.additions === null ? "—" : `+${i.additions} −${i.deletions ?? 0}`}
                   </td>
                   <td className="data">{i.changedFiles ?? "—"}</td>
-                  <td>{i.fits ? "yes" : "no"}</td>
+                  <td>
+                    {i.ready === false ? "no (closed or a draft now)" : i.fits ? "yes" : "no"}
+                  </td>
                   <td>
                     {i.reviewJob === null ? (
                       <span className="mute">—</span>

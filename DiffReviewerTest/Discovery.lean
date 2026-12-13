@@ -5,6 +5,7 @@ import DiffReviewerTest.Workers
 import DiffReviewerTest.Calibration
 import DiffReviewerTest.Fanout
 import DiffReviewerTest.FakeGit
+import DiffReviewerTest.Inbox
 
 open Lean (Json)
 open DiffReviewer
@@ -35,10 +36,13 @@ structure FakeSearch where
   queries  : IO.Ref (Array String)
   /-- How many pull requests GraphQL was asked of. -/
   graphqlReads : IO.Ref Nat
+  /-- Pull requests the search does not find, as if they no longer matched the query. -/
+  hidden   : IO.Ref (Array Nat)
 
 def FakeSearch.new (pulls : Array GitHub.Pull) : IO FakeSearch := do
   return { gh := ← FakeGitHub.new pulls, sizes := ← IO.mkRef #[], updated := ← IO.mkRef #[]
-         , foreign := ← IO.mkRef #[], queries := ← IO.mkRef #[], graphqlReads := ← IO.mkRef 0 }
+         , foreign := ← IO.mkRef #[], queries := ← IO.mkRef #[], graphqlReads := ← IO.mkRef 0
+         , hidden := ← IO.mkRef #[] }
 
 def FakeSearch.client (f : FakeSearch) : GitHub.Client :=
   { f.gh.client with
@@ -46,7 +50,8 @@ def FakeSearch.client (f : FakeSearch) : GitHub.Client :=
       f.queries.modify (·.push q)
       if page > 1 then return .ok { items := #[] }
       let updated ← f.updated.get
-      let own := (← f.gh.pulls.get).map fun p =>
+      let hidden ← f.hidden.get
+      let own := ((← f.gh.pulls.get).filter fun p => !hidden.contains p.number).map fun p =>
         ({ number := p.number, title := p.title, body := p.body, author := p.author
          , updatedAt := ((updated.find? (·.1 == p.number)).map (·.2)).getD "2026-12-01T00:00:00Z"
          , createdAt := "2026-11-01T00:00:00Z", labels := p.labels, draft := p.draft
@@ -104,7 +109,9 @@ def queriesAreScoped : Test := withTempDb do
   let refused := ["repo:other/x", "label:a repo:other/x", "-repo:acme/widgets", "REPO:other/x",
     "org:other", "user:someone", "owner:other", "label:a OR label:b", "label:a or repo",
     "NOT label:a", "(label:a)", "label:\"unclosed", "a\nb", String.ofList (List.replicate 201 'a'),
-    "\"repo:other/x\""]
+    "\"repo:other/x\"", "label:a\u00A0OR\u00A0repo:other/x", "a\u3000b", "a\u200Bb",
+    "sort:created-asc", "-SORT:updated", "is:issue", "type:issue", "is:closed", "is:merged",
+    "draft:true", "state:closed", "-is:pr"]
   let accepted := ["", "label:easy", "-label:WIP author:alice base:master in:title fix",
     "label:\"good first issue\"", "reporter", "orange"]
   let f ← FakeSearch.new #[pull 7 (head 7)]
@@ -118,6 +125,7 @@ def queriesAreScoped : Test := withTempDb do
   let id ← newRule st "{\"name\": \"Easy\", \"query\": \"label:easy\"}"
   let ran ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
   let jobs ← reviewJobs
+  let noUrl : GitHub.SearchHit := { number := 1, title := "", body := "", updatedAt := "" }
   return checkEq (refused.filter (Discovery.queryError? · |>.isNone)) [] "queries let through"
     ++ checkEq (accepted.filter (Discovery.queryError? · |>.isSome)) [] "queries refused"
     ++ checkEq (Discovery.scopedQuery "Acme" "Widgets" " label:easy ")
@@ -125,6 +133,12 @@ def queriesAreScoped : Test := withTempDb do
     ++ checkEq (Discovery.scopedQuery "acme" "widgets" "") "repo:acme/widgets is:pr is:open \
 draft:false" "an unfiltered rule's"
     ++ checkStatus bad 400 "a rule naming another repository"
+    ++ check (!Discovery.hitOf "acme" "widgets" noUrl) "a hit that names no repository"
+    ++ checkEq (Discovery.maxQueryCharsFor "acme" "widgets") 200
+      "the longest query, of a short name"
+    ++ checkEq (Discovery.maxQueryCharsFor "acme" (String.ofList (List.replicate 100 'w')))
+      (256 - ("repo:acme/ is:pr is:open draft:false".length + 100 + 1))
+      "and of a long one: GitHub's 256 in all"
     ++ checkStatus ran 200 "running the rule"
     ++ checkEq (← f.queries.get) #["repo:acme/widgets is:pr is:open draft:false label:easy"]
       "what was searched"
@@ -218,9 +232,11 @@ def autoReviewIsTheUnfilteredRule : Test := withTempDb do
       "the rules say autoReview is on"
 
 /-- A preview says what a rule matches now — sizes, what fits, what has a review — and makes
-    nothing; it tries what the page has not saved yet. -/
+    nothing; it tries what the page has not saved yet, and counts as a run would: not a pull
+    request closed since the search. -/
 def aPreviewMakesNothing : Test := withTempDb do
-  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8)]
+  let closed := { pull 9 (head 9) with state := "closed" }
+  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8), closed]
   f.sizes.set #[(8, 500, 3)]
   let svc ← f.services
   let st ← State.new cfg svc
@@ -233,9 +249,12 @@ def aPreviewMakesNothing : Test := withTempDb do
   let some rule ← Discovery.findRule id | return #["the rule is gone"]
   let shown := (bodyJson preview).getObjValD "items"
   let fits := ((shown.getArr?.toOption.getD #[]).map fun i =>
-    ((i.getObjValAs? Nat "number").toOption, (i.getObjValAs? Bool "fits").toOption)).toList
+    ((i.getObjValAs? Nat "number").toOption, (i.getObjValAs? Bool "fits").toOption,
+     (i.getObjValAs? Bool "ready").toOption)).toList
   return checkStatus preview 200 "the preview"
-    ++ checkEq fits [(some 7, some true), (some 8, some false)] "what fits"
+    ++ checkEq fits [(some 7, some true, some true), (some 8, some false, some true),
+        (some 9, some true, some false)] "what fits, and what is open and ready"
+    ++ checkEq (num (bodyJson preview) ["fit"]) (some 1) "open, ready and within the limit"
     ++ checkEq (num (bodyJson preview) ["wouldMake"]) (some 1) "what a run would make"
     ++ checkEq (num (bodyJson wider) ["wouldMake"]) (some 2) "without the limit, unsaved"
     ++ checkStatus invalid 400 "an unsaved query that escapes"
@@ -385,6 +404,220 @@ def pickersKeepToPeriodAndCap : Test := withTempDb do
     ++ checkStatus capped 429 "a second picker past --max-picker-jobs-per-day"
     ++ checkEq searches.size 1 "searches: none for a picker refused by its cap"
 
+/-- Each pick of picker `jobId`, as the API answers it: its number, outcome and note. -/
+def outcomes (st : State) (jobId : String) : IO (List (Option Nat × Option String × String)) := do
+  let r ← route st (req .get s!"/api/v1/repos/acme/widgets/pickers/{jobId}")
+  return ((bodyJson r).getObjValD "picks").getArr?.toOption.getD #[] |>.toList.map fun p =>
+    (num p ["number"], str p ["outcome"], (str p ["note"]).getD "")
+
+/-- Rule `rule`'s picker made and queued now, its candidates read and `picks` submitted
+    (`{"number", "reason"}`s): the picker job's id, and the submission's reply. -/
+def pickNow (st : State) (svc : Workers.Services) (rule picks : String) :
+    IO (String × Reply) := do
+  let ran ← route st (req .post s!"{rulesPath}/{rule}/run" "{}")
+  let jobId := (str (bodyJson ran) ["pickerJob"]).getD ""
+  Workers.queuePending svc
+  let path := s!"/api/agent/v1/repos/acme/widgets/proposals/{jobId}"
+  let _ ← route st (req .get path (token := proposerAgentToken))
+  let r ← route st (req .post path
+    s!"\{\"rubric\": \{}, \"rationale\": \"Why.\", \"picks\": [{picks}]}"
+    (token := proposerAgentToken))
+  return (jobId, r)
+
+/-- A rule retires the review jobs rules made of heads their pull requests moved on from, whether
+    the pull request still matches it or not: grown past its size limit (on its run), or no longer
+    found by its search and the rule disabled since (on the workers' sweep). A review asked for by
+    hand is not a rule's to retire. -/
+def rulesRetireWhatTheyMade : Test := withTempDb do
+  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8), pull 9 (head 9)]
+  let svc ← f.services
+  let st ← State.new cfg svc
+  register st
+  let byHand ← route st (req .post "/api/v1/jobs"
+    s!"\{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 9, \"headSha\": \"{head 9}\"}")
+  let handId := (field byHand "id").getD ""
+  let id ← newRule st "{\"name\": \"Quick\", \"maxLines\": 50}"
+  let _ ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let first := (← reviewJobs).filter (·.ruleId == some id)
+  let jobOf (n : Nat) : Option Job := first.find? (·.prNumber == n)
+  -- #7 grows past the limit; #8 is no longer found; #9 moves on.
+  f.gh.pulls.set #[pull 7 (head 17), pull 8 (head 18), pull 9 (head 19)]
+  f.sizes.set #[(7, 500, 3)]
+  f.updated.set #[(7, "2026-12-02T00:00:00Z"), (8, "2026-12-02T00:00:00Z"),
+    (9, "2026-12-02T00:00:00Z")]
+  f.hidden.set #[8]
+  let _ ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let status (j : Option Job) : IO String := do
+    let some j := j | return "none"
+    return ((← Platform.findJob j.id).map (·.statusRaw)).getD "gone"
+  let after7 ← status (jobOf 7)
+  let before8 ← status (jobOf 8)
+  let _ ← route st (req .put s!"{rulesPath}/{id}" "{\"enabled\": false}")
+  Workers.runRules svc
+  let after8 ← status (jobOf 8)
+  let hand ← status ((← Platform.findJob handId))
+  let nine := (← reviewJobs).filter (·.prNumber == 9)
+  return checkEq ((first.map (·.prNumber)).qsort (· < ·)) #[7, 8] "the rule's jobs (#9 had one)"
+    ++ checkEq after7 "stale" "#7's, grown past the limit, on the rule's run"
+    ++ checkEq before8 "pending" "#8's, before the sweep"
+    ++ checkEq after8 "stale" "#8's, no longer found and its rule disabled, on the sweep"
+    ++ checkEq hand "pending" "the review asked for by hand"
+    ++ checkEq (nine.filter (·.ruleId == some id) |>.map (·.headSha)) #[some (head 19)]
+      "a job of #9's new head, beside it"
+
+/-- A picker's picks become review jobs within the rule's cap and the repository's, with their
+    title and description whole from GitHub when queued — the picker saw them cut; a pick closed
+    or made a draft since is not reviewed; the picker is `merged` once settled, a rule-made job of
+    it is retired when its pull request moves on, and a pick of a rule disabled since is not
+    made. -/
+def picksKeepToTheCaps : Test := withTempDb do
+  let long := String.ofList (List.replicate 1500 'x')
+  let f ← FakeSearch.new #[{ pull 7 (head 7) with body := long }, pull 8 (head 8),
+    pull 9 (head 9), pull 10 (head 10), pull 11 (head 11), pull 12 (head 12)]
+  let orch ← FakeOrchestra.new
+  let svc ← f.services orch (limits := { maxJobsPerDay := 2 })
+  let st ← State.new cfg svc
+  register st
+  let a ← newRule st "{\"name\": \"A\", \"pickN\": 5, \"maxJobsPerDay\": 1}"
+  let (pa, okA) ← pickNow st svc a
+    "{\"number\": 7, \"reason\": \"A.\"}, {\"number\": 8, \"reason\": \"B.\"}, \
+{\"number\": 9, \"reason\": \"C.\"}, {\"number\": 10, \"reason\": \"D.\"}"
+  let shown ← route st (req .get s!"/api/v1/repos/acme/widgets/pickers/{pa}")
+  let cand7 := ((bodyJson shown).getObjValD "candidates").getArrVal? 0 |>.toOption.getD .null
+  f.gh.pulls.set #[{ pull 7 (head 7) with body := long },
+    { pull 8 (head 8) with state := "closed" }, pull 9 (head 9) (draft := true), pull 10 (head 10), pull 11 (head 11), pull 12 (head 12)]
+  Workers.settlePicks svc
+  let outA ← outcomes st pa
+  let some made7 := (← reviewJobs).find? (·.prNumber == 7) | return #["no job of #7"]
+  let bodyBefore := made7.prBody
+  Workers.queuePending svc
+  let queued7 ← Platform.findJob made7.id
+  let b ← newRule st "{\"name\": \"B\", \"pickN\": 5, \"maxJobsPerDay\": 5}"
+  let (pb, okB) ← pickNow st svc b
+    "{\"number\": 10, \"reason\": \"D.\"}, {\"number\": 11, \"reason\": \"E.\"}"
+  Workers.settlePicks svc
+  let outB ← outcomes st pb
+  let c ← newRule st "{\"name\": \"C\", \"pickN\": 1}"
+  let (pc, _) ← pickNow st svc c "{\"number\": 12, \"reason\": \"F.\"}"
+  let _ ← route st (req .put s!"{rulesPath}/{c}" "{\"enabled\": false}")
+  Workers.settlePicks svc
+  let outC ← outcomes st pc
+  let statusA := (← Platform.findJob pa).map (·.statusRaw)
+  -- #7 moves on: its picker-made job is retired by the sweep, though no rule matched it again.
+  f.gh.pulls.modify fun ps => ps.map fun p => if p.number == 7 then { p with headSha := head 17 }
+    else p
+  Workers.runRules svc
+  let after7 := (← Platform.findJob made7.id).map (·.statusRaw)
+  let kind (o : List (Option Nat × Option String × String)) := o.map fun (n, k, _) => (n, k)
+  return checkStatus okA 200 "A's picks" ++ checkStatus okB 200 "B's picks"
+    ++ check (((str cand7 ["description"]).getD long).length < 1100) "the picker saw it cut"
+    ++ checkEq (kind outA) [(some 7, some "made"), (some 8, some "closed"), (some 9, some "draft"),
+        (some 10, some "capped")] "A's picks: one within its cap"
+    ++ check (outA.getLast?.any fun (_, _, n) => has n "maxJobsPerDay") "capped by the rule"
+    ++ checkEq (kind outB) [(some 10, some "made"), (some 11, some "capped")]
+      "B's: within the repository's cap"
+    ++ check (outB.getLast?.any fun (_, _, n) => has n "--max-jobs-per-day")
+      "capped by the repository"
+    ++ checkEq (kind outC) [(some 12, some "ruleOff")] "C's, its rule disabled since"
+    ++ checkEq ((← reviewJobs).filter (·.prNumber == 12)).size 0 "no job of C's pick"
+    ++ checkEq bodyBefore none "the job's description before it is queued"
+    ++ checkEq (queued7.bind (·.prBody)) (some long) "and once queued: whole"
+    ++ checkEq statusA (some "merged") "a settled picker"
+    ++ checkEq after7 (some "stale") "a picker-made job of a head moved on from"
+
+/-- A picker's submission is bound to its job and repository: under another repository's path, or
+    naming a review job, it is not found; once settled, it is not taken again. (Two pickers of one
+    repository share the proposals' token and route: which job a submission names is the agent's
+    `--job`, as for proposals.) -/
+def submissionsAreBound : Test := withTempDb do
+  let f ← FakeSearch.new #[pull 7 (head 7)]
+  let orch ← FakeOrchestra.new
+  let svc ← f.services orch
+  let st ← State.new cfg svc
+  register st
+  let _ ← route st (req .put "/api/v1/repos/acme/gadgets" "{\"mode\": \"staged\"}")
+  let id ← newRule st "{\"name\": \"Pick\", \"pickN\": 1}"
+  let ran ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let jobId := (str (bodyJson ran) ["pickerJob"]).getD ""
+  Workers.queuePending svc
+  let body := "{\"rubric\": {}, \"rationale\": \"\", \"picks\": []}"
+  let elsewhere ← route st (req .get s!"/api/agent/v1/repos/acme/gadgets/proposals/{jobId}"
+    (token := proposerAgentToken))
+  let elsewhereSubmit ← route st (req .post
+    s!"/api/agent/v1/repos/acme/gadgets/proposals/{jobId}" body (token := proposerAgentToken))
+  let hand ← route st (req .post "/api/v1/jobs"
+    s!"\{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7, \"headSha\": \"{head 7}\"}")
+  let review ← route st (req .post
+    s!"/api/agent/v1/repos/acme/widgets/proposals/{(field hand "id").getD ""}" body
+    (token := proposerAgentToken))
+  let path := s!"/api/agent/v1/repos/acme/widgets/proposals/{jobId}"
+  let _ ← route st (req .get path (token := proposerAgentToken))
+  let ok ← route st (req .post path body (token := proposerAgentToken))
+  Workers.settlePicks svc
+  let again ← route st (req .post path body (token := proposerAgentToken))
+  return checkStatus elsewhere 404 "read under another repository"
+    ++ checkStatus elsewhereSubmit 404 "submitted under another repository"
+    ++ checkStatus review 404 "a review job on the proposals' route"
+    ++ checkStatus ok 200 "no picks: an answer too"
+    ++ checkStatus again 409 "a settled picker"
+
+/-- A rule's picker runs at most once a period from the last one made, however its runs went
+    between: a run refused while the picker is at work is not the rule's error, and after that
+    picker failed the next waits its period; a picker rule that found nothing to pick from waits
+    its period too, rather than searching every few minutes. -/
+def thePeriodHolds : Test := withTempDb do
+  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8)]
+  let orch ← FakeOrchestra.new
+  let svc ← f.services orch (limits := { ruleSearchSeconds := 0 })
+  let st ← State.new cfg svc
+  register st
+  let id ← newRule st "{\"name\": \"Pick\", \"pickN\": 1}"
+  let first ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let busy ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let ruleAfterBusy ← Discovery.findRule id
+  Workers.queuePending svc
+  orch.set "e0" "failed"
+  Workers.follow svc
+  Workers.runRules svc
+  let pickers ← Discovery.pickerJobs "acme" "widgets"
+  let empty ← newRule st "{\"name\": \"Nothing\", \"pickN\": 1, \"maxLines\": 1}"
+  let none_ ← route st (req .post s!"{rulesPath}/{empty}/run" "{}")
+  let searches ← f.queries.get
+  Workers.runRules svc
+  Workers.runRules svc
+  let emptyRule ← Discovery.findRule empty
+  return checkStatus first 200 "the first picker" ++ checkStatus busy 409 "one at work"
+    ++ checkEq (ruleAfterBusy.bind (·.error)) none "not the rule's error"
+    ++ checkEq pickers.size 1 "pickers, after the first failed, within the period"
+    ++ checkStatus none_ 409 "nothing to pick from"
+    ++ check ((emptyRule.bind (·.error)).any Discovery.isNothingToPick) "the rule says so"
+    ++ checkEq (← f.queries.get).size searches.size "searches since: none, within the period"
+
+/-- The inbox's `?rule=` shows the pull requests with a review job that rule found. -/
+def theInboxByRule : Test := withTempDb do
+  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8)]
+  let svc ← f.services (limits := { githubLogin := some DiffReviewerTest.Inbox.me })
+  let st ← State.new cfg svc
+  register st
+  for n in [7, 8] do
+    let node := DiffReviewerTest.Inbox.prNode n (timeline :=
+      [DiffReviewerTest.Inbox.reviewNode n DiffReviewerTest.Inbox.tReview
+        DiffReviewerTest.Inbox.me "CHANGES_REQUESTED"])
+    if let .ok t := DiffReviewerTest.Inbox.tracked node n then
+      Inbox.save { t.withCounts DiffReviewerTest.Inbox.me with involvement := ["reviewed"]
+                                                               dirty := false }
+  f.hidden.set #[8]
+  let id ← newRule st "{\"name\": \"All\"}"
+  let _ ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let numbers (r : Reply) : List (Option Nat) :=
+    ((bodyJson r).getObjValD "items").getArr?.toOption.getD #[] |>.toList.map (num · ["number"])
+  let all ← route st (req .get "/api/v1/inbox")
+  let byRule ← route st { req .get "/api/v1/inbox" with query := s!"rule={id}" }
+  let byAuto ← route st { req .get "/api/v1/inbox" with query := "rule=autoReview" }
+  return checkEq (numbers all).length 2 "the inbox"
+    ++ checkEq (numbers byRule) [some 7] "the pull requests the rule found"
+    ++ checkEq (numbers byAuto) [] "autoReview found none"
+
 def all : List (String × Test) :=
   [("queriesAreScoped", queriesAreScoped),
    ("aRuleReviewsWhatFits", aRuleReviewsWhatFits),
@@ -394,6 +627,11 @@ def all : List (String × Test) :=
    ("rulesRunWhenDue", rulesRunWhenDue),
    ("aRuleMayNotFanOut", aRuleMayNotFanOut),
    ("aPickerPicks", aPickerPicks),
-   ("pickersKeepToPeriodAndCap", pickersKeepToPeriodAndCap)]
+   ("pickersKeepToPeriodAndCap", pickersKeepToPeriodAndCap),
+   ("rulesRetireWhatTheyMade", rulesRetireWhatTheyMade),
+   ("picksKeepToTheCaps", picksKeepToTheCaps),
+   ("submissionsAreBound", submissionsAreBound),
+   ("thePeriodHolds", thePeriodHolds),
+   ("theInboxByRule", theInboxByRule)]
 
 end DiffReviewerTest.Discovery

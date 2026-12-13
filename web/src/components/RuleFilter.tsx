@@ -2,11 +2,14 @@ import { useEffect, useState } from "react";
 import { api, type DiscoveryRule } from "../api";
 import { ruleChoices, type RuleChoice } from "../rules";
 
-/** The rules of every registered repository, for a filter; empty until read, or if not served. */
-export function useRuleChoices(withNone: boolean): RuleChoice[] {
-  const [rules, setRules] = useState<{ owner: string; name: string; items: DiscoveryRule[] }[]>(
-    [],
-  );
+/**
+ * The rules of every registered repository, for a filter; empty until read (`loaded` false), or
+ * if not served.
+ */
+export function useRuleChoices(withNone: boolean): { choices: RuleChoice[]; loaded: boolean } {
+  const [rules, setRules] = useState<
+    { owner: string; name: string; items: DiscoveryRule[] }[] | null
+  >(null);
   useEffect(() => {
     let live = true;
     api
@@ -25,12 +28,14 @@ export function useRuleChoices(withNone: boolean): RuleChoice[] {
       .then((x) => {
         if (live) setRules(x.filter((r) => r.items.length > 0));
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (live) setRules([]);
+      });
     return () => {
       live = false;
     };
   }, []);
-  return ruleChoices(rules, withNone);
+  return { choices: ruleChoices(rules ?? [], withNone), loaded: rules !== null };
 }
 
 /** A choice of the discovery rule whose jobs are shown: "" for any. */
