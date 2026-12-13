@@ -431,13 +431,25 @@ structure SearchHit where
   updatedAt : String
   /-- The login of its author. -/
   author    : String := ""
+  /-- When it was opened, as GitHub gives it; empty when not given. -/
+  createdAt : String := ""
+  /-- Its labels, cut down as `labelsOfJson` does. -/
+  labels    : Array Label := #[]
+  /-- A GitHub draft pull request. -/
+  draft     : Bool := false
+  /-- The API's address of its repository (`…/repos/{owner}/{name}`), when given. -/
+  repositoryUrl : String := ""
   deriving Repr, BEq
 
 def SearchHit.ofJson (j : Json) : Except String SearchHit := do
   return { number := ← j.getObjValAs? Nat "number", title := ← j.getObjValAs? String "title"
          , body := (j.getObjValAs? String "body").toOption.getD ""
          , updatedAt := ← j.getObjValAs? String "updated_at"
-         , author := ((j.getObjVal? "user").bind (·.getObjValAs? String "login")).toOption.getD "" }
+         , author := ((j.getObjVal? "user").bind (·.getObjValAs? String "login")).toOption.getD ""
+         , createdAt := (j.getObjValAs? String "created_at").toOption.getD ""
+         , labels := ((j.getObjVal? "labels").toOption.map labelsOfJson).getD #[]
+         , draft := (j.getObjValAs? Bool "draft").toOption.getD false
+         , repositoryUrl := (j.getObjValAs? String "repository_url").toOption.getD "" }
 
 /-- A page of a search: what it found, and whether GitHub says the search ran out of time before
     it had looked everywhere (`incomplete_results`) — then a short page is not the end. -/

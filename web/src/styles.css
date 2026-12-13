@@ -1540,6 +1540,48 @@ label.field select {
   max-width: 100%;
 }
 
+label.field.inline-field {
+  display: inline-grid;
+  margin: 0 0 12px;
+}
+
+.tag.rule-tag {
+  margin-left: 6px;
+  color: var(--info);
+}
+
+.tag.kind-picker {
+  color: var(--info);
+  border-color: currentColor;
+}
+
+ol.rules {
+  padding-left: 1.4em;
+}
+
+ol.rules > li {
+  margin: 8px 0;
+}
+
+fieldset.rule-form {
+  display: grid;
+  gap: 4px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  margin: 12px 0;
+}
+
+fieldset.rule-form .pair {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+ol.picks > li,
+ul.candidates > li {
+  margin: 6px 0;
+}
+
 ul.logins {
   list-style: none;
   padding: 0;

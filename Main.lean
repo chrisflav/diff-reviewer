@@ -21,7 +21,8 @@ USAGE:
                       [--trusted-proxy <ip>] [--max-jobs-per-day <n>]
                       [--max-diff-bytes <n>] [--max-calibration-jobs-per-day <n>]
                       [--github-reserve <n>] [--max-proposals-per-day <n>]
-                      [--max-eval-jobs-per-day <n>] [--orchestra-node <name>]
+                      [--max-eval-jobs-per-day <n>] [--max-picker-jobs-per-day <n>]
+                      [--orchestra-node <name>]
       Run the review platform: the HTTP API, the front-end built into <dir>
       (web/dist), and the workers that find pull requests, queue reviews on
       orchestra and follow them, every --interval seconds. Configured by the
@@ -31,7 +32,8 @@ USAGE:
       --github-reserve 500 (GitHub requests calibration imports leave for
       discovery and posting), --max-proposals-per-day 2 (rubric proposals a
       person may ask for per repository), --max-eval-jobs-per-day 100 (eval
-      reviews, judges and curators per repository). --trusted-proxy is the reverse proxy whose
+      reviews, judges and curators per repository), --max-picker-jobs-per-day 4
+      (discovery rules' picker jobs per repository). --trusted-proxy is the reverse proxy whose
       X-Forwarded-For names the client, for the login rate limit.
       --orchestra-node (or $DIFF_REVIEWER_ORCHESTRA_NODE) is the cluster node
       every review task is queued on; without it, none is named.
@@ -196,6 +198,10 @@ private def serveFlags : List String → Except String (Server.Config → Server
     let some n := v.toNat? | .error s!"--max-eval-jobs-per-day: '{v}' is not a number"
     let f ← serveFlags rest
     return fun c => f { c with limits.maxEvalJobsPerDay := n }
+  | "--max-picker-jobs-per-day" :: v :: rest => do
+    let some n := v.toNat? | .error s!"--max-picker-jobs-per-day: '{v}' is not a number"
+    let f ← serveFlags rest
+    return fun c => f { c with limits.maxPickerJobsPerDay := n }
   | "--max-proposals-per-day" :: v :: rest => do
     let some n := v.toNat? | .error s!"--max-proposals-per-day: '{v}' is not a number"
     let f ← serveFlags rest

@@ -40,6 +40,7 @@ import { NoteCard, NoteForm, NotesPanel, RunPanel } from "../components/AgentPan
 import { ChecksFacts } from "../components/Checks";
 import { ActionResults, ApprovePanel } from "../components/PostActionsPanel";
 import { CommentList } from "../components/CommentList";
+import { PickerView } from "../components/Picker";
 import { LabelChips, PullRef } from "../components/PullRef";
 import {
   CategoryContext,
@@ -146,8 +147,8 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   // Fetched once the job is known, and again when its head moves; a status move leaves it be.
   const loaded = job !== null;
   const headSha = job?.headSha;
-  // A proposal job is of the repository, not of a pull request: it has no diff.
-  const proposalJob = job?.kind === "proposal";
+  // A proposal job is of the repository, not of a pull request: it has no diff; nor a picker.
+  const proposalJob = job?.kind === "proposal" || job?.kind === "picker";
   const fetchDiff = useCallback(
     () => (loaded && !proposalJob ? api.diff(id) : Promise.resolve(null)),
     [id, loaded, headSha, proposalJob],
@@ -404,6 +405,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
 
   if (job === null)
     return error !== null ? <p className="error">{error}</p> : <p className="mute">Loading…</p>;
+  if (job.kind === "picker") return <PickerView job={job} error={error} reload={reload} />;
 
   // A post that may have reached GitHub: until it is settled, what the review says is what may
   // have been posted, and the server refuses edits and moves (409). The page does not offer them.
@@ -719,6 +721,28 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
               ) : (
                 <span className="data">v{job.notesVersion}</span>
               )}
+            </dd>
+          </>
+        )}
+        {job.ruleId != null && (
+          <>
+            <dt>Found by</dt>
+            <dd>
+              <Link to={`/jobs?kind=all&rule=${encodeURIComponent(job.ruleId)}`} className="data">
+                {job.ruleId === "autoReview" ? "autoReview" : `rule ${job.ruleId}`}
+              </Link>
+              {job.pickerJob != null && (
+                <>
+                  , picked by{" "}
+                  <Link to={`/jobs/${encodeURIComponent(job.pickerJob)}`}>a picker</Link>
+                  {job.pickReason != null && (
+                    <>
+                      : <span className="body">{job.pickReason}</span>
+                    </>
+                  )}
+                </>
+              )}
+              {job.fanoutOff === true && <span className="mute"> (one run, no fan-out)</span>}
             </dd>
           </>
         )}

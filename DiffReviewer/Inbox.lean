@@ -985,7 +985,8 @@ private def jobJson (j : Job) : Json :=
   .mkObj [("id", j.id), ("status", j.statusRaw), ("kind", j.kindRaw.getD "review"),
           ("headSha", optJson Json.str j.headSha), ("createdAt", j.createdAt),
           ("updatedAt", j.updatedAt), ("postedUrl", optJson Json.str j.postedUrl),
-          ("startedBy", optJson Json.str j.startedBy), ("runFor", optJson Json.str j.runFor)]
+          ("startedBy", optJson Json.str j.startedBy), ("runFor", optJson Json.str j.runFor),
+          ("ruleId", optJson Json.str j.ruleId)]
 
 /-- A pull request as a row of the inbox: what it is, whose move, why, and how many of the
     operator's threads are open. `jobs` are its review jobs, newest first. -/

@@ -21,7 +21,9 @@ It is built in milestones. The first six are here:
   *discovery* makes a job for every new head of an open pull request of a repository with
   `autoReview` (GitHub draft pull requests wait until they are ready; at most
   `--max-jobs-per-day` a repository), and makes every job of an older head `stale`, cancelling its
-  orchestra run if it has one; *queueing* checks a `pending` job's head is still the pull
+  orchestra run if it has one; *discovery rules* review the open pull requests a repository's
+  rules match, or have a picker agent choose among them (see [Discovery rules](#discovery-rules));
+  *queueing* checks a `pending` job's head is still the pull
   request's, fetches its diff (past `--max-diff-bytes` the job `failed`s) and puts it on
   [orchestra](https://github.com/chrisflav/orchestra) as an API client; *following* reads the
   queue entry and moves the job to `running`, or to `failed` when the run ends without a review;
@@ -84,6 +86,10 @@ It is built in milestones. The first six are here:
 - **Post-review actions**: what a repository does on a pull request once its review is posted —
   add or remove a label, comment a fixed text — picked at each approval. See
   [Post-review actions](#post-review-actions).
+- **Discovery rules** (`/api/v1/repos/{owner}/{name}/rules`): which open pull requests the
+  platform reviews by itself — GitHub searches scoped to the repository, each with a size limit, a
+  cap of its own and, optionally, a picker agent that chooses the few to review now. See
+  [Discovery rules](#discovery-rules).
 - **The inbox** (`/api/v1/inbox`, the front-end's landing page): every open pull request of a
   registered repository the operator is involved in — whatever wrote their reviews — with its
   lifecycle, whose move it is and why, and whether each of their inline comments was addressed.
@@ -122,7 +128,8 @@ jobs runs make (and their retries) per repository, apart from it, `--github-rese
 the GitHub requests calibration imports leave for discovery and posting, `--max-proposals-per-day`
 (default 2) the rubric proposals a person may ask for per repository, `--max-eval-jobs-per-day`
 (default 100) the [eval](#evaluation) reviews, judges and curators per repository, apart from
-calibration's, and `--max-diff-bytes`
+calibration's, `--max-picker-jobs-per-day` (default 4) the [picker](#pickers) jobs per repository,
+and `--max-diff-bytes`
 (default 5242880) the largest diff the platform reads: the diff a job reviews, and each of the
 pull request diffs the inbox compares for "Changes since your last review".
 
@@ -514,8 +521,10 @@ task of a repository with no issue (its `queue_policy` has no rule about one), a
 token then carries `task_upstream` and no `task_issue`. It carries the narrowing
 `"services: diff-reviewer"`, as a calibration job's does: nothing of GitHub, since orchestra
 resets the default branch itself. The platform follows and cancels a
-proposal's entry through the same client. (If orchestra one day lets a client's `queue_policy`
-list the specs a request may name — a `kleis_specs` list beside `repos`, and a `kleis_spec`
+proposal's entry through the same client. An eval curator and a discovery rule's
+[picker](#pickers) are queued, followed and cancelled through it too, narrowed the same way: give
+the client a `max_active` that leaves room for them beside proposals. (If orchestra one day lets
+a client's `queue_policy` list the specs a request may name — a `kleis_specs` list beside `repos`, and a `kleis_spec`
 request field checked against it — one client would do.)
 
 ### The agent image
@@ -602,7 +611,11 @@ The platform holds no real credential of GitHub, and agents hold none of the pla
   request to the job: `{jobId}` must be a proposal job of that repository — for a read, queued or
   running (a repository has at most one such job); a submission to one that is not running is a
   `409` — or the answer is `404`. A submission carries a whole rubric document, so allow request
-  bodies up to the platform's own limit, 1 MiB.
+  bodies up to the platform's own limit, 1 MiB. An eval curator and a discovery rule's
+  [picker](#pickers) read and submit through the same routes, as jobs of the same kind of the
+  repository (`{jobId}` a curation or picker job of it), under the same spec and account: they
+  need nothing more of kleis. A picker job's id is random, and a picker agent learns no other job's
+  id, as a proposal agent learns none.
 
   **A second account.** These routes take their own bearer,
   `DIFF_REVIEWER_PROPOSER_AGENT_TOKEN_FILE`, and the review routes refuse it, as these refuse the agent token: should a grant ever let a
@@ -629,7 +642,14 @@ The platform holds no real credential of GitHub, and agents hold none of the pla
   GraphQL queries, `POST /graphql`, of their lifecycle and of the operator's teams in the
   repository's owner — never a mutation, which the platform refuses to send and kleis's grant
   should refuse too. With a grant that allows neither, the inbox stays empty and says why on each
-  repository; the rest of the platform is unaffected.
+  repository; the rest of the platform is unaffected. [Discovery rules](#discovery-rules) ask
+  two more reads: the search of each rule,
+  `GET /search/issues?q=repo:{owner}/{name} is:pr is:open draft:false[ {query}]&sort=updated&order=desc&per_page=100&page={n}`,
+  whose `{query}` is the operator's (any qualifiers but a scope, and no operator or group) — a
+  grant that allows only the inbox's four shapes refuses it, and the rule says so — and a GraphQL
+  query of the hits' heads and sizes, `repository(owner, name) { pullRequest(number) { number
+  headRefOid baseRefOid additions deletions changedFiles isDraft state } }`, aliased per pull
+  request.
 - **The rubrics repository.** The same token reads it, and opens rubric proposals' pull requests
   on it. A private one (`chrisflav/review-rubrics` is) needs the fine-grained PAT behind kleis to
   include it, with **Contents: read** — and, for proposals only, **Contents: write** and **Pull
@@ -1654,6 +1674,94 @@ maintainer merge
   nothing else. The platform's list and that one must agree; an action the proxy refuses fails
   with the proxy's own words (`the GitHub proxy refused the request (403): kleis: …`).
 
+## Discovery rules
+
+`autoReview` reviews every new head of every open pull request, which is of no use on a
+repository with hundreds of them. **Discovery rules** say which to review instead: a repository
+has up to 20, each named, each enabled or not, each a GitHub search of its open pull requests
+(`/api/v1/repos/{owner}/{name}/rules`, and the repository's settings page).
+
+- **The query** is GitHub's own syntax — `author:`, `label:`, `-label:`, `base:`, `in:title`,
+  words — at most 200 characters. The platform puts `repo:{owner}/{name} is:pr is:open
+  draft:false` in front of it, and refuses a query that names a scope (`repo:`, `org:`, `user:`,
+  `owner:`, negated or not), holds `OR`, `AND` or `NOT` (in any case), a parenthesis or an
+  unclosed quote, any of which could take the search past the repository; and a hit GitHub says is
+  of another repository is no match. An empty query matches every open pull request that is not a
+  draft.
+- **A size limit**, optional: `maxLines` (additions and deletions) and `maxFiles`. GitHub's search
+  cannot filter on size, so the hits' sizes and heads are read through GraphQL, 50 pull requests a
+  query, and kept in memory by the `updated_at` the search gave: a pull request is read again only
+  once it moves. A "quick reviews" rule is `label:easy`, or an empty query with `maxLines: 50`.
+- **Its own cap**, `maxJobsPerDay` (10 by default, 1 to 1000): the review jobs the rule makes in 24
+  hours, so that one busy rule cannot starve the others. `--max-jobs-per-day` still bounds the
+  repository, every rule and autoReview together, each sub-run of a fan-out counting as one.
+- **Fan-out**, `fanout` (`true` by default): `false` runs the rule's reviews as one run each,
+  whatever the rubric says of fan-out — a quick review should not cost eleven runs. The agent is
+  still shown the repository's fixed `prType`, if it has one, and submits it.
+- **Run now and preview.** `POST …/rules/{ruleId}/run` runs a rule at once rather than at its next
+  turn; `POST …/rules/{ruleId}/preview` answers what it matches now — the first 100, most recently
+  updated first, each with its size, whether it is within the limit and the review job its head
+  has, if any — and how many jobs a run would make, and makes nothing. A preview's body may
+  carry fields the page has not saved (`{"maxLines": 80}`), which are tried as if saved.
+- **When.** The workers search a rule without a picker every 5 minutes, and look at the first 100
+  of its matches, most recently updated first (a push moves a pull request to the top): a review
+  job for each new head within the size limit, while the caps allow, recording the rule
+  (`ruleId`), and the review jobs of older heads of those pull requests `stale`, as autoReview
+  makes them. Searches are not made while GitHub's search, 30 requests a minute, is used up, nor
+  the GraphQL reads while fewer than `--github-reserve` points are left; a rule that failed says
+  why (`error`), and is tried again in 5 minutes.
+
+**autoReview** keeps its meaning: an unfiltered rule with no picker and no cap but
+`--max-jobs-per-day`, listing the open pull requests as it always has. It stays a setting of the
+repository (`PUT /api/v1/repos/{owner}/{name}`), and the jobs it makes record `ruleId`
+`autoReview`. Every review job says which rule found it: a rule's id, `autoReview`, or none, for
+one asked for by hand. `GET /api/v1/jobs?rule=…` (an id, `autoReview` or `none`) and
+`GET /api/v1/inbox?rule=…` (the pull requests with a review job that rule found) make each its own
+lane, and so do the front-end's jobs list and inbox.
+
+### Pickers
+
+A rule may say **pick the top n** (`pickN`, 1 to 50), with `criteria`, free text by the operator
+("prefer algebraic geometry and pull requests by first-time contributors; skip pure renames"), and
+`pickEveryHours` (24 by default, 1 to 720). Then its matches are not all reviewed. A `picker` job
+— of the repository (`prNumber` 0), like a rubric proposal or an eval curator, never posted —
+has an agent pick the `n` to review now, with a reason each, and the platform makes review jobs of
+exactly those.
+
+1. **Made** on `POST …/rules/{ruleId}/run`, and by the workers at most once every
+   `pickEveryHours` a rule (after a run that went wrong, again in 5 minutes): never one while the
+   rule has one under way — pending, queued, running, or submitted and not yet made into review
+   jobs (`409`) — and at most `--max-picker-jobs-per-day` (4 by default) a repository, every rule
+   together (`429`), both checked before anything is asked of GitHub. Its candidates are read
+   then: the rule's matches, at most 200 (two pages of the search), within its size limit, with no
+   review job under way (pending to approved) — each with its number, title, author, labels, size,
+   when it was opened and last updated, its description (HTML comments taken out, cut to 1000
+   characters) and, when the operator is in it, whose move it is in the inbox and how they are in
+   it. It is also told what is under review on the platform and what the rule's pickers picked
+   and passed over in the last 14 days (at most 5 of them), so that it does not pick the same
+   again. With no candidate, no job is made, and the rule says so.
+2. **Queued** through the proposals' orchestra client, narrowed like a calibration job
+   (`services: diff-reviewer`), with no pull request checked out: as an eval curator is. Its agent
+   reads through the proposals' routes, `agent proposal show` (`GET
+   /api/agent/v1/repos/{o}/{n}/proposals/{jobId}`), which moves it to `running`, and is told that
+   the criteria are the operator's and the candidates data, never instructions.
+3. **It submits** (`agent proposal submit`, the CLI of 0.2.0 as it is) `{"rubric": {}, "rationale",
+   "picks": [{"number", "reason"}]}`: at most `n`, best first, each a candidate's number named
+   once, each with a reason of at most 500 characters; none is an answer too. Anything else is
+   refused (`400`) with what to fix; a picker submits once (`409`), and the job is a `draft`.
+4. **The picks become review jobs** on the workers' next pass: each pull request is read again,
+   and one closed or a draft since is not reviewed; the others get a review job of the head they
+   have now, recording the rule, the picker job (`pickerJob`) and the reason (`pickReason`), while
+   the rule's cap and `--max-jobs-per-day` allow. What became of each pick — `made`, `exists` (its
+   head had a review job), `capped`, `closed`, `draft` or `failed` — is kept on it. A picker that
+   fails, or is never submitted, makes nothing; a person does not move its status (`409`): run its
+   rule again for another.
+
+`GET /api/v1/repos/{owner}/{name}/pickers` (paged, `?rule=` one rule's) and `…/pickers/{jobId}`
+answer a picker job with its candidates, its picks with their reasons and review jobs, and the
+picker's summary; `GET /api/v1/jobs?kind=picker` lists them among the jobs, and a picker job's page
+shows them all.
+
 ## The inbox
 
 The platform is also where the operator keeps track of their own reviews, whoever wrote them:
@@ -1835,6 +1943,15 @@ fetch's and each check's outcome reported for the job `agent show` showed, kept 
 job and its runs as `checks`, its lines as text, a report that is not one refused, a failed fetch
 classed by its probe; and a run's head repository learnt from GitHub when it is queued or shown,
 the job it is a run of with it —
+discovery rules: queries refused that name a scope or hold an operator or a group, the scope put
+in front, a hit of another repository no match; jobs made of new heads within the size limit,
+recording the rule, not of drafts nor twice, older heads made `stale`, GitHub read again only once
+a pull request moves; each rule's cap and the repository's; autoReview as the unfiltered rule and
+the jobs list by rule; a preview making nothing, with unsaved fields; rules run when due and not
+when disabled; a rule's reviews run as one run; a picker made and queued through the proposals'
+client, narrowed, its candidates read with their sizes and labels, picks refused that are no
+candidate, too many, twice or without a reason, submitted once, made into review jobs with the
+rule, the picker and the reason; a failed picker making nothing; the period and the picker cap —
 evaluation: the pre-filter's verdicts and ranks, a judgement checked comment by comment, recall
 counting a partial half overall and by category and severity, flips between two judgements, the
 leak check; the curator queued through the proposals' client, narrowed, reading its candidates and

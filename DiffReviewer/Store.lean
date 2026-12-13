@@ -175,6 +175,16 @@ structure JobRow where
       gave it when the job was queued (`0017`): where Mathlib's CI keeps the cache of a fork's
       head. None until then, and for a job of no pull request's head. -/
   head_repo : Option String
+  /-- The discovery rule that found the review (`0019`, `DiffReviewer.Discovery`): a rule's id,
+      `autoReview` for the repository's unfiltered discovery, none for a job asked for by hand. -/
+  rule_id : Option String
+  /-- Why a picker chose the pull request, when one did (`0019`). -/
+  pick_reason : Option String
+  /-- The picker job that chose it, when one did (`0019`). -/
+  picker_job : Option String
+  /-- Whether the review is run as one run whatever its rubric says of fan-out, as the rule that
+      found it asks (`0019`); none is `false`. -/
+  fanout_off : Option Bool
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -830,6 +840,60 @@ structure CheckOutcomeRow where
   created_at : String
   deriving Repr
 
+/-- A discovery rule of a repository (`0019`, `DiffReviewer.Discovery`): which open pull requests
+    the platform reviews by itself, found by a GitHub search scoped to the repository. -/
+@[model (dbName := "discovery_rule") (primaryKey := ["id"]) reviewdb]
+structure RuleRow where
+  id : String
+  owner : String
+  name : String
+  /-- What the operator calls the rule. -/
+  label : String
+  /-- The operator's part of the search, in GitHub's syntax; the platform adds the scope. -/
+  query : String
+  /-- The most changed lines (additions and deletions) and files a pull request may have. -/
+  max_lines : Option Int
+  max_files : Option Int
+  /-- New review jobs the rule makes in 24 hours. -/
+  max_jobs_per_day : Int
+  enabled : Bool
+  /-- Whether its reviews fan out as their rubric says (`true`), or are run as one run. -/
+  fanout : Bool
+  /-- With a picker: how many pull requests it picks a run, what it picks by, and how many hours
+      apart it runs at most. -/
+  pick_n : Option Int
+  criteria : String
+  pick_every_hours : Int
+  version : Int
+  created_at : String
+  updated_at : String
+  /-- When the workers last ran it, and what that came to when it went wrong. -/
+  ran_at : Option String
+  error : Option String
+  deriving Repr
+
+/-- What a picker job was given and what it picked (`0019`). -/
+@[model (dbName := "picker_job") (primaryKey := ["job_id"]) reviewdb]
+structure PickerRow where
+  job_id : String
+  owner : String
+  name : String
+  rule_id : String
+  /-- The most picks, and the operator's criteria, as the rule said when the job was made. -/
+  n : Int
+  criteria : String
+  /-- The candidates, a JSON array of `Discovery.Candidate`. -/
+  candidates : String
+  /-- What it is told beside them, a JSON object: what is under review, what was picked lately. -/
+  context : String
+  /-- Its picks once submitted, a JSON array of `Discovery.Pick`, each with what became of it. -/
+  picks : Option String
+  summary : Option String
+  /-- When the picks were made into review jobs. -/
+  settled_at : Option String
+  created_at : String
+  deriving Repr
+
 /-- Calibration's jobs are found by their kind, among every review the platform has made. -/
 def jobKindIndex : TableIndex String :=
   { name := "idx_review_job_kind", keys := [{ column := "kind" }] }
@@ -1464,12 +1528,58 @@ def migration0018 : Db.Migration.Migration where
         primaryKey := ["id"] },
     .createIndex "check_outcome" checkOutcomeJobIndex]
 
+/-- `0019_discovery_rules`: a repository's discovery rules, its picker jobs, and on each job the
+    rule that found it, why a picker chose it and whether it fans out. -/
+def migration0019 : Db.Migration.Migration where
+  name := "0019_discovery_rules"
+  steps := [
+    .addColumn "review_job" "rule_id" { type := .text, nullable := true },
+    .addColumn "review_job" "pick_reason" { type := .text, nullable := true },
+    .addColumn "review_job" "picker_job" { type := .text, nullable := true },
+    .addColumn "review_job" "fanout_off" { type := .bool, nullable := true },
+    .createTable "discovery_rule"
+      { columns := .ofList
+          [("id", { type := .text, nullable := false }),
+           ("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("label", { type := .text, nullable := false }),
+           ("query", { type := .text, nullable := false }),
+           ("max_lines", { type := .int, nullable := true }),
+           ("max_files", { type := .int, nullable := true }),
+           ("max_jobs_per_day", { type := .int, nullable := false }),
+           ("enabled", { type := .bool, nullable := false }),
+           ("fanout", { type := .bool, nullable := false }),
+           ("pick_n", { type := .int, nullable := true }),
+           ("criteria", { type := .text, nullable := false }),
+           ("pick_every_hours", { type := .int, nullable := false }),
+           ("version", { type := .int, nullable := false }),
+           ("created_at", { type := .text, nullable := false }),
+           ("updated_at", { type := .text, nullable := false }),
+           ("ran_at", { type := .text, nullable := true }),
+           ("error", { type := .text, nullable := true })],
+        primaryKey := ["id"] },
+    .createTable "picker_job"
+      { columns := .ofList
+          [("job_id", { type := .text, nullable := false }),
+           ("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("rule_id", { type := .text, nullable := false }),
+           ("n", { type := .int, nullable := false }),
+           ("criteria", { type := .text, nullable := false }),
+           ("candidates", { type := .text, nullable := false }),
+           ("context", { type := .text, nullable := false }),
+           ("picks", { type := .text, nullable := true }),
+           ("summary", { type := .text, nullable := true }),
+           ("settled_at", { type := .text, nullable := true }),
+           ("created_at", { type := .text, nullable := false })],
+        primaryKey := ["job_id"] }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
-   migration0018]
+   migration0018, migration0019]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")
