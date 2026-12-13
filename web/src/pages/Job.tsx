@@ -46,6 +46,7 @@ import {
   CategoryContext,
   CommentCard,
   FormsContext,
+  SuggestionChecksContext,
   SuggestionWarningsContext,
   type CategoryRules,
   type CommentActions,
@@ -358,6 +359,11 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   const { data: repo } = useLoad(fetchRepo, onUnauthorized);
   const [approving, setApproving] = useState(false);
   const stored = useMemo(() => storedCategories(job?.review ?? null), [job?.review]);
+  // What each suggestion's check came to, against the review as the server has it.
+  const suggestionChecks = useMemo(
+    () => ({ checks: job?.checks ?? null, stored: job?.review ?? null }),
+    [job?.checks, job?.review],
+  );
   const rules = useMemo<CategoryRules>(() => {
     const none = { allowed: [], descriptions: new Map<string, string>(), stored };
     if (rubricWanted === "none")
@@ -997,28 +1003,32 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       )}
 
       {job.reviewError === null && !proposalJob && (
-        <CommentList comments={current.comments} onShow={showComment} />
+        <SuggestionChecksContext.Provider value={suggestionChecks}>
+          <CommentList comments={current.comments} onShow={showComment} />
+        </SuggestionChecksContext.Provider>
       )}
 
       {job.reviewError === null && !proposalJob && (
         <CategoryContext.Provider value={rules}>
           <SuggestionWarningsContext.Provider value={job.suggestionWarnings ?? []}>
-            <DiffSection
-              job={job}
-              diff={diff}
-              diffError={diffError}
-              files={files}
-              placement={placement}
-              comments={current.comments}
-              editable={editable}
-              canAdd={editable && !atCap}
-              selection={selection}
-              setSelection={setSelection}
-              actions={actions}
-              reveal={reveal}
-              notes={noteNodes}
-              composeNote={notesOpen ? composeNote : undefined}
-            />
+            <SuggestionChecksContext.Provider value={suggestionChecks}>
+              <DiffSection
+                job={job}
+                diff={diff}
+                diffError={diffError}
+                files={files}
+                placement={placement}
+                comments={current.comments}
+                editable={editable}
+                canAdd={editable && !atCap}
+                selection={selection}
+                setSelection={setSelection}
+                actions={actions}
+                reveal={reveal}
+                notes={noteNodes}
+                composeNote={notesOpen ? composeNote : undefined}
+              />
+            </SuggestionChecksContext.Provider>
           </SuggestionWarningsContext.Provider>
         </CategoryContext.Provider>
       )}

@@ -270,10 +270,11 @@ def subRunsAreBound : Test := withTempDb do
     ++ check ((review.map (has ·.body "**naming.** Names.")).getD false) "the summaries"
     ++ checkEq (revisions.map (·.author)) #["agent"] "the merge is the agent's one revision"
 
-/-- Where the repository checks suggestions, each sub-run is held to its own checks: one whose
-    fetch succeeded to its own checks — another sub-run's do not count — and one whose fetch failed
-    to "Untested." on every suggestion. -/
-def subRunsAreHeldToTheirChecks : Test := withTempDb do
+/-- Where the repository checks suggestions, each sub-run's suggestions are judged by its own
+    checks: one whose fetch succeeded by its own checks — another sub-run's do not count — and one
+    whose fetch failed has no build. Every submission is taken, and the merged draft shows each
+    suggestion its sub-run's status. -/
+def subRunsAreJudgedByTheirChecks : Test := withTempDb do
   let gh ← FakeGitHub.new #[pull7 jobHead]
   let orch ← FakeOrchestra.new
   let logs ← IO.mkRef #[]
@@ -301,16 +302,20 @@ def subRunsAreHeldToTheirChecks : Test := withTempDb do
 \"{Outcome.suggestionHash "A.lean" 4 4 "fixed"}\"}")
   let _ ← fetch ".default" 0
   let _ ← fetch ".naming" 1
-  let otherChecks ← submit ".default" [sugg 4 "fixed" "naming"]
-  let own ← submit ".correctness" [sugg 4 "fixed" "correctness"]
-  let unmarked ← submit ".naming" [sugg 8 "widget" "naming"]
-  let marked ← submit ".naming" [sugg 8 "widget" "naming" "Untested."]
-  let message (r : Reply) : String := (field r "error").getD ""
-  return checkStatus otherChecks 400 "another sub-run's check does not count"
-    ++ checkStatus own 200 "its own does"
-    ++ checkStatus unmarked 400 "a failed fetch: a suggestion without \"Untested.\""
-    ++ check (has (message unmarked) "`agent fetch-build` failed (exit 1)") (message unmarked)
-    ++ checkStatus marked 200 "with it, taken"
+  let other ← submit ".default" [sugg 6 "fixed" "naming" "Other words entirely."]
+  let own ← submit ".correctness" [sugg 4 "fixed" "correctness" "Fix it."]
+  let unmarked ← submit ".naming" [sugg 8 "widget" "naming" "A name."]
+  let job ← route st (req .get s!"/api/v1/jobs/{id}")
+  let statuses := ((((bodyJson job).getObjVal? "checks").toOption.bind
+    (·.getObjValAs? (Array Json) "suggestions" |>.toOption)).getD #[]).toList.map fun v =>
+      ((v.getObjValAs? Nat "startLine").toOption.getD 0,
+       (v.getObjValAs? String "status").toOption.getD "")
+  return checkStatus other 200 "a suggestion of a sub-run that did not check it: taken"
+    ++ checkStatus own 200 "one it checked"
+    ++ checkStatus unmarked 200 "one after a failed fetch, without \"Untested.\": taken"
+    ++ checkEq (statuses.mergeSort fun x y => x.1 ≤ y.1)
+      [(4, "compiled"), (6, "notChecked"), (8, "noBuild")]
+      "each by its own sub-run's checks: compiled; not checked by its own; no build"
 
 /-- A sub-run whose run ends without a submission is run once more, under a new external id;
     ending again, it has failed, and the job is merged without it — never as an approval. A job
@@ -627,6 +632,6 @@ def all : List (String × Test) :=
    ("aRetiredJobsRunIsCancelled", aRetiredJobsRunIsCancelled),
    ("retriesKeepToTheCap", retriesKeepToTheCap),
    ("aRefusedSubRunFailsTheJob", aRefusedSubRunFailsTheJob),
-   ("subRunsAreHeldToTheirChecks", subRunsAreHeldToTheirChecks)]
+   ("subRunsAreJudgedByTheirChecks", subRunsAreJudgedByTheirChecks)]
 
 end DiffReviewerTest.Fanout

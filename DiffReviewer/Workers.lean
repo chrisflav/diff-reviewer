@@ -772,9 +772,10 @@ read. Unless reading them confirms it, ask it as a question, never as a blocker.
     `checkSuggestions`), to fetch the pull request's build once with `agent fetch-build` and wait
     for its exit code, to check every suggestion with `agent try-suggestion` (which elaborates the
     pull request's code in a sandbox) once it succeeded, to mark "Untested." only what could not
-    be checked, that `agent submit` refuses a suggestion that was not checked as submitted, to
-    build nothing else, and to delete the build with `agent cleanup` at the end; without, only to
-    mark what the agent cannot be confident of. -/
+    be checked, `--with` for a suggestion that uses a lemma its comment writes out, that the person
+    reading the review is shown what each suggestion's check came to, to build nothing else, and
+    to delete the build with `agent cleanup` at the end; without, only to mark what the agent
+    cannot be confident of. -/
 def checkingInstructions (check : Bool) : String :=
   if check then
 "- Check every code suggestion before you submit it. First, once, in the checkout, run
@@ -792,6 +793,11 @@ def checkingInstructions (check : Bool) : String :=
   without the suggestion too, as when the build lacks a module the pull request adds or changes).
   Check the suggestion exactly as you submit it — its file, its lines and its text — and check it
   again after any change.
+- When the comment writes out a lemma that the suggestion uses (a lemma the pull request should
+  add, in a ```lean block of the `body`), the suggestion cannot compile without it: add
+  `--with <file>`, the file holding that lemma exactly as the comment writes it. It is inserted
+  above the declaration the lines are in, and the check counts as one with the lemma from the
+  comment. Use `--with` for this case only.
 - When it failed (exit 1 or 2), check nothing.
 - When `fetch-build` says the pull request's CI produced no usable build of its head, say so in
   one sentence of the review's summary (`body`), not in an inline comment, as `fetch-build`
@@ -800,11 +806,9 @@ def checkingInstructions (check : Bool) : String :=
   Give no reason of your own.
 - A suggestion's `body` says \"Untested.\" only when its `try-suggestion` exited 2, or when
   `fetch-build` failed; never otherwise.
-- `agent submit` holds you to this. It refuses a review with a suggestion whose last
-  `try-suggestion` of exactly its file, lines and text did not exit 0 — unless it exited 2 and the
-  `body` says \"Untested.\" — and, when `fetch-build` failed, one whose `body` does not say
-  \"Untested.\". It names each such comment: check it, fix it, or drop its suggestion, and submit
-  again.
+- The review's page shows the person reading it what each suggestion's last `try-suggestion` of
+  exactly its file, lines and text came to: compiled, failed, could not check, not checked, or no
+  build.
 - Build nothing else (no `lake build`, no `lake exe cache get`).
 - After `agent submit` has accepted the review, run `diff-reviewer agent cleanup` in the checkout
   as your last step, whether `agent fetch-build` succeeded or not: it deletes the build, the cache

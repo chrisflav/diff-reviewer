@@ -862,12 +862,13 @@ private def withSuggestion (line : Nat) (text : String) (body := "") : InlineCom
   { file := "A.lean", range := { startLine := line, endLine := line }, body
     suggestion := some text }
 
-/-- What `agent submit` refuses where suggestions are checked: once the run's last fetch
-    succeeded, a suggestion never checked, one whose last check failed, one changed after its
-    check passed, and one whose check could not check unless it says "Untested."; once the fetch
-    failed, any not saying "Untested.". A run is the job's or a sub-run's, from its last fetch; a
-    fetch of an older CLI, or none, holds it to nothing. -/
-def submitIsHeldToTheChecks : Test := do
+/-- What a suggestion's status is, from its run's reports: once the run's last fetch succeeded,
+    its last check of the same file, lines and text — compiled, failed or could not check — or not
+    checked, as one changed after its check is, or checked only before the fetch; once the fetch
+    failed, no build, whatever was checked after it; with no fetch reported, or one of an older
+    CLI, unknown. A run is the job's or a sub-run's, from its last fetch. `agent submit` refuses
+    none of them. -/
+def suggestionsAreJudgedByTheirChecks : Test := do
   let h (line : Nat) (text : String) := some (Outcome.suggestionHash "A.lean" line line text)
   let reports := #[
     recorded none .trySuggestion 0 1 (h 3 "early"),
@@ -878,101 +879,108 @@ def submitIsHeldToTheChecks : Test := do
     recorded none .trySuggestion 1 7 (h 6 "w"), recorded none .trySuggestion 0 8 (h 6 "w"),
     recorded (some "s") .fetchBuild 1 9, recorded (some "s") .trySuggestion 0 10 (h 7 "v")]
   let gate := Checks.gateOf reports none
-  let refused (c : InlineComment) := Checks.refusal gate c
-  let says (o : Option String) (t : String) := o.any fun w => (w.splitOn t).length > 1
-  let sub := Checks.gateOf reports (some "s")
+  let status (g : Checks.Gate) (line : Nat) (text : String) :=
+    (Checks.verdictOf g "A.lean" line line text).status
   let oldCli := Checks.gateOf #[recorded none .fetchBuild 0 1 (hashes := false),
     recorded none .trySuggestion 1 2 (h 3 "x")] none
   let refetched := Checks.gateOf (reports.push (recorded none .fetchBuild 0 11)) none
-  let plain : InlineComment := { file := "A.lean", range := { startLine := 9, endLine := 9 }
-                                 body := "No suggestion.", suggestion := none }
-  let all := [withSuggestion 3 "x", withSuggestion 4 "y", withSuggestion 5 "z" "Untested.", plain]
-  let msg := Checks.refusalMessage gate (Checks.refusals gate all)
-  return check (refused (withSuggestion 3 "x")).isNone "a suggestion that compiled"
-    ++ check (says (refused (withSuggestion 3 "x2")) "no `agent try-suggestion` checked it")
-      "its text changed after the check"
-    ++ check (says (refused (withSuggestion 2 "x")) "no `agent try-suggestion` checked it")
-      "other lines than were checked"
-    ++ check (says (refused (withSuggestion 3 "early")) "no `agent try-suggestion`")
-      "a check before the fetch does not count"
-    ++ check (says (refused (withSuggestion 4 "y")) "last check failed") "failed last"
-    ++ check (refused (withSuggestion 6 "w")).isNone "compiled last, after a failure"
-    ++ check (says (refused (withSuggestion 5 "z")) "\"Untested.\"")
-      "could not check, not marked"
-    ++ check (refused (withSuggestion 5 "z" "Optional. Untested.")).isNone
-      "could not check, marked \"Untested.\""
-    ++ check (says (refused (withSuggestion 8 "q" "Untested.")) "no `agent try-suggestion`")
-      "\"Untested.\" without a check that could not check"
-    ++ check (says (Checks.refusal sub (withSuggestion 7 "v")) "fetch-build` failed")
-      "a sub-run whose fetch failed: unmarked, refused, though its check compiled"
-    ++ check (Checks.refusal sub (withSuggestion 7 "v" "Untested.")).isNone
-      "marked, taken"
-    ++ check (Checks.refusal (Checks.gateOf reports (some "t")) (withSuggestion 1 "u")).isNone
-      "a sub-run that reported no fetch is held to nothing"
-    ++ check (Checks.refusal oldCli (withSuggestion 1 "u")).isNone
-      "nor is one whose fetch came of an older CLI"
-    ++ check (says (Checks.refusal refetched (withSuggestion 3 "x")) "no `agent try-suggestion`")
-      "checks before the last fetch do not count"
-    ++ checkEq ((Checks.refusals gate all).map (·.1)) [2] "only the second comment of four"
-    ++ check (["comment 2 (A.lean, lines 4-4)", "fix the suggestion", "drop the suggestion",
-        "submit again", "did not reach the platform"].all fun t => (msg.splitOn t).length > 1)
-      s!"what to do: {msg}"
+  let failedLast := Checks.verdictOf gate "A.lean" 4 4 "y"
+  let noBuild := Checks.verdictOf (Checks.gateOf reports (some "s")) "A.lean" 7 7 "v"
+  return checkEq (status gate 3 "x") .compiled "a suggestion that compiled"
+    ++ checkEq (status gate 3 "x2") .notChecked "its text changed after the check"
+    ++ checkEq (status gate 2 "x") .notChecked "other lines than were checked"
+    ++ checkEq (status gate 3 "early") .notChecked "a check before the fetch does not count"
+    ++ checkEq (failedLast.status, failedLast.exitCode, failedLast.checkedAt)
+      (.failed, some 1, some (instant 5)) "failed last: its exit code and time"
+    ++ checkEq (status gate 6 "w") .compiled "compiled last, after a failure"
+    ++ checkEq (status gate 5 "z") .couldNotCheck "could not check"
+    ++ checkEq (status gate 8 "q") .notChecked "never checked"
+    ++ checkEq (noBuild.status, noBuild.exitCode) (.noBuild, some 1)
+      "a sub-run whose fetch failed: no build, though its check compiled"
+    ++ checkEq (status (Checks.gateOf reports (some "t")) 1 "u") .unknown
+      "a sub-run that reported no fetch: unknown"
+    ++ checkEq (status oldCli 3 "x") .unknown "and one whose fetch came of an older CLI"
+    ++ checkEq (status refetched 3 "x") .notChecked "checks before the last fetch do not count"
     ++ check ((List.range 60).map instant |>.toArray |>.zip ((List.range 60).drop 1 |>.map instant
         |>.toArray) |>.all fun (a, b) => a < b) "the instants of the reports sort as they came"
 
 /-- A fetch that left no build of the pull request's head (`no-build`, exit 1) is a failed fetch:
-    every suggestion must say "Untested.", whatever was checked after it. After a fetch that
-    succeeded, a suggestion no `try-suggestion` checked is refused. -/
-def aFetchWithNoBuildHoldsToUntested : Test := do
+    every suggestion has no build, whatever was checked after it. A check with a helper (`--with`)
+    says so. -/
+def aFetchWithNoBuildIsNoBuild : Test := do
   let h (line : Nat) (text : String) := some (Outcome.suggestionHash "A.lean" line line text)
   let noBuild : Checks.Recorded :=
     let r := recorded none .fetchBuild 1 1
     { r with report := { r.report with errorClass := some "no-build" } }
   let gate := Checks.gateOf #[noBuild, recorded none .trySuggestion 0 2 (h 3 "x")] none
-  let fetched := Checks.gateOf #[recorded none .fetchBuild 0 1,
-    recorded none .trySuggestion 0 2 (h 3 "x")] none
-  let says (o : Option String) (t : String) := o.any fun w => (w.splitOn t).length > 1
-  return check (says (Checks.refusal gate (withSuggestion 3 "x")) "fetch-build` failed")
-      "no build: unmarked, refused, though checked"
-    ++ check (says (Checks.refusal gate (withSuggestion 4 "y")) "\"Untested.\"")
-      "no build: unchecked and unmarked, refused"
-    ++ check (Checks.refusal gate (withSuggestion 4 "y" "Untested.")).isNone
-      "no build: marked, taken"
+  let helped : Checks.Recorded :=
+    let r := recorded none .trySuggestion 0 2 (h 3 "x")
+    { r with report := { r.report with withHelper := true } }
+  let withHelper := Checks.verdictOf (Checks.gateOf #[recorded none .fetchBuild 0 1, helped] none)
+    "A.lean" 3 3 "x"
+  return checkEq (Checks.verdictOf gate "A.lean" 3 3 "x").status .noBuild
+      "no build, though checked"
+    ++ checkEq (Checks.verdictOf gate "A.lean" 4 4 "y").status .noBuild "no build, unchecked"
     ++ check (Outcome.classOk "no-build" && Outcome.errorClasses.contains "no-build")
       "a class of the shape, and known"
-    ++ check (says (Checks.refusal fetched (withSuggestion 4 "y")) "no `agent try-suggestion`")
-      "fetched: a suggestion never checked, refused"
-    ++ check (says (Checks.refusal fetched (withSuggestion 4 "y" "Untested."))
-        "no `agent try-suggestion`")
-      "fetched: never checked, refused even marked"
+    ++ checkEq (withHelper.status, withHelper.withHelper) (.compiled, true)
+      "compiled with the lemma from the comment"
 
-/-- A run is held from its last fetch: one fetched again after a successful fetch counts only the
-    checks since, and says so; one whose fetch again failed after a successful one is held to
-    "Untested.". A run at the cap of its reports is held to nothing; `try-lean`'s do not count
-    toward it. -/
+/-- A run is judged from its last fetch: one fetched again after a successful fetch counts only
+    the checks since; one whose fetch again failed after a successful one has no build. A run at
+    the cap of its reports is unknown; `try-lean`'s do not count toward it. -/
 def refetchesAndTheCap : Test := do
   let h (line : Nat) (text : String) := some (Outcome.suggestionHash "A.lean" line line text)
   let base := #[recorded none .fetchBuild 0 1, recorded none .trySuggestion 0 2 (h 3 "x")]
   let again := Checks.gateOf (base.push (recorded none .fetchBuild 0 3)) none
   let failedAgain := Checks.gateOf (base.push (recorded none .fetchBuild 1 3)) none
-  let msg := Checks.refusalMessage again (Checks.refusals again [withSuggestion 3 "x"])
   let full := base ++ (List.range 2).toArray.map fun i =>
     recorded none .trySuggestion 1 (4 + i) (h 3 "x")
   let lean := base ++ (List.range 5).toArray.map fun i => recorded none .tryLean 1 (4 + i)
-  let says (o : Option String) (t : String) := o.any fun w => (w.splitOn t).length > 1
-  return check (says (Checks.refusal again (withSuggestion 3 "x")) "no `agent try-suggestion`")
+  let status (g : Checks.Gate) := (Checks.verdictOf g "A.lean" 3 3 "x").status
+  return checkEq (status again) .notChecked
       "a check before the build was fetched again does not count"
-    ++ check ((msg.splitOn "fetched again after an earlier successful fetch").length > 1)
-      s!"and the refusal says why: {msg}"
-    ++ check (says (Checks.refusal failedAgain (withSuggestion 3 "x")) "fetch-build` failed")
-      "a failed fetch after a successful one: \"Untested.\" is needed"
-    ++ check (Checks.atCap full none 4 && (Checks.refusal (Checks.gateOf full none 4)
-        (withSuggestion 3 "x")).isNone) "a run at the cap is held to nothing"
-    ++ check (!Checks.atCap full none 5 && (Checks.refusal (Checks.gateOf full none 5)
-        (withSuggestion 3 "x")).isSome) "below it, it is"
-    ++ check (!Checks.atCap lean none 3 && (Checks.refusal (Checks.gateOf lean none 3)
-        (withSuggestion 3 "x")).isNone) "try-lean's reports do not count toward it"
+    ++ checkEq (status failedAgain) .noBuild "a failed fetch after a successful one: no build"
+    ++ check (Checks.atCap full none 4 && status (Checks.gateOf full none 4) == .unknown)
+      "a run at the cap is unknown"
+    ++ check (!Checks.atCap full none 5 && status (Checks.gateOf full none 5) == .failed)
+      "below it, its last check"
+    ++ check (!Checks.atCap lean none 3 && status (Checks.gateOf lean none 3) == .compiled)
+      "try-lean's reports do not count toward it"
     ++ check (Checks.atCap full (some "s") 1 == false) "nor another run's"
+
+/-- `try-suggestion --with`: the helper goes above the declaration the lines are in, with its
+    attributes and doc comment, or above the lines where they are in none; its flag is parsed, and
+    its report says so. -/
+def aHelperGoesAboveTheDeclaration : Test := do
+  let file := "import Mathlib\n\nnamespace X\n\n/-- Doc,\n  on two lines. -/\n@[simp]\n\
+theorem foo (n : Nat) :\n    n = n := by\n  cases n\n  | zero => rfl\n  | succ n => rfl\n\n\
+private noncomputable def bar := 1\n\nopen Y\n\n#check foo\n"
+  let (withHelper, added) := Agent.insertHelper file 5 "lemma helper : True := trivial\n"
+  let r : Outcome.Report := { kind := .trySuggestion, exitCode := 0, durationMs := 1
+                              suggestionHash := some (Outcome.suggestionHash "A.lean" 1 1 "x")
+                              withHelper := true }
+  return checkEq (Agent.helperLine file 10) 5 "in a proof: above the doc comment"
+    ++ checkEq (Agent.helperLine file 12) 5 "past a match arm"
+    ++ checkEq (Agent.helperLine file 8) 5 "on the declaration's first line"
+    ++ checkEq (Agent.helperLine file 14) 14 "a declaration with modifiers"
+    ++ checkEq (Agent.helperLine file 18) 18 "in none: above the lines"
+    ++ check (Agent.beginsDeclaration "@[simp] lemma x : True := trivial" &&
+        !Agent.beginsDeclaration "  theorem x" && !Agent.beginsDeclaration "namespace X")
+      "what begins a declaration"
+    ++ checkEq added 2 "the helper and a blank line"
+    ++ check (withHelper.startsWith "import Mathlib\n\nnamespace X\n\nlemma helper : True := \
+trivial\n\n/-- Doc,") s!"inserted: {withHelper}"
+    ++ checkEq (Agent.trySuggestionFlags ["--start", "3", "--end", "4", "--suggestion", "s",
+        "--with", "h", "--timeout", "9"]) (some (3, 4, "s", 9, some "h")) "--with and --timeout"
+    ++ checkEq (Agent.trySuggestionFlags ["--start", "3", "--end", "4", "--suggestion", "s"])
+      (some (3, 4, "s", 300, none)) "neither"
+    ++ checkEq (Agent.trySuggestionFlags ["--start", "3", "--end", "4", "--suggestion", "s",
+        "--with"]) none "--with without a file"
+    ++ checkEq (Outcome.Report.ofJson r.toJson).toOption (some r) "the report says so"
+    ++ checkEq ((Json.parse "{\"kind\": \"try-lean\", \"exitCode\": 0, \"durationMs\": 1, \
+\"withHelper\": true}").toOption.bind (Outcome.Report.ofJson · |>.toOption)) none
+      "only a check of a suggestion's"
 
 /-- The cap is per run and per class: a run's `try-lean` reports never take the room of its
     suggestion checks, and one sub-run's never another's; past it, a report is refused. -/
@@ -1027,7 +1035,7 @@ def reportsAreRetried : Test := do
     ++ checkEq (w3, ← n3.get) (some "it answered 400", 1) "a 400 is not tried again"
     ++ checkEq (w4, ← n4.get) (none, 1) "a 404, an older platform, is let be"
     ++ check ((Agent.reportWarning check_ "x").any fun w =>
-        (w.splitOn "may refuse a suggestion as not checked").length > 1) "a check's, warned of"
+        (w.splitOn "may show the suggestion as not checked").length > 1) "a check's, warned of"
     ++ checkEq (Agent.reportWarning lean "x") none "try-lean's not"
 
 def all : List (String × Test) :=
@@ -1052,7 +1060,8 @@ def all : List (String × Test) :=
    ("reportsGoToTheShownJob", reportsGoToTheShownJob),
    ("checksAreSummed", checksAreSummed),
    ("suggestionsAreHashed", suggestionsAreHashed),
-   ("submitIsHeldToTheChecks", submitIsHeldToTheChecks),
+   ("suggestionsAreJudgedByTheirChecks", suggestionsAreJudgedByTheirChecks),
+   ("aHelperGoesAboveTheDeclaration", aHelperGoesAboveTheDeclaration),
    ("refetchesAndTheCap", refetchesAndTheCap),
    ("reportsAreCappedPerRun", reportsAreCappedPerRun),
    ("suggestionsAreNormalised", suggestionsAreNormalised),
@@ -1060,6 +1069,6 @@ def all : List (String × Test) :=
    ("aFetchedBuildIsKept", aFetchedBuildIsKept),
    ("aBuildMustServeThePullRequest", aBuildMustServeThePullRequest),
    ("buildsAreToldFromThePullRequest", buildsAreToldFromThePullRequest),
-   ("aFetchWithNoBuildHoldsToUntested", aFetchWithNoBuildHoldsToUntested)]
+   ("aFetchWithNoBuildIsNoBuild", aFetchWithNoBuildIsNoBuild)]
 
 end DiffReviewerTest.Build

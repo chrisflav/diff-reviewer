@@ -704,9 +704,12 @@ running.")
         says onShown "Make the claim only if Lean confirms it" &&
         says onShown "is a question" && says onShown "never a blocker")
       "on, a claim Lean can decide is tested with try-lean, and one untested is a question"
-    ++ check (says onShown "`agent submit` holds you to this" &&
-        says onShown "check it, fix it, or drop its suggestion")
-      "and submit refuses a suggestion that was not checked"
+    ++ check (!says onShown "holds you to this" && !says onShown "refuses a review" &&
+        says onShown "The review's page shows the person reading it what each suggestion's last")
+      "submit refuses nothing: the person is shown each suggestion's check"
+    ++ check (says onShown "add\n  `--with <file>`, the file holding that lemma exactly as the \
+comment writes it" && says onShown "Use `--with` for this case only.")
+      "`--with` for a lemma the comment writes out, only"
     ++ check (!says offShown "try-lean" && says offShown "Unless reading them confirms it, ask \
 it as a question, never as a blocker")
       "off, no try-lean, and an unconfirmed claim is a question"
@@ -883,6 +886,24 @@ def outputIsBoundedAndPrintable : Test := do
           (s.splitOn "a[31mb").length > 1
       | _ => false) s!"a flood of output, cut: {(repr loud).pretty.length} characters"
     return out
+  finally
+    IO.FS.removeDirAll dir
+
+/-- `agent try-suggestion --with`: a suggestion that uses a lemma the comment writes out, which
+    the file lacks, elaborates with the lemma inserted above the declaration, and not without it.
+    Skipped without `bwrap`. -/
+def aSuggestionIsTriedWithItsLemma : Test := do
+  unless ← haveBwrap do
+    IO.println "    (skipped: no bwrap)"
+    return #[]
+  let dir ← scratchProject "/-- Two. -/\ntheorem t : 1 + 1 = 2 := by\n  decide\n"
+  try
+    let file := (dir / "A.lean").toString
+    let lemma := "theorem two_eq : 1 + 1 = 2 := rfl\n"
+    let with_ ← Agent.checkSuggestion file 3 3 "  exact two_eq" (helper := some lemma)
+    let without ← Agent.checkSuggestion file 3 3 "  exact two_eq"
+    return check (with_ matches .ok (.checked true _)) s!"with the lemma: {repr with_}"
+      ++ check (without matches .ok (.checked false _)) s!"without it: {repr without}"
   finally
     IO.FS.removeDirAll dir
 
@@ -1328,6 +1349,7 @@ def all : List (String × Test) :=
    ("suggestionsAreApplied", suggestionsAreApplied),
    ("suggestionsNeedAProject", suggestionsNeedAProject),
    ("suggestionsAreTriedInASandbox", suggestionsAreTriedInASandbox),
+   ("aSuggestionIsTriedWithItsLemma", aSuggestionIsTriedWithItsLemma),
    ("tryLeanArgsAreRead", tryLeanArgsAreRead),
    ("filesAreNamedAsReviewsNameThem", filesAreNamedAsReviewsNameThem),
    ("claimsAreTriedInTheSandbox", claimsAreTriedInTheSandbox),

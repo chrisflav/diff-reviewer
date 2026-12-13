@@ -8,6 +8,7 @@ import {
   type CommentSort,
   type LocalComment,
 } from "../review";
+import { CheckBadgeTag } from "./Comments";
 import { CategoryTag, SeverityBadge } from "./Severity";
 
 /**
@@ -112,6 +113,7 @@ export function CommentList({
             <span className="labels">
               <SeverityBadge severity={c.severity} />
               <CategoryTag category={c.category} />
+              <CheckBadgeTag comment={c} />
             </span>
             <button type="button" className="ghost small where data" onClick={() => onShow(c)}>
               {c.file}, {rangeLabel(c)}

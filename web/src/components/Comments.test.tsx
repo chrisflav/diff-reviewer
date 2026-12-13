@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { InlineComment } from "../api";
 import { toLocal } from "../review";
-import { CommentCard, type CommentActions } from "./Comments";
+import { CommentCard, SuggestionChecksContext, type CommentActions } from "./Comments";
 
 const actions: CommentActions = {
   add: () => {},
@@ -80,5 +80,45 @@ describe("CommentCard", () => {
     const fixed = card(c, true, false);
     expect(fixed).not.toContain("aria-expanded");
     expect(fixed).toContain('<p class="body">');
+  });
+
+  it("shows what its suggestion's check came to, with the details in its tooltip", () => {
+    const stored = { decision: "comment" as const, body: "", comments: [{ ...c, id: "c1" }] };
+    const [comment] = toLocal(stored).comments;
+    const render = (status: string) =>
+      renderToStaticMarkup(
+        <SuggestionChecksContext.Provider
+          value={{
+            checks: {
+              builds: [],
+              compiled: 1,
+              failed: 0,
+              couldNotCheck: 0,
+              suggestions: [
+                {
+                  comment: 1,
+                  id: "c1",
+                  file: "a.ts",
+                  startLine: 3,
+                  endLine: 4,
+                  status,
+                  exitCode: 1,
+                  at: "2026-12-13T12:48:00Z",
+                  withHelper: false,
+                },
+              ],
+            },
+            stored,
+          }}
+        >
+          <CommentCard comment={comment!} editable actions={actions} />
+        </SuggestionChecksContext.Provider>,
+      );
+    const failed = render("failed");
+    expect(failed).toContain('class="tag check check-bad"');
+    expect(failed).toContain(">failed to compile<");
+    expect(failed).toContain("exit 1, 2026-12-13T12:48:00Z");
+    expect(render("unknown")).not.toContain("tag check");
+    expect(card(c, false)).not.toContain("tag check");
   });
 });

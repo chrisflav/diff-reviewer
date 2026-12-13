@@ -676,6 +676,42 @@ export interface SuggestionChecks {
   compiled: number;
   failed: number;
   couldNotCheck: number;
+  /** Whether an agent ran the job itself; false for a person's draft (API 1.18.0). */
+  agentRan?: boolean;
+  /**
+   * On the job itself: what became of each suggestion an agent drafted in its review, in the
+   * review's order (API 1.18.0). Never posted.
+   */
+  suggestions?: SuggestionVerdict[];
+  /** On the job itself: how many of `suggestions` have each status (API 1.18.0). */
+  statuses?: Partial<Record<SuggestionStatus, number>>;
+}
+
+/** What became of a suggestion's check (API 1.18.0). */
+export type SuggestionStatus =
+  | "compiled"
+  | "failed"
+  | "couldNotCheck"
+  | "notChecked"
+  | "noBuild"
+  | "edited"
+  | "unknown";
+
+/** One comment's suggestion and what became of it, from the reports of the run that drafted it. */
+export interface SuggestionVerdict {
+  /** The comment's position in the review, from 1. */
+  comment: number;
+  id: string | null;
+  file: string;
+  startLine: number;
+  endLine: number;
+  status: SuggestionStatus | string;
+  /** The check's exit code, or the failed fetch's. */
+  exitCode: number | null;
+  /** When the check was reported. */
+  at: string | null;
+  /** Checked with the lemma the comment writes out (`try-suggestion --with`). */
+  withHelper: boolean;
 }
 
 export interface AgentRun {

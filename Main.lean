@@ -51,7 +51,8 @@ USAGE:
       incremental re-review's diff of the changes since its earlier review.
 
   diff-reviewer agent try-suggestion <file> --start <n> --end <m>
-                                     --suggestion <file | -> [--timeout <s>]
+                                     --suggestion <file | -> [--with <file>]
+                                     [--timeout <s>]
       Check a suggestion before submitting it: <file> with lines <n>..<m>
       replaced by the suggestion, written to a scratch directory and
       elaborated with the pinned toolchain's `lean` in a bubblewrap sandbox
@@ -62,10 +63,12 @@ USAGE:
       sandbox, out of time, or errors in <file> without the suggestion too:
       a build that lacks what it imports, above all; then it elaborates
       <file> as it is too, a second run, so at worst about twice --timeout);
-      it never runs `lean` outside the sandbox. Its report names the suggestion
-      it checked (a hash of the file, the lines and the text), which `agent
-      submit` holds the review's suggestions to where the repository checks
-      suggestions.
+      it never runs `lean` outside the sandbox. --with inserts that file's
+      contents (a lemma the comment writes out, which the suggestion uses)
+      above the declaration the lines are in, in both runs. Its report names
+      the suggestion it checked (a hash of the file, the lines and the text),
+      and whether it was checked with --with; the review's page shows each
+      suggestion what its last check came to.
 
   diff-reviewer agent try-lean <file | -> [--timeout <s>]
       Check a claim before making it: elaborate the scratch Lean file <file>
@@ -384,9 +387,9 @@ def main (args : List String) : IO Unit := do
   | ["agent", "proposal", "submit", repo, path, "--job", job] =>
     IO.Process.exit (← Agent.submitProposal repo path job).toUInt8
   | "agent" :: "try-suggestion" :: file :: rest =>
-    let some (start, stop, sg, t) := Agent.trySuggestionFlags rest
+    let some (start, stop, sg, t, helper) := Agent.trySuggestionFlags rest
       | IO.eprintln Agent.trySuggestionUsage; IO.Process.exit 1
-    IO.Process.exit (← Agent.trySuggestion file start stop sg t).toUInt8
+    IO.Process.exit (← Agent.trySuggestion file start stop sg t helper).toUInt8
   | ["agent", "try-suggestion"] => IO.eprintln Agent.trySuggestionUsage; IO.Process.exit 1
   | "agent" :: "try-lean" :: rest =>
     let some (file, t) := Agent.tryLeanArgs rest

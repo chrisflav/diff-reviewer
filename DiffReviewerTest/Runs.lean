@@ -725,19 +725,25 @@ def checksAreReported : Test := withTempDb do
       "its lines, without escapes or control characters, the empty one dropped"
     ++ checkEq (count "compiled", count "failed", count "couldNotCheck") (some 2, some 1, some 1)
       "the checks counted by what they came to"
-    ++ checkEq (checksOf runShown) checks "the job it is a run of shows them on the run"
+    ++ checkEq ((checksOf runShown).getObjVal? "builds").toOption
+      (checks.getObjVal? "builds").toOption
+      "the job it is a run of shows them on the run"
+    ++ checkEq ((checksOf runShown).getObjValAs? Nat "compiled").toOption (count "compiled")
+      "and its checks counted"
     ++ checkEq (checksOf (bodyJson parent)) .null "and nothing of its own: no agent ran it"
     ++ checkEq ([withLines, badClass, noClass, badKind, tooMany].map (·.status.toCode.toNat))
       [400, 400, 400, 400, 400] "a report that is not one is refused"
     ++ checkStatus other 404 "one for no job being run"
     ++ checkStatus late 404 "and one once the run's review is in"
 
-/-- Where the repository checks suggestions, `agent submit` is held to what the run's checks
-    reported once its fetch succeeded: a suggestion never checked, one whose last check failed, one
-    changed after its check passed, and one that could not be checked without "Untested." are each
-    refused, naming the comment and saying what to do, and the run goes on; a review whose every
-    suggestion compiled or is "Untested." after a check that could not check is taken. -/
-def submitIsHeldToTheChecks : Test := withTempDb do
+/-- `agent submit` is no longer held to the checks: a review with a suggestion never checked,
+    one whose last check failed and one that could not be checked, unmarked, is taken. Each
+    suggestion the run's merge added to the person's draft shows what its last check came to, by
+    the run's reports (`checks.suggestions`, and their counts in `checks.statuses`): compiled
+    (a CRLF suggestion too, by the CLI's hash), failed, could not check, not checked; a suggestion
+    a person changed is `edited`, and a person's own has none. A repository that no longer checks
+    suggestions shows them unknown. -/
+def suggestionsShowTheirChecks : Test := withTempDb do
   let (svc, st, _, _) ← setUp "{\"mode\": \"staged\", \"checkSuggestions\": true}"
   let opened ← openReview st
   let id := (field opened "id").getD ""
@@ -754,47 +760,61 @@ def submitIsHeldToTheChecks : Test := withTempDb do
   let sugg (line : Nat) (text : String) (body := "") : String :=
     s!"\{\"file\": \"A.lean\", \"start_line\": {line}, \"end_line\": {line}, \
 \"body\": \"{body}\", \"suggestion\": \"{text}\"}"
-  let submit (comments : List String) : IO Reply :=
-    route st (asRun run .post "/review" (submission headA (review "comment" "Two." comments)))
-  let message (r : Reply) : String := (field r "error").getD ""
   report "{\"kind\": \"fetch-build\", \"exitCode\": 0, \"durationMs\": 1, \
 \"errorClass\": \"ok\", \"hashesSuggestions\": true}"
-  let unchecked ← submit [sugg 2 "def y := 30"]
   check_ 2 "def y := 30" 0
   check_ 2 "def y := 30" 1
-  let failedLast ← submit [sugg 2 "def y := 30"]
-  check_ 2 "def y := 30" 0
-  let changed ← submit [sugg 2 "def y := 31"]
   check_ 3 "def z := 40" 2
-  let unmarked ← submit [sugg 2 "def y := 30", sugg 3 "def z := 40"]
-  let shown ← route st (req .get s!"/api/v1/jobs/{run}")
+  check_ 4 "def u := 1" 0
   -- The CLI's hash of a suggestion file with CRLF line ends and a last newline, as
   -- `try-suggestion` reports it, is the platform's of the comment submitted with the same text.
-  let cliHash ← Agent.suggestionReportHash "A.lean" 4 5 "def w := 50\r\ndef v := 6\r\n"
+  let cliHash ← Agent.suggestionReportHash "A.lean" 1 2 "def w := 50\r\ndef v := 6\r\n"
   report s!"\{\"kind\": \"try-suggestion\", \"exitCode\": 0, \"durationMs\": 1, \
 \"suggestionHash\": \"{cliHash}\"}"
-  let crlf := "{\"file\": \"A.lean\", \"start_line\": 4, \"end_line\": 5, \"body\": \"\", \
-\"suggestion\": \"def w := 50\\r\\ndef v := 6\\r\\n\"}"
-  let taken ← submit [sugg 2 "def y := 30", sugg 3 "def z := 40" "Untested.",
-    comment 1 "Why one?", crlf]
-  let kept := match (← Platform.findJob id).bind (·.review?) with
-    | some (.ok (rv : Review)) => rv.comments.filterMap (fun (c : InlineComment) => c.suggestion)
-    | _ => []
-  let refused := [unchecked, failedLast, changed, unmarked]
-  return checkEq (refused.map (·.status.toCode.toNat)) [400, 400, 400, 400]
-      "unchecked, failed last, changed after the check, could not check and not marked"
-    ++ check (has (message unchecked) "comment 1 (A.lean, lines 2-2): no `agent try-suggestion` \
-checked it as submitted") s!"the comment named: {message unchecked}"
-    ++ check (has (message unchecked) "fix the suggestion and check it again, or drop the \
-suggestion") "and what to do"
-    ++ check (has (message failedLast) "its last check failed") (message failedLast)
-    ++ check (has (message changed) "no `agent try-suggestion` checked it") (message changed)
-    ++ check (has (message unmarked) "comment 2 (A.lean, lines 3-3): its check could not check \
-it (exit 2)" && !has (message unmarked) "comment 1") (message unmarked)
-    ++ checkEq (field shown "status") (some "running") "the run goes on"
-    ++ checkStatus taken 200 "compiled, or could not check and \"Untested.\", taken"
-    ++ check (kept.contains "def w := 50\ndef v := 6")
-      s!"the CRLF suggestion, checked by the CLI's hash and kept as it is posted: {kept}"
+  let crlf := "{\"file\": \"A.lean\", \"start_line\": 1, \"end_line\": 2, \
+\"body\": \"Both at once.\", \"suggestion\": \"def w := 50\\r\\ndef v := 6\\r\\n\"}"
+  let taken ← route st (asRun run .post "/review" (submission headA (review "comment" "Two."
+    [sugg 2 "def y := 30", sugg 3 "def z := 40", sugg 4 "def u := 1", sugg 5 "def q := 2",
+     comment 1 "Why one?", crlf])))
+  let checksOf (r : Reply) : Json := ((bodyJson r).getObjVal? "checks").toOption.getD .null
+  let statuses (r : Reply) : List (Nat × String) :=
+    (((checksOf r).getObjValAs? (Array Json) "suggestions").toOption.getD #[]).toList.map fun v =>
+      ((v.getObjValAs? Nat "startLine").toOption.getD 0,
+       (v.getObjValAs? String "status").toOption.getD "")
+  let count (r : Reply) (k : String) :=
+    (((checksOf r).getObjVal? "statuses").toOption.bind (·.getObjValAs? Nat k |>.toOption))
+  let merged ← route st (req .get s!"/api/v1/jobs/{id}")
+  let some (.ok m) := (← Platform.findJob id).bind (·.review?) | return #["no merged review"]
+  -- The person edits one suggestion and writes one of their own.
+  let edited := m.comments.map fun (c : InlineComment) =>
+    if c.range.startLine == 4 then { c with suggestion := some "def u := 2" } else c
+  let mine : InlineComment := { file := "A.lean", range := { startLine := 3, endLine := 3 }
+                                body := "Mine.", suggestion := some "def m := 0" }
+  let put ← route st (req .put s!"/api/v1/jobs/{id}/review"
+    (reviewBody (versionOf merged) { m with comments := edited ++ [mine] }.toJson.compress))
+  let after ← route st (req .get s!"/api/v1/jobs/{id}")
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets"
+    "{\"mode\": \"staged\", \"checkSuggestions\": false}")
+  let off ← route st (req .get s!"/api/v1/jobs/{id}")
+  let verdict := ((((checksOf after).getObjValAs? (Array Json) "suggestions").toOption.getD #[]
+    ).find? fun v => (v.getObjValAs? Nat "startLine").toOption == some 2).getD .null
+  return checkStatus taken 200 "unchecked, failed last, could not check and unmarked: taken"
+    ++ checkEq (statuses merged) [(2, "failed"), (3, "couldNotCheck"), (4, "compiled"),
+        (5, "notChecked"), (1, "compiled")]
+      "each suggestion the run proposed, by the run's checks; the CRLF one by the CLI's hash"
+    ++ checkEq ((checksOf merged).getObjValAs? Bool "agentRan").toOption (some false)
+      "the draft itself no agent ran"
+    ++ checkStatus put 200 "the person's edit"
+    ++ checkEq (statuses after) [(2, "failed"), (3, "couldNotCheck"), (4, "edited"),
+        (5, "notChecked"), (1, "compiled")] "the edited one edited; the person's own, none"
+    ++ checkEq (count after "compiled", count after "edited", count after "noBuild")
+      (some 1, some 1, some 0) "counted by status"
+    ++ checkEq ((verdict.getObjValAs? Nat "exitCode").toOption,
+        (verdict.getObjValAs? Bool "withHelper").toOption) (some 1, some false)
+      "with its exit code"
+    ++ check ((verdict.getObjValAs? String "at").toOption.isSome) "and when"
+    ++ checkEq (statuses off) [(2, "unknown"), (3, "unknown"), (4, "edited"), (5, "unknown"),
+        (1, "unknown")] "a repository that no longer checks suggestions: unknown"
 
 def all : List (String × Test) :=
   [("aPersonReviewsWithoutTheAgent", aPersonReviewsWithoutTheAgent),
@@ -814,6 +834,6 @@ def all : List (String × Test) :=
    ("agentShowLearnsTheHeadRepo", agentShowLearnsTheHeadRepo),
    ("reopeningLearnsTheHeadRepo", reopeningLearnsTheHeadRepo),
    ("checksAreReported", checksAreReported),
-   ("submitIsHeldToTheChecks", submitIsHeldToTheChecks)]
+   ("suggestionsShowTheirChecks", suggestionsShowTheirChecks)]
 
 end DiffReviewerTest.Runs

@@ -149,9 +149,12 @@ structure Report where
   lines : List String := []
   /-- `try-suggestion`'s: `suggestionHash` of what it checked; none from an older CLI. -/
   suggestionHash : Option String := none
-  /-- `fetch-build`'s: whether its CLI sends `suggestionHash` with every check, which makes
-      `agent submit` hold the run's suggestions to their checks; false from an older CLI. -/
+  /-- `fetch-build`'s: whether its CLI sends `suggestionHash` with every check, by which each
+      suggestion of the run's review is shown what its check came to; false from an older CLI. -/
   hashesSuggestions : Bool := false
+  /-- `try-suggestion`'s: whether it checked the suggestion with a helper inserted above it
+      (`--with`): the lemma the comment writes out, which the suggestion uses. -/
+  withHelper : Bool := false
   deriving Repr, BEq
 
 def Report.toJson (r : Report) : Json :=
@@ -164,13 +167,14 @@ def Report.toJson (r : Report) : Json :=
     (match r.suggestionHash with
      | some h => [("suggestionHash", Json.str h)]
      | none => []) ++
-    (if r.hashesSuggestions then [("hashesSuggestions", Json.bool true)] else []))
+    (if r.hashesSuggestions then [("hashesSuggestions", Json.bool true)] else []) ++
+    (if r.withHelper then [("withHelper", Json.bool true)] else []))
 
 /-- A report as the platform takes it: a known `kind`, an `exitCode` up to 255, a `durationMs` up
     to a day, and for `fetch-build` an `errorClass` of `classOk`'s shape and at most `maxLines`
     `lines`, each kept as `cleanLine` keeps it, and perhaps `hashesSuggestions`. `try-suggestion`
-    carries none of them, but perhaps a `suggestionHash` (`hashOk`); `try-lean` carries
-    nothing more. -/
+    carries none of them, but perhaps a `suggestionHash` (`hashOk`) and `withHelper`; `try-lean`
+    carries nothing more. -/
 def Report.ofJson (j : Json) : Except String Report := do
   let some kind := (j.getObjValAs? String "kind").toOption.bind Kind.ofString?
     | throw "'kind' must be \"fetch-build\", \"try-suggestion\" or \"try-lean\""
@@ -204,12 +208,16 @@ def Report.ofJson (j : Json) : Except String Report := do
     | .ok _ => throw "'hashesSuggestions' must be true or false"
   if kind != .fetchBuild && (errorClass.isSome || !lines.isEmpty || hashesSuggestions) then
     throw s!"a {kind} report carries no 'errorClass', 'lines' or 'hashesSuggestions'"
-  if kind != .trySuggestion && suggestionHash.isSome then
-    throw s!"a {kind} report carries no 'suggestionHash'"
+  let withHelper ← match j.getObjVal? "withHelper" with
+    | .error _ | .ok .null => pure false
+    | .ok (.bool b) => pure b
+    | .ok _ => throw "'withHelper' must be true or false"
+  if kind != .trySuggestion && (suggestionHash.isSome || withHelper) then
+    throw s!"a {kind} report carries no 'suggestionHash' or 'withHelper'"
   if kind == .fetchBuild && errorClass.isNone then
     throw "a fetch-build report names its 'errorClass'"
   return { kind, exitCode, durationMs, errorClass, lines := boundLines lines, suggestionHash
-           hashesSuggestions }
+           hashesSuggestions, withHelper }
 
 /-- What a `try-suggestion` exit code says of the suggestion: `compiled` (0), `failed` (1) or
     `could not check` (2, or anything else). -/

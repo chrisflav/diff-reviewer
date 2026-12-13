@@ -133,8 +133,8 @@ job that is, and its head repository, in `~/.cache/diff-reviewer/job.json` (`Job
 report is sent quietly — nothing of it, nor of the answer, is printed — within `reportTimeout`, and
 tried again on a failure of the network or of the platform (`5xx`), `reportAttempts` times in all.
 No job shown, or an older platform (`404`), is ignored; a report of the build or of a suggestion's
-check that is still not kept is said in a warning, since `agent submit` may then refuse what it
-checked (`reportWarning`). -/
+check that is still not kept is said in a warning, since the review's page then shows the
+suggestion as not checked (`reportWarning`). -/
 
 /-- The job `agent show` last showed. -/
 structure JobContext where
@@ -190,12 +190,12 @@ def outcomeRequest (cfg : Config) (ctx : JobContext) (r : Outcome.Report) :
 /-- How many times a report is tried, at most. -/
 def reportAttempts : Nat := 3
 
-/-- What is said when report `r` could not be kept, and why: nothing for `try-lean`'s, which
-    nothing is held to. -/
+/-- What is said when report `r` could not be kept, and why: nothing for `try-lean`'s, which no
+    suggestion's status reads. -/
 def reportWarning (r : Outcome.Report) (why : String) : Option String :=
   if r.kind == .tryLean then none
-  else some s!"warning: the platform did not record this {r.kind} ({why}); `agent submit` may \
-refuse a suggestion as not checked: run it again before you submit"
+  else some s!"warning: the platform did not record this {r.kind} ({why}); the review's page may \
+show the suggestion as not checked: run it again before you submit"
 
 /-- Send report `r` for the job `agent show` last showed with `send`, quietly: tried again on a
     failure of the network or a `5xx`, `reportAttempts` times in all, `pause` ms apart (times the
@@ -363,6 +363,74 @@ def applySuggestion (contents : String) (start stop : Nat) (suggestion : String)
   let new := if suggestion.isEmpty then [] else suggestion.splitOn "\n"
   let out := lines.take (start - 1) ++ new ++ lines.drop stop
   return "\n".intercalate out ++ (if endsInNewline then "\n" else "")
+
+/-- The words that begin a declaration, after its modifiers. -/
+def declarationKeywords : List String :=
+  ["theorem", "lemma", "def", "instance", "example", "abbrev", "structure", "class", "inductive",
+   "opaque", "axiom"]
+
+/-- The modifiers a declaration may begin with. -/
+def declarationModifiers : List String :=
+  ["private", "protected", "noncomputable", "nonrec", "partial", "unsafe", "public", "meta"]
+
+/-- Whether `line` begins a declaration: unindented, its attributes (`@[…]`) and modifiers, then a
+    declaration's keyword. -/
+def beginsDeclaration (line : String) : Bool := Id.run do
+  if line.isEmpty || (line.front).isWhitespace then return false
+  let mut rest := line
+  -- Attributes on the same line: `@[simp] theorem …`.
+  while rest.startsWith "@[" do
+    match rest.splitOn "]" with
+    | _ :: after :: more => rest := ("]".intercalate (after :: more)).trimAsciiStart.toString
+    | _ => return false
+  let words := (rest.split Char.isWhitespace).toList.map (·.toString) |>.filter (!·.isEmpty)
+  match words.dropWhile declarationModifiers.contains with
+  | w :: _ => return declarationKeywords.contains w
+  | [] => return false
+
+/-- Where `try-suggestion --with` inserts its helper into `contents` for lines from `start` (from
+    1): before the first line of the declaration line `start` is in — the nearest line at or above
+    it that begins one (`beginsDeclaration`), with the attribute lines and the doc comment right
+    above it — or before line `start` itself, where none does before another unindented line (a
+    `namespace`, `section`, `open`, `variable` …), or none is found. A line number from 1. -/
+def helperLine (contents : String) (start : Nat) : Nat := Id.run do
+  let lines := (contents.splitOn "\n").toArray
+  let mut k := start
+  let mut found := false
+  while k ≥ 1 do
+    let line := lines[k - 1]?.getD ""
+    if beginsDeclaration line then
+      found := true
+      break
+    -- An unindented line of another kind ends the search; a match arm (`| …`) does not.
+    if !line.isEmpty && !(line.front).isWhitespace && !line.startsWith "|" &&
+        !line.startsWith "--" && !line.startsWith "/-" && !line.startsWith "-/" then
+      break
+    k := k - 1
+  unless found do return start
+  -- Its attribute lines and its doc comment go with it.
+  let mut top := k
+  let mut moved := true
+  while moved do
+    moved := false
+    let above := (lines[top - 2]?.getD "").trimAsciiEnd.toString
+    if top ≥ 2 && above.startsWith "@[" then
+      top := top - 1
+      moved := true
+    else if top ≥ 2 && above.endsWith "-/" then
+      let mut j := top - 1
+      while j ≥ 1 && !(lines[j - 1]?.getD "").startsWith "/--" do j := j - 1
+      if j ≥ 1 then
+        top := j
+        moved := true
+  return top
+
+/-- `contents` with `helper` inserted before line `at_` (from 1), and a blank line after it; and
+    how many lines that adds. -/
+def insertHelper (contents : String) (at_ : Nat) (helper : String) : String × Nat :=
+  let lines := contents.splitOn "\n"
+  let added := (normaliseSuggestion helper).splitOn "\n" ++ [""]
+  ("\n".intercalate (lines.take (at_ - 1) ++ added ++ lines.drop (at_ - 1)), added.length)
 
 /-- The innermost directory holding `dir` (itself included) with a `lakefile.lean` or a
     `lakefile.toml`: the Lake project a file of `dir` belongs to. -/
@@ -817,13 +885,21 @@ def projectBuild (root : System.FilePath) (roots : Option (List System.FilePath)
     (`cacheRoots`): for the tests. -/
 def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
     (limitMs : Nat := 300000) (outerEnv : Array (String × Option String) := #[])
-    (roots : Option (List System.FilePath) := none) : IO (Except String TryOutcome) := do
+    (roots : Option (List System.FilePath) := none) (helper : Option String := none) :
+    IO (Except String TryOutcome) := do
   let path : System.FilePath := file
   unless ← path.pathExists do return .error s!"{file} does not exist"
   let original ← IO.FS.readFile path
   let patched ← match applySuggestion original start stop suggestion with
     | .ok p => pure p
     | .error e => return .error s!"{file}: {e}"
+  -- The helper above the declaration, in both: what the file says without the suggestion is said
+  -- with the helper too. The insertion is above `start`, so the lines it moves are the same.
+  let (original, patched) := match helper with
+    | some h =>
+      let at_ := helperLine original start
+      ((insertHelper original at_ h).1, (insertHelper patched at_ h).1)
+    | none => (original, patched)
   let abs ← IO.FS.realPath path
   let some root ← findLakeRoot (abs.parent.getD ".")
     | return .ok (.cannot s!"{file} is in no Lake project, and no other checker is known")
@@ -870,26 +946,35 @@ def suggestionReportHash (file : String) (start stop : Nat) (suggestion : String
   return Outcome.suggestionHash (← reviewPath file cwd) start stop (normaliseSuggestion suggestion)
 
 /-- `agent try-suggestion`: check the suggestion in `suggestionPath` (`-` for standard input) and
-    print what the checker said. Exits 0 when it found no error, 1 when it did (or when the input
+    print what the checker said; with `helperPath`, with that file's contents inserted above the
+    declaration the lines are in (`helperLine`): a lemma the comment writes out, which the
+    suggestion uses. The report's hash is of the suggestion alone, and says it was checked with a
+    helper (`withHelper`). Exits 0 when it found no error, 1 when it did (or when the input
     is wrong), and 2 when it cannot check: no Lake project, no build, no toolchain, no sandbox, out
     of time, or a file with errors without the suggestion too (a build that lacks what it imports,
     above all). Its report names the suggestion it checked (`Outcome.suggestionHash`), by the
     file's path from the repository's root (`reviewPath`), as `agent submit` looks for it. -/
 def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
-    (timeoutSecs : Nat := 300) : IO UInt32 := do
+    (timeoutSecs : Nat := 300) (helperPath : Option String := none) : IO UInt32 := do
   let suggestion ← if suggestionPath == "-" then (← IO.getStdin).readToEnd
     else IO.FS.readFile suggestionPath
+  let helper ← match helperPath with
+    | some p =>
+      try pure (some (← IO.FS.readFile p))
+      catch e => return ← fail s!"cannot read {p}: {e}"
+    | none => pure none
   -- As `agent submit` keeps it: `\n` line ends, no newline after its last line, which an
   -- editor's file has.
   let suggestion := normaliseSuggestion suggestion
   let start₀ ← IO.monoMsNow
-  let outcome ← checkSuggestion file start stop suggestion (timeoutSecs * 1000)
+  let outcome ← checkSuggestion file start stop suggestion (timeoutSecs * 1000) (helper := helper)
   let hash ← suggestionReportHash file start stop suggestion
   -- What the check came to, for the operator and `agent submit`; a mistake of the input is no
   -- check.
   let report (code : UInt32) : IO Unit := do
     reportOutcome { kind := .trySuggestion, exitCode := code.toNat
-                    durationMs := (← IO.monoMsNow) - start₀, suggestionHash := some hash }
+                    durationMs := (← IO.monoMsNow) - start₀, suggestionHash := some hash
+                    withHelper := helper.isSome }
   match outcome with
   | .error e => fail e
   | .ok (.cannot why) =>
@@ -912,6 +997,12 @@ def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
     if shift != 0 then
       IO.eprintln s!"note: the messages number the patched file: line {stop + 1} of {file} is \
 its line {(stop + 1 : Int) + shift}"
+    if let some h := helper then
+      let original ← IO.FS.readFile file
+      let at_ := helperLine original start
+      let n := (insertHelper original at_ h).2
+      IO.eprintln s!"note: the helper ({n} lines with the blank one after it) was inserted before \
+line {at_} of {file}: the messages number the lines from there {n} later"
     if ok then
       IO.eprintln s!"{file}: no errors with the suggestion for lines {start}-{stop}"
       report 0
@@ -923,17 +1014,21 @@ its line {(stop + 1 : Int) + shift}"
     CLI's. -/
 def trySuggestionUsage : String :=
   "usage: diff-reviewer agent try-suggestion <file> --start <n> --end <m> \
---suggestion <file | -> [--timeout <s>]"
+--suggestion <file | -> [--with <file>] [--timeout <s>]"
 
-/-- `agent try-suggestion`'s flags: `--start <n> --end <m> --suggestion <file>`, then
-    `--timeout <seconds>` (300 when left out, at least 1). -/
-def trySuggestionFlags : List String → Option (Nat × Nat × String × Nat)
-  | ["--start", a, "--end", b, "--suggestion", s] => do
-    return (← a.toNat?, ← b.toNat?, s, 300)
-  | ["--start", a, "--end", b, "--suggestion", s, "--timeout", t] => do
-    let t ← t.toNat?
-    guard (t ≥ 1)
-    return (← a.toNat?, ← b.toNat?, s, t)
+/-- `agent try-suggestion`'s flags: `--start <n> --end <m> --suggestion <file>`, then perhaps
+    `--with <file>` (a helper inserted above the declaration) and `--timeout <seconds>` (300 when
+    left out, at least 1), in that order. -/
+def trySuggestionFlags : List String → Option (Nat × Nat × String × Nat × Option String)
+  | "--start" :: a :: "--end" :: b :: "--suggestion" :: s :: rest => do
+    let (helper, rest) := match rest with
+      | "--with" :: h :: more => (some h, more)
+      | more => (none, more)
+    let t ← match rest with
+      | [] => some 300
+      | ["--timeout", t] => t.toNat?.filter (· ≥ 1)
+      | _ => none
+    return (← a.toNat?, ← b.toNat?, s, t, helper)
   | _ => none
 
 /-! ## `agent try-lean`
