@@ -625,8 +625,12 @@ def aRunLearnsItsHeadRepo : Test := withTempDb do
   let shown ← route st (asRun run .get "")
   let after ← Platform.findJob run
   let parent ← Platform.findJob id
+  let runGot ← route st (req .get s!"/api/v1/jobs/{run}")
+  let jobGot ← route st (req .get s!"/api/v1/jobs/{id}")
   return checkStatus started 201 "a run started"
     ++ checkEq (before.bind (·.headRepo)) none "the run copies none from its job"
+    ++ checkEq (field runGot "headRepo") (some "someone/widgets") "the operator sees the run's"
+    ++ checkEq (field jobGot "headRepo") (some "someone/widgets") "and the job's"
     ++ checkEq (after.map (·.statusRaw)) (some "running") "queued and shown"
     ++ checkEq (after.bind (·.headRepo)) (some "someone/widgets") "learnt when it was queued"
     ++ checkEq (field shown "headRepo") (some "someone/widgets") "and shown to its agent"

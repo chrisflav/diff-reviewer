@@ -588,7 +588,7 @@ def Job.toJson (j : Job) : Json :=
     ("rubricSha", optStr j.rubricSha)]
   let previous : Json := (j.previousCommentsRaw.bind (Json.parse · |>.toOption)).getD .null
   .mkObj (known ++ incremental ++ [("labels", labels), ("previousComments", previous),
-    ("runFor", optStr j.runFor), ("startedBy", optStr j.startedBy),
+    ("runFor", optStr j.runFor), ("startedBy", optStr j.startedBy), ("headRepo", optStr j.headRepo),
     ("postActions", .arr (j.postActions.map (·.toJson))),
     ("invalidPostActions", .arr (PostActions.invalidOf j.postActionEntries |>.map (·.toJson)))])
 
