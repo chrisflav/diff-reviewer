@@ -206,50 +206,61 @@ review as it stands and never stored — `{"comment": 2, "id": "…", "file": "A
 56, "endLine": 59, "lines": 2, "message": "replaces lines 56–59 with 2 lines"}` — and the draft's
 page shows the `message` beside the comment, for the person approving it.
 
-**Checking suggestions** is a repository's setting, `checkSuggestions`, off by default
-(`PUT /api/v1/repos/{owner}/{name}` with `"checkSuggestions": true`, or the settings page). Off,
-the agent's instructions only ask it to mark "Untested." a suggestion it cannot be confident
-compiles. On, they ask it to fetch the pull request's build once with `agent fetch-build`, to
-wait for it to finish and read its exit code before any check and before submitting, then to
-check every code suggestion with `agent try-suggestion` (checking nothing when the fetch failed),
-to build nothing else, to mark "Untested." only a suggestion whose `try-suggestion` exited 2, or
-every one when the fetch failed, and to run `agent cleanup` as its last step, after `agent
-submit`. `agent show` names the pull request's head repository, `headRepo` (`owner/name` in lower
-case, `null` when GitHub did not name one), which the agent passes to `agent fetch-build --repo`.
-A job learns it from GitHub when it is queued; one that has none at `agent show` — queued by a
-build from before the platform kept it, or a run of a job written before — reads it from GitHub
-then, and it is kept on the job and on the job it is a run of (without a new version), as it is
-when a person opens a review of a head whose draft has none.
+**Checking suggestions** is a repository's setting, `checkSuggestions`, off by default (`PUT
+/api/v1/repos/{owner}/{name}` with `"checkSuggestions": true`, or the settings page). Off, the
+agent's instructions only ask it to mark "Untested." a suggestion it cannot be confident compiles.
+On, they ask it to fetch the pull request's build once with `agent fetch-build`, to wait for it to
+finish and read its exit code before any check and before submitting, then to check every code
+suggestion with `agent try-suggestion` (checking nothing when the fetch failed), to build nothing
+else, to mark "Untested." only a suggestion whose `try-suggestion` exited 2, or every one when the
+fetch failed, and to run `agent cleanup` as its last step, after `agent submit`. They also ask it to
+test with `agent try-lean` (below) every claim Lean can decide before making it — that a declaration
+or instance is not visible downstream, that an instance does not apply, that a lemma is missing or
+exists, that a proof can be shorter, that something does not compile — and to make it only once Lean
+confirms it, asking one it could not test as a question, never as a blocker. Off, such a claim needs
+the definitions read, and is a question unless reading confirms it. `agent show` names the pull
+request's head repository, `headRepo` (`owner/name` in lower case, `null` when GitHub did not name
+one), which the agent passes to `agent fetch-build --repo`. A job learns it from GitHub when it is
+queued; one that has none at `agent show` — queued by a build from before the platform kept it, or a
+run of a job written before — reads it from GitHub then, and it is kept on the job and on the job it
+is a run of (without a new version), as it is when a person opens a review of a head whose draft has
+none.
 
-**What the checks came to** is reported to the platform: `agent fetch-build` and `agent
-try-suggestion`, once done, send a small outcome to `POST
-/api/agent/v1/repos/{owner}/{name}/pulls/{pr}/outcomes`, for the job `agent show` last showed
-(which it keeps, with its `headRepo`, in `~/.cache/diff-reviewer/job.json`; `fetch-build` without
-`--repo` takes the head repository from there). `fetch-build` sends its exit code, duration, an
-error class — `ok`, `setup`, `no-sandbox`, `toolchain`, `dns`, `network`, `timeout`,
-`cache-get-failed` or `no-oleans` — and its last lines; `try-suggestion` its exit code and
-duration. The report is sent quietly, within 15 s: the agent is shown nothing of it, and any
-failure — no job shown, a platform from before (`404`), a proxy that does not route it — is
-ignored. The route is bound to the job like the other agent routes, so kleis must route it to an
-operation of the `reviewer` spec, as it does `…/review`. The platform keeps the reports per job
-(`check_outcome`, at most 400) and answers them on `GET /api/v1/jobs/{id}` as `checks`, for the
-job and for each of its agent runs: the job's page says "Build: fetched in 4m12s", "Build:
-failed: dns, after 38s" (with the lines under "What it said") or "Build: not run", and
+**What the checks came to** is reported to the platform: `agent fetch-build`, `agent try-suggestion`
+and `agent try-lean`, once done, send a small outcome to `POST
+/api/agent/v1/repos/{owner}/{name}/pulls/{pr}/outcomes`, for the job `agent show` last showed (which
+it keeps, with its `headRepo`, in `~/.cache/diff-reviewer/job.json`; `fetch-build` without `--repo`
+takes the head repository from there). `fetch-build` sends its exit code, duration, an error class —
+`ok`, `setup`, `no-sandbox`, `toolchain`, `dns`, `network`, `timeout`, `cache-get-failed` or
+`no-oleans` — and, when it failed, its last lines; `try-suggestion` its exit code, duration and the
+hash of what it checked (`suggestionHash`, below); `try-lean` its exit code and duration, as a kind
+of its own. The report is sent quietly, within 15 s: the agent is shown nothing of it, and any
+failure — no job shown, a platform from before (`404`), a proxy that does not route it — is ignored.
+The route is bound to the job like the other agent routes, so kleis must route it to an operation of
+the `reviewer` spec, as it does `…/review`. The platform keeps the reports per job (`check_outcome`,
+at most 400 per run — the job's own, or each fan-out sub-run's — of the build and suggestion checks,
+and 400 more of `try-lean`'s; `429` past them) and answers them on `GET /api/v1/jobs/{id}` as
+`checks`, for the job and for each of its agent runs: the job's page says "Build: fetched in 4m12s",
+"Build: failed: dns, after 38s" (with the lines under "What it said") or "Build: not run", and
 "Suggestions checked: 3 compiled, 1 failed, 1 could not check" — why a suggestion is "Untested.".
-A sub-run of a fan-out has a line of its own, `Build (<key>)`. Only a review that an agent ran on a
-repository that checks suggestions, or one with reports, shows them.
+`checks.tryLean` counts `try-lean`'s runs the same way (API 1.16.0). A sub-run of a fan-out has a
+line of its own, `Build (<key>)`. Only a review that an agent ran on a repository that checks
+suggestions, or one with reports, shows them.
 
 Before `lake exe cache get`, `fetch-build` probes the network from inside its own sandbox, for the
 operator alone: whether `github.com` (which Lake clones the pull request's dependencies from) and
 the Mathlib caches (`cache.mathlib.org`, `lakecache.blob.core.windows.net`) resolve (`getent`) and
-answer HTTPS (`curl`, 5 s each), within a quarter of the time left and 30 s at most. A sandbox
+answer HTTPS (`curl`, 5 s each), within a quarter of the time left and 30 s at most. A host that
+answers is `reachable (HTTPS status <code>)`, whatever the code: `cache.mathlib.org` answers `404`
+on `/` and the blob host `400`, as they should. What the probe found is reported only with a fetch
+that failed, where it helps tell why; a fetch that succeeded reports no line. A sandbox
 that does not start is told from bubblewrap's exit, and its stderr reported (`no-sandbox`); a failed
 fetch is `dns` or `network` when the probe or the cache tool's output says a host does not resolve
 or cannot be reached. The lines are the pull request's code's to write: both sides keep the last 15,
 each cut to 240 characters, without escape sequences, control characters or bidirectional
 overrides, and the page shows them as text.
 
-`agent fetch-build [--repo <owner/name>] [--timeout <s>]`, run in the checkout, gives
+`agent fetch-build [--force] [--repo <owner/name>] [--timeout <s>]`, run in the checkout, gives
 `try-suggestion` a build: the Mathlib cache CI made of the pull request's head. Mathlib's cache
 tool reads the `forks` container, where CI puts the build of a fork's head, only for a repository
 other than `leanprover-community/mathlib4`, and the checkout's origin is not the fork: hence
@@ -360,6 +371,44 @@ the build is out of date for an object file it cannot read (the first 5 modules,
 more). A file broken already shows the patched file's first errors too, labelled as with the
 suggestion, so that the agent can see whether it added any. A clean suggestion costs one run of
 `lean`, one with errors two: the worst-case wall time is about twice `--timeout`.
+
+`agent try-lean <file | -> [--timeout <s>]`, run in the checkout, tests a claim: it elaborates a
+scratch Lean file the agent wrote — say `/tmp/Claim.lean`, importing the pull request's module and
+stating `example : IsRegularLocalRing R⟦X⟧ := inferInstance` — in the sandbox of `try-suggestion`,
+with its limits (`--timeout`, 300 s by default), against the build of the Lake project holding the
+working directory, and prints what `lean` says, the scratch copy named as `<file>`. The file's
+contents are copied into the scratch directory, the only path the sandbox writes; the checkout and
+its build stay read-only, so the file may `import` any module the build has, the pull request's
+included when the build is the one CI made of its head, and changes none. It exits 0 with no error,
+1 with one (or a file it cannot read), and 2 when it cannot check: no Lake project, no build, no
+toolchain, no sandbox, out of time, or an import the build has no object file of (no module of the
+checkout has that name, or the build lacks it), which it names.
+
+**`agent submit` is held to the checks** (API 1.16.0) where the repository checks suggestions.
+`try-suggestion` reports the SHA-256 of what it checked, `suggestionHash` — of the JSON array
+`[file, start, end, suggestion]`, the file's path from the repository's root as a comment names it —
+and `fetch-build` that its CLI does (`hashesSuggestions`). A run — the job's own, or one fan-out
+sub-run's — is held from its last fetch on: when that fetch succeeded, every comment with a
+`suggestion` must be one whose last `try-suggestion` since, of the same file, lines and text, exited
+0, or exited 2 with "Untested." in the comment's `body`; when it failed, every such comment says
+"Untested.". Otherwise `agent submit` is a `400` naming each comment and why — never checked as
+submitted (a check of an earlier text or other lines does not count), its last check failed, or
+"Untested." missing — and saying what to do: check it, fix it, or drop its suggestion, and submit
+again. A suggestion is taken as `try-suggestion` reads it from its file and as `agent submit` keeps
+and posts it: each `\r\n` made `\n`, and no newline after its last line, so that what was checked is
+what GitHub shows. A report that does not reach the platform cannot count: the CLI tries each report
+3 times (again after a network failure or a `5xx`), and says on stderr when a fetch's or a check's
+report still was not kept, so that the agent checks again; the refusal says so too. A second `agent
+fetch-build` in a checkout whose build an earlier fetch left (recorded in
+`~/.cache/diff-reviewer/fetch-build.json`) says so, exits 0, fetches nothing and reports nothing, so
+that the checks made against it keep counting; `--force` fetches it again, and then only the checks
+after it count, which the refusal says. A run that has as many reports of the build and of
+suggestion checks as it keeps (400) is held to nothing more, and the platform logs it: one past the
+cap is refused, and could not be held against. A run whose fetch came of an older CLI (the agent
+image 0.8.2's, which reports no hash), or that reported no fetch, is held to nothing: its
+suggestions are taken as before. An incremental re-review is a job of its own, held to its own
+checks; a fan-out's sub-runs each to theirs. The reports are the agent's to send, so this keeps an
+agent to its instructions rather than guarding against one that forges them.
 
 Head commits are always whole commit ids (40 or 64 hex digits); `POST /api/v1/jobs` refuses an
 abbreviation.

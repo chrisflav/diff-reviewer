@@ -696,8 +696,20 @@ def checkSuggestionsIsASetting : Test := withTempDb do
     ++ check (says onShown "run it in the\n  background (the Bash tool's `run_in_background`)")
       "the fetch in the background, past the Bash tool's time limit"
     ++ check (says onShown "Then wait for it\n  to finish and read its exit code. Run no \
-`agent try-suggestion` before that, and never submit\n  while it is still running.")
+`agent try-suggestion` or `agent try-lean` before that,\n  and never submit while it is still \
+running.")
       "wait for the fetch's exit code before any check, and before submitting"
+    ++ check (says onShown "Test with Lean every claim Lean can decide before you make it" &&
+        says onShown "`diff-reviewer agent try-lean /tmp/Claim.lean --timeout 240`" &&
+        says onShown "Make the claim only if Lean confirms it" &&
+        says onShown "is a question" && says onShown "never a blocker")
+      "on, a claim Lean can decide is tested with try-lean, and one untested is a question"
+    ++ check (says onShown "`agent submit` holds you to this" &&
+        says onShown "check it, fix it, or drop its suggestion")
+      "and submit refuses a suggestion that was not checked"
+    ++ check (!says offShown "try-lean" && says offShown "Unless reading them confirms it, ask \
+it as a question, never as a blocker")
+      "off, no try-lean, and an unconfirmed claim is a question"
     ++ check (says onShown "When it exited 0, run `diff-reviewer agent try-suggestion")
       "check once the fetch succeeded"
     ++ check (says onShown "on every code suggestion") "every one"
@@ -986,6 +998,149 @@ def aBrokenBuildIsNotTheSuggestions : Test := do
   finally
     IO.FS.removeDirAll dir
 
+/-- `agent try-lean`'s arguments: a file, then perhaps `--timeout`; the scratch copy is named as
+    the file, a `.lean` one's, or `TryLean.lean`. -/
+def tryLeanArgsAreRead : Test := do
+  return checkEq (Agent.tryLeanArgs ["/tmp/Claim.lean"]) (some ("/tmp/Claim.lean", 300))
+      "a file, 300 s by default"
+    ++ checkEq (Agent.tryLeanArgs ["-", "--timeout", "240"]) (some ("-", 240))
+      "standard input, with a timeout"
+    ++ checkEq ([[], ["x", "--timeout", "0"], ["x", "--timeout", "a"], ["--timeout", "5"],
+        ["a", "b"], ["--start", "1"]].map Agent.tryLeanArgs) [none, none, none, none, none, none]
+      "no file, a timeout under a second or none, or anything else"
+    ++ checkEq (Agent.scratchName "/tmp/Claim.lean") "Claim.lean" "a .lean file's name"
+    ++ checkEq ((["/tmp/notes.txt", "TryLean.lean", "/tmp/.lean", "/"].map Agent.scratchName))
+      ["TryLean.lean", "TryLean.lean", "TryLean.lean", "TryLean.lean"] "or TryLean.lean"
+
+/-- What `try-suggestion` reports a file as: its path from the root of its repository, or of its
+    Lake project where it is in none, or as given, but for a leading `./`. -/
+def filesAreNamedAsReviewsNameThem : Test := do
+  let dir ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    IO.FS.createDirAll (dir / "repo" / ".git")
+    IO.FS.createDirAll (dir / "repo" / "Sub")
+    IO.FS.writeFile (dir / "repo" / "Sub" / "B.lean") ""
+    IO.FS.createDirAll (dir / "lake" / "Sub")
+    IO.FS.writeFile (dir / "lake" / "lakefile.toml") ""
+    IO.FS.writeFile (dir / "lake" / "Sub" / "C.lean") ""
+    IO.FS.writeFile (dir / "D.lean") ""
+    -- A worktree: `.git` a file; the Lake project in a subdirectory of it.
+    IO.FS.createDirAll (dir / "wt" / "Pkg" / "Sub")
+    IO.FS.writeFile (dir / "wt" / ".git") "gitdir: /elsewhere/.git/worktrees/wt\n"
+    IO.FS.writeFile (dir / "wt" / "Pkg" / "lakefile.toml") ""
+    IO.FS.writeFile (dir / "wt" / "Pkg" / "Sub" / "F.lean") ""
+    return checkEq (← Agent.reviewPath (dir / "repo" / "Sub" / "B.lean").toString) "Sub/B.lean"
+        "from the repository's root"
+      ++ checkEq (← Agent.reviewPath (dir / "lake" / "Sub" / "C.lean").toString) "Sub/C.lean"
+        "from the Lake project's"
+      ++ checkEq (← Agent.reviewPath "./Nowhere/E.lean") "Nowhere/E.lean"
+        "a file that is not there, as given"
+      ++ checkEq (← Agent.reviewPath "B.lean" (dir / "repo" / "Sub")) "Sub/B.lean"
+        "a relative path, from a subdirectory"
+      ++ checkEq (← Agent.reviewPath "../Sub/B.lean" (dir / "repo" / "Sub")) "Sub/B.lean"
+        "and through .."
+      ++ checkEq (← Agent.reviewPath (dir / "wt" / "Pkg" / "Sub" / "F.lean").toString)
+        "Pkg/Sub/F.lean" "a worktree's .git file, above the Lake project's root"
+  finally IO.FS.removeDirAll dir
+
+/-- `agent try-lean` elaborates a scratch file against the checkout's build, in the sandbox of
+    `try-suggestion`: it sees a module of the checkout, says an error at the file's own path, says
+    that it cannot check an import the build lacks, and runs nothing of the agent's — no variable
+    of the environment it was started from, no write into the checkout — within its time. Without
+    a build it cannot check; without `bwrap`, the rest is skipped. -/
+def claimsAreTriedInTheSandbox : Test := do
+  let unbuilt ← scratchProject "def a : Nat := 1\n" (built := false)
+  let noBuild ← try Agent.checkLean (← IO.FS.realPath unbuilt) "/tmp/Claim.lean" "example : True \
+:= trivial\n" finally IO.FS.removeDirAll unbuilt
+  let out := check (match noBuild with
+    | .cannot w => (w.splitOn "no build").length > 1
+    | _ => false) s!"no build: {repr noBuild}"
+  unless ← haveBwrap do
+    IO.println "    (skipped: no bwrap)"
+    return out
+  let dir ← IO.FS.realPath =<< scratchProject "def a : Nat := 1\n"
+  let outside ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let tc ← IO.FS.realPath ((← Agent.elanHome) / "toolchains" /
+      Agent.toolchainDirName (← IO.FS.readFile "lean-toolchain").trimAscii.toString)
+    let o ← IO.Process.output { cmd := (tc / "bin" / "lean").toString, cwd := some dir
+                                args := #["A.lean", "-o", ".lake/build/lib/lean/A.olean"] }
+    unless o.exitCode == 0 do return out ++ #[s!"A did not compile: {o.stderr}"]
+    let claim := (outside / "Claim.lean").toString
+    let secret := #[("SECRET_TOKEN", some "s3cr3t-value")]
+    let try_ (c : String) (limitMs := 120000) :=
+      Agent.checkLean dir claim c limitMs (outerEnv := secret)
+    let holds ← try_ "import A\n\nexample : a = 1 := rfl\n"
+    let fails ← try_ "import A\n\nexample : a = 2 := rfl\n"
+    let lacks ← try_ "import Nowhere\n\nexample : True := trivial\n"
+    let probes ← try_ ("import A\n\n\
+#eval show IO Unit from do IO.println s!\"env {(← IO.getEnv \"SECRET_TOKEN\")}\"\n\
+#eval show IO Unit from do\n\
+  let w ← (IO.FS.writeFile \"" ++ (dir / "pwned").toString ++ "\" \"x\").toBaseIO\n\
+  IO.println (if w matches .ok _ then \"write done\" else \"write refused\")\n")
+    let slow ← try_ "#eval IO.sleep 60000\n" (limitMs := 2000)
+    let said := match probes with
+      | .checked _ s => s
+      | other => s!"not checked: {repr other}"
+    return out
+      ++ check (holds matches .checked true _) s!"a module of the checkout, seen: {repr holds}"
+      ++ check (match fails with
+          | .checked false s => s.startsWith s!"{claim}:3:" && (s.splitOn "a = 2").length > 1
+          | _ => false) s!"an error, at the file's path: {repr fails}"
+      ++ check (match lacks with
+          | .unchecked why _ _ => (why.splitOn "no object file of Nowhere").length > 1
+          | _ => false) s!"an import the build lacks cannot be checked: {repr lacks}"
+      ++ check (probes matches .checked true _) s!"the probes ran: {said}"
+      ++ check ((said.splitOn "env none").length > 1 && (said.splitOn "s3cr3t").length == 1)
+        s!"no secret of the environment: {said}"
+      ++ check ((said.splitOn "write refused").length > 1 && !(← (dir / "pwned").pathExists))
+        s!"the checkout is not written: {said}"
+      ++ check (match slow with
+          | .cannot w => (w.splitOn "out of time").length > 1
+          | _ => false) s!"a time limit: {repr slow}"
+  finally
+    IO.FS.removeDirAll dir
+    IO.FS.removeDirAll outside
+
+/-- `agent try-lean` as the CLI runs it (`tryLeanIn`): the Lake project is the one holding the
+    working directory, `-` reads standard input, and the outcome is reported as `try-lean`'s; a file
+    that cannot be read, or is larger than 1 MiB, exits 1 unreported; a working directory in no
+    Lake project cannot check (2). Elaborating is skipped without `bwrap`. -/
+def tryLeanAtTheCli : Test := do
+  let dir ← IO.FS.realPath =<< scratchProject "def a : Nat := 1\n"
+  let outside ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    IO.FS.createDirAll (dir / "Sub")
+    let claim := outside / "Claim.lean"
+    IO.FS.writeFile claim "example : 1 + 1 = 2 := rfl\n"
+    IO.FS.writeFile (outside / "Big.lean") ("".pushn '-' (Agent.maxScratchBytes + 1))
+    let reports ← IO.mkRef (#[] : Array Outcome.Report)
+    let report (r : Outcome.Report) : IO Unit := reports.modify (·.push r)
+    let stdin (t : String) : IO IO.FS.Stream := do
+      return IO.FS.Stream.ofBuffer (← IO.mkRef { data := t.toUTF8 })
+    let none_ ← Agent.tryLeanIn outside "/nowhere/Claim.lean" 60 (← stdin "") report
+    let big ← Agent.tryLeanIn dir (outside / "Big.lean").toString 60 (← stdin "") report
+    let noProject ← Agent.tryLeanIn outside claim.toString 60 (← stdin "") report
+    let early ← reports.get
+    let mut out := checkEq (none_, big) (1, 1) "a file not there, or too large: 1"
+      ++ checkEq noProject 2 "no Lake project at the working directory: 2"
+      ++ checkEq (early.map fun r => (r.kind, r.exitCode)) #[(.tryLean, 2)]
+        "only the check that ran is reported, as try-lean's"
+    unless ← haveBwrap do
+      IO.println "    (skipped: no bwrap)"
+      return out
+    let fromSub ← Agent.tryLeanIn (dir / "Sub") claim.toString 120 (← stdin "") report
+    let fromStdin ← Agent.tryLeanIn dir "-" 120 (← stdin "example : 2 = 3 := rfl\n") report
+    let all ← reports.get
+    out := out ++ checkEq fromSub 0 "the project above the working directory: no errors"
+      ++ checkEq fromStdin 1 "standard input: an error"
+      ++ checkEq ((all.extract 1 all.size).map fun r => (r.kind, r.exitCode))
+        #[(.tryLean, 0), (.tryLean, 1)] "each reported"
+    return out
+  finally
+    IO.FS.removeDirAll dir
+    IO.FS.removeDirAll outside
+
 /-- A review's summary may be empty when its inline comments say something, whatever it decides;
     one with neither is refused unless it approves. -/
 def aSummaryIsNeededOnlyWithoutComments : Test := do
@@ -1162,6 +1317,10 @@ def all : List (String × Test) :=
    ("suggestionsAreApplied", suggestionsAreApplied),
    ("suggestionsNeedAProject", suggestionsNeedAProject),
    ("suggestionsAreTriedInASandbox", suggestionsAreTriedInASandbox),
+   ("tryLeanArgsAreRead", tryLeanArgsAreRead),
+   ("filesAreNamedAsReviewsNameThem", filesAreNamedAsReviewsNameThem),
+   ("claimsAreTriedInTheSandbox", claimsAreTriedInTheSandbox),
+   ("tryLeanAtTheCli", tryLeanAtTheCli),
    ("buildsOutOfTheCheckout", buildsOutOfTheCheckout),
    ("outputIsBoundedAndPrintable", outputIsBoundedAndPrintable),
    ("buildProblemsAreRead", buildProblemsAreRead),

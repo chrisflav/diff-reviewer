@@ -270,6 +270,48 @@ def subRunsAreBound : Test := withTempDb do
     ++ check ((review.map (has ·.body "**naming.** Names.")).getD false) "the summaries"
     ++ checkEq (revisions.map (·.author)) #["agent"] "the merge is the agent's one revision"
 
+/-- Where the repository checks suggestions, each sub-run is held to its own checks: one whose
+    fetch succeeded to its own checks — another sub-run's do not count — and one whose fetch failed
+    to "Untested." on every suggestion. -/
+def subRunsAreHeldToTheirChecks : Test := withTempDb do
+  let gh ← FakeGitHub.new #[pull7 jobHead]
+  let orch ← FakeOrchestra.new
+  let logs ← IO.mkRef #[]
+  let svc ← services gh orch logs
+  let svc ← DiffReviewerTest.FakeGit.withGit svc
+  let st ← State.new cfg svc
+  let id ← fannedRepo st "{\"mode\": \"staged\", \"prType\": \"feature\", \
+\"checkSuggestions\": true}"
+  Workers.queuePending svc
+  let a (sub : String) (r : Req) := route st (asJob r s!"{id}{sub}")
+  let sugg (line : Nat) (text category : String) (body := "") : String :=
+    s!"\{\"file\": \"A.lean\", \"start_line\": {line}, \"end_line\": {line}, \
+\"body\": \"{body}\", \"suggestion\": \"{text}\", \"category\": \"{category}\", \
+\"severity\": \"minor\"}"
+  let fetch (sub : String) (code : Nat) := a sub (agentReq .post "/outcomes" s!"\{\"kind\": \
+\"fetch-build\", \"exitCode\": {code}, \"durationMs\": 1, \"errorClass\": \
+\"{if code == 0 then "ok" else "dns"}\", \"hashesSuggestions\": true}")
+  let submit (sub : String) (comments : List String) := a sub (agentReq .post "/review"
+    (submission jobHead (reviewJson "comment" "x" comments) "\"feature\""))
+  for sub in [".correctness", ".naming", ".default"] do
+    let _ ← a sub (agentReq .get "")
+  let _ ← fetch ".correctness" 0
+  let _ ← a ".correctness" (agentReq .post "/outcomes" s!"\{\"kind\": \"try-suggestion\", \
+\"exitCode\": 0, \"durationMs\": 1, \"suggestionHash\": \
+\"{Outcome.suggestionHash "A.lean" 4 4 "fixed"}\"}")
+  let _ ← fetch ".default" 0
+  let _ ← fetch ".naming" 1
+  let otherChecks ← submit ".default" [sugg 4 "fixed" "naming"]
+  let own ← submit ".correctness" [sugg 4 "fixed" "correctness"]
+  let unmarked ← submit ".naming" [sugg 8 "widget" "naming"]
+  let marked ← submit ".naming" [sugg 8 "widget" "naming" "Untested."]
+  let message (r : Reply) : String := (field r "error").getD ""
+  return checkStatus otherChecks 400 "another sub-run's check does not count"
+    ++ checkStatus own 200 "its own does"
+    ++ checkStatus unmarked 400 "a failed fetch: a suggestion without \"Untested.\""
+    ++ check (has (message unmarked) "`agent fetch-build` failed (exit 1)") (message unmarked)
+    ++ checkStatus marked 200 "with it, taken"
+
 /-- A sub-run whose run ends without a submission is run once more, under a new external id;
     ending again, it has failed, and the job is merged without it — never as an approval. A job
     all of whose sub-runs fail fails. -/
@@ -584,6 +626,7 @@ def all : List (String × Test) :=
    ("aGivenUpRunMaySubmit", aGivenUpRunMaySubmit),
    ("aRetiredJobsRunIsCancelled", aRetiredJobsRunIsCancelled),
    ("retriesKeepToTheCap", retriesKeepToTheCap),
-   ("aRefusedSubRunFailsTheJob", aRefusedSubRunFailsTheJob)]
+   ("aRefusedSubRunFailsTheJob", aRefusedSubRunFailsTheJob),
+   ("subRunsAreHeldToTheirChecks", subRunsAreHeldToTheirChecks)]
 
 end DiffReviewerTest.Fanout

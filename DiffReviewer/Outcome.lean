@@ -1,17 +1,25 @@
 import Lean.Data.Json
+import DiffReviewer.Oidc
 
 open Lean (Json)
 
 /-!
-# What `agent fetch-build` and `agent try-suggestion` came to, for the operator
+# What `agent fetch-build`, `agent try-suggestion` and `agent try-lean` came to
 
-Each of the two reports a small outcome to the platform once it is done (`POST …/outcomes`), bound
-to the job as the other agent routes are: `fetch-build` its exit code, how long it took, a short
-error class and the last lines of its output, `try-suggestion` its exit code and how long it took.
-The platform keeps them per job, and the job's page says from them whether the build was fetched
-and how many suggestions compiled: why a suggestion is "Untested.".
+Each of the three reports a small outcome to the platform once it is done (`POST …/outcomes`),
+bound to the job as the other agent routes are: `fetch-build` its exit code, how long it took, a
+short error class and the last lines of its output, `try-suggestion` and `try-lean` their exit code
+and how long they took. The platform keeps them per job, and the job's page says from them whether
+the build was fetched and how many suggestions compiled: why a suggestion is "Untested.".
 
-The agent is shown nothing of it: the report is sent quietly, and nothing it answers is printed.
+`try-suggestion` also names what it checked, by `suggestionHash` — of the file, the lines and the
+suggestion's text — and `fetch-build` says that it comes of a CLI that does (`hashesSuggestions`):
+`agent submit` then takes only a suggestion whose last check compiled (`Checks.refusals`). An
+older CLI says neither, and its run's suggestions are taken unchecked.
+
+The agent is shown nothing of it: the report is sent quietly, and nothing it answers is printed —
+but for a warning when a report of the build or of a suggestion's check could not be kept after a
+few tries, since `agent submit` may then refuse what that check passed.
 An older platform answers `404`, which is ignored like any other failure.
 
 The lines are the pull request's to write — `lake exe cache get` elaborates its `lakefile.lean` —
@@ -25,17 +33,20 @@ namespace DiffReviewer.Outcome
 inductive Kind where
   | fetchBuild
   | trySuggestion
+  | tryLean
   deriving Repr, BEq, DecidableEq
 
 def Kind.toString : Kind → String
   | .fetchBuild => "fetch-build"
   | .trySuggestion => "try-suggestion"
+  | .tryLean => "try-lean"
 
 instance : ToString Kind := ⟨Kind.toString⟩
 
 def Kind.ofString? : String → Option Kind
   | "fetch-build" => some .fetchBuild
   | "try-suggestion" => some .trySuggestion
+  | "try-lean" => some .tryLean
   | _ => none
 
 /-- The error classes `agent fetch-build` reports: `ok`; `setup` (no Lake project, no `HOME`, a
@@ -108,6 +119,22 @@ def boundLines (lines : List String) : List String :=
 def lastLinesOf (text : String) : List String :=
   boundLines (text.splitOn "\n")
 
+/-- `bytes` in lower-case hexadecimal. -/
+def hex (bytes : ByteArray) : String :=
+  let digit (n : Nat) : Char := "0123456789abcdef".toList[n]!
+  String.ofList (bytes.toList.flatMap fun b => [digit (b.toNat / 16), digit (b.toNat % 16)])
+
+/-- What names a suggestion `try-suggestion` checked, and a review's comment carries: the SHA-256,
+    in hexadecimal, of the JSON array `[file, start, stop, text]` — `file` the path from the
+    repository's root, as a comment names it, lines `start`..`stop` the range it replaces, and
+    `text` the suggestion, as it is applied. -/
+def suggestionHash (file : String) (start stop : Nat) (text : String) : String :=
+  hex (Oidc.sha256 (Json.arr #[file, start, stop, text]).compress.toUTF8)
+
+/-- Whether `h` has the shape of a `suggestionHash`: 64 lower-case hexadecimal digits. -/
+def hashOk (h : String) : Bool :=
+  h.length == 64 && h.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
+
 /-- One report. -/
 structure Report where
   kind : Kind
@@ -115,8 +142,13 @@ structure Report where
   durationMs : Nat
   /-- `fetch-build`'s: one of `errorClasses`. -/
   errorClass : Option String := none
-  /-- `fetch-build`'s: the last lines of its output, and what its probe found. -/
+  /-- `fetch-build`'s: the last lines of its output, and, when it failed, what its probe found. -/
   lines : List String := []
+  /-- `try-suggestion`'s: `suggestionHash` of what it checked; none from an older CLI. -/
+  suggestionHash : Option String := none
+  /-- `fetch-build`'s: whether its CLI sends `suggestionHash` with every check, which makes
+      `agent submit` hold the run's suggestions to their checks; false from an older CLI. -/
+  hashesSuggestions : Bool := false
   deriving Repr, BEq
 
 def Report.toJson (r : Report) : Json :=
@@ -125,14 +157,20 @@ def Report.toJson (r : Report) : Json :=
     (match r.errorClass with
      | some c => [("errorClass", Json.str c)]
      | none => []) ++
-    (if r.lines.isEmpty then [] else [("lines", Json.arr (r.lines.map Json.str).toArray)]))
+    (if r.lines.isEmpty then [] else [("lines", Json.arr (r.lines.map Json.str).toArray)]) ++
+    (match r.suggestionHash with
+     | some h => [("suggestionHash", Json.str h)]
+     | none => []) ++
+    (if r.hashesSuggestions then [("hashesSuggestions", Json.bool true)] else []))
 
 /-- A report as the platform takes it: a known `kind`, an `exitCode` up to 255, a `durationMs` up
     to a day, and for `fetch-build` an `errorClass` of `classOk`'s shape and at most `maxLines`
-    `lines`, each kept as `cleanLine` keeps it. `try-suggestion` carries neither. -/
+    `lines`, each kept as `cleanLine` keeps it, and perhaps `hashesSuggestions`. `try-suggestion`
+    carries none of them, but perhaps a `suggestionHash` (`hashOk`); `try-lean` carries
+    nothing more. -/
 def Report.ofJson (j : Json) : Except String Report := do
   let some kind := (j.getObjValAs? String "kind").toOption.bind Kind.ofString?
-    | throw "'kind' must be \"fetch-build\" or \"try-suggestion\""
+    | throw "'kind' must be \"fetch-build\", \"try-suggestion\" or \"try-lean\""
   let some exitCode := (j.getObjValAs? Nat "exitCode").toOption.filter (· ≤ 255)
     | throw "'exitCode' must be an integer from 0 to 255"
   let some durationMs := (j.getObjValAs? Nat "durationMs").toOption.filter (· ≤ maxDurationMs)
@@ -151,11 +189,24 @@ def Report.ofJson (j : Json) : Except String Report := do
         | .str s => pure s
         | _ => throw "'lines' must be strings"
     | .ok _ => throw "'lines' must be an array of strings"
-  if kind == .trySuggestion && (errorClass.isSome || !lines.isEmpty) then
-    throw "a try-suggestion report carries no 'errorClass' or 'lines'"
+  let suggestionHash ← match j.getObjVal? "suggestionHash" with
+    | .error _ | .ok .null => pure none
+    | .ok (.str h) =>
+      unless hashOk h do throw "'suggestionHash' must be 64 lower-case hexadecimal digits"
+      pure (some h)
+    | .ok _ => throw "'suggestionHash' must be a string"
+  let hashesSuggestions ← match j.getObjVal? "hashesSuggestions" with
+    | .error _ | .ok .null => pure false
+    | .ok (.bool b) => pure b
+    | .ok _ => throw "'hashesSuggestions' must be true or false"
+  if kind != .fetchBuild && (errorClass.isSome || !lines.isEmpty || hashesSuggestions) then
+    throw s!"a {kind} report carries no 'errorClass', 'lines' or 'hashesSuggestions'"
+  if kind != .trySuggestion && suggestionHash.isSome then
+    throw s!"a {kind} report carries no 'suggestionHash'"
   if kind == .fetchBuild && errorClass.isNone then
     throw "a fetch-build report names its 'errorClass'"
-  return { kind, exitCode, durationMs, errorClass, lines := boundLines lines }
+  return { kind, exitCode, durationMs, errorClass, lines := boundLines lines, suggestionHash
+           hashesSuggestions }
 
 /-- What a `try-suggestion` exit code says of the suggestion: `compiled` (0), `failed` (1) or
     `could not check` (2, or anything else). -/

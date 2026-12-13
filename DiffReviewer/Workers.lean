@@ -722,12 +722,59 @@ def withoutOwnLinks (owner name : String) (pr : Nat) (text : String) : String :=
       i := i + 1
   return String.ofList out.toList
 
+/-- What the instructions say of a claim Lean can decide — that a declaration is not visible
+    downstream, that an instance does not apply, that a lemma is missing or exists, that a proof
+    can be shorter, that something does not compile. With `check` (the repository's
+    `checkSuggestions`), to test it with `agent try-lean` or `agent try-suggestion` against the
+    fetched build and make it only once Lean confirms it; without, to make it only once reading
+    the definitions confirms it. Either way, one that could not be confirmed is asked as a
+    question, never a blocker. -/
+def claimInstructions (check : Bool) : String :=
+  if check then
+"
+
+Test with Lean every claim Lean can decide before you make it: that a declaration or instance is
+not visible or not found downstream, that an instance does not apply, that a lemma is missing or
+already exists, that a proof can be shortened with some lemma, that something does not compile.
+Once the build is fetched (`agent fetch-build`, below), write a scratch file outside the checkout,
+such as `/tmp/Claim.lean`: import the pull request's module — beginning as its files begin, with
+`module` and `public import` where they do, to see what a downstream file sees — and state the
+claim with direct terms, every variable bound and every namespace it needs opened, as
+`open PowerSeries in example (R : Type) [CommRing R] [IsRegularLocalRing R] :
+IsRegularLocalRing R⟦X⟧ := inferInstance` or `example : a = b := by simp [foo]` (not `exact?`).
+Then run `diff-reviewer agent try-lean /tmp/Claim.lean --timeout 240` in the checkout, with the
+Bash tool's timeout at its maximum (600000 ms): it elaborates the file in a sandbox, against the
+build — the pull request's modules included — and prints what `lean` says. It exits 0 with no
+errors, 1 with errors, and 2 when it could not check. A claim about the change's own lines can be
+tested with `agent try-suggestion` too.
+
+Read the errors before you rely on them. A positive claim (it compiles, the lemma exists, the
+shorter proof works) is confirmed by exit 0. A negative one (not visible, the instance does not
+apply, the lemma is missing) is confirmed by exit 1 only when the error is the one the claim
+predicts — `failed to synthesize` for an instance, `unknown constant` or `unknown identifier` for
+the declaration itself — and not an unknown identifier of a variable you did not bind, a namespace
+you did not open, or a name you misspelled. Add a positive control to the same file: the statement
+you expect to work, such as the general instance the claim says does not apply, which must
+elaborate; if it does not, the file is wrong, not the pull request.
+
+Make the claim only if Lean confirms it. A claim you could not test — the fetch failed, or the
+check exited 2 — is a question (\"Is `R⟦X⟧` not regular here? The instance of `MvPowerSeries` may
+cover it.\"), never a blocker."
+  else
+"
+
+No build is checked here, so a claim Lean would decide — that a declaration or instance is not
+visible downstream, that an instance does not apply, that a lemma is missing or already exists,
+that a proof can be shortened, that something does not compile — rests on the definitions you
+read. Unless reading them confirms it, ask it as a question, never as a blocker."
+
 /-- What the instructions say of checking a code suggestion. With `check` (the repository's
     `checkSuggestions`), to fetch the pull request's build once with `agent fetch-build` and wait
     for its exit code, to check every suggestion with `agent try-suggestion` (which elaborates the
     pull request's code in a sandbox) once it succeeded, to mark "Untested." only what could not
-    be checked, to build nothing else, and to delete the build with `agent cleanup` at the end;
-    without, only to mark what the agent cannot be confident of. -/
+    be checked, that `agent submit` refuses a suggestion that was not checked as submitted, to
+    build nothing else, and to delete the build with `agent cleanup` at the end; without, only to
+    mark what the agent cannot be confident of. -/
 def checkingInstructions (check : Bool) : String :=
   if check then
 "- Check every code suggestion before you submit it. First, once, in the checkout, run
@@ -735,17 +782,24 @@ def checkingInstructions (check : Bool) : String :=
   (leave `--repo` out when it is null). It installs the pull request's toolchain and downloads the
   build CI made of its head, in a sandbox, and may take up to 20 minutes: run it in the
   background (the Bash tool's `run_in_background`), and read the diff meanwhile. Then wait for it
-  to finish and read its exit code. Run no `agent try-suggestion` before that, and never submit
-  while it is still running.
+  to finish and read its exit code. Run no `agent try-suggestion` or `agent try-lean` before that,
+  and never submit while it is still running.
 - When it exited 0, run `diff-reviewer agent try-suggestion <file> --start <n> --end <m>
   --suggestion <file> --timeout 240` on every code suggestion, with the Bash tool's timeout at its
   maximum (600000 ms): it elaborates the file with lines `n`..`m` replaced by the suggestion, in a
   sandbox, against that build, and prints the errors. A suggestion that fails (exit 1), you fix
   and check again, or drop. Exit 2 means it could not check (no sandbox, out of time, or errors
   without the suggestion too, as when the build lacks a module the pull request adds or changes).
+  Check the suggestion exactly as you submit it — its file, its lines and its text — and check it
+  again after any change.
 - When it failed (exit 1 or 2), check nothing.
 - A suggestion's `body` says \"Untested.\" only when its `try-suggestion` exited 2, or when
   `fetch-build` failed; never otherwise.
+- `agent submit` holds you to this. It refuses a review with a suggestion whose last
+  `try-suggestion` of exactly its file, lines and text did not exit 0 — unless it exited 2 and the
+  `body` says \"Untested.\" — and, when `fetch-build` failed, one whose `body` does not say
+  \"Untested.\". It names each such comment: check it, fix it, or drop its suggestion, and submit
+  again.
 - Build nothing else (no `lake build`, no `lake exe cache get`).
 - After `agent submit` has accepted the review, run `diff-reviewer agent cleanup` in the checkout
   as your last step, whether `agent fetch-build` succeeded or not: it deletes the build, the cache
@@ -770,8 +824,9 @@ not comment on what is fine.
 Check a claim in the code before you make it. Before you say that something is missing, wrong,
 unused, not visible downstream, or already in the library, read the definitions it rests on and
 the rest of the file, and search the checkout for declarations that cover it: a later or more
-general instance, lemma or definition may already provide what seems to be lacking. Comment only
-on what you have confirmed.
+general instance, lemma or definition may already provide what seems to be lacking. State as a
+finding only what you have confirmed; what you could not confirm, ask as a question." ++
+  claimInstructions checkSuggestions ++ "
 
 ## The review
 

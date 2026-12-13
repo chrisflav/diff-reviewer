@@ -732,6 +732,70 @@ def checksAreReported : Test := withTempDb do
     ++ checkStatus other 404 "one for no job being run"
     ++ checkStatus late 404 "and one once the run's review is in"
 
+/-- Where the repository checks suggestions, `agent submit` is held to what the run's checks
+    reported once its fetch succeeded: a suggestion never checked, one whose last check failed, one
+    changed after its check passed, and one that could not be checked without "Untested." are each
+    refused, naming the comment and saying what to do, and the run goes on; a review whose every
+    suggestion compiled or is "Untested." after a check that could not check is taken. -/
+def submitIsHeldToTheChecks : Test := withTempDb do
+  let (svc, st, _, _) ← setUp "{\"mode\": \"staged\", \"checkSuggestions\": true}"
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let started ← route st (req .post s!"/api/v1/jobs/{id}/runs"
+    s!"\{\"version\": {versionOf opened}}")
+  let run := (field started "id").getD ""
+  Workers.queuePending svc
+  let _ ← route st (asRun run .get "")
+  let report (body : String) : IO Unit := do
+    let _ ← route st (asRun run .post "/outcomes" body)
+  let check_ (line : Nat) (text : String) (code : Nat) : IO Unit :=
+    report s!"\{\"kind\": \"try-suggestion\", \"exitCode\": {code}, \"durationMs\": 1, \
+\"suggestionHash\": \"{Outcome.suggestionHash "A.lean" line line text}\"}"
+  let sugg (line : Nat) (text : String) (body := "") : String :=
+    s!"\{\"file\": \"A.lean\", \"start_line\": {line}, \"end_line\": {line}, \
+\"body\": \"{body}\", \"suggestion\": \"{text}\"}"
+  let submit (comments : List String) : IO Reply :=
+    route st (asRun run .post "/review" (submission headA (review "comment" "Two." comments)))
+  let message (r : Reply) : String := (field r "error").getD ""
+  report "{\"kind\": \"fetch-build\", \"exitCode\": 0, \"durationMs\": 1, \
+\"errorClass\": \"ok\", \"hashesSuggestions\": true}"
+  let unchecked ← submit [sugg 2 "def y := 30"]
+  check_ 2 "def y := 30" 0
+  check_ 2 "def y := 30" 1
+  let failedLast ← submit [sugg 2 "def y := 30"]
+  check_ 2 "def y := 30" 0
+  let changed ← submit [sugg 2 "def y := 31"]
+  check_ 3 "def z := 40" 2
+  let unmarked ← submit [sugg 2 "def y := 30", sugg 3 "def z := 40"]
+  let shown ← route st (req .get s!"/api/v1/jobs/{run}")
+  -- The CLI's hash of a suggestion file with CRLF line ends and a last newline, as
+  -- `try-suggestion` reports it, is the platform's of the comment submitted with the same text.
+  let cliHash ← Agent.suggestionReportHash "A.lean" 4 5 "def w := 50\r\ndef v := 6\r\n"
+  report s!"\{\"kind\": \"try-suggestion\", \"exitCode\": 0, \"durationMs\": 1, \
+\"suggestionHash\": \"{cliHash}\"}"
+  let crlf := "{\"file\": \"A.lean\", \"start_line\": 4, \"end_line\": 5, \"body\": \"\", \
+\"suggestion\": \"def w := 50\\r\\ndef v := 6\\r\\n\"}"
+  let taken ← submit [sugg 2 "def y := 30", sugg 3 "def z := 40" "Untested.",
+    comment 1 "Why one?", crlf]
+  let kept := match (← Platform.findJob id).bind (·.review?) with
+    | some (.ok (rv : Review)) => rv.comments.filterMap (fun (c : InlineComment) => c.suggestion)
+    | _ => []
+  let refused := [unchecked, failedLast, changed, unmarked]
+  return checkEq (refused.map (·.status.toCode.toNat)) [400, 400, 400, 400]
+      "unchecked, failed last, changed after the check, could not check and not marked"
+    ++ check (has (message unchecked) "comment 1 (A.lean, lines 2-2): no `agent try-suggestion` \
+checked it as submitted") s!"the comment named: {message unchecked}"
+    ++ check (has (message unchecked) "fix the suggestion and check it again, or drop the \
+suggestion") "and what to do"
+    ++ check (has (message failedLast) "its last check failed") (message failedLast)
+    ++ check (has (message changed) "no `agent try-suggestion` checked it") (message changed)
+    ++ check (has (message unmarked) "comment 2 (A.lean, lines 3-3): its check could not check \
+it (exit 2)" && !has (message unmarked) "comment 1") (message unmarked)
+    ++ checkEq (field shown "status") (some "running") "the run goes on"
+    ++ checkStatus taken 200 "compiled, or could not check and \"Untested.\", taken"
+    ++ check (kept.contains "def w := 50\ndef v := 6")
+      s!"the CRLF suggestion, checked by the CLI's hash and kept as it is posted: {kept}"
+
 def all : List (String × Test) :=
   [("aPersonReviewsWithoutTheAgent", aPersonReviewsWithoutTheAgent),
    ("theMergeKeepsThePersons", theMergeKeepsThePersons),
@@ -749,6 +813,7 @@ def all : List (String × Test) :=
    ("aRunLearnsItsHeadRepo", aRunLearnsItsHeadRepo),
    ("agentShowLearnsTheHeadRepo", agentShowLearnsTheHeadRepo),
    ("reopeningLearnsTheHeadRepo", reopeningLearnsTheHeadRepo),
-   ("checksAreReported", checksAreReported)]
+   ("checksAreReported", checksAreReported),
+   ("submitIsHeldToTheChecks", submitIsHeldToTheChecks)]
 
 end DiffReviewerTest.Runs

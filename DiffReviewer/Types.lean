@@ -177,6 +177,17 @@ def Review.toJsonString (r : Review) : String :=
 def Review.ofJsonString (s : String) : Except String Review :=
   (Lean.Json.parse s).bind Review.ofJson
 
+/-- A suggestion's text as it is checked, kept and posted: its line ends `\n` (each `\r\n` made
+    `\n`), and no newline after its last line — which an editor's file has, and which GitHub's
+    `suggestion` block (`GitHub.suggestionBlock`) would post as an empty line more. -/
+def normaliseSuggestion (s : String) : String :=
+  ((s.replace "\r\n" "\n").dropSuffix "\n").toString
+
+/-- `r` with every suggestion `normaliseSuggestion`d: what `agent submit` keeps. -/
+def Review.normaliseSuggestions (r : Review) : Review :=
+  { r with comments := r.comments.map fun c =>
+      { c with suggestion := c.suggestion.map normaliseSuggestion } }
+
 /-- The longest comment id accepted. The platform's own are 8 characters. -/
 def maxCommentIdLength : Nat := 64
 

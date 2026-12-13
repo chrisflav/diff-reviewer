@@ -32,8 +32,12 @@ Left out, it is the head repository the last `agent show` named (`JobContext`).
 
 Before the fetch, a probe in the same sandbox looks at whether the hosts the fetch needs resolve and
 answer HTTPS (`probeScript`), and a sandbox that does not start is told from bubblewrap's own exit.
-What it finds is not printed: with the class of the outcome (`FetchOutcome`) and the fetch's last
-lines it is reported to the platform for the operator (`reportOutcome`), never shown to the agent.
+What it finds is not printed: when the fetch fails, it is reported to the platform for the operator
+with the class of the outcome (`FetchOutcome`) and the fetch's last lines (`reportOutcome`), never
+shown to the agent. A fetch that succeeded reports no line: what the probe found then diagnoses
+nothing, and a host's answer to `/` — `404` from `cache.mathlib.org`, `400` from the Azure blob
+host, both as they should be — would only read as a failure on the job's page. A host that answers
+at all is said to be `reachable`, whatever its status.
 
 What it installed is recorded in `~/.cache/diff-reviewer/fetch-build.json`, outside the
 sandbox's reach. `agent cleanup` deletes the build (`.lake/build`, `.lake/packages`), the scratch
@@ -43,20 +47,23 @@ and never through a link: each path is taken as its parent really is.
 
 namespace DiffReviewer.Agent
 
-/-- What a fetch was: the checkout, the toolchain, and whether the fetch installed it. -/
+/-- What a fetch was: the checkout, the toolchain, whether the fetch installed it, and whether it
+    fetched the build (false while it runs, and in a record of an older CLI). -/
 structure FetchState where
   root : String
   toolchain : String
   installedToolchain : Bool
+  fetched : Bool := false
   deriving Repr, BEq
 
 def FetchState.toJson (s : FetchState) : Json :=
   .mkObj [("root", s.root), ("toolchain", s.toolchain),
-          ("installedToolchain", s.installedToolchain)]
+          ("installedToolchain", s.installedToolchain), ("fetched", s.fetched)]
 
 def FetchState.ofJson (j : Json) : Except String FetchState := do
   return { root := ← j.getObjValAs? String "root", toolchain := ← j.getObjValAs? String "toolchain"
-           installedToolchain := ← j.getObjValAs? Bool "installedToolchain" }
+           installedToolchain := ← j.getObjValAs? Bool "installedToolchain"
+           fetched := (j.getObjValAs? Bool "fetched").toOption.getD false }
 
 /-- The toolchain origins `agent fetch-build` installs from: Lean's releases, its pull requests'
     and its nightlies. A `lean-toolchain` may name any GitHub repository, whose release elan would
@@ -136,6 +143,9 @@ structure FetchOutcome where
   code : UInt32
   errorClass : String
   lines : List String := []
+  /-- The build an earlier fetch made was there, and nothing was fetched: not reported, so that
+      the checks since that fetch keep counting. -/
+  reused : Bool := false
   deriving Repr, BEq
 
 /-- Say on standard error that the build cannot be fetched, and why, and answer it as an outcome
@@ -152,7 +162,9 @@ def probeHosts : List String :=
 
 /-- What the probe runs in the fetch's sandbox: for each of `hosts`, whether it resolves (where
     `getent` is there) and whether HTTPS reaches it (where `curl` is), one line each, at most 5 s a
-    host. It exits 0 whatever it finds: another exit is bubblewrap's, which did not start. -/
+    host. A host that answers is `reachable`, with the status it answered `/` with, which says
+    nothing of the fetch: a cache's root may well be `400` or `404`. It exits 0 whatever it finds:
+    another exit is bubblewrap's, which did not start. -/
 def probeScript (hosts : List String) : String :=
   "probe() {
   h=$1
@@ -161,7 +173,7 @@ def probeScript (hosts : List String) : String :=
   fi
   if command -v curl >/dev/null 2>&1; then
     c=$(curl -sS -o /dev/null -m 5 -w '%{http_code}' \"https://$h/\" 2>&1); r=$?
-    if [ $r -eq 0 ]; then echo \"probe: $h answers HTTPS ($c)\"
+    if [ $r -eq 0 ]; then echo \"probe: $h reachable (HTTPS status $c)\"
     else echo \"probe: $h unreachable (curl exit $r): $c\"; fi
   else echo \"probe: $h resolves; no curl to try HTTPS\"; fi
 }
@@ -195,8 +207,8 @@ def reportLines (probe : List String) (said : String) : List String :=
     here. `outerEnv` adds to the environment the sandbox is started from, which it never sees: for
     the tests. -/
 def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
-    (timeoutSecs : Nat := 1200) (outerEnv : Array (String × Option String) := #[]) :
-    IO FetchOutcome := do
+    (timeoutSecs : Nat := 1200) (outerEnv : Array (String × Option String) := #[])
+    (force : Bool := false) : IO FetchOutcome := do
   let deadline := (← IO.monoMsNow) + timeoutSecs * 1000
   if let some r := repo then
     unless repoSlugOk r do return ← cannot "setup" s!"'{r}' is not a repository's owner/name"
@@ -222,6 +234,15 @@ def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
   let dir := toolchainDir elan name
   let installed := earlier.any (fun e => e.toolchain == name && e.installedToolchain) ||
     !(← (dir / "bin" / "lean").pathExists)
+  -- A build an earlier fetch of this checkout made, of this toolchain, is kept, unless `force`:
+  -- fetching it again would void the checks made against it.
+  let oleansThere ← countOleans (root / ".lake" / "build" / "lib" / "lean")
+  if !force && earlier.any (fun e => e.fetched && e.root == root.toString && e.toolchain == name)
+      && (← (dir / "bin" / "lean").pathExists) && oleansThere > 0 then
+    IO.println s!"the build of {root} is there already ({oleansThere} object files, toolchain \
+{name}), fetched earlier: not fetched again, and the checks made against it still count \
+(`--force` fetches it again)"
+    return { code := 0, errorClass := "ok", reused := true }
   -- Recorded before anything runs: a fetch killed midway is still cleaned up after.
   let state : FetchState :=
     { root := root.toString, toolchain := name, installedToolchain := installed }
@@ -281,7 +302,9 @@ and mark each \"Untested.\""
     IO.eprintln (lastLines said 10)
     IO.println s!"fetched the build of {root} in {secs} s: {oleans} object files, toolchain \
 {name}, cache of {repo.getD "the repository the cache tool picked"}"
-    return { code := 0, errorClass := "ok", lines := probe }
+    IO.FS.writeFile stateFile { state with fetched := true }.toJson.compress
+    -- What the probe found diagnoses nothing here, and is not reported.
+    return { code := 0, errorClass := "ok" }
   IO.eprintln s!"`lake exe cache get` failed (exit {out.exitCode}, {oleans} object files of \
 the project's own) after {secs} s:\n{lastLines said 30}\n\
 check no suggestion, and mark each \"Untested.\""
@@ -291,8 +314,10 @@ check no suggestion, and mark each \"Untested.\""
 /-- `agent fetch-build`: `fetchBuildIn` the Lake project holding the working directory, with
     `$HOME` and elan's home, of the head repository `repo` — or, left out, the one `agent show`
     named (`JobContext`). Its outcome is reported for the job `agent show` showed
-    (`reportOutcome`), quietly. -/
-def fetchBuild (repo : Option String) (timeoutSecs : Nat := 1200) : IO UInt32 := do
+    (`reportOutcome`), quietly — but for a build that was there already, which is not fetched
+    again unless `force`, nor reported. -/
+def fetchBuild (repo : Option String) (timeoutSecs : Nat := 1200) (force : Bool := false) :
+    IO UInt32 := do
   let start ← IO.monoMsNow
   let repo ← match repo with
     | some r => pure (some r)
@@ -301,10 +326,13 @@ def fetchBuild (repo : Option String) (timeoutSecs : Nat := 1200) : IO UInt32 :=
     let some home ← IO.getEnv "HOME" | cannot "setup" "HOME is not set"
     let some root ← findLakeRoot (← IO.FS.realPath (← IO.currentDir))
       | cannot "setup" "the working directory is in no Lake project"
-    fetchBuildIn root home (← elanHome) repo timeoutSecs
+    fetchBuildIn root home (← elanHome) repo timeoutSecs (force := force)
+  if outcome.reused then return 0
+  -- `hashesSuggestions`: this CLI's `try-suggestion` names what it checked, so that `agent
+  -- submit` holds the run's suggestions to their checks.
   reportOutcome { kind := .fetchBuild, exitCode := outcome.code.toNat
                   durationMs := (← IO.monoMsNow) - start, errorClass := some outcome.errorClass
-                  lines := outcome.lines }
+                  lines := outcome.lines, hashesSuggestions := true }
   return outcome.code
 
 /-- What may be deleted of `target`, whose parent really is `parentReal`: the path itself, as it
@@ -389,13 +417,16 @@ def cleanupReminder : IO (Option String) := do
 deletes the build, the cache and the toolchain `agent fetch-build` downloaded."
   return none
 
-/-- `agent fetch-build`'s flags: `--repo <owner/name>` and `--timeout <s>` (1200 when left out, at
-    least 1), either or both, in this order. -/
-def fetchBuildFlags : List String → Option (Option String × Nat)
-  | [] => some (none, 1200)
-  | ["--repo", r] => some (some r, 1200)
-  | ["--timeout", t] => do let t ← t.toNat?; guard (t ≥ 1); return (none, t)
-  | ["--repo", r, "--timeout", t] => do let t ← t.toNat?; guard (t ≥ 1); return (some r, t)
+/-- `agent fetch-build`'s flags: `--force` (fetch the build again though an earlier fetch left
+    it there), then `--repo <owner/name>` and `--timeout <s>` (1200 when left out, at least 1),
+    any of them, in this order. -/
+def fetchBuildFlags : List String → Option (Option String × Nat × Bool)
+  | "--force" :: rest => (fetchBuildFlags rest).bind fun (r, t, f) =>
+    if f then none else some (r, t, true)
+  | [] => some (none, 1200, false)
+  | ["--repo", r] => some (some r, 1200, false)
+  | ["--timeout", t] => do let t ← t.toNat?; guard (t ≥ 1); return (none, t, false)
+  | ["--repo", r, "--timeout", t] => do let t ← t.toNat?; guard (t ≥ 1); return (some r, t, false)
   | _ => none
 
 end DiffReviewer.Agent
