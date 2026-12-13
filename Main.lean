@@ -62,9 +62,23 @@ USAGE:
       sandbox, out of time, or errors in <file> without the suggestion too:
       a build that lacks what it imports, above all; then it elaborates
       <file> as it is too, a second run, so at worst about twice --timeout);
-      it never runs `lean` outside the sandbox.
+      it never runs `lean` outside the sandbox. Its report names the suggestion
+      it checked (a hash of the file, the lines and the text), which `agent
+      submit` holds the review's suggestions to where the repository checks
+      suggestions.
 
-  diff-reviewer agent fetch-build [--repo <owner/name>] [--timeout <s>]
+  diff-reviewer agent try-lean <file | -> [--timeout <s>]
+      Check a claim before making it: elaborate the scratch Lean file <file>
+      (never one of the checkout's to change; it may import any module the
+      checkout's build has, the pull request's among them) in the sandbox of
+      try-suggestion, against the build of the Lake project holding the
+      working directory, for at most --timeout seconds (300). Prints what
+      `lean` says. Exits 0 with no error, 1 with some, and 2 when it cannot
+      check (no Lake project, no build, no toolchain, no sandbox, out of time,
+      or an import the build has no object file of). Reported as
+      try-suggestion is, as a check of its own kind.
+
+  diff-reviewer agent fetch-build [--force] [--repo <owner/name>] [--timeout <s>]
       In the checkout: install the toolchain its lean-toolchain names (with
       elan, outside the sandbox, only a bare version or one of leanprover/lean4,
       leanprover/lean4-pr-releases and leanprover/lean4-nightly), then run
@@ -79,9 +93,12 @@ USAGE:
       out, the one the last `agent show` named). Exits
       0 with a build, 1 when the fetch failed, 2 when it cannot be run here.
       Before the fetch it probes the network from the sandbox, and once done
-      it reports its outcome (exit code, duration, error class, last lines)
-      for the job the last `agent show` showed, as try-suggestion reports its
-      exit code and duration; quietly, and ignoring any failure.
+      it reports its outcome (exit code, duration, error class, and last
+      lines when it failed) for the job the last `agent show` showed, as
+      try-suggestion reports its own; quietly, but for a warning when the
+      report could not be kept. A build an earlier fetch of the checkout left
+      is not fetched again, nor reported, so that the checks made against it
+      still count; --force fetches it again.
 
   diff-reviewer agent cleanup
       In the checkout: delete what fetch-build made — .lake/build,
@@ -371,11 +388,16 @@ def main (args : List String) : IO Unit := do
       | IO.eprintln Agent.trySuggestionUsage; IO.Process.exit 1
     IO.Process.exit (← Agent.trySuggestion file start stop sg t).toUInt8
   | ["agent", "try-suggestion"] => IO.eprintln Agent.trySuggestionUsage; IO.Process.exit 1
+  | "agent" :: "try-lean" :: rest =>
+    let some (file, t) := Agent.tryLeanArgs rest
+      | IO.eprintln Agent.tryLeanUsage; IO.Process.exit 1
+    IO.Process.exit (← Agent.tryLean file t).toUInt8
   | "agent" :: "fetch-build" :: rest =>
-    let some (repo, t) := Agent.fetchBuildFlags rest
-      | IO.eprintln "usage: diff-reviewer agent fetch-build [--repo <owner/name>] [--timeout <s>]"
+    let some (repo, t, force) := Agent.fetchBuildFlags rest
+      | IO.eprintln "usage: diff-reviewer agent fetch-build [--force] [--repo <owner/name>] \
+[--timeout <s>]"
         IO.Process.exit 1
-    IO.Process.exit (← Agent.fetchBuild repo t).toUInt8
+    IO.Process.exit (← Agent.fetchBuild repo t force).toUInt8
   | ["agent", "cleanup"] => IO.Process.exit (← Agent.cleanup).toUInt8
   | "agent" :: "submit" :: repo :: pr :: path :: rest =>
     let some job := Agent.jobFlag rest | IO.print usage; IO.Process.exit 1

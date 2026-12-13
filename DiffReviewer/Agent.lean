@@ -6,15 +6,15 @@ import Lean.Data.Json
 open Lean (Json)
 
 /-!
-# The agent's side: `diff-reviewer agent show|diff|reference|submit|proposal|try-suggestion`
+# The agent's side: `diff-reviewer agent show|diff|reference|submit|proposal|try-…`
 
 What a reviewing agent runs inside its orchestra sandbox. `agent try-suggestion` checks a
-suggestion where the agent runs (see its section); each other subcommand is one request to the
-platform's agent API (`/api/agent/v1/repos/{owner}/{name}/pulls/{pr}…`), made with curl so that it
-goes through the proxy and CA bundle the sandbox is set up with. `agent proposal show|submit` are
-a rubric proposal's, of the repository and the job
-(`/api/agent/v1/repos/{owner}/{name}/proposals/{jobId}`): the job is in the path, so `--job` is
-required.
+suggestion where the agent runs, and `agent try-lean` a scratch file (see their sections); each
+other subcommand is one request to the platform's agent API
+(`/api/agent/v1/repos/{owner}/{name}/pulls/{pr}…`), made with curl so that it goes through the
+proxy and CA bundle the sandbox is set up with. `agent proposal show|submit` are a rubric
+proposal's, of the repository and the job (`/api/agent/v1/repos/{owner}/{name}/proposals/{jobId}`):
+the job is in the path, so `--job` is required.
 
 The platform's address and token come from `~/.config/diff-reviewer/agent.json`
 (`{"url": …, "token": …}`), which kleis's setup writes, and `DIFF_REVIEWER_URL` and
@@ -127,11 +127,14 @@ private def call (method slug pr suffix : String) (body : Option String) (pretty
 
 /-! ## Reporting what the checks came to
 
-`agent fetch-build` and `agent try-suggestion` report their outcome to the platform
-(`DiffReviewer.Outcome`) for the job `agent show` last showed: `agent show` keeps which job that
-is, and its head repository, in `~/.cache/diff-reviewer/job.json` (`JobContext`). The report is
-sent quietly — nothing of it, nor of the answer, is printed — within `reportTimeout`, and any
-failure is ignored: no job shown, an older platform (`404`), a proxy that does not route it. -/
+`agent fetch-build`, `agent try-suggestion` and `agent try-lean` report their outcome to the
+platform (`DiffReviewer.Outcome`) for the job `agent show` last showed: `agent show` keeps which
+job that is, and its head repository, in `~/.cache/diff-reviewer/job.json` (`JobContext`). The
+report is sent quietly — nothing of it, nor of the answer, is printed — within `reportTimeout`, and
+tried again on a failure of the network or of the platform (`5xx`), `reportAttempts` times in all.
+No job shown, or an older platform (`404`), is ignored; a report of the build or of a suggestion's
+check that is still not kept is said in a warning, since `agent submit` may then refuse what it
+checked (`reportWarning`). -/
 
 /-- The job `agent show` last showed. -/
 structure JobContext where
@@ -179,13 +182,42 @@ def outcomeRequest (cfg : Config) (ctx : JobContext) (r : Outcome.Report) :
   return { method := "POST", url, headers, body := some r.toJson.compress, timeout := reportTimeout
            maxBytes := some 65536 }
 
-/-- Report `r` for the job `agent show` last showed, quietly; whatever comes of it is ignored. -/
+/-- How many times a report is tried, at most. -/
+def reportAttempts : Nat := 3
+
+/-- What is said when report `r` could not be kept, and why: nothing for `try-lean`'s, which
+    nothing is held to. -/
+def reportWarning (r : Outcome.Report) (why : String) : Option String :=
+  if r.kind == .tryLean then none
+  else some s!"warning: the platform did not record this {r.kind} ({why}); `agent submit` may \
+refuse a suggestion as not checked: run it again before you submit"
+
+/-- Send report `r` for the job `agent show` last showed with `send`, quietly: tried again on a
+    failure of the network or a `5xx`, `reportAttempts` times in all, `pause` ms apart (times the
+    attempt); a `2xx` or a `404` (an older platform, no job being run) ends it. Answers why it was
+    not kept, if it was not. -/
+def sendReport (send : Http.Request → IO (Except Http.Failure Http.Response)) (req : Http.Request)
+    (pause : Nat := 1000) : IO (Option String) := do
+  let mut why := "not sent"
+  for attempt in [0:reportAttempts] do
+    if attempt > 0 then IO.sleep (pause * attempt).toUInt32
+    match ← (try send req catch e => pure (.error (.noAnswer (toString e) 0))) with
+    | .ok resp =>
+      if (200 ≤ resp.status && resp.status < 300) || resp.status == 404 then return none
+      why := s!"it answered {resp.status}"
+      unless resp.status ≥ 500 do return some why
+    | .error e => why := e.message
+  return some why
+
+/-- Report `r` for the job `agent show` last showed (`sendReport`); a report of the build or of a
+    suggestion's check that was not kept is warned of on standard error (`reportWarning`). -/
 def reportOutcome (r : Outcome.Report) : IO Unit := do
   try
     let some ctx ← readJobContext | return
     let .ok cfg ← loadConfig | return
     let some req := outcomeRequest cfg ctx r | return
-    let _ ← Http.send req
+    if let some why ← sendReport Http.send req then
+      if let some w := reportWarning r why then IO.eprintln w
   catch _ => pure ()
 
 def showPull (slug pr : String) (job : Option String := none) : IO UInt32 :=
@@ -686,17 +718,18 @@ def firstErrors (said file : String) (n : Nat := 3) : String := Id.run do
   return if text.length ≤ 2000 then text ++ more
     else String.ofList (text.toList.take 2000) ++ "\n… (truncated)"
 
-/-- `lean` on `file`'s contents with the suggestion applied (`patched`) and, when that has errors,
-    as they are (`original`), each written into the scratch directory `dir` under `file`'s name, in
-    the sandbox, at the project `root` with `leanPath` (real paths) and `readable` (those of them in
-    a cache root) bound, for at most `limitMs` each; what it said names the copy as `file`. The
-    patched file's errors are the suggestion's only where the original has none: where it has some,
-    the build lacks what the file imports, or the file was broken already, and that is said
-    instead. -/
-private def runLean (dir root toolchain : System.FilePath)
-    (leanPath readable : List System.FilePath) (file original patched : String) (limitMs : Nat)
-    (outerEnv : Array (String × Option String)) : IO TryOutcome := do
-  let copy := dir / ((file : System.FilePath).fileName.getD "Suggestion.lean")
+/-- `k`, given what elaborates a Lean file's contents in the sandbox: written into the scratch
+    directory `dir` as `copyName`, elaborated at the project `root` with `leanPath` (real paths) and
+    `readable` (those of them in a cache root) bound, for at most `limitMs`, and answered with
+    whether `lean` found no error and what it said, the copy's path written `shown` — `none` once
+    out of time. The sandbox is tried first with nothing of the pull request's in it, and a sandbox
+    that does not start is said (`TryOutcome.cannot`). What `agent try-suggestion` and
+    `agent try-lean` share. -/
+private def withLean (dir root toolchain : System.FilePath)
+    (leanPath readable : List System.FilePath) (copyName shown : String) (limitMs : Nat)
+    (outerEnv : Array (String × Option String))
+    (k : (String → IO (Option (Bool × String))) → IO TryOutcome) : IO TryOutcome := do
+  let copy := dir / copyName
   let lean := (toolchain / "bin" / "lean").toString
   let env := [("PATH", s!"{toolchain / "bin"}:/usr/bin:/bin"),
     ("LEAN_PATH", System.SearchPath.toString leanPath), ("HOME", "/home/sandbox"),
@@ -713,32 +746,62 @@ private def runLean (dir root toolchain : System.FilePath)
       return .cannot s!"cannot check safely here: the sandbox did not start: \
 {(o.stderr ++ o.stdout).trimAscii}"
   | none => return .cannot "cannot check safely here: the sandbox did not start in time"
-  let elaborate (contents : String) : IO (Option (Bool × String)) := do
+  k fun contents => do
     IO.FS.writeFile copy contents
     let some out ← runBounded bwrap args #[lean, copy.toString] limitMs outerEnv
       | return none
-    let said := replaceAll (out.stdout ++ out.stderr) copy.toString file
+    let said := replaceAll (out.stdout ++ out.stderr) copy.toString shown
     let said := if said.utf8ByteSize ≤ maxOutput then said
       else (String.ofList (said.toList.take maxOutput)) ++ "\n… (truncated)\n"
     return some (out.exitCode == 0, said)
-  let some (ok, said) ← elaborate patched
-    | return .cannot s!"`lean` ran out of time ({limitMs / 1000} s)"
-  if ok then return .checked true said
-  -- Errors: the suggestion's, if the file has none without it. A second run, only here.
-  let some (originalOk, originalSaid) ← elaborate original
-    | return .cannot s!"`lean` ran out of time ({limitMs / 1000} s) on {file} without the \
+
+/-- `lean` on `file`'s contents with the suggestion applied (`patched`) and, when that has errors,
+    as they are (`original`), each written into the scratch directory `dir` under `file`'s name, in
+    the sandbox (`withLean`), for at most `limitMs` each; what it said names the copy as `file`. The
+    patched file's errors are the suggestion's only where the original has none: where it has some,
+    the build lacks what the file imports, or the file was broken already, and that is said
+    instead. -/
+private def runLean (dir root toolchain : System.FilePath)
+    (leanPath readable : List System.FilePath) (file original patched : String) (limitMs : Nat)
+    (outerEnv : Array (String × Option String)) : IO TryOutcome :=
+  withLean dir root toolchain leanPath readable
+    ((file : System.FilePath).fileName.getD "Suggestion.lean") file limitMs outerEnv
+    fun elaborate => do
+    let some (ok, said) ← elaborate patched
+      | return .cannot s!"`lean` ran out of time ({limitMs / 1000} s)"
+    if ok then return .checked true said
+    -- Errors: the suggestion's, if the file has none without it. A second run, only here.
+    let some (originalOk, originalSaid) ← elaborate original
+      | return .cannot s!"`lean` ran out of time ({limitMs / 1000} s) on {file} without the \
 suggestion, so its errors cannot be told the suggestion's"
-  if originalOk then return .checked false said
-  let missing := missingModules originalSaid
-  let why := if !missing.isEmpty then
-      s!"the checkout's build lacks {namedModules missing}, which {file} imports: it has no \
+    if originalOk then return .checked false said
+    let missing := missingModules originalSaid
+    let why := if !missing.isEmpty then
+        s!"the checkout's build lacks {namedModules missing}, which {file} imports: it has no \
 object file of them (a cache of the base branch has none of the modules the pull request adds or \
 changes)"
-    else if buildIsStale originalSaid then
-      s!"the checkout's build is missing or out of date for what {file} imports"
-    else s!"{file} has errors without the suggestion too, which would be blamed on it"
-  let withSuggestion := if buildIsStale originalSaid then "" else firstErrors said file
-  return .unchecked why (firstErrors originalSaid file) withSuggestion
+      else if buildIsStale originalSaid then
+        s!"the checkout's build is missing or out of date for what {file} imports"
+      else s!"{file} has errors without the suggestion too, which would be blamed on it"
+    let withSuggestion := if buildIsStale originalSaid then "" else firstErrors said file
+    return .unchecked why (firstErrors originalSaid file) withSuggestion
+
+/-- What `lean` runs with for the Lake project `root` (a real path): its pinned toolchain, its build
+    as `LEAN_PATH` (real paths) and those of the build's entries that lie in a cache root, to bind
+    (`resolveBuild`, with `roots` for the operator's cache roots, `cacheRoots` when none); or why
+    there is nothing to run. -/
+def projectBuild (root : System.FilePath) (roots : Option (List System.FilePath) := none) :
+    IO (Except String (System.FilePath × List System.FilePath × List System.FilePath)) := do
+  let leanPath ← leanPathOf root
+  if leanPath.isEmpty then
+    return .error s!"{root} has no build (.lake/build/lib/lean, nor a package's)"
+  let (leanPath, readable) ← match ← resolveBuild root leanPath (← roots.getDM cacheRoots) with
+    | .ok r => pure r
+    | .error why => return .error why
+  let toolchain ← match ← pinnedToolchain root with
+    | .ok t => pure t
+    | .error why => return .error why
+  return .ok (toolchain, leanPath, readable)
 
 /-- Check `suggestion` for lines `start`..`stop` of `file`: elaborate the patched copy in the
     sandbox, and where it has errors the file as it is too, for at most `limitMs` each, and answer
@@ -758,37 +821,69 @@ def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
   let abs ← IO.FS.realPath path
   let some root ← findLakeRoot (abs.parent.getD ".")
     | return .ok (.cannot s!"{file} is in no Lake project, and no other checker is known")
-  let leanPath ← leanPathOf root
-  if leanPath.isEmpty then
-    return .ok (.cannot s!"{root} has no build (.lake/build/lib/lean, nor a package's)")
-  let (leanPath, readable) ← match ← resolveBuild root leanPath (← roots.getDM cacheRoots) with
-    | .ok r => pure r
-    | .error why => return .ok (.cannot why)
-  let toolchain ← match ← pinnedToolchain root with
-    | .ok t => pure t
+  let (toolchain, leanPath, readable) ← match ← projectBuild root roots with
+    | .ok b => pure b
     | .error why => return .ok (.cannot why)
   -- Removed on every path, a timeout's too; only the command killed itself leaves it behind.
   let dir ← IO.FS.createTempDir
   try .ok <$> runLean dir root toolchain leanPath readable file original patched limitMs outerEnv
   finally IO.FS.removeDirAll dir
 
+/-- The innermost directory holding `dir` (itself included) with a `.git` — a directory, or a
+    worktree's file: the root of the repository a file of `dir` is in. -/
+partial def findRepoRoot (dir : System.FilePath) : IO (Option System.FilePath) := do
+  if ← (dir / ".git").pathExists then return some dir
+  match dir.parent with
+  | some p => if p == dir then return none else findRepoRoot p
+  | none => return none
+
+/-- `file` as a review's comment names it: its path from the root of its repository
+    (`findRepoRoot`), or else of its Lake project, both as they really are, a relative `file` taken
+    from `cwd` (the working directory when none); as it was given, but for a leading `./`, where it
+    lies in neither. -/
+def reviewPath (file : String) (cwd : Option System.FilePath := none) : IO String := do
+  let given := ((file.dropPrefix "./").toString)
+  try
+    let path : System.FilePath := file
+    let base ← cwd.getDM IO.currentDir
+    let abs ← IO.FS.realPath (if path.isAbsolute then path else base / path)
+    let some dir := abs.parent | return given
+    let some root ← (do
+        if let some r ← findRepoRoot dir then return some r
+        findLakeRoot dir) | return given
+    let pre := (root.toString.dropEndWhile (· == '/')).toString ++ "/"
+    return if abs.toString.startsWith pre then (abs.toString.drop pre.length).toString else given
+  catch _ => return given
+
+/-- What `try-suggestion` reports a check of lines `start`..`stop` of `file` with `suggestion` (as
+    read from its file) as: `Outcome.suggestionHash` of the file's path from its repository's root
+    (`reviewPath`, from `cwd`) and the suggestion `normaliseSuggestion`d — as `agent submit` keeps
+    and hashes a comment's. -/
+def suggestionReportHash (file : String) (start stop : Nat) (suggestion : String)
+    (cwd : Option System.FilePath := none) : IO String := do
+  return Outcome.suggestionHash (← reviewPath file cwd) start stop (normaliseSuggestion suggestion)
+
 /-- `agent try-suggestion`: check the suggestion in `suggestionPath` (`-` for standard input) and
     print what the checker said. Exits 0 when it found no error, 1 when it did (or when the input
     is wrong), and 2 when it cannot check: no Lake project, no build, no toolchain, no sandbox, out
     of time, or a file with errors without the suggestion too (a build that lacks what it imports,
-    above all). -/
+    above all). Its report names the suggestion it checked (`Outcome.suggestionHash`), by the
+    file's path from the repository's root (`reviewPath`), as `agent submit` looks for it. -/
 def trySuggestion (file : String) (start stop : Nat) (suggestionPath : String)
     (timeoutSecs : Nat := 300) : IO UInt32 := do
   let suggestion ← if suggestionPath == "-" then (← IO.getStdin).readToEnd
     else IO.FS.readFile suggestionPath
-  -- A suggestion holds no newline after its last line, which an editor's file does.
-  let suggestion := (suggestion.dropSuffix "\n").toString
+  -- As `agent submit` keeps it: `\n` line ends, no newline after its last line, which an
+  -- editor's file has.
+  let suggestion := normaliseSuggestion suggestion
   let start₀ ← IO.monoMsNow
   let outcome ← checkSuggestion file start stop suggestion (timeoutSecs * 1000)
-  -- What the check came to, for the operator; a mistake of the input is no check.
+  let hash ← suggestionReportHash file start stop suggestion
+  -- What the check came to, for the operator and `agent submit`; a mistake of the input is no
+  -- check.
   let report (code : UInt32) : IO Unit := do
     reportOutcome { kind := .trySuggestion, exitCode := code.toNat
-                    durationMs := (← IO.monoMsNow) - start₀ }
+                    durationMs := (← IO.monoMsNow) - start₀, suggestionHash := some hash }
   match outcome with
   | .error e => fail e
   | .ok (.cannot why) =>
@@ -833,6 +928,140 @@ def trySuggestionFlags : List String → Option (Nat × Nat × String × Nat)
     let t ← t.toNat?
     guard (t ≥ 1)
     return (← a.toNat?, ← b.toNat?, s, t)
+  | _ => none
+
+/-! ## `agent try-lean`
+
+A claim checked before it is made: a scratch Lean file the agent writes — importing the modules
+the claim is about, the pull request's among them, and stating what the claim says Lean decides —
+elaborated as `agent try-suggestion` elaborates a patched file (`withLean`): in the same sandbox,
+against the same build, for at most the same time. Its contents are copied into a scratch
+directory, the only path the sandbox writes; the checkout and its build are bound read-only, and
+the file is never written into the checkout. What it imports is resolved by the checkout's build
+alone: any module of the checkout the build has — the pull request's own too, when the build is the
+one CI made of its head (`agent fetch-build`).
+
+An import the build has no object file of is no answer: either no module of the checkout has that
+name, or the build lacks it, and then the rest of the file says nothing. -/
+
+/-- What the scratch file is written as in the scratch directory: the name of `file`, a `.lean`
+    file's, or else `TryLean.lean`. -/
+def scratchName (file : String) : String :=
+  match (file : System.FilePath).fileName with
+  | some n => if n.endsWith ".lean" && n != ".lean" then n else "TryLean.lean"
+  | none => "TryLean.lean"
+
+/-- Elaborate `contents`, a scratch file the agent wrote and calls `file`, in the sandbox, against
+    the build of the Lake project `root` (a real path), for at most `limitMs`: what `lean` said, the
+    copy's path written `file` (`checked`); `unchecked` where the build lacks a module it imports,
+    or has a stale object file of one; `cannot` where there is no build, toolchain or sandbox, or
+    no time left. `outerEnv` and `roots` are `checkSuggestion`'s, for the tests. -/
+def checkLean (root : System.FilePath) (file contents : String) (limitMs : Nat := 300000)
+    (outerEnv : Array (String × Option String) := #[])
+    (roots : Option (List System.FilePath) := none) : IO TryOutcome := do
+  let (toolchain, leanPath, readable) ← match ← projectBuild root roots with
+    | .ok b => pure b
+    | .error why => return .cannot why
+  -- Removed on every path, a timeout's too; only the command killed itself leaves it behind.
+  let dir ← IO.FS.createTempDir
+  try
+    withLean dir root toolchain leanPath readable (scratchName file) file limitMs outerEnv
+      fun elaborate => do
+      let some (ok, said) ← elaborate contents
+        | return .cannot s!"`lean` ran out of time ({limitMs / 1000} s)"
+      if ok then return .checked true said
+      let missing := missingModules said
+      if !missing.isEmpty then
+        return .unchecked s!"the checkout's build has no object file of {namedModules missing}, \
+which {file} imports: no module of the checkout has that name, or the build lacks it (a cache of \
+the base branch has none of the modules the pull request adds or changes)" (firstErrors said file)
+      if buildIsStale said then
+        return .unchecked s!"the checkout's build is missing or out of date for what {file} \
+imports" (firstErrors said file)
+      return .checked false said
+  finally IO.FS.removeDirAll dir
+
+/-- The most of a scratch file `agent try-lean` reads, in bytes: 1 MiB. -/
+def maxScratchBytes : Nat := 1048576
+
+/-- Read `s` to its end, keeping at most `cap` bytes and one more, to tell that there were more. -/
+partial def readStreamCapped (s : IO.FS.Stream) (cap : Nat) (acc : ByteArray := .empty) :
+    IO ByteArray := do
+  if acc.size > cap then return acc
+  let chunk ← s.read 65536
+  if chunk.isEmpty then return acc
+  readStreamCapped s cap (acc ++ chunk)
+
+/-- The scratch file `path` (`stdin` for `-`), as text, or why it cannot be read: missing, not
+    UTF-8, or larger than `maxScratchBytes`. -/
+def readScratch (path : String) (stdin : IO.FS.Stream) : IO (Except String String) := do
+  try
+    let stream ← if path == "-" then pure stdin
+      else pure (IO.FS.Stream.ofHandle (← IO.FS.Handle.mk path .read))
+    let bytes ← readStreamCapped stream maxScratchBytes
+    if bytes.size > maxScratchBytes then
+      return .error s!"{path} is larger than {maxScratchBytes / 1048576} MiB"
+    let some text := String.fromUTF8? bytes | return .error s!"{path} is not UTF-8"
+    return .ok text
+  catch e => return .error s!"cannot read {path}: {e}"
+
+/-- `agent try-lean` run from the directory `cwd`: elaborate the scratch file `path` (`stdin` for
+    `-`) against the build of the Lake project holding `cwd` (`checkLean`), print what `lean` said,
+    and report the outcome with `report`. Exits 0 when it found no error, 1 when it did (or when
+    the file cannot be read, which is not reported), and 2 when it cannot check: no Lake project,
+    no build, no toolchain, no sandbox, out of time, or an import the build has no object file
+    of. `outerEnv` and `roots` are `checkLean`'s, for the tests. -/
+def tryLeanIn (cwd : System.FilePath) (path : String) (timeoutSecs : Nat)
+    (stdin : IO.FS.Stream) (report : Outcome.Report → IO Unit)
+    (outerEnv : Array (String × Option String) := #[])
+    (roots : Option (List System.FilePath) := none) : IO UInt32 := do
+  let contents ← match ← readScratch path stdin with
+    | .ok c => pure c
+    | .error e => return ← fail e
+  let file := if path == "-" then "TryLean.lean" else path
+  let start₀ ← IO.monoMsNow
+  let done (code : UInt32) : IO UInt32 := do
+    report { kind := .tryLean, exitCode := code.toNat, durationMs := (← IO.monoMsNow) - start₀ }
+    return code
+  let root ← findLakeRoot (← IO.FS.realPath cwd)
+  let outcome ← match root with
+    | some root => checkLean root file contents (timeoutSecs * 1000) outerEnv roots
+    | none => pure (.cannot "the working directory is in no Lake project: run it in the checkout")
+  let untold := "make no claim that rests on it, or ask it as a question"
+  match outcome with
+  | .cannot why =>
+    let why := if why.startsWith "cannot check" then why else s!"cannot check: {why}"
+    IO.eprintln s!"{why}; {untold}"
+    done 2
+  | .unchecked why errors _ =>
+    IO.eprintln s!"cannot check: {why}. `lean` says:\n{errors}\n{untold}"
+    done 2
+  | .checked ok said =>
+    IO.print said
+    (← IO.getStdout).flush
+    if ok then
+      IO.eprintln s!"{file}: no errors"
+      done 0
+    else done 1
+
+/-- `agent try-lean`: `tryLeanIn` the working directory, reading standard input for `-`, and
+    reporting for the job `agent show` showed, as `try-suggestion` is. -/
+def tryLean (path : String) (timeoutSecs : Nat := 300) : IO UInt32 := do
+  tryLeanIn (← IO.currentDir) path timeoutSecs (← IO.getStdin) reportOutcome
+
+/-- What `agent try-lean` prints when its arguments are wrong. -/
+def tryLeanUsage : String :=
+  "usage: diff-reviewer agent try-lean <file | -> [--timeout <s>]"
+
+/-- `agent try-lean`'s arguments: the scratch file, then `--timeout <seconds>` (300 when left out,
+    at least 1). -/
+def tryLeanArgs : List String → Option (String × Nat)
+  | [f] => if f.startsWith "--" then none else some (f, 300)
+  | [f, "--timeout", t] => do
+    guard !(f.startsWith "--")
+    let t ← t.toNat?
+    guard (t ≥ 1)
+    return (f, t)
   | _ => none
 
 /-- `["--job", id]`: the trailing flag every subcommand requires, since the platform answers only

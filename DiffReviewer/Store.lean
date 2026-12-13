@@ -822,15 +822,15 @@ structure EvalChargeRow where
   charged_at : String
   deriving Repr
 
-/-- What `agent fetch-build` or `agent try-suggestion` reported of one run of it (`0018`), for the
-    job it ran for — and the fan-out sub-run, by its key, when a sub-run's agent ran it
-    (`DiffReviewer.Outcome`). The agent is shown none of it. -/
+/-- What `agent fetch-build`, `agent try-suggestion` or `agent try-lean` reported of one run of it
+    (`0018`, `0020`), for the job it ran for — and the fan-out sub-run, by its key, when a sub-run's
+    agent ran it (`DiffReviewer.Outcome`). The agent is shown none of it. -/
 @[model (dbName := "check_outcome") (primaryKey := ["id"]) reviewdb]
 structure CheckOutcomeRow where
   id : String
   job_id : String
   sub_run : Option String
-  /-- `fetch-build` or `try-suggestion`. -/
+  /-- `fetch-build`, `try-suggestion` or `try-lean`. -/
   kind : String
   exit_code : Int
   duration_ms : Int
@@ -838,6 +838,11 @@ structure CheckOutcomeRow where
   error_class : Option String
   lines : Option String
   created_at : String
+  /-- `try-suggestion`'s: the hash of the suggestion it checked (`Outcome.suggestionHash`). -/
+  suggestion_hash : Option String
+  /-- `fetch-build`'s: whether its CLI hashes the suggestions it checks
+      (`Outcome.Report.hashesSuggestions`). -/
+  hashes_suggestions : Option Bool
   deriving Repr
 
 /-- A discovery rule of a repository (`0019`, `DiffReviewer.Discovery`): which open pull requests
@@ -1584,12 +1589,21 @@ def migration0019 : Db.Migration.Migration where
     .createIndex "review_job" jobRuleIndex,
     .createIndex "picker_job" pickerRuleIndex]
 
+/-- `0020_suggestion_hashes`: what a check of a suggestion checked, and whether a fetch's CLI says
+    it (`CheckOutcomeRow`). Both nullable: a report kept before, or sent by an older CLI, has
+    neither. -/
+def migration0020 : Db.Migration.Migration where
+  name := "0020_suggestion_hashes"
+  steps := [
+    .addColumn "check_outcome" "suggestion_hash" { type := .text, nullable := true },
+    .addColumn "check_outcome" "hashes_suggestions" { type := .bool, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
-   migration0018, migration0019]
+   migration0018, migration0019, migration0020]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

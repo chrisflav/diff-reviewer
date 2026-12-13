@@ -2327,6 +2327,14 @@ def submittedJson (job : Job) (message : String) : List (String × Json) :=
    ("error", (job.error.map Json.str).getD .null),
    ("postedUrl", (job.postedUrl.map Json.str).getD .null), ("message", message)]
 
+/-- Whether the suggestions of `review`, submitted by the run `subRun` of `job`, were checked as
+    the repository asks (`Checks.enforce`): the agent is told which were not, and what to do, while
+    it can still do it. -/
+private def checkedSuggestions (job : Job) (subRun : Option String) (review : Review) :
+    IO (Except String Unit) := do
+  let on := (← Platform.findRepo job.owner job.name).any (·.checkSuggestions)
+  Checks.enforce job on subRun review
+
 /-- A sub-run's partial review, checked as the agent's review is — against the rubric commit its
     job fanned out under, with `prType` the job's (or left out) — and, for a category's sub-run,
     with every comment of its category. It is kept on the sub-run, not the job: once every sub-run
@@ -2346,8 +2354,9 @@ private def subRunSubmit (st : State) (job : Job) (sub : Fanout.SubRun) (attempt
       return .error s!"'prType' is {(job.prType.map (s!"'{·}'")).getD "null"}, the type this \
 review is of, not '{t}'" .badRequest
   | .ok _ => return .error "'prType' must be a string or null" .badRequest
+  -- Each suggestion as `try-suggestion` checked it, and as it is posted.
   let review ← match j.getObjVal? "review" >>= Review.ofJson with
-    | .ok r => pure r
+    | .ok r => pure r.normaliseSuggestions
     | .error e => return .error s!"'review' is not a review: {e}" .badRequest
   if let .error e := review.validate then return .error s!"'review': {e}" .badRequest
   let rubric ← match ← jobRubric st job with
@@ -2364,6 +2373,8 @@ give every comment the category '{c}'" .badRequest
     if let .error e := review.checkCategories (doc.categoriesFor job.prType) then
       return .error s!"'review': {e}" .badRequest
   if let .error e ← Workers.checkDiffs st.services job review then
+    return .error s!"'review': {e}" .badRequest
+  if let .error e ← checkedSuggestions job (some sub.key) review then
     return .error s!"'review': {e}" .badRequest
   let assessments ← match ← assessmentsOf st job sub.category j with
     | .ok a => pure a
@@ -2444,8 +2455,9 @@ private def agentSubmit (st : State) (job : Job) (sub : Option (Fanout.SubRun ×
     | .error _ | .ok .null => pure none
     | .ok (.str t) => pure (some t)
     | .ok _ => return .error "'prType' must be a string or null" .badRequest
+  -- Each suggestion as `try-suggestion` checked it, and as it is posted.
   let review ← match j.getObjVal? "review" >>= Review.ofJson with
-    | .ok r => pure r
+    | .ok r => pure r.normaliseSuggestions
     | .error e => return .error s!"'review' is not a review: {e}" .badRequest
   if let .error e := review.validate then return .error s!"'review': {e}" .badRequest
   let rubric ← match ← jobRubric st job with
@@ -2463,6 +2475,8 @@ private def agentSubmit (st : State) (job : Job) (sub : Option (Fanout.SubRun ×
   -- GitHub refuses a comment off the diff, and an incremental re-review takes none off the changes
   -- since its previous review; the agent is told now, while it can still fix it.
   if let .error e ← Workers.checkDiffs st.services job review then
+    return .error s!"'review': {e}" .badRequest
+  if let .error e ← checkedSuggestions job none review then
     return .error s!"'review': {e}" .badRequest
   let assessments ← match ← assessmentsOf st job none j with
     | .ok a => pure a
@@ -2502,9 +2516,11 @@ private def agentReference (st : State) (job : Job) (name : String) : IO Reply :
   return { status := .ok, body := (head ++ x.text ++ "\n").toUTF8
          , contentType := "text/markdown; charset=utf-8" }
 
-/-- A report of `agent fetch-build` or `agent try-suggestion` (`DiffReviewer.Outcome`), kept with
-    the review job the agent runs, and its sub-run (`Checks.record`): for the operator, on the
-    job's page. The command prints nothing of the answer. -/
+/-- A report of `agent fetch-build`, `agent try-suggestion` or `agent try-lean`
+    (`DiffReviewer.Outcome`), kept with the review job the agent runs, and its sub-run
+    (`Checks.record`): for the operator, on the job's page, and for `agent submit`, which holds
+    the run's suggestions to their checks (`Checks.enforce`). The command prints nothing of the
+    answer. -/
 private def agentOutcome (job : Job) (sub : Option (Fanout.SubRun × Nat)) (body : String) :
     IO Reply := do
   unless job.isReview do
