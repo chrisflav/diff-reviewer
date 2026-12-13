@@ -716,6 +716,10 @@ def checkSuggestionsIsASetting : Test := withTempDb do
       "and say that a build without the pull request's modules cannot check"
     ++ checkEq (Workers.instructionsFor none "") (Workers.instructionsWith false)
       "the default is off"
+    ++ check (says offShown "search the checkout for declarations that cover it")
+      "a claim is checked in the code before it is made"
+    ++ check (says offShown "Keep a suggestion's range as small as the change")
+      "and a suggestion's range kept to the lines that change"
 
 /-- A suggestion is applied as GitHub applies it: the range replaced, an empty one deleting it,
     the file's last newline kept. -/

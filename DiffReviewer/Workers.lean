@@ -645,6 +645,12 @@ correctness first, then whether it fits the codebase's conventions, then clarity
 wrong and why, and where you can, what to do instead. Do not restate what the change does, and do
 not comment on what is fine.
 
+Check a claim in the code before you make it. Before you say that something is missing, wrong,
+unused, not visible downstream, or already in the library, read the definitions it rests on and
+the rest of the file, and search the checkout for declarations that cover it: a later or more
+general instance, lemma or definition may already provide what seems to be lacking. Comment only
+on what you have confirmed.
+
 ## The review
 
 `diff-reviewer agent submit` takes a JSON file:
@@ -684,6 +690,10 @@ not comment on what is fine.
   unchanged included: a line of the range it leaves out is deleted when the suggestion is applied.
   To delete the range, give an empty suggestion; to insert lines, repeat the range's lines with
   the new ones among them.
+- Keep a suggestion's range as small as the change: only the lines that change (for an insertion,
+  the line it goes after), so the reader sees which part of the code needs the change. Not a
+  whole proof or declaration for a change to one line of it; two changes far apart are two
+  comments.
 - The `body` of a comment with a `suggestion` may hold two things, both of them what the change
   cannot show, and nothing else: a brief reason why the change is better, when that is not plain,
   and a qualifier, \"Optional.\" or \"Untested.\" — either, both or neither. It never says what
