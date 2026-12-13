@@ -306,17 +306,24 @@ file is there.
 `lake exe cache get` may succeed with no build of the pull request's head — when the pull
 request's CI failed before uploading one, as for a branch that predates a change of the cache's
 layout, the cache tool prints a hint and leaves only what it had of other commits. So a fetch is
-the build only when it serves the pull request: every module that a Lean file the pull request
-adds or changes imports has its object file (`.olean`) in the build, the project's packages' or
-the toolchain's — but for the modules the pull request adds or changes itself, which no cache of
-another commit has. The changed files are `git diff --name-only` from the base `agent show` named
-(`baseSha`) to `HEAD`, run outside the sandbox; when they cannot be told (no base, or one the
-checkout lacks), the build must at least hold object files for half of the project's Lean files.
+the build only when it serves the pull request. A cache holds the closure of the project's default
+libraries (`@[default_target] lean_lib` in `lakefile.lean`, `defaultTargets` in `lakefile.toml`):
+Mathlib's `Mathlib`, never `Archive`, `Counterexamples` or `MathlibTest`. So every module of those
+libraries that a file of theirs the pull request adds or changes imports must have its object file
+(`.olean`) in the build, the project's packages' or the toolchain's — but for the modules the pull
+request adds or changes itself, which no cache of another commit has. The changed files are `git
+diff --name-only <baseSha>...HEAD` — from the merge base, so that what the base branch changed
+since does not count — run outside the sandbox (with `safe.directory` for that command, for a
+checkout of another owner). When they cannot be told (no base, a history without the merge base,
+`git` failing, no default library), `fetch-build` says why in one line and the build must at least
+hold object files for half of the default libraries' Lean files (of the project's, without one).
 Otherwise `fetch-build` exits 1, of class `no-build`, and tells the agent that the pull request's
 CI produced no usable build of its head, quoting the cache tool's hints; to check nothing, mark
-every suggestion "Untested." and say so in the review — in one sentence of the summary, that
-merging master (or rebasing) and letting CI run would give a build. Its report's lines give the
-reason and the hints. Nothing is recorded as fetched, so a later `fetch-build` fetches again.
+every suggestion "Untested." and say so in one sentence of the review's summary — that merging
+master (or rebasing) and letting CI run would give a build only when the hints say the branch is
+stale, that the CI build failed when they say that, and no reason when there is none. Its report's
+lines give the reason and the hints. Nothing is recorded as fetched, so a later `fetch-build`
+fetches again.
 
 `agent cleanup`, run in the checkout, deletes `.lake/build`, `.lake/packages`, `~/.cache/diff-reviewer/fetch-build/`, the record, and the
 toolchain the fetch installed (never one it found installed). Each path is taken as its parent

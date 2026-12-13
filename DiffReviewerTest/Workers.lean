@@ -718,9 +718,10 @@ it as a question, never as a blocker")
     ++ check (says onShown "When `fetch-build` says the pull request's CI produced no usable \
 build of its head, say so in\n  one sentence of the review's summary (`body`), not in an inline \
 comment") "no build of the head: one sentence of the summary"
-    ++ check (says onShown "merging master (or rebasing) and letting CI run would give one. Give\n  \
-the reason `fetch-build` quoted from the cache tool, when it quoted one; give none of your own.")
-      "merging master, and the reason only when known"
+    ++ check (says onShown "that merging master (or rebasing) and letting CI run would give one \
+only when it says\n  the branch is stale; that the CI build failed when it says that; no reason \
+when it gives none.\n  Give no reason of your own.")
+      "merging master only for a stale branch, and the reason only when known"
     ++ check (!says offShown "merging master") "off, nothing of it"
     ++ check (says onShown "with the Bash tool's timeout at its\n  maximum (600000 ms)")
       "each check under it"

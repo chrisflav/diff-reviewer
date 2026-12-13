@@ -10614,7 +10614,7 @@
           "errorClass": {
             "type": "string",
             "pattern": "^[a-z-]{1,32}$",
-            "description": "`fetch-build`'s, required there and refused for the others: `ok`, `setup`, `no-sandbox`, `toolchain`, `dns`, `network`, `timeout`, `cache-get-failed`, `no-oleans` or `no-build` (the fetch succeeded, but the build lacks what the pull request's changed files import: its CI made no build of its head); any other of the shape is kept, for a newer agent."
+            "description": "`fetch-build`'s, required there and refused for the others: `ok`, `setup`, `no-sandbox`, `toolchain`, `dns`, `network`, `timeout`, `cache-get-failed`, `no-oleans` or `no-build` (the fetch succeeded, but the build lacks what the pull request's changed files of the default libraries import, or is too thin: its CI made no build of its head); any other of the shape is kept, for a newer agent."
           },
           "lines": {
             "type": "array",

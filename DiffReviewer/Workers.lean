@@ -794,9 +794,10 @@ def checkingInstructions (check : Bool) : String :=
   again after any change.
 - When it failed (exit 1 or 2), check nothing.
 - When `fetch-build` says the pull request's CI produced no usable build of its head, say so in
-  one sentence of the review's summary (`body`), not in an inline comment: that its CI has no
-  build of its head, and that merging master (or rebasing) and letting CI run would give one. Give
-  the reason `fetch-build` quoted from the cache tool, when it quoted one; give none of your own.
+  one sentence of the review's summary (`body`), not in an inline comment, as `fetch-build`
+  words it: that merging master (or rebasing) and letting CI run would give one only when it says
+  the branch is stale; that the CI build failed when it says that; no reason when it gives none.
+  Give no reason of your own.
 - A suggestion's `body` says \"Untested.\" only when its `try-suggestion` exited 2, or when
   `fetch-build` failed; never otherwise.
 - `agent submit` holds you to this. It refuses a review with a suggestion whose last
