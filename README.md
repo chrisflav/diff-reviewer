@@ -94,6 +94,10 @@ It is built in milestones. The first six are here:
   registered repository the operator is involved in — whatever wrote their reviews — with its
   lifecycle, whose move it is and why, and whether each of their inline comments was addressed.
   See [The inbox](#the-inbox).
+- **Review statistics** (`/api/v1/stats`, the front-end's *Statistics*): on each registered
+  repository, the operator's pull request reviews and the pull requests they reviewed, today and
+  over the last 7, 30 and 365 days, beside everybody's and the first ten reviewers', from GitHub's
+  own record. See [Review statistics](#review-statistics).
 - **A web front-end** (`web/`): sign in, register repositories, request a review, read a review,
   edit it, approve or reject it. Every write names the version of the job it was made on, so a
   stale page is refused rather than overwriting.
@@ -129,7 +133,9 @@ the GitHub requests calibration imports leave for discovery and posting, `--max-
 (default 2) the rubric proposals a person may ask for per repository, `--max-eval-jobs-per-day`
 (default 100) the [eval](#evaluation) reviews, judges and curators per repository, apart from
 calibration's, `--max-picker-jobs-per-day` (default 4) the [picker](#pickers) jobs per repository,
-and `--max-diff-bytes`
+`--stats-sync-minutes` (default 30) the minutes between the [review statistics](#review-statistics)'
+reads of what changed, `--stats-pages-per-pass` (default 2; `0` keeps no statistics) the pages of
+50 pull requests they read a pass, and `--max-diff-bytes`
 (default 5242880) the largest diff the platform reads: the diff a job reviews, and each of the
 pull request diffs the inbox compares for "Changes since your last review".
 
@@ -777,7 +783,9 @@ The platform holds no real credential of GitHub, and agents hold none of the pla
   grant that allows only the inbox's four shapes refuses it, and the rule says so — and a GraphQL
   query of the hits' heads and sizes, `repository(owner, name) { pullRequest(number) { number
   headRefOid baseRefOid additions deletions changedFiles isDraft state } }`, aliased per pull
-  request.
+  request. [The review statistics](#review-statistics) ask two GraphQL queries more, both reads of
+  fixed documents, given there word for word: a grant that allows neither keeps the statistics
+  empty, and each repository says the sync is refused, in kleis's words.
 - **The rubrics repository.** The same token reads it, and opens rubric proposals' pull requests
   on it. A private one (`chrisflav/review-rubrics` is) needs the fine-grained PAT behind kleis to
   include it, with **Contents: read** — and, for proposals only, **Contents: write** and **Pull
@@ -2013,6 +2021,127 @@ to them or asking for their review, on every registered repository, and whose mo
   page says so; a pull request with more than 100 threads loses its oldest. Mentions are found by `@login` in
   what was written, so a team's mention is not one.
 
+## Review statistics
+
+For motivation: how many pull request reviews the operator submitted on each registered repository,
+and on how many pull requests, beside everybody else — from GitHub's record of the repository's
+reviews, whatever wrote them, not only those the platform posted. The front-end's *Statistics*
+page, and `GET /api/v1/stats`.
+
+- **What counts.** A review submitted: approving, requesting changes, commenting, or dismissed
+  since. Not a pending one, which only its author sees and GitHub does not date. Not a bot's
+  (GraphQL's `__typename` `Bot`, or a login ending `[bot]`), one by a deleted account, nor one on
+  the reviewer's own pull request (GitHub lists an author's answer in a thread as a review of
+  theirs). Not one that is only replies in threads — commenting, no body, every comment a reply —
+  as [the inbox](#the-inbox) has it: GitHub makes one of each reply, and on mathlib4 more than half
+  of all reviews are such replies, so a discussion would count as many reviews as it has answers.
+  Nor an empty one, commenting with no body and no comment. A review of one new comment counts: it
+  opened a thread. Only a review's first 10 comments are read: one of more, those 10 all replies,
+  is taken for replies too, though a new comment after them would make it a review. A pull request is counted once in a window however many times it was reviewed.
+- **The windows** are whole days in UTC: today from midnight, and the last 7, 30 and 365 days, each
+  ending with today. Per repository and window: the operator's reviews and pull requests reviewed;
+  everybody's, the reviews and the pull requests anyone reviewed; and the reviewers ranked by
+  reviews and by pull requests — the other count breaking a tie, then the login; a tie shares its
+  rank and the next is skipped — the first ten and the operator wherever they are, each with their
+  share (of the pull requests anyone reviewed, for that ranking: several reviewers share one, so
+  those shares do not add up to 1). And each day's counts over the last 365 days, the operator's
+  and everybody's, which the page draws as the last 30 days' bars and the year's squares.
+- **Kept locally.** Every review of every pull request of the repository updated in the last year,
+  and since, is kept (`pr_review`, migration `0022`): the reviewer, the pull request, GitHub's id
+  of the review, its state and when it was submitted, the pull request's author, and why it does
+  not count, if it does not. Kept by its id: one read again is the same row, as last read. The
+  numbers are counted from them when asked.
+- **Read through GraphQL**, one fixed document: the repository's pull requests most recently
+  updated first, 50 a page, each with its first 50 reviews — the authors' type and login, the state,
+  the date, the body, and the first 10 comments' `replyTo`, to tell a reply. A pull request with
+  more reviews has the rest read by a second document, 100 a page, before the page is kept. GitHub
+  costs a query by the connections it might read, not those it does: 50 pull requests × 50
+  reviews × their comments is 26 points (measured on mathlib4), a page of further reviews 1. A
+  page of 50 rather than one of 100 keeps each answer under GitHub's timeouts; one query of the
+  pull requests by `updatedAt` rather than the search, which gives no reviews and stops at 1000
+  results, or each pull request's reviews over REST, a request each.
+- **Backfill, then incremental.** The first walk goes down to the pull requests updated before the
+  widest window's start; mathlib4 has about 16 500 pull requests updated in a year, some 330 pages
+  and about 10 000 points with the pull requests of more than 50 reviews, which at the default 2
+  pages a pass (`--stats-pages-per-pass`, a pass every `--interval`, 60 seconds) is about 3 hours
+  and some 3100 points an hour. Then every `--stats-sync-minutes` (30) a walk from the top down to
+  the newest `updatedAt` the last walk read — and at the next pass after the platform posts a
+  review, so that it is counted at once: a review submitted or dismissed moves its pull request's
+  `updatedAt`, so that is what changed; on mathlib4, about 8 pull requests, one page and 26 points,
+  some 50 points an hour. The walk stops at the first page whose oldest pull request was updated
+  before that `updatedAt`, not at it: another of the same second may follow. The
+  walk's cursor is kept after each page, once every review of it is kept: a restart, a rate limit
+  or a failure reads the page again, and nothing is lost or counted twice. A pull request updated
+  while a walk is under way moves above its cursor, and the next walk reads it. A cursor GitHub
+  says, in its own words, it no longer takes ("does not appear to be a valid cursor") starts the
+  walk again from the top; the proxy's refusal never does.
+- **A page that keeps failing** — answered in part, or not answered — is read smaller after every
+  two failures in a row: 10 pull requests, until those pages have covered the one that failed;
+  then one; then that one without its reviews (`reviews` `0`), which steps past it. The pull
+  requests stepped past are kept in the sync's state (`skipped`, the latest 100) and the page names
+  them; their reviews are not counted. A refusal is not read smaller: it would be refused the
+  same.
+- **Within GitHub's limits.** The statistics are the least urgent of GraphQL's readers: they pause
+  once fewer than three times `--github-reserve` points (1500) are left, by the `rateLimit` the
+  query answers or GitHub's headers, until the limit resets, and say so. Any other failure is kept
+  with why, and tried again after a minute, doubled with each failure in a row up to 6 hours. A
+  refusal — kleis's, or GitHub's — is marked `refused`, and the page says the sync is refused and
+  why, with the numbers kept before.
+- **Its limits.** A review deleted on GitHub stays counted. A pull request updated in the last year
+  whose reviews are older brings them along, but one not updated in a year does not: the 365 days
+  count only what was read. Until the backfill is done, the longer windows count less than there
+  was, and the page says how far back it has got.
+
+**What kleis must allow.** Both `POST /graphql`, both read-only, with the variables named and
+nothing else: `owner` and `name` a registered repository, in lower case (as the inbox's queries);
+`pulls` `50`, `10` or `1`, `reviews` `50` (or `0` with `pulls` `1`, stepping past a pull request)
+and `cursor` `null` or a cursor GitHub gave for the first;
+`number` a pull request, `reviews` `100` and `cursor` likewise for the second. The documents, as
+sent (`Stats.pullsQuery`, `Stats.reviewsQuery`):
+
+```graphql
+query($owner: String!, $name: String!, $pulls: Int!, $reviews: Int!, $cursor: String) {
+  rateLimit { cost remaining resetAt }
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: $pulls, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number updatedAt
+        author { __typename login }
+        reviews(first: $reviews) {
+          pageInfo { hasNextPage endCursor }
+          nodes { ...review }
+        }
+      }
+    }
+  }
+}
+fragment review on PullRequestReview {
+  databaseId state submittedAt body
+  author { __typename login }
+  comments(first: 10) { totalCount nodes { replyTo { databaseId } } }
+}
+```
+
+```graphql
+query($owner: String!, $name: String!, $number: Int!, $reviews: Int!, $cursor: String) {
+  rateLimit { cost remaining resetAt }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(first: $reviews, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { ...review }
+      }
+    }
+  }
+}
+fragment review on PullRequestReview {
+  databaseId state submittedAt body
+  author { __typename login }
+  comments(first: 10) { totalCount nodes { replyTo { databaseId } } }
+}
+```
+
 ## Tests
 
 ```sh
@@ -2110,6 +2239,14 @@ narrowed and isolated, its recall and scores by place, nothing posted; the eval 
 never live beside a review of its pull request nor named to one; and an eval review, its sub-runs
 and the agent CLI naming pull request `0`, never told its number nor its description's links to
 itself, `0` naming nothing but an eval review — and that
+review statistics: which reviews count — a bot's, a deleted account's, one on the reviewer's own
+pull request, replies only, an empty one and a pending one not — the windows as whole days in UTC
+at their boundaries, each pull request reviewed counted once, ties sharing a rank and the operator
+shown outside the first ten, reviews kept once however often read, the sync against a fake GitHub
+(the backfill a page a pass from the cursor kept, a pull request's further reviews, the horizon,
+nothing until the next walk is due and then only what moved), a refusal kept and waited on, a rate
+limit under the reserve pausing until GitHub's reset, a cursor GitHub no longer takes, and the
+API saying each — and that
 `docs/openapi.json`
 documents exactly the routes the server answers. Nothing in it reaches the network.
 

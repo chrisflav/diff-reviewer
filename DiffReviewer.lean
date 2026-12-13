@@ -11,6 +11,8 @@ import DiffReviewer.Orchestra
 import DiffReviewer.Workers
 import DiffReviewer.Inbox
 import DiffReviewer.InboxSync
+import DiffReviewer.Stats
+import DiffReviewer.StatsSync
 import DiffReviewer.Agent
 import DiffReviewer.AgentBuild
 import DiffReviewer.Outcome

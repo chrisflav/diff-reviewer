@@ -13,6 +13,7 @@ import { PullPage } from "./pages/Pull";
 import { RepoSettingsPage } from "./pages/RepoSettings";
 import { ReposPage } from "./pages/Repos";
 import { RubricPage } from "./pages/Rubric";
+import { StatsPage } from "./pages/Stats";
 import { oidcLoginPath, signInError, signInOptions, type SignInOptions } from "./signIn";
 import { UnsavedContext } from "./unsaved";
 
@@ -82,6 +83,7 @@ function SignedIn({
           },
           { path: "/jobs/:id", element: <JobPage onUnauthorized={onUnauthorized} /> },
           { path: "/repos", element: <ReposPage onUnauthorized={onUnauthorized} /> },
+          { path: "/stats", element: <StatsPage onUnauthorized={onUnauthorized} /> },
           {
             path: "/repos/:owner/:name/rubric",
             element: <RubricPage onUnauthorized={onUnauthorized} />,
@@ -148,6 +150,7 @@ function Layout({ onSignedOut }: { onSignedOut: () => void }) {
             Reviews
           </NavLink>
           <NavLink to="/repos">Repositories</NavLink>
+          <NavLink to="/stats">Statistics</NavLink>
         </nav>
         <button
           className="ghost"

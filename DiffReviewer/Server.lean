@@ -8,6 +8,7 @@ import DiffReviewer.Style
 import DiffReviewer.Oidc
 import DiffReviewer.Inbox
 import DiffReviewer.InboxSync
+import DiffReviewer.Stats
 import DiffReviewer.Interdiff
 import DiffReviewer.Notes
 import DiffReviewer.Runs
@@ -32,8 +33,9 @@ open Std.Http.Server (Handler)
     run after a post, `/api/v1/jobs/{id}/actions`), calibration
     (`/api/v1/repos/{owner}/{name}/calibration/…`), evaluation
     (`/api/v1/repos/{owner}/{name}/eval/…`), rubric proposals
-    (`/api/v1/repos/{owner}/{name}/proposals/…`) and the inbox (`/api/v1/inbox`,
-    `/api/v1/pulls/{owner}/{name}/{number}…`); see `docs/openapi.json`.
+    (`/api/v1/repos/{owner}/{name}/proposals/…`), the inbox (`/api/v1/inbox`,
+    `/api/v1/pulls/{owner}/{name}/{number}…`) and the review statistics (`/api/v1/stats`); see
+    `docs/openapi.json`.
   * `/api/agent/v1/…` — what a reviewing agent reads and submits, through kleis: of a pull
     request (`…/pulls/{pr}…`) for a review, of the repository and the job
     (`…/proposals/{jobId}`) for a rubric proposal.
@@ -1634,7 +1636,8 @@ def apiRoutes : Array (String × Array String) :=
     ("inbox",                                     #["get"]),
     ("pulls/{owner}/{name}/{number}",             #["get"]),
     ("pulls/{owner}/{name}/{number}/changes",     #["get"]),
-    ("pulls/{owner}/{name}/{number}/refresh",     #["post"])]
+    ("pulls/{owner}/{name}/{number}/refresh",     #["post"]),
+    ("stats",                                     #["get"])]
 
 private def apiRoute (st : State) (r : Req) (segs : List String) : IO Reply := do
   match segs, r.method with
@@ -1810,8 +1813,11 @@ import is cancelled"), ("import", i.toJson)]) .conflict
   | ["pulls", owner, name, number], .get => pullReply st owner name number
   | ["pulls", owner, name, number, "changes"], .get => changesReply st owner name number
   | ["pulls", owner, name, number, "refresh"], .post => refreshReply st owner name number
+  | ["stats"], .get =>
+    let syncOn := st.services.github.isSome && st.services.limits.statsPagesPerPass > 0
+    return .json (← Stats.statsJson (operator st) (← st.clock) syncOn)
   | ["inbox"], _ | ["pulls", _, _, _], _ | ["pulls", _, _, _, "changes"], _
-  | ["pulls", _, _, _, "refresh"], _ =>
+  | ["pulls", _, _, _, "refresh"], _ | ["stats"], _ =>
     return .error "method not allowed" .methodNotAllowed
   | ["repos"], _ | ["repos", _, _], _ | ["jobs"], _ | ["jobs", _], _
   | ["jobs", _, "review"], _ | ["jobs", _, "status"], _ | ["jobs", _, "post"], _
