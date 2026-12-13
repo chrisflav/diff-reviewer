@@ -20,6 +20,6 @@ ssize_t readlink(const char *restrict path, char *restrict buf, size_t len) {
   char own[64];
   if (!real) real = (readlink_fn)dlsym(RTLD_NEXT, "readlink");
   snprintf(own, sizeof own, "/proc/%d/exe", (int)getpid());
-  if (path && strcmp(path, own) == 0) path = "/proc/self/exe";
+  if (strcmp(path, own) == 0) path = "/proc/self/exe";
   return real(path, buf, len);
 }
