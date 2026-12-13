@@ -20,6 +20,7 @@ import DiffReviewer.Git
 import DiffReviewer.Store
 import DiffReviewer.Platform
 import DiffReviewer.Fanout
+import DiffReviewer.Discovery
 import DiffReviewer.Notes
 import DiffReviewer.PostActions
 import DiffReviewer.Runs

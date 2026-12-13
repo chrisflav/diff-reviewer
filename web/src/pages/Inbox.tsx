@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, githubLink, type InboxItem } from "../api";
 import { LabelChips } from "../components/PullRef";
+import { RuleFilter, useRuleChoices } from "../components/RuleFilter";
 import {
   age,
   ciOf,
@@ -20,7 +21,9 @@ export function pullPath(owner: string, name: string, number: number): string {
 export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [params, setParams] = useSearchParams();
   const tab = tabOfParam(params.get("tab"));
-  const fetchInbox = useCallback(() => api.inbox(), []);
+  const rule = params.get("rule") ?? "";
+  const fetchInbox = useCallback(() => api.inbox(rule === "" ? null : rule), [rule]);
+  const { choices } = useRuleChoices(false);
   const { data, error, reload } = useLoad(fetchInbox, onUnauthorized);
   const now = Date.now();
 
@@ -73,6 +76,23 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
           Reload
         </button>
       </div>
+      {(choices.length > 1 || rule !== "") && (
+        <RuleFilter
+          value={rule}
+          choices={choices}
+          onChange={(v) =>
+            setParams(
+              (p) => {
+                const n = new URLSearchParams(p);
+                if (v === "") n.delete("rule");
+                else n.set("rule", v);
+                return n;
+              },
+              { replace: true },
+            )
+          }
+        />
+      )}
 
       {data === null ? (
         <p className="mute">Loading…</p>

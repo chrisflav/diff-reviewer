@@ -19,3 +19,4 @@ import DiffReviewerTest.PostActions
 import DiffReviewerTest.Concerns
 import DiffReviewerTest.Eval
 import DiffReviewerTest.Build
+import DiffReviewerTest.Discovery

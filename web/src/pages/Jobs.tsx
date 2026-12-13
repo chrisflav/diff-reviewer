@@ -2,13 +2,30 @@ import { useCallback, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, UnauthorizedError, type Job, type JobKind, type Repo } from "../api";
 import { GitHubMark, LabelChips } from "../components/PullRef";
+import { RuleFilter, useRuleChoices } from "../components/RuleFilter";
+import { ruleLabel } from "../rules";
 import { countSeverity } from "../review";
 import { useLoad } from "../useLoad";
 
 export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [params, setParams] = useSearchParams();
   const kind = kindOf(params.get("kind"));
-  const fetchAll = useCallback(() => Promise.all([api.jobs(kind), api.repos()]), [kind]);
+  const rule = params.get("rule") ?? "";
+  const fetchAll = useCallback(
+    () => Promise.all([api.jobs(kind, rule === "" ? null : rule), api.repos()]),
+    [kind, rule],
+  );
+  const { choices, loaded: rulesLoaded } = useRuleChoices(true);
+  const setParam = (k: string, v: string | null) =>
+    setParams(
+      (p) => {
+        const n = new URLSearchParams(p);
+        if (v === null) n.delete(k);
+        else n.set(k, v);
+        return n;
+      },
+      { replace: true },
+    );
   const { data, error, reload, setError } = useLoad(fetchAll, onUnauthorized);
   const [repo, setRepo] = useState("");
   const [pr, setPr] = useState("");
@@ -85,22 +102,19 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
               type="radio"
               name="kind"
               checked={kind === k.value}
-              onChange={() =>
-                setParams(
-                  (p) => {
-                    const n = new URLSearchParams(p);
-                    if (k.value === "review") n.delete("kind");
-                    else n.set("kind", k.value);
-                    return n;
-                  },
-                  { replace: true },
-                )
-              }
+              onChange={() => setParam("kind", k.value === "review" ? null : k.value)}
             />
             {k.label}
           </label>
         ))}
       </fieldset>
+      {(choices.length > 1 || rule !== "") && (
+        <RuleFilter
+          value={rule}
+          choices={choices}
+          onChange={(v) => setParam("rule", v === "" ? null : v)}
+        />
+      )}
 
       {data === null ? (
         <p className="mute">Loading…</p>
@@ -112,7 +126,11 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
               ? "No proposal jobs yet."
               : kind === "judge" || kind === "curation"
                 ? "No eval jobs of this kind yet."
-                : "No reviews yet."}
+                : kind === "picker"
+                  ? "No picker jobs yet."
+                  : rule !== ""
+                    ? "No jobs this rule found."
+                    : "No reviews yet."}
         </p>
       ) : (
         <div className="table-scroll">
@@ -137,8 +155,15 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
                     <Link to={`/jobs/${j.id}`}>
                       {j.owner}/{j.name}#{j.prNumber}
                     </Link>
-                    {j.kind !== "proposal" && j.kind !== "curation" && <GitHubMark job={j} />}
+                    {j.kind !== "proposal" && j.kind !== "curation" && j.kind !== "picker" && (
+                      <GitHubMark job={j} />
+                    )}
                     <LabelChips labels={j.labels} />
+                    {j.ruleId != null && (
+                      <span className="tag rule-tag" title="The discovery rule that found it">
+                        {ruleLabel(j.ruleId, choices, rulesLoaded)}
+                      </span>
+                    )}
                   </td>
                   {kind !== "review" && (
                     <td>
@@ -177,13 +202,14 @@ const kinds: { value: JobKind | "all"; label: string }[] = [
   { value: "proposal", label: "Proposal jobs (never posted)" },
   { value: "judge", label: "Eval judges (never posted)" },
   { value: "curation", label: "Eval curators (never posted)" },
+  { value: "picker", label: "Pickers (never posted)" },
   { value: "all", label: "All" },
 ];
 
 /** The kind of jobs `?kind=` asks for: reviews unless it names another. */
 function kindOf(k: string | null): JobKind | "all" {
   return k === "calibration" || k === "proposal" || k === "judge" || k === "curation" ||
-    k === "all"
+    k === "picker" || k === "all"
     ? k
     : "review";
 }

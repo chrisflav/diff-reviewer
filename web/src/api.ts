@@ -455,6 +455,154 @@ export interface Job {
   invalidPostActions?: InvalidPostAction[];
   /** On `GET /jobs/{id}`: what its agent reported of its build and checks (API 1.12.0). */
   checks?: SuggestionChecks | null;
+  /**
+   * The discovery rule that found it (API 1.15.0): a rule's id, `autoReview` for the repository's
+   * unfiltered discovery, null for a job asked for by hand.
+   */
+  ruleId?: string | null;
+  /** Why a picker chose its pull request, and the picker job, when one did (API 1.15.0). */
+  pickReason?: string | null;
+  pickerJob?: string | null;
+  /** Whether it is run as one run whatever its rubric says of fan-out, as its rule asks. */
+  fanoutOff?: boolean;
+  /** On `GET /jobs/{id}` of a `picker` job: its candidates and picks (API 1.15.0). */
+  picker?: PickerJob;
+}
+
+/** The `ruleId` of the jobs the repository's unfiltered discovery (`autoReview`) made. */
+export const AUTO_REVIEW = "autoReview";
+
+/**
+ * A discovery rule of a repository (API 1.15.0): a GitHub search of its open pull requests, which
+ * the platform scopes to it, with a size limit, a daily cap of its own and, optionally, a picker.
+ */
+export interface DiscoveryRule {
+  id: string;
+  /** `owner/name`. */
+  repository: string;
+  name: string;
+  /** The operator's part of the search, in GitHub's syntax. */
+  query: string;
+  /** The whole query searched: the platform's scope and the rule's. */
+  search: string;
+  maxLines: number | null;
+  maxFiles: number | null;
+  maxJobsPerDay: number;
+  enabled: boolean;
+  fanout: boolean;
+  /** With a picker, the most it picks a run; null, no picker. */
+  pickN: number | null;
+  criteria: string;
+  pickEveryHours: number;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  ranAt: string | null;
+  error: string | null;
+  jobsToday: number | null;
+}
+
+/** A write of a rule: what it sets; on a change, the rest is kept. */
+export interface RuleWrite {
+  name?: string;
+  query?: string;
+  maxLines?: number | null;
+  maxFiles?: number | null;
+  maxJobsPerDay?: number;
+  enabled?: boolean;
+  fanout?: boolean;
+  pickN?: number | null;
+  criteria?: string;
+  pickEveryHours?: number;
+  version?: number;
+}
+
+/** What a rule matches now, and what a run would make of it. */
+export interface RulePreview {
+  rule: DiscoveryRule;
+  search: string;
+  matched: number;
+  fit: number;
+  new: number;
+  wouldMake: number;
+  wouldPick: number;
+  ruleJobsToday: number;
+  repoJobsToday: number;
+  items: {
+    number: number;
+    title: string;
+    author: string;
+    labels: PullLabel[];
+    additions: number | null;
+    deletions: number | null;
+    changedFiles: number | null;
+    createdAt: string;
+    updatedAt: string;
+    headSha: string | null;
+    /** Open and not a draft, as GraphQL read it just now. */
+    ready?: boolean;
+    /** Within the size limit. */
+    fits: boolean;
+    reviewJob: string | null;
+  }[];
+}
+
+/** What running a rule now came to. */
+export interface RuleRun {
+  ruleId: string;
+  /** The picker job made, for a rule with a picker. */
+  pickerJob: string | null;
+  matched?: number;
+  fit?: number;
+  made: Job[];
+  note?: string | null;
+}
+
+/** A pull request a picker was given. */
+export interface PickerCandidate {
+  number: number;
+  title: string;
+  author: string;
+  labels: string[];
+  additions: number | null;
+  deletions: number | null;
+  changedFiles: number | null;
+  createdAt: string;
+  updatedAt: string;
+  draft: boolean;
+  headSha: string | null;
+  description: string;
+  inbox: string | null;
+  involvement: string[];
+}
+
+/** One pick of a picker's, and what became of it once the platform made it a review job. */
+export interface PickerPick {
+  number: number;
+  reason: string;
+  outcome: "made" | "exists" | "capped" | "closed" | "draft" | "ruleOff" | "failed" | null;
+  jobId: string | null;
+  note: string | null;
+}
+
+/** A picker job: its rule, what it was given and what it picked (API 1.15.0). */
+export interface PickerJob {
+  jobId: string;
+  owner: string;
+  name: string;
+  status: JobStatus | string;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+  ruleId: string | null;
+  ruleName: string | null;
+  n: number | null;
+  criteria: string | null;
+  candidates: PickerCandidate[];
+  reviewing: { number: number; title: string | null; status: string; jobId: string }[] | null;
+  picks: PickerPick[];
+  summary: string | null;
+  settledAt: string | null;
 }
 
 /**
@@ -695,6 +843,8 @@ export interface InboxJob {
   startedBy?: string | null;
   /** For an agent run, the job it ran for (API 1.7.0). */
   runFor?: string | null;
+  /** The discovery rule that found it (API 1.15.0). */
+  ruleId?: string | null;
 }
 
 /** How far the inbox's sync has got with one repository. */
@@ -841,9 +991,10 @@ export interface SubRun {
 /** `proposal`: a rubric proposal of the repository (`prNumber` 0), never posted (API 0.6.0). */
 /**
  * `judge`: an eval judge of one review of an eval run (API 1.10.0). `curation`: an eval curator
- * of a repository, of no pull request.
+ * of a repository, of no pull request. `picker`: a discovery rule's picker, of a repository
+ * (API 1.15.0).
  */
-export type JobKind = "review" | "calibration" | "proposal" | "judge" | "curation";
+export type JobKind = "review" | "calibration" | "proposal" | "judge" | "curation" | "picker";
 
 /** A trusted reviewer's inline comment, on the new side of the diff at the review's commit. */
 export interface HumanComment {
@@ -1551,10 +1702,36 @@ export const api = {
   deleteRepo: (owner: string, name: string) =>
     request<void>("DELETE", `/api/v1/repos/${seg(owner)}/${seg(name)}`),
 
-  /** Review jobs, unless `kind` asks for calibration or proposal jobs, or all. */
-  jobs: (kind: JobKind | "all" = "review") =>
-    request<{ items: Job[] }>("GET", `/api/v1/jobs?kind=${kind}`).then(
-      (r) => r.items,
+  /**
+   * Review jobs, unless `kind` asks for calibration or proposal jobs, or all; with `rule`, only
+   * those that rule found (a rule's id, `autoReview`, or `none` for those asked for by hand).
+   */
+  jobs: (kind: JobKind | "all" = "review", rule: string | null = null) =>
+    request<{ items: Job[] }>(
+      "GET",
+      `/api/v1/jobs?kind=${kind}${rule === null ? "" : `&rule=${encodeURIComponent(rule)}`}`,
+    ).then((r) => r.items),
+  /** A repository's discovery rules, and whether its autoReview is on (API 1.15.0). */
+  rules: (owner: string, name: string) =>
+    request<{ items: DiscoveryRule[]; autoReview: boolean }>("GET", rulesPath(owner, name)),
+  createRule: (owner: string, name: string, rule: RuleWrite) =>
+    request<DiscoveryRule>("POST", rulesPath(owner, name), rule),
+  /** Change a rule; `version` makes a write over a newer one a 409. */
+  updateRule: (owner: string, name: string, id: string, rule: RuleWrite) =>
+    request<DiscoveryRule>("PUT", `${rulesPath(owner, name)}/${seg(id)}`, rule),
+  deleteRule: (owner: string, name: string, id: string) =>
+    request<void>("DELETE", `${rulesPath(owner, name)}/${seg(id)}`),
+  /** What a rule matches now, with `edits` tried as if saved; makes nothing. */
+  previewRule: (owner: string, name: string, id: string, edits: RuleWrite = {}) =>
+    request<RulePreview>("POST", `${rulesPath(owner, name)}/${seg(id)}/preview`, edits),
+  /** Run a rule now: its review jobs, or its picker job. */
+  runRule: (owner: string, name: string, id: string) =>
+    request<RuleRun>("POST", `${rulesPath(owner, name)}/${seg(id)}/run`, {}),
+  /** A repository's picker jobs, newest first. */
+  pickers: (owner: string, name: string) =>
+    request<Page<PickerJob>>(
+      "GET",
+      `/api/v1/repos/${seg(owner)}/${seg(name)}/pickers?limit=50`,
     ),
   job: (id: string) => request<Job>("GET", `/api/v1/jobs/${seg(id)}`),
   /**
@@ -1781,7 +1958,11 @@ export const api = {
   proposal: (owner: string, name: string, id: string) =>
     request<RubricProposal>("GET", `${proposals(owner, name)}/${seg(id)}`),
   /** The operator's inbox (API 1.5.0). */
-  inbox: () => request<Inbox>("GET", "/api/v1/inbox"),
+  inbox: (rule: string | null = null) =>
+    request<Inbox>(
+      "GET",
+      `/api/v1/inbox${rule === null ? "" : `?rule=${encodeURIComponent(rule)}`}`,
+    ),
   /** A pull request of the inbox, with its timeline and threads. */
   pull: (owner: string, name: string, number: number) =>
     request<InboxPull>("GET", pulls(owner, name, number)),
@@ -1914,6 +2095,10 @@ function pageQuery(limit: number, offset: number): string {
 }
 
 /** One path segment, encoded, so that a `/`, `?` or `#` in it cannot change the path. */
+function rulesPath(owner: string, name: string): string {
+  return `/api/v1/repos/${seg(owner)}/${seg(name)}/rules`;
+}
+
 function seg(s: string): string {
   return encodeURIComponent(s);
 }

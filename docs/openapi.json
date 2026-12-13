@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "diff-reviewer platform API",
-    "version": "1.14.0",
-    "description": "The review platform: the repositories whose pull requests it reviews, and one review job per review. A job moves `pending → queued → running → draft → approved → posted`; `rejected` is a discarded draft, `stale` a draft whose pull request has moved on, and `failed` a run that ended without a review.\n\nThree credentials, none standing in for another. The password (`$DIFF_REVIEWER_PASSWORD`, optional when OpenID Connect is configured) is accepted only by `POST /api/login`, which sets the session cookie; with OpenID Connect (`$DIFF_REVIEWER_OIDC_ISSUER`), `GET /api/oidc/login` and `GET /api/oidc/callback` sign a person in at the provider and end in the same session cookie; failed password logins are rate-limited (an immediate `429` with `Retry-After`), and the API token signs in there too, unlimited. Every route under `/api/v1/` needs the session cookie or the API token (`$DIFF_REVIEWER_API_TOKEN_FILE`) as `Authorization: Bearer <token>`. Every route under `/api/agent/v1/` needs the agent token (`$DIFF_REVIEWER_AGENT_TOKEN_FILE`) as a bearer, and nothing else reaches it; an agent's requests go through kleis, which supplies it.\n\nEvery write must be `application/json` (`415` otherwise). Every write to a job under `/api/v1/` names the job's `version` as last read, and is a `409` if the job has changed since. A request the server fails on is a `500` whose reason goes to the server log; a method a route does not answer is a `405`. Collections answer `{\"items\": [...]}`. Instants are RFC 3339 in UTC; an absent value is `null`.\n\nRubrics live in one GitHub repository, the rubrics repository (`$DIFF_REVIEWER_RUBRICS_REPO`, `owner/name`, on the branch `$DIFF_REVIEWER_RUBRICS_BRANCH`, `main` by default), one directory per reviewed repository: `<owner>/<name>/rubric.md` (YAML front matter `fanout` and, optionally, `types`, the order of the types; its body is the default rubric), `<owner>/<name>/types/<type>.md` (front matter `description`, `fanout` and `categories`, an ordered map of category name to description; its body is the type's rubric) and `<owner>/<name>/style.md` (the style notes). A type may also use **concerns** (API 1.9.0): `<owner>/<name>/concerns/<concern>.md` (front matter `description` and `references`; its body is the concern's rubric), shared by the types that list it in their front matter's `concerns` — a list of names, or a map of each to what the type adds to it — and then one of their categories; and point to **references**, `<owner>/<name>/references/<reference>.md` (front matter `description`; its body is the text), by `references` in `rubric.md`, a type or a concern. A concern's rubric is at most 32 KiB and all of them 128 KiB together; a reference at most 32 KiB and all of them 128 KiB. A run of no fan-out is given every concern of its type in its instructions, in order, and the references beside them (`references` of `GET /api/agent/v1/…/pulls/{pr}`), whole or — with `$DIFF_REVIEWER_AGENT_REFERENCES` `on-request` — listed, each read by `GET …/pulls/{pr}/references/{reference}`; a fan-out's sub-run of a concern is given its rubric, and the references it points to. Git is the source of truth: the platform only reads it, and people change rubrics by commits and pull requests on GitHub. A head that does not parse leaves the last good commit in use, and says why (`error`). The rubric as read, its history and the diff between two commits are under `/api/v1/repos/{owner}/{name}/rubrics`; every job records the commit it was reviewed against (`rubricSha`). Every write of a job's review, by the agent, a person or (once posted) GitHub, is kept as a revision (`/api/v1/jobs/{id}/revisions`).\n\nCalibration (`/api/v1/repos/{owner}/{name}/calibration/…`) compares the agent's reviews with the reviews the repository's `trustedReviewers` wrote on its closed pull requests: an import stores each such review as a sample, a run makes one `calibration` job per sample at the sample's commit, and each job's draft is scored against its sample. A `calibration` job is queued and run like any other, but is never approved, claimed or posted.\n\nLearned review style: the agent's `examples` are inline comments the repository's trusted reviewers wrote, picked from its calibration samples — never of the pull request under review — and its instructions end with the repository's style notes, `<owner>/<name>/style.md` in the rubrics repository. A rubric proposal (`/api/v1/repos/{owner}/{name}/proposals`) is a `proposal` job of the repository, of no pull request: an agent reads the rubric and the style notes at the commit the job is pinned to, calibration's results and people's edits of the agent's drafts (`/api/agent/v1/repos/{owner}/{name}/proposals/{jobId}`), and proposes a rubric, which the platform opens as a pull request on the rubrics repository. Its status follows the pull request: merged is `accepted`, closed unmerged is `rejected`. A `proposal` job is never approved, claimed or posted.\n\nFan-out: a pull request type, or the rubric (`rubric.md`) for every review, may set `fanout`: a review under it is run as sub-runs side by side, one per category and one by the default rubric, each an orchestra task of its own that submits a partial review through the agent API naming itself `X-Diff-Reviewer-Job: <job>.<key>`; the platform merges them into the job's draft. The type must be known before anything is queued, so it is the repository's fixed `prType`. A job is `running` until merged, and shows its sub-runs (`subRuns`).\n\nIncremental re-review: a review job of a pull request whose review was posted, at a new head descending from the posted one, reviews the changes since. The job records what it follows (`previousJob`, `incrementalSince`, `incrementalCommits`); its agent is given the posted review and reads the diff since (`…/diff?since=<sha>`), every comment must be on that diff, and the draft ends with a line linking the earlier review, which a person reads and approves with it. A force-push falls back to a full review, with why in `fullReviewReason`. Per repository, `incremental` (on by default).\n\nThe inbox (`/api/v1/inbox`, API 1.5.0): every open pull request of a registered repository the operator (`$DIFF_REVIEWER_GITHUB_LOGIN`) is involved in — reviewed, assigned, asked to review, directly or through a team, or mentioned — found by GitHub's search and its lifecycle read through GraphQL, with whose move it is (`state`) and why (`reasons`). A pull request the operator reviewed is `waitingForMe` once a re-review trigger of its repository fired after their last review (`reReviewTriggers`: `mention`, `reRequest`, `newCommits`, `labelRemoved:<label>`; by default `mention` and `reRequest`), `approved` when that review approved, and `waitingOnAuthor` otherwise. A review that is only replies in threads — no body, no decision, no thread of its own — is not a review here: it answers no trigger, and the commit last reviewed stays the one before; `reRequest` fires on a request made after the last review. Drafts are shown as any other pull request, marked `draft`. A pull request's page (`/api/v1/pulls/{owner}/{name}/{number}`) has its timeline and its review threads, each the operator started with what became of it (`resolved`, `outdated`, `replied`, `open`) and what the agent last said of it; an agent re-reviewing it is shown those not resolved (`previousComments`) and reports on each in its submission.\n\nReviews without the agent (API 1.7.0): `POST /api/v1/jobs` with `\"agent\": false` opens a review of the pull request's head that is a `draft` from the first, with an empty review, `startedBy` `person`, and queues nothing; a job of that head a person started and still under way is answered instead, never the agent's. Discovery never makes such a job, or one a person ran the agent on, `stale`. Running the agent on a draft is its own action (`POST /api/v1/jobs/{id}/runs`): an **agent run**, a review job of its own naming the draft's job (`runFor`), queued and run as any other. Its review goes into the draft beside the person's — the person's comments kept, the agent's added marked `\"origin\": \"agent\"` until accepted, each with a fresh id and the run's own as `fromRun`, its summary and decision only offered, as `agentSummary`, never taken — and the run is `merged`, the draft's write a revision by `merge`. A draft holding a comment the agent proposed, or its offered summary, is not approved. At most 5 runs are started on a job in 24 hours. Notes for the agent (`/api/v1/jobs/{id}/notes`) are general or anchored to lines of the diff, for the next run started on the job (`run`) or every run of the pull request (`all`); the agent reads them in `operatorNotes`, an anchored note of another head marked `outdated` when its lines changed. Notes are never posted.\n\nPost-review actions (API 1.8.0): a repository lists what may be done on a pull request once its review is posted (`postActions`): add a label, remove one, or comment a fixed text. Approving a review picks which of them run (`postActions` on `POST /api/v1/jobs/{id}/status`, the actions as the page showed them: one changed since is a `409`); they are copied onto the job and run after its post, in the repository's order, each once, a failed one not stopping the rest. A comment is never preselected. Every move of the job but its post drops them, and a `direct` post runs none. A comment carries the job's hidden marker after its text, by which it is found again. What failed is run again with `POST /api/v1/jobs/{id}/actions`. The deployment's GitHub proxy pins the labels and texts it lets through; an action it refuses fails with its words. Only a post or that retry runs them: an action left `pending` by a crash between the post and its run waits for the retry. A stored action the server does not read — another build's, or valid under rules since tightened — is kept as it is, listed in `invalidPostActions`, and never offered, picked or run; a write of the repository's other settings keeps it, and only a new list replaces it.\n\nEvaluation (API 1.10.0, `/api/v1/repos/{owner}/{name}/eval/…`) asks what an agent review says rather than where its comments are: a curated, frozen set of `eval` calibration samples is reviewed by one commit of the rubrics repository, and a `judge` job says of each of the trusted reviewer's comments whether the review caught it. Eval reviews, judges and curators are charged to `--max-eval-jobs-per-day` (100 by default), apart from calibration. An eval review is not told which pull request it reviews (API 1.14.0): its agent names it `0` on the agent API, which the platform resolves from the job named (`X-Diff-Reviewer-Job`), an eval review of that repository; `0` naming any other job is a `404`. Its `agent show` answers `prNumber` `0`, `headRepo` `null`, and a description without its links to the pull request itself."
+    "version": "1.15.0",
+    "description": "The review platform: the repositories whose pull requests it reviews, and one review job per review. A job moves `pending → queued → running → draft → approved → posted`; `rejected` is a discarded draft, `stale` a draft whose pull request has moved on, and `failed` a run that ended without a review.\n\nThree credentials, none standing in for another. The password (`$DIFF_REVIEWER_PASSWORD`, optional when OpenID Connect is configured) is accepted only by `POST /api/login`, which sets the session cookie; with OpenID Connect (`$DIFF_REVIEWER_OIDC_ISSUER`), `GET /api/oidc/login` and `GET /api/oidc/callback` sign a person in at the provider and end in the same session cookie; failed password logins are rate-limited (an immediate `429` with `Retry-After`), and the API token signs in there too, unlimited. Every route under `/api/v1/` needs the session cookie or the API token (`$DIFF_REVIEWER_API_TOKEN_FILE`) as `Authorization: Bearer <token>`. Every route under `/api/agent/v1/` needs the agent token (`$DIFF_REVIEWER_AGENT_TOKEN_FILE`) as a bearer, and nothing else reaches it; an agent's requests go through kleis, which supplies it.\n\nEvery write must be `application/json` (`415` otherwise). Every write to a job under `/api/v1/` names the job's `version` as last read, and is a `409` if the job has changed since. A request the server fails on is a `500` whose reason goes to the server log; a method a route does not answer is a `405`. Collections answer `{\"items\": [...]}`. Instants are RFC 3339 in UTC; an absent value is `null`.\n\nRubrics live in one GitHub repository, the rubrics repository (`$DIFF_REVIEWER_RUBRICS_REPO`, `owner/name`, on the branch `$DIFF_REVIEWER_RUBRICS_BRANCH`, `main` by default), one directory per reviewed repository: `<owner>/<name>/rubric.md` (YAML front matter `fanout` and, optionally, `types`, the order of the types; its body is the default rubric), `<owner>/<name>/types/<type>.md` (front matter `description`, `fanout` and `categories`, an ordered map of category name to description; its body is the type's rubric) and `<owner>/<name>/style.md` (the style notes). A type may also use **concerns** (API 1.9.0): `<owner>/<name>/concerns/<concern>.md` (front matter `description` and `references`; its body is the concern's rubric), shared by the types that list it in their front matter's `concerns` — a list of names, or a map of each to what the type adds to it — and then one of their categories; and point to **references**, `<owner>/<name>/references/<reference>.md` (front matter `description`; its body is the text), by `references` in `rubric.md`, a type or a concern. A concern's rubric is at most 32 KiB and all of them 128 KiB together; a reference at most 32 KiB and all of them 128 KiB. A run of no fan-out is given every concern of its type in its instructions, in order, and the references beside them (`references` of `GET /api/agent/v1/…/pulls/{pr}`), whole or — with `$DIFF_REVIEWER_AGENT_REFERENCES` `on-request` — listed, each read by `GET …/pulls/{pr}/references/{reference}`; a fan-out's sub-run of a concern is given its rubric, and the references it points to. Git is the source of truth: the platform only reads it, and people change rubrics by commits and pull requests on GitHub. A head that does not parse leaves the last good commit in use, and says why (`error`). The rubric as read, its history and the diff between two commits are under `/api/v1/repos/{owner}/{name}/rubrics`; every job records the commit it was reviewed against (`rubricSha`). Every write of a job's review, by the agent, a person or (once posted) GitHub, is kept as a revision (`/api/v1/jobs/{id}/revisions`).\n\nCalibration (`/api/v1/repos/{owner}/{name}/calibration/…`) compares the agent's reviews with the reviews the repository's `trustedReviewers` wrote on its closed pull requests: an import stores each such review as a sample, a run makes one `calibration` job per sample at the sample's commit, and each job's draft is scored against its sample. A `calibration` job is queued and run like any other, but is never approved, claimed or posted.\n\nLearned review style: the agent's `examples` are inline comments the repository's trusted reviewers wrote, picked from its calibration samples — never of the pull request under review — and its instructions end with the repository's style notes, `<owner>/<name>/style.md` in the rubrics repository. A rubric proposal (`/api/v1/repos/{owner}/{name}/proposals`) is a `proposal` job of the repository, of no pull request: an agent reads the rubric and the style notes at the commit the job is pinned to, calibration's results and people's edits of the agent's drafts (`/api/agent/v1/repos/{owner}/{name}/proposals/{jobId}`), and proposes a rubric, which the platform opens as a pull request on the rubrics repository. Its status follows the pull request: merged is `accepted`, closed unmerged is `rejected`. A `proposal` job is never approved, claimed or posted.\n\nFan-out: a pull request type, or the rubric (`rubric.md`) for every review, may set `fanout`: a review under it is run as sub-runs side by side, one per category and one by the default rubric, each an orchestra task of its own that submits a partial review through the agent API naming itself `X-Diff-Reviewer-Job: <job>.<key>`; the platform merges them into the job's draft. The type must be known before anything is queued, so it is the repository's fixed `prType`. A job is `running` until merged, and shows its sub-runs (`subRuns`).\n\nIncremental re-review: a review job of a pull request whose review was posted, at a new head descending from the posted one, reviews the changes since. The job records what it follows (`previousJob`, `incrementalSince`, `incrementalCommits`); its agent is given the posted review and reads the diff since (`…/diff?since=<sha>`), every comment must be on that diff, and the draft ends with a line linking the earlier review, which a person reads and approves with it. A force-push falls back to a full review, with why in `fullReviewReason`. Per repository, `incremental` (on by default).\n\nThe inbox (`/api/v1/inbox`, API 1.5.0): every open pull request of a registered repository the operator (`$DIFF_REVIEWER_GITHUB_LOGIN`) is involved in — reviewed, assigned, asked to review, directly or through a team, or mentioned — found by GitHub's search and its lifecycle read through GraphQL, with whose move it is (`state`) and why (`reasons`). A pull request the operator reviewed is `waitingForMe` once a re-review trigger of its repository fired after their last review (`reReviewTriggers`: `mention`, `reRequest`, `newCommits`, `labelRemoved:<label>`; by default `mention` and `reRequest`), `approved` when that review approved, and `waitingOnAuthor` otherwise. A review that is only replies in threads — no body, no decision, no thread of its own — is not a review here: it answers no trigger, and the commit last reviewed stays the one before; `reRequest` fires on a request made after the last review. Drafts are shown as any other pull request, marked `draft`. A pull request's page (`/api/v1/pulls/{owner}/{name}/{number}`) has its timeline and its review threads, each the operator started with what became of it (`resolved`, `outdated`, `replied`, `open`) and what the agent last said of it; an agent re-reviewing it is shown those not resolved (`previousComments`) and reports on each in its submission.\n\nReviews without the agent (API 1.7.0): `POST /api/v1/jobs` with `\"agent\": false` opens a review of the pull request's head that is a `draft` from the first, with an empty review, `startedBy` `person`, and queues nothing; a job of that head a person started and still under way is answered instead, never the agent's. Discovery never makes such a job, or one a person ran the agent on, `stale`. Running the agent on a draft is its own action (`POST /api/v1/jobs/{id}/runs`): an **agent run**, a review job of its own naming the draft's job (`runFor`), queued and run as any other. Its review goes into the draft beside the person's — the person's comments kept, the agent's added marked `\"origin\": \"agent\"` until accepted, each with a fresh id and the run's own as `fromRun`, its summary and decision only offered, as `agentSummary`, never taken — and the run is `merged`, the draft's write a revision by `merge`. A draft holding a comment the agent proposed, or its offered summary, is not approved. At most 5 runs are started on a job in 24 hours. Notes for the agent (`/api/v1/jobs/{id}/notes`) are general or anchored to lines of the diff, for the next run started on the job (`run`) or every run of the pull request (`all`); the agent reads them in `operatorNotes`, an anchored note of another head marked `outdated` when its lines changed. Notes are never posted.\n\nPost-review actions (API 1.8.0): a repository lists what may be done on a pull request once its review is posted (`postActions`): add a label, remove one, or comment a fixed text. Approving a review picks which of them run (`postActions` on `POST /api/v1/jobs/{id}/status`, the actions as the page showed them: one changed since is a `409`); they are copied onto the job and run after its post, in the repository's order, each once, a failed one not stopping the rest. A comment is never preselected. Every move of the job but its post drops them, and a `direct` post runs none. A comment carries the job's hidden marker after its text, by which it is found again. What failed is run again with `POST /api/v1/jobs/{id}/actions`. The deployment's GitHub proxy pins the labels and texts it lets through; an action it refuses fails with its words. Only a post or that retry runs them: an action left `pending` by a crash between the post and its run waits for the retry. A stored action the server does not read — another build's, or valid under rules since tightened — is kept as it is, listed in `invalidPostActions`, and never offered, picked or run; a write of the repository's other settings keeps it, and only a new list replaces it.\n\nEvaluation (API 1.10.0, `/api/v1/repos/{owner}/{name}/eval/…`) asks what an agent review says rather than where its comments are: a curated, frozen set of `eval` calibration samples is reviewed by one commit of the rubrics repository, and a `judge` job says of each of the trusted reviewer's comments whether the review caught it. Eval reviews, judges and curators are charged to `--max-eval-jobs-per-day` (100 by default), apart from calibration. An eval review is not told which pull request it reviews (API 1.14.0): its agent names it `0` on the agent API, which the platform resolves from the job named (`X-Diff-Reviewer-Job`), an eval review of that repository; `0` naming any other job is a `404`. Its `agent show` answers `prNumber` `0`, `headRepo` `null`, and a description without its links to the pull request itself.\n\nDiscovery rules (API 1.15.0, `/api/v1/repos/{owner}/{name}/rules`): which open pull requests the platform reviews by itself. Each rule is a GitHub search the platform scopes to the repository (`repo:{owner}/{name} is:pr is:open draft:false` before the operator's query, which may name no scope and hold no operator or group), with an optional size limit (`maxLines`, `maxFiles`, read through GraphQL), a daily cap of its own (`maxJobsPerDay`) under `--max-jobs-per-day`, and `fanout`. A rule may have a **picker** (`pickN`, `criteria`, `pickEveryHours`): then a `picker` job of the repository, queued through the proposals' client and reading and submitting through the proposals' agent routes, picks at most `pickN` of its matches with a reason each, and the workers make review jobs of exactly those. Pickers are capped by `--max-picker-jobs-per-day` (4 by default), and a rule's run at most once every `pickEveryHours` from its last picker job. A review job a rule made is made `stale` when its pull request moves on, whether or not the pull request still matches the rule; a rule never retires a job it did not make. Every review job records the rule that found it (`ruleId`; `autoReview` for the repository's own unfiltered discovery, which keeps its meaning), and the jobs list and the inbox are filtered by it (`?rule=`)."
   },
   "security": [
     {
@@ -458,11 +458,21 @@
                 "proposal",
                 "judge",
                 "curation",
+                "picker",
                 "all"
               ],
               "default": "review"
             },
-            "description": "Which jobs: reviews (the default), calibration jobs, rubric proposal jobs, eval judges, eval curators, or all."
+            "description": "Which jobs: reviews (the default), calibration jobs, rubric proposal jobs, eval judges, eval curators, discovery rules' pickers, or all."
+          },
+          {
+            "name": "rule",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only the jobs a discovery rule found: a rule's id, `autoReview` (the repository's unfiltered discovery), or `none` (asked for by hand)."
           }
         ]
       },
@@ -1218,7 +1228,7 @@
           "schema": {
             "type": "string"
           },
-          "description": "The proposal job the agent's prompt named. kleis binds the request to the task's repository; the platform to this job, which must be a proposal job of that repository."
+          "description": "The proposal job the agent's prompt named. kleis binds the request to the task's repository; the platform to this job, which must be a proposal job of that repository — or an eval curator's or a discovery rule's picker (API 1.15.0), which read and submit through the same routes."
         }
       ],
       "get": {
@@ -2803,11 +2813,531 @@
         }
       }
     },
+    "/api/v1/repos/{owner}/{name}/rules": {
+      "parameters": [
+        {
+          "name": "owner",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "The repository's discovery rules, oldest first",
+        "operationId": "listRules",
+        "description": "Every rule of the repository, and whether its `autoReview` — the unfiltered rule with no picker — is on.",
+        "responses": {
+          "200": {
+            "description": "The rules.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "autoReview"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/DiscoveryRule"
+                      }
+                    },
+                    "autoReview": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "summary": "Add a discovery rule",
+        "operationId": "createRule",
+        "description": "A new rule from the body; `name` is required, every other field has its default. At most 20 a repository, no two of one name (`409`). A query that names a scope (`repo:`, `org:`, `user:`, `owner:`, negated or not), holds `OR`, `AND`, `NOT` (any case), a parenthesis, an unclosed quote, a control character or a space other than the plain one, or a qualifier the platform's scope sets or that changes the order (`is:`, `type:`, `state:`, `draft:`, `sort:`), or is longer than 200 characters or than GitHub's 256 for the whole search leave after the scope, is refused (`400`).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscoveryRuleWrite"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The rule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryRule"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/repos/{owner}/{name}/rules/{ruleId}": {
+      "parameters": [
+        {
+          "name": "owner",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "ruleId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "A discovery rule",
+        "operationId": "getRule",
+        "responses": {
+          "200": {
+            "description": "The rule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryRule"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "summary": "Change a discovery rule",
+        "operationId": "updateRule",
+        "description": "The fields the body sets; the others are kept. With `version`, refused (`409`) when the rule has changed since.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscoveryRuleWrite"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The rule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryRule"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a discovery rule",
+        "operationId": "deleteRule",
+        "description": "The jobs it made keep its id.",
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/repos/{owner}/{name}/rules/{ruleId}/preview": {
+      "parameters": [
+        {
+          "name": "owner",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "ruleId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "What a rule matches now, making nothing",
+        "operationId": "previewRule",
+        "description": "The first page of the rule's search (100, most recently updated first), each pull request with its size, whether it is within the size limit and the review job its head has; and how many review jobs a run would make (a rule without a picker) or how many a picker would pick at most (one with). Fields the body sets are tried as if saved; `{}` previews the rule as it is. Nothing is made or saved. `502` when GitHub could not be asked.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscoveryRuleWrite"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The preview.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RulePreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/repos/{owner}/{name}/rules/{ruleId}/run": {
+      "parameters": [
+        {
+          "name": "owner",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "ruleId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Run a rule now",
+        "operationId": "runRule",
+        "description": "Runs the rule at once rather than at its next turn, enabled or not. Without a picker: a review job for each new head it matches within its size limit, while its cap and `--max-jobs-per-day` allow (`note` says when one did not). With one: a picker job (`pickerJob`), refused while the rule has one under way (`409`), past `--max-picker-jobs-per-day` (`429`), or with no candidate (`409`). `502` when GitHub could not be asked. The body is `{}`.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What the run came to.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ruleId": {
+                      "type": "string"
+                    },
+                    "pickerJob": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "matched": {
+                      "type": "integer"
+                    },
+                    "fit": {
+                      "type": "integer"
+                    },
+                    "made": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Job"
+                      }
+                    },
+                    "note": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/repos/{owner}/{name}/pickers": {
+      "parameters": [
+        {
+          "name": "owner",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "The repository's picker jobs, newest first",
+        "operationId": "listPickers",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            },
+            "description": "The most items in the page."
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            },
+            "description": "How many items to skip."
+          },
+          {
+            "name": "rule",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only the pickers of this rule."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of picker jobs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/PickerJob"
+                      }
+                    },
+                    "nextOffset": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "The `offset` of the next page; null on the last."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/repos/{owner}/{name}/pickers/{jobId}": {
+      "parameters": [
+        {
+          "name": "owner",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "jobId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "A picker job",
+        "operationId": "getPicker",
+        "responses": {
+          "200": {
+            "description": "The picker job.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PickerJob"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/api/v1/inbox": {
       "get": {
         "summary": "The operator's inbox",
         "description": "Every pull request of a registered repository the operator is involved in that is open, or was merged or closed in the last 14 days, with whose move it is (none of whose is left out), and how far the sync has got with each repository. Empty, with a `note`, when `$DIFF_REVIEWER_GITHUB_LOGIN` is not set.",
         "operationId": "getInbox",
+        "parameters": [
+          {
+            "name": "rule",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only the pull requests with a review job this discovery rule found: a rule's id, or `autoReview`."
+          }
+        ],
         "responses": {
           "200": {
             "description": "The inbox.",
@@ -4844,6 +5374,484 @@
       }
     },
     "schemas": {
+      "DiscoveryRuleWrite": {
+        "type": "object",
+        "description": "A discovery rule's fields, each optional on a change.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "What the operator calls it: 1 to 100 characters, one line, unique in the repository."
+          },
+          "query": {
+            "type": "string",
+            "description": "The operator's part of the search, in GitHub's syntax, at most 200 characters; empty matches every open pull request that is not a draft."
+          },
+          "maxLines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The most changed lines (additions and deletions) a pull request may have; `null`, no limit."
+          },
+          "maxFiles": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The most changed files; `null`, no limit."
+          },
+          "maxJobsPerDay": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 10,
+            "description": "Review jobs the rule makes in 24 hours."
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "fanout": {
+            "type": "boolean",
+            "default": true,
+            "description": "Whether its reviews fan out as their rubric says; `false` runs each as one run."
+          },
+          "pickN": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 50,
+            "description": "With a picker, the most pull requests it picks a run; `null`, no picker."
+          },
+          "criteria": {
+            "type": "string",
+            "description": "What the picker picks by, the operator's words; at most 4000 characters."
+          },
+          "pickEveryHours": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 720,
+            "default": 24,
+            "description": "How many hours apart the workers make its picker at most."
+          },
+          "version": {
+            "type": "integer",
+            "description": "On a write: the version last read, refused (`409`) when the rule has changed since."
+          }
+        }
+      },
+      "DiscoveryRule": {
+        "type": "object",
+        "description": "A discovery rule (API 1.15.0): a GitHub search of the repository's open pull requests, with a size limit, a cap of its own and, optionally, a picker.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "name": {
+            "type": "string",
+            "description": "What the operator calls it: 1 to 100 characters, one line, unique in the repository."
+          },
+          "query": {
+            "type": "string",
+            "description": "The operator's part of the search, in GitHub's syntax, at most 200 characters; empty matches every open pull request that is not a draft."
+          },
+          "maxLines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The most changed lines (additions and deletions) a pull request may have; `null`, no limit."
+          },
+          "maxFiles": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The most changed files; `null`, no limit."
+          },
+          "maxJobsPerDay": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 10,
+            "description": "Review jobs the rule makes in 24 hours."
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "fanout": {
+            "type": "boolean",
+            "default": true,
+            "description": "Whether its reviews fan out as their rubric says; `false` runs each as one run."
+          },
+          "pickN": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 50,
+            "description": "With a picker, the most pull requests it picks a run; `null`, no picker."
+          },
+          "criteria": {
+            "type": "string",
+            "description": "What the picker picks by, the operator's words; at most 4000 characters."
+          },
+          "pickEveryHours": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 720,
+            "default": 24,
+            "description": "How many hours apart the workers make its picker at most."
+          },
+          "search": {
+            "type": "string",
+            "description": "The whole query searched: the platform's scope and the rule's."
+          },
+          "version": {
+            "type": "integer"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ranAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it last ran."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why its last run went wrong, or why fewer jobs were made than matched."
+          },
+          "jobsToday": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The review jobs it made in the last 24 hours."
+          }
+        }
+      },
+      "RulePreview": {
+        "type": "object",
+        "properties": {
+          "rule": {
+            "$ref": "#/components/schemas/DiscoveryRule"
+          },
+          "search": {
+            "type": "string"
+          },
+          "matched": {
+            "type": "integer"
+          },
+          "fit": {
+            "type": "integer",
+            "description": "Of them, open and ready now and within the size limit."
+          },
+          "new": {
+            "type": "integer",
+            "description": "Of those, what a run would take: for a rule without a picker, those with no review job of their head; for one with, those with no review under way."
+          },
+          "wouldMake": {
+            "type": "integer",
+            "description": "The review jobs a run would make now, within the caps; 0 for a rule with a picker."
+          },
+          "wouldPick": {
+            "type": "integer",
+            "description": "The most a picker would pick of them; 0 without one."
+          },
+          "ruleJobsToday": {
+            "type": "integer"
+          },
+          "repoJobsToday": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "number": {
+                  "type": "integer"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "author": {
+                  "type": "string"
+                },
+                "labels": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Label"
+                  }
+                },
+                "additions": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "deletions": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "changedFiles": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "createdAt": {
+                  "type": "string"
+                },
+                "updatedAt": {
+                  "type": "string"
+                },
+                "headSha": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ready": {
+                  "type": "boolean",
+                  "description": "Open and not a draft, as read just now."
+                },
+                "fits": {
+                  "type": "boolean",
+                  "description": "Within the size limit."
+                },
+                "reviewJob": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The review job of its head, if it has one."
+                }
+              }
+            }
+          }
+        }
+      },
+      "PickerCandidate": {
+        "type": "object",
+        "description": "A pull request a picker was given.",
+        "properties": {
+          "number": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "additions": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deletions": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "changedFiles": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "headSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string",
+            "description": "Its description, HTML comments taken out, cut to 1000 characters."
+          },
+          "inbox": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whose move it is in the operator's inbox, when they are in it."
+          },
+          "involvement": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PickerPick": {
+        "type": "object",
+        "properties": {
+          "number": {
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "made",
+              "exists",
+              "capped",
+              "closed",
+              "draft",
+              "ruleOff",
+              "failed",
+              null
+            ],
+            "description": "What became of it once the workers made the picks into review jobs; `null` until then. `ruleOff`: its rule was disabled or deleted after the picker was made, and nothing was made."
+          },
+          "jobId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The review job made of it, or the one its head had."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PickerJob": {
+        "type": "object",
+        "description": "A picker job (API 1.15.0): its rule, what it was given and what it picked.",
+        "properties": {
+          "jobId": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "ruleId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ruleName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "n": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "criteria": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PickerCandidate"
+            }
+          },
+          "reviewing": {
+            "description": "The review jobs under way it was told of: `{number, title, status, jobId, ruleId}`."
+          },
+          "picks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PickerPick"
+            }
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "settledAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
       "Error": {
         "type": "object",
         "required": [
@@ -5057,6 +6065,35 @@
           "labels"
         ],
         "properties": {
+          "ruleId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The discovery rule that found it (API 1.15.0): a rule's id, `autoReview` for the repository's unfiltered discovery, `null` for a job asked for by hand."
+          },
+          "pickReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a picker chose its pull request, when one did."
+          },
+          "pickerJob": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The picker job that chose it, when one did."
+          },
+          "fanoutOff": {
+            "type": "boolean",
+            "description": "Whether it is run as one run whatever its rubric says of fan-out, as its rule asks."
+          },
+          "picker": {
+            "$ref": "#/components/schemas/PickerJob",
+            "description": "On `GET /jobs/{id}` of a `picker` job: its candidates and picks."
+          },
           "id": {
             "type": "string"
           },
@@ -5240,7 +6277,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`review`: a review of a pull request, posted once approved. `calibration`: a review of a past commit, scored against a trusted reviewer's review of it and never approved, edited, claimed or posted. `proposal`: a rubric proposal of the repository (`prNumber` 0), a `draft` once the agent has submitted it; never approved, edited, claimed or posted, and moved by no person (decide its proposal instead). `judge`: an eval judge of one review of an eval run, of that sample's pull request and commit; shown the person's review, never approved, edited, claimed or posted, and only run again by a person (`pending`). `curation`: an eval curator of the repository (`prNumber` 0), a `draft` once its picks are in; moved by no person. A kind a newer build wrote is shown as it is, and never posted."
+            "description": "`review`: a review of a pull request, posted once approved. `calibration`: a review of a past commit, scored against a trusted reviewer's review of it and never approved, edited, claimed or posted. `proposal`: a rubric proposal of the repository (`prNumber` 0), a `draft` once the agent has submitted it; never approved, edited, claimed or posted, and moved by no person (decide its proposal instead). `judge`: an eval judge of one review of an eval run, of that sample's pull request and commit; shown the person's review, never approved, edited, claimed or posted, and only run again by a person (`pending`). `curation`: an eval curator of the repository (`prNumber` 0), a `draft` once its picks are in; moved by no person. `picker`: a discovery rule's picker of the repository (`prNumber` 0), a `draft` once its picks are in, `merged` once the workers made them into review jobs (as far as the caps allowed), `failed` when its run failed or its repository is no longer registered; moved by no person. A kind a newer build wrote is shown as it is, and never posted."
           },
           "sampleId": {
             "type": [

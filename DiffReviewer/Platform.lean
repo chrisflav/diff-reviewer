@@ -374,6 +374,10 @@ inductive JobKind where
       proposes a ranked, diverse set of them, which a person confirms (`DiffReviewer.Eval`). Of
       the repository, like a proposal (`prNumber` 0), and never posted. -/
   | curation
+  /-- A picker: an agent reads the open pull requests a discovery rule matched and picks the few
+      to review now, with why (`DiffReviewer.Discovery`); the platform makes their review jobs. Of
+      the repository, like a curator (`prNumber` 0), and never posted. -/
+  | picker
   deriving Repr, BEq, DecidableEq
 
 def JobKind.toString : JobKind → String
@@ -382,6 +386,7 @@ def JobKind.toString : JobKind → String
   | .proposal    => "proposal"
   | .judge       => "judge"
   | .curation    => "curation"
+  | .picker      => "picker"
 
 def JobKind.ofString? : String → Option JobKind
   | "review"      => some .review
@@ -389,6 +394,7 @@ def JobKind.ofString? : String → Option JobKind
   | "proposal"    => some .proposal
   | "judge"       => some .judge
   | "curation"    => some .curation
+  | "picker"      => some .picker
   | _             => none
 
 /-- One review job.
@@ -488,6 +494,16 @@ structure Job where
   /-- The repository the pull request's head branch is of, `owner/name` in lower case, when the
       platform has read it: a fork's, or the repository's own. -/
   headRepo : Option String := none
+  /-- The discovery rule that found the pull request (`DiffReviewer.Discovery`): a rule's id,
+      `autoReview` for the repository's unfiltered discovery, `none` for a job asked for by
+      hand. -/
+  ruleId : Option String := none
+  /-- Why a picker chose the pull request, and the picker job, when one did. -/
+  pickReason : Option String := none
+  pickerJob : Option String := none
+  /-- Whether the review is run as one run whatever its rubric says of fan-out, as the rule that
+      found it asks. -/
+  fanoutOff : Bool := false
 
 /-- The post-review actions of `j`, in the order they run. -/
 def Job.postActions (j : Job) : Array PostActions.Run := PostActions.runsOfRaw j.postActionsRaw
@@ -514,6 +530,12 @@ def Job.kind? (j : Job) : Option JobKind :=
 /-- Whether the job is a review to post: of the kind `review`. A job of any other kind — a
     calibration, or a kind a newer build wrote — is never approved, claimed or posted. -/
 def Job.isReview (j : Job) : Bool := j.kind? == some .review
+
+/-- Whether the job is of the repository rather than of a pull request (its `prNumber` is 0): a
+    rubric proposal, an eval curator or a picker, queued through the proposals' orchestra client
+    and read and submitted through the proposals' agent routes. -/
+def Job.ofRepository (j : Job) : Bool :=
+  j.kind? == some .proposal || j.kind? == some .curation || j.kind? == some .picker
 
 /-- Whether the job is an agent run of another review job, whose draft its review goes into. -/
 def Job.isRun (j : Job) : Bool := j.runFor.isSome
@@ -589,6 +611,8 @@ def Job.toJson (j : Job) : Json :=
   let previous : Json := (j.previousCommentsRaw.bind (Json.parse · |>.toOption)).getD .null
   .mkObj (known ++ incremental ++ [("labels", labels), ("previousComments", previous),
     ("runFor", optStr j.runFor), ("startedBy", optStr j.startedBy), ("headRepo", optStr j.headRepo),
+    ("ruleId", optStr j.ruleId), ("pickReason", optStr j.pickReason),
+    ("pickerJob", optStr j.pickerJob), ("fanoutOff", j.fanoutOff),
     ("postActions", .arr (j.postActions.map (·.toJson))),
     ("invalidPostActions", .arr (PostActions.invalidOf j.postActionEntries |>.map (·.toJson)))])
 
@@ -611,7 +635,8 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , rubricSha := row.rubric_sha, labelsRaw := row.labels
   , previousCommentsRaw := row.previous_comments, previousOfferedRaw := row.previous_offered
   , runFor := row.run_for, startedBy := row.started_by, postActionsRaw := row.post_actions
-  , headRepo := row.head_repo }
+  , headRepo := row.head_repo, ruleId := row.rule_id, pickReason := row.pick_reason
+  , pickerJob := row.picker_job, fanoutOff := row.fanout_off.getD false }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -632,7 +657,8 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , rubric_sha := j.rubricSha, labels := j.labelsRaw
   , previous_comments := j.previousCommentsRaw, previous_offered := j.previousOfferedRaw
   , run_for := j.runFor, started_by := j.startedBy, post_actions := j.postActionsRaw
-  , head_repo := j.headRepo }
+  , head_repo := j.headRepo, rule_id := j.ruleId, pick_reason := j.pickReason
+  , picker_job := j.pickerJob, fanout_off := if j.fanoutOff then some true else none }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -1020,18 +1046,28 @@ def jobsWithStatus (statuses : List JobStatus) : IO (Array Job) := do
   let names := statuses.map (·.toString)
   return ((← listJobs).filter (names.contains ·.statusRaw)).reverse
 
+/-- Where a review job discovery makes came from: the rule that found it, and the picker that
+    chose it and why. -/
+structure Origin where
+  ruleId     : Option String := none
+  pickReason : Option String := none
+  pickerJob  : Option String := none
+  fanoutOff  : Bool := false
+
 /-- A new job for a pull request at head `headSha`, unless a review job already exists for that
     head: one review per commit, whatever calibration jobs there are of it. The check and the
     write are one transaction, so discovery running twice over the same head makes one job.
     Answers the job made, if one was. -/
 def createJobForHead (repo : Repo) (prNumber : Nat) (headSha : String)
-    (baseSha title body : Option String) (labels : Option (Array GitHub.Label) := none) :
-    IO (Option Job) := do
+    (baseSha title body : Option String) (labels : Option (Array GitHub.Label) := none)
+    (origin : Origin := {}) : IO (Option Job) := do
   let now ← nowIso
   let job : Job :=
     { id := ← randomHex 8, owner := repo.owner, name := repo.name, prNumber
     , headSha := some headSha, baseSha, title, prBody := body
-    , labelsRaw := labels.map labelsString, createdAt := now, updatedAt := now }
+    , labelsRaw := labels.map labelsString, createdAt := now, updatedAt := now
+    , ruleId := origin.ruleId, pickReason := origin.pickReason, pickerJob := origin.pickerJob
+    , fanoutOff := origin.fanoutOff }
   Store.transact do
     let rows ← HasModel.fetch <| query% do
       let j ← from Store.JobRow

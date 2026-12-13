@@ -39,6 +39,7 @@ interface Rebased {
   conflicts: RepoConflict[];
 }
 import { PostActionsEditor } from "../components/PostActionsEditor";
+import { RulesEditor } from "../components/RulesEditor";
 import { UnsavedContext } from "../unsaved";
 import { useLoad } from "../useLoad";
 import { repoPath } from "./Calibration";
@@ -434,6 +435,8 @@ function RepoSettingsView({
         and marks one it could not check "Untested.". Turn it on only where the agent's image has
         bubblewrap, its pods may make user namespaces, and its checkout comes with a build.
       </p>
+
+      <RulesEditor owner={repo.owner} name={repo.name} onUnauthorized={onUnauthorized} />
 
       <h2 id="trusted-h">Trusted reviewers</h2>
       <p className="mute small-text">

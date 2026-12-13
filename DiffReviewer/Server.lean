@@ -624,6 +624,9 @@ private def oneJobJson (job : Job) : IO Json := do
   let checkSuggestions := (← Platform.findRepo job.owner job.name).any (·.checkSuggestions)
   let shown ← (runs.extract 0 Runs.maxRunsShown).mapM fun r => do
     return (Runs.runJson r).setObjVal! "checks" (← Checks.jobJson r checkSuggestions)
+  let j ← if job.kind? == some .picker then
+      pure (j.setObjVal! "picker" (← Discovery.pickerJson job))
+    else pure j
   return j.setObjVal! "evalRun" (job.kind? == some .judge || (← Eval.isEvalJob job))
     |>.setObjVal! "checks" (← Checks.jobJson job checkSuggestions)
     |>.setObjVal! "agentRuns" (.arr shown)
@@ -818,6 +821,9 @@ proposal it wrote, or ask for a new one" .conflict
     if job.kind? == some .curation then
       return .error s!"job {id} is an eval curator: accept or reject its picks, or ask for a \
 new one" .conflict
+    if job.kind? == some .picker then
+      return .error s!"job {id} is a picker: its picks are made into review jobs by the \
+platform; run its rule again for a new one" .conflict
     -- An eval job — a review of an eval run, or a judge — is run again against the eval cap.
     let evalReview ← Eval.isEvalJob job
     if job.kind? == some .judge || (evalReview && to == .pending) then
@@ -1196,6 +1202,90 @@ job is cancelled" .conflict
         .conflict
     return .json after.toJson
 
+/-! ## Discovery rules -/
+
+private def ruleError : Discovery.Error → Reply
+  | .notFound => .error "not found" .notFound
+  | .invalid why => .error why .badRequest
+  | .conflict why | .busy why | .empty why => .error why .conflict
+  | .capped why => .error why .tooManyRequests
+  | .failed why => .error why .badGateway
+
+/-- A rule as the API answers it, with how many review jobs it made in the last 24 hours. -/
+private def ruleJson (rule : Discovery.Rule) : IO Json := do
+  let since := isoOfEpoch ((← nowEpoch) - 86400)
+  return rule.toJson (some (← Discovery.ruleJobsSince rule.owner rule.name rule.id since))
+
+/-- `/api/v1/repos/{owner}/{name}/rules…` and `…/pickers…` of registered repository `repo`. -/
+private def rulesRoute (st : State) (repo : Repo) (rest : List String) (m : Method) (r : Req) :
+    IO Reply := do
+  let body : IO (Except Reply Json) := do
+    match parseBody r.body with
+    | .ok j => return .ok j
+    | .error e => return .error (.error e .badRequest)
+  let withRule (id : String) (k : Discovery.Rule → IO Reply) : IO Reply := do
+    match ← Discovery.findRule id with
+    | some rule =>
+      if rule.owner == repo.owner && rule.name == repo.name then k rule
+      else return .error "not found" .notFound
+    | none => return .error "not found" .notFound
+  match rest, m with
+  | ["rules"], .get =>
+    return .json (.mkObj [("items", .arr (← (← Discovery.rulesOf repo.owner repo.name).mapM
+      ruleJson)), ("autoReview", repo.autoReview)])
+  | ["rules"], .post =>
+    let j ← match ← body with
+      | .ok j => pure j
+      | .error rep => return rep
+    match ← Discovery.createRule repo j with
+    | .ok rule => return .json (← ruleJson rule) .created
+    | .error e => return ruleError e
+  | ["rules", id], .get => withRule id fun rule => return .json (← ruleJson rule)
+  | ["rules", id], .put =>
+    let j ← match ← body with
+      | .ok j => pure j
+      | .error rep => return rep
+    match ← Discovery.updateRule repo.owner repo.name id j with
+    | .ok rule => return .json (← ruleJson rule)
+    | .error e => return ruleError e
+  | ["rules", id], .delete =>
+    if ← Discovery.deleteRule repo.owner repo.name id then return .noContent
+    return .error "not found" .notFound
+  | ["rules", id, "preview"], .post =>
+    let j ← match ← body with
+      | .ok j => pure j
+      | .error rep => return rep
+    withRule id fun rule => do
+      -- What the page holds and has not saved yet, tried as it would be saved.
+      let rule ← match rule.update j with
+        | .ok r => pure r
+        | .error e => return .error e .badRequest
+      match ← Workers.previewRule st.services repo rule with
+      | .ok p => return .json p
+      | .error why => return .error why .badGateway
+  | ["rules", id, "run"], .post =>
+    withRule id fun rule => do
+      match ← Workers.runRuleNow st.services repo rule with
+      | .ok j => return .json j
+      | .error e => return ruleError e
+  | ["pickers"], .get =>
+    let jobs ← Discovery.pickerJobs repo.owner repo.name
+    let jobs ← match queryParam r.query "rule" with
+      | none => pure jobs
+      | some rule => jobs.filterM fun j => return (← Discovery.ruleOfPicker j) == some rule
+    page r.query (← jobs.mapM Discovery.pickerJson)
+  | ["pickers", jobId], .get =>
+    match ← Platform.findJob jobId with
+    | some job =>
+      if job.kind? == some .picker && job.owner == repo.owner && job.name == repo.name then
+        return .json (← Discovery.pickerJson job)
+      return .error "not found" .notFound
+    | none => return .error "not found" .notFound
+  | ["rules"], _ | ["rules", _], _ | ["rules", _, "preview"], _ | ["rules", _, "run"], _
+  | ["pickers"], _ | ["pickers", _], _ =>
+    return .error "method not allowed" .methodNotAllowed
+  | _, _ => return .error "not found" .notFound
+
 /-! ## The inbox -/
 
 /-- The operator's login, in lower case: whose reviews the inbox follows. -/
@@ -1212,7 +1302,7 @@ private def jobsOf (jobs : Array Job) (t : Inbox.Tracked) : Array Job :=
     in that is open, or was merged or closed in the last `Inbox.recentDays` days, as a row
     (`Inbox.rowJson`), with how far the sync has got with each repository. Without
     `DIFF_REVIEWER_GITHUB_LOGIN` it is empty, and says why. -/
-private def inboxReply (st : State) : IO Reply := do
+private def inboxReply (st : State) (rule : Option String := none) : IO Reply := do
   let some me := operator st
     | return .json (.mkObj [("login", .null), ("items", .arr #[]), ("repos", .arr #[]),
         ("note", "DIFF_REVIEWER_GITHUB_LOGIN is not set: the inbox has nobody's reviews to \
@@ -1229,6 +1319,9 @@ follow")])
       let state := (Inbox.status me sync.teams repo.reReviewTriggers t).state
       if state == "none" then continue
       if t.state != "open" && !t.closedAt.any (· ≥ cutoff) then continue
+      -- Of one discovery rule's: a review job of the pull request that rule found.
+      if let some id := rule then
+        unless (jobsOf jobs t).any (·.ruleId == some id) do continue
       items := items.push (Inbox.rowJson me sync.teams repo.reReviewTriggers (jobsOf jobs t) t)
   return .json (.mkObj [("login", me), ("items", .arr items), ("repos", .arr repos)])
 
@@ -1531,6 +1624,12 @@ def apiRoutes : Array (String × Array String) :=
     ("repos/{owner}/{name}/eval/runs",                #["get", "post"]),
     ("repos/{owner}/{name}/eval/runs/{id}",           #["get"]),
     ("repos/{owner}/{name}/eval/compare",             #["get"]),
+    ("repos/{owner}/{name}/rules",                    #["get", "post"]),
+    ("repos/{owner}/{name}/rules/{ruleId}",           #["get", "put", "delete"]),
+    ("repos/{owner}/{name}/rules/{ruleId}/preview",   #["post"]),
+    ("repos/{owner}/{name}/rules/{ruleId}/run",       #["post"]),
+    ("repos/{owner}/{name}/pickers",                  #["get"]),
+    ("repos/{owner}/{name}/pickers/{jobId}",          #["get"]),
     ("inbox",                                     #["get"]),
     ("pulls/{owner}/{name}/{number}",             #["get"]),
     ("pulls/{owner}/{name}/{number}/changes",     #["get"]),
@@ -1555,12 +1654,19 @@ private def apiRoute (st : State) (r : Req) (segs : List String) : IO Reply := d
       | some "proposal" => pure fun (j : Job) => j.kind? == some .proposal
       | some "judge" => pure fun (j : Job) => j.kind? == some .judge
       | some "curation" => pure fun (j : Job) => j.kind? == some .curation
+      | some "picker" => pure fun (j : Job) => j.kind? == some .picker
       | some "all" => pure fun (_ : Job) => true
       | some k =>
-        return .error s!"'kind' must be review, calibration, proposal, judge, curation or all, \
-not '{k}'" .badRequest
+        return .error s!"'kind' must be review, calibration, proposal, judge, curation, picker or \
+all, not '{k}'" .badRequest
+    -- The discovery rule that found it: a rule's id, `autoReview`, or `none` for a job asked for
+    -- by hand.
+    let ofRule : Job → Bool := match queryParam r.query "rule" with
+      | none => fun _ => true
+      | some "none" => fun j => j.ruleId.isNone
+      | some id => fun j => j.ruleId == some id
     let all ← Platform.listJobs
-    let jobs := all.filter keep
+    let jobs := all.filter fun j => keep j && ofRule j
     let subs ← Fanout.currentByJob jobs
     -- Each job's runs, from the list already read: newest first, as it is.
     let runsOf (j : Job) : Array Job := all.filter (·.runFor == some j.id)
@@ -1695,7 +1801,11 @@ import is cancelled"), ("import", i.toJson)]) .conflict
     return .error "method not allowed" .methodNotAllowed
   | "repos" :: owner :: name :: "eval" :: rest, m =>
     withRepo owner name fun repo => evalRoute st repo rest m r
-  | ["inbox"], .get => inboxReply st
+  | "repos" :: owner :: name :: "rules" :: rest, m =>
+    withRepo owner name fun repo => rulesRoute st repo ("rules" :: rest) m r
+  | "repos" :: owner :: name :: "pickers" :: rest, m =>
+    withRepo owner name fun repo => rulesRoute st repo ("pickers" :: rest) m r
+  | ["inbox"], .get => inboxReply st (queryParam r.query "rule")
   | ["pulls", owner, name, number], .get => pullReply st owner name number
   | ["pulls", owner, name, number, "changes"], .get => changesReply st owner name number
   | ["pulls", owner, name, number, "refresh"], .post => refreshReply st owner name number
@@ -2123,7 +2233,7 @@ private def activeProposal (owner name id : String) (live := true) :
     .notFound
   let some repo ← Platform.findRepo owner name | return .error notRun
   let some job ← Platform.findJob id | return .error notRun
-  unless (job.kind? == some .proposal || job.kind? == some .curation) && job.owner == owner &&
+  unless job.ofRepository && job.owner == owner &&
       job.name == name && (!live || job.status? == some .queued || job.status? == some .running) do
     return .error notRun
   return .ok (repo, job)
@@ -2137,6 +2247,8 @@ private def agentProposalShow (st : State) (repo : Repo) (job : Job) : IO Reply 
     with
     | .ok j => pure j
     | .error _ => return .error "not found" .notFound
+  if job.kind? == some .picker then
+    return .json (← Discovery.pickerShowJson repo job)
   if job.kind? == some .curation then
     let doc := match ← Rubrics.ofJob st.services.rubricsAt job with
       | .ok r => r.rubric
@@ -2153,6 +2265,15 @@ private def agentProposalSubmit (st : State) (repo : Repo) (job : Job) (body : S
   let j ← match parseBody body with
     | .ok j => pure j
     | .error e => return .error e .badRequest
+  -- A picker's picks, through the proposals' routes as a curator's: `{"rubric": {},
+  -- "rationale", "picks"}`, made into review jobs by the workers.
+  if job.kind? == some .picker then
+    return match ← Discovery.submitPicks job j with
+      | .ok picks => .json (.mkObj [("jobId", job.id), ("status", "draft"),
+          ("picks", picks.size),
+          ("message", s!"Accepted ({picks.size} pick(s) of job {job.id}): the platform makes a \
+review job of each, within its daily caps.")])
+      | .error e => ruleError e
   -- An eval curator's picks, through the proposals' routes: `{"rubric": {}, "rationale",
   -- "picks"}`, the `rubric` only there for the command's check.
   if job.kind? == some .curation then
