@@ -142,16 +142,21 @@ structure JobContext where
   pr : String
   job : Option String
   headRepo : Option String := none
+  /-- The commit the pull request is based on, as `agent show` named it: what `agent fetch-build`
+      takes the pull request's changes from. -/
+  baseSha : Option String := none
   deriving Repr, BEq
 
 def JobContext.toJson (c : JobContext) : Json :=
   .mkObj [("slug", c.slug), ("pr", c.pr), ("job", (c.job.map Json.str).getD .null),
-          ("headRepo", (c.headRepo.map Json.str).getD .null)]
+          ("headRepo", (c.headRepo.map Json.str).getD .null),
+          ("baseSha", (c.baseSha.map Json.str).getD .null)]
 
 def JobContext.ofJson (j : Json) : Except String JobContext := do
   return { slug := ← j.getObjValAs? String "slug", pr := ← j.getObjValAs? String "pr"
            job := (j.getObjValAs? String "job").toOption
-           headRepo := (j.getObjValAs? String "headRepo").toOption }
+           headRepo := (j.getObjValAs? String "headRepo").toOption
+           baseSha := (j.getObjValAs? String "baseSha").toOption }
 
 /-- Where `agent show` keeps the job it showed, in `home`. -/
 def jobContextPath (home : System.FilePath) : System.FilePath :=
@@ -225,11 +230,12 @@ def showPull (slug pr : String) (job : Option String := none) : IO UInt32 :=
     -- Which job this is, for the reports of `fetch-build` and `try-suggestion`: never in the way.
     try
       let some home ← IO.getEnv "HOME" | return
-      let headRepo := (Json.parse r.body).toOption.bind
-        (·.getObjValAs? String "headRepo" |>.toOption)
+      let shown := (Json.parse r.body).toOption
+      let headRepo := shown.bind (·.getObjValAs? String "headRepo" |>.toOption)
+      let baseSha := shown.bind (·.getObjValAs? String "baseSha" |>.toOption)
       let p := jobContextPath home
       if let some d := p.parent then IO.FS.createDirAll d
-      IO.FS.writeFile p ({ slug, pr, job, headRepo } : JobContext).toJson.compress
+      IO.FS.writeFile p ({ slug, pr, job, headRepo, baseSha } : JobContext).toJson.compress
     catch _ => pure ())
 
 /-- Print the diff under review; with `since`, an incremental re-review's diff of the changes since

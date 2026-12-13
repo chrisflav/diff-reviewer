@@ -53,12 +53,15 @@ def Kind.ofString? : String → Option Kind
     `--repo` that is no `owner/name`, a `.lake` that links out); `no-sandbox` (no `bwrap`, or the
     sandbox did not start); `toolchain` (the pinned toolchain is refused, or elan could not install
     it); `dns` and `network` (the cache tool failed, and the probe before it found a host that does
-    not resolve, or cannot be reached); `timeout`; `cache-get-failed` (it failed otherwise); and
-    `no-oleans` (it succeeded, but left no object file of the project's own). The platform keeps
+    not resolve, or cannot be reached); `timeout`; `cache-get-failed` (it failed otherwise);
+    `no-oleans` (it succeeded, but left no object file of the project's own); and `no-build` (it
+    succeeded, but the build serves nothing of the pull request: it lacks what the changed files
+    import, or is too thin to be the project's — the pull request's CI made no build of its
+    head). The platform keeps
     any class of this shape, so that a newer command's is kept by an older platform too. -/
 def errorClasses : List String :=
   ["ok", "setup", "no-sandbox", "toolchain", "dns", "network", "timeout", "cache-get-failed",
-   "no-oleans"]
+   "no-oleans", "no-build"]
 
 /-- Whether `c` has the shape of an error class: 1 to 32 of `a-z` and `-`. -/
 def classOk (c : String) : Bool :=

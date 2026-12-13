@@ -715,6 +715,13 @@ it as a question, never as a blocker")
     ++ check (says onShown "on every code suggestion") "every one"
     ++ check (says onShown "says \"Untested.\" only when its `try-suggestion` exited 2, or when\n  \
 `fetch-build` failed; never otherwise.") "and \"Untested.\" only for what could not be checked"
+    ++ check (says onShown "When `fetch-build` says the pull request's CI produced no usable \
+build of its head, say so in\n  one sentence of the review's summary (`body`), not in an inline \
+comment") "no build of the head: one sentence of the summary"
+    ++ check (says onShown "merging master (or rebasing) and letting CI run would give one. Give\n  \
+the reason `fetch-build` quoted from the cache tool, when it quoted one; give none of your own.")
+      "merging master, and the reason only when known"
+    ++ check (!says offShown "merging master") "off, nothing of it"
     ++ check (says onShown "with the Bash tool's timeout at its\n  maximum (600000 ms)")
       "each check under it"
     ++ check (says onShown "run `diff-reviewer agent cleanup` in the checkout\n  as your last step")
