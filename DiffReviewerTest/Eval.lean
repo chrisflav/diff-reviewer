@@ -601,6 +601,163 @@ def aFanoutUsesItsReservationOnce : Test := withTempDb do
   return checkEq first 5 "the first fan-out of 4: 1 reserved, 3 more, and the judge's 1"
     ++ checkEq again 9 "a second fan-out of 4, nothing left reserved: 4 more"
 
+/-- What an eval review's job says of its pull request: a title of its own and a description
+    that names the pull request, #13, eight ways — and four others. -/
+private def ownTitle : String := "Generalise the widget lemma"
+
+private def ownBody : String :=
+  "Generalises it.<!-- a comment -->\n\nSee https://github.com/Acme/Widgets/pull/13/files#diff-1, \
+[the PR](http://github.com/acme/widgets/pulls/13), acme/widgets#13 and #13; \
+https://github.com/acme/widgets/issues/13. https://api.github.com/repos/acme/widgets/pulls/13, \
+PR#13 and GH-13. Not #130, acme/widgets#12, PR#130, GH-131 or \
+https://github.com/acme/widgets/pull/131."
+
+private def ownBodyShown : String :=
+  "Generalises it.\n\nSee (this pull request), [the PR]((this pull request)), (this pull request) \
+and (this pull request); \
+(this pull request). (this pull request), (this pull request) \
+and (this pull request). Not #130, acme/widgets#12, PR#130, GH-131 or \
+https://github.com/acme/widgets/pull/131."
+
+/-- A frozen run of #13's sample whose review job has `ownTitle` and `ownBody`, queued: answers
+    the review job's id. -/
+private def hiddenRun (st : State) (svc : Workers.Services) (sid : String) : IO String := do
+  let made ← frozenRun st sid
+  let reviewId := (str (resultOf made) ["reviewJob", "id"]).getD ""
+  let _ ← Platform.updateJob reviewId fun j =>
+    return { j with title := some ownTitle, prBody := some ownBody }
+  Workers.queuePending svc
+  return reviewId
+
+/-- An eval review is never told which pull request it reviews: its task, prompt and goal name it
+    `0` (`Workers.hiddenPr`), and so does `agent show`, whose title and description say nothing
+    of which it is; the agent's requests about `0` are resolved to the job's pull request, and
+    to nothing else's. The prompt and the instructions say not to look for the pull request's
+    reviews, as a calibration job's do; a judge still names its pull request. -/
+def anEvalReviewIsToldNoNumber : Test := withTempDb do
+  let (_, orch, _, st, sid) ← setup
+  let svc := st.services
+  let reviewId ← hiddenRun st svc sid
+  let some q := (← orch.queued.get)[0]? | return #["nothing was queued"]
+  let has (s t : String) := (s.splitOn t).length > 1
+  let leaks (s : String) : List String :=
+    ["#13", "/13", " 13 ", " 13`", "pull/13", "widgets 13"].filter (has s)
+  let shown ← route st (named (agentReq .get "" (pr := 0)) reviewId)
+  let shownText := String.fromUTF8! shown.body
+  let sj := bodyJson shown
+  let diff ← route st (named (agentReq .get "/diff" (pr := 0)) reviewId)
+  -- The withheld number names this job's pull request, of this repository, and nothing else.
+  let elsewhere ← route st
+    { named (agentReq .get "" (pr := 0)) reviewId with
+      path := "/api/agent/v1/repos/acme/gadgets/pulls/0" }
+  let unnamed ← route st (agentReq .get "" (pr := 0))
+  let nobody ← route st (named (agentReq .get "" (pr := 0)) "nope")
+  let wrongPull ← route st (named (agentReq .get "" (pr := 12)) reviewId)
+  -- The real number is still taken, for a task queued before numbers were withheld.
+  let real ← route st (named (agentReq .get "" (pr := 13)) reviewId)
+  let submitted ← route st
+    (named (agentReq .post "/review" (submission jobHead evalReview) (pr := 0)) reviewId)
+  let _ ← Eval.judgeStep 100 (fun _ => pure ())
+  Workers.queuePending svc
+  let judgeQ := (← orch.queued.get)[1]?
+  let some judge := (← Platform.jobsOfPull "acme" "widgets" 13).find? (·.kind? == some .judge)
+    | return #["no judge job"]
+  let judgeAsZero ← route st (named (agentReq .get "" (pr := 0)) judge.id)
+  let judgeShown ← route st (named (agentReq .get "" (pr := 13)) judge.id)
+  let instructions := (str sj ["instructions"]).getD ""
+  return checkEq q.issueNumber (some 0) "the task names pull request 0"
+    ++ checkEq (leaks q.prompt) [] "the prompt names no #13"
+    ++ check (has q.prompt "Its number is withheld") "and says it is withheld"
+    ++ check (has q.prompt s!"`diff-reviewer agent show acme/widgets 0 --job {reviewId}`" &&
+        has q.prompt s!"`diff-reviewer agent diff acme/widgets 0 --job {reviewId}`" &&
+        has q.prompt s!"`diff-reviewer agent submit acme/widgets 0 <file> --job {reviewId}`")
+      "every command names 0"
+    ++ checkEq (leaks q.goal) [] "the goal names no #13"
+    ++ check (has q.goal "acme/widgets 0`") "the goal names 0"
+    ++ check (has q.prompt Workers.noLookingRule) "the prompt says not to look"
+    ++ checkEq q.checkout
+      (some { commit := jobHead, fetchRef := some "refs/pull/13/head", isolate := true })
+      "orchestra fetches the commit by its pull request, into an isolated checkout with no refs"
+    ++ checkStatus shown 200 "agent show of 0"
+    ++ checkEq (num sj ["prNumber"]) (some 0) "names 0"
+    ++ checkEq (str sj ["jobId"]) (some reviewId) "of the job"
+    ++ checkEq (str sj ["title"]) (some ownTitle) "the title, kept"
+    ++ check (sj.getObjValD "headRepo" matches .null) "no head repository"
+    ++ checkEq (str sj ["body"]) (some ownBodyShown) "the description, without its own links"
+    ++ checkEq (leaks ((shownText.replace "#130" "").replace "pull/131" "")) []
+      "nothing of agent show names #13, but the description's other pull requests"
+    ++ check (has instructions Workers.noLookingRule) "its instructions say not to look"
+    ++ checkStatus diff 200 "the diff of 0"
+    ++ check ((String.fromUTF8! diff.body).startsWith "diff --git") "its text"
+    ++ checkStatus elsewhere 404 "0 of another repository"
+    ++ checkStatus unnamed 400 "0 with no job named"
+    ++ checkStatus nobody 404 "0 naming no job"
+    ++ checkStatus wrongPull 404 "the job under another pull request"
+    ++ checkStatus real 200 "the job under its own"
+    ++ checkStatus submitted 200 "a submission to 0"
+    ++ checkEq (field submitted "status") (some "draft") "the review is in"
+    ++ checkStatus judgeAsZero 404 "a judge is no eval review: 0 is not it"
+    ++ checkStatus judgeShown 200 "a judge names its pull request"
+    ++ checkEq (judgeQ.map (·.issueNumber)) (some (some 13)) "and is queued with it"
+
+/-- An eval review that fans out is told no more by its sub-runs: each is queued naming
+    pull request `0`, reads it as `0` under its own name, and is told not to look. -/
+def anEvalSubRunIsToldNoNumber : Test := withTempDb do
+  let (_, orch, svc, _, sid) ← setup
+  let svc ← DiffReviewerTest.FakeGit.withGit svc
+  let st ← State.new cfg svc
+  let _ ← DiffReviewerTest.FakeGit.commitRubric "acme" "widgets"
+    "{\"fanout\": true, \"prTypes\": [{\"name\": \"feature\", \"categories\": [\
+{\"name\": \"naming\"}, {\"name\": \"docs\"}]}]}"
+  let reviewId ← hiddenRun st svc sid
+  let queued ← orch.queued.get
+  let has (s t : String) := (s.splitOn t).length > 1
+  let shown ← route st (named (agentReq .get "" (pr := 0)) s!"{reviewId}.naming")
+  let sj := bodyJson shown
+  let whole ← route st (named (agentReq .get "" (pr := 0)) reviewId)
+  return checkEq (queued.map (·.externalId)) #[s!"{reviewId}.default", s!"{reviewId}.naming",
+      s!"{reviewId}.docs"] "its sub-runs, queued"
+    ++ checkEq (queued.map (·.issueNumber)) #[some 0, some 0, some 0] "each naming pull request 0"
+    ++ check (queued.all fun q => has q.prompt "Its number is withheld" &&
+        has q.prompt s!"agent show acme/widgets 0 --job {reviewId}." &&
+        !has q.prompt "#13" && !has q.prompt "widgets 13" && has q.goal "acme/widgets 0`")
+      "each prompt and goal name 0 alone"
+    ++ check (queued.all (has ·.prompt Workers.noLookingRule)) "each is told not to look"
+    ++ checkStatus shown 200 "a sub-run reads 0"
+    ++ checkEq (num sj ["prNumber"]) (some 0) "as 0"
+    ++ checkEq (str sj ["body"]) (some ownBodyShown) "without the description's own links"
+    ++ check (has ((str sj ["instructions"]).getD "") Workers.noLookingRule)
+      "its instructions say not to look"
+    ++ checkStatus whole 409 "the job itself is run by its sub-runs"
+
+/-- The agent CLI as the image carries it (0.2.0's requests: `<owner/name> <pr>`, the job in
+    `X-Diff-Reviewer-Job`), against a real server on loopback: an eval review's agent reads, reads
+    the diff of and submits pull request `0`. -/
+def theAgentCliReviewsZero : Test := withTempDb do
+  let (_, _, _, st, sid) ← setup
+  let svc := st.services
+  let reviewId ← hiddenRun st svc sid
+  let (port, stop) ← Server.serve { cfg with port := 0 } svc
+  try
+    let agent : Agent.Config := { url := s!"http://127.0.0.1:{port}", token := agentToken }
+    let shown ← Agent.request agent "GET" "acme/widgets" "0" "" (job := some reviewId)
+    let diff ← Agent.request agent "GET" "acme/widgets" "0" "/diff" (job := some reviewId)
+    let submitted ← Agent.request agent "POST" "acme/widgets" "0" "/review"
+      (some (submission jobHead evalReview)) (job := some reviewId)
+    let status (r : Except String Http.Response) := match r with
+      | .ok r => r.status
+      | .error _ => 0
+    let prOf (r : Except String Http.Response) : Option Nat := match r with
+      | .ok r => (Json.parse r.body).toOption.bind (num · ["prNumber"])
+      | .error _ => none
+    let some job ← Platform.findJob reviewId | return #["the review job is gone"]
+    return checkEq (status shown) 200 "show 0"
+      ++ checkEq (prOf shown) (some 0) "it names 0"
+      ++ checkEq (status diff) 200 "diff 0"
+      ++ checkEq (status submitted) 200 "submit 0"
+      ++ checkEq job.statusRaw "draft" "the review is in"
+  finally stop
+
 /-- Two runs are compared over one version: runs of two versions are refused unless forced. -/
 def compareKeepsToOneVersion : Test := withTempDb do
   let (_, _, _, st, sa) ← setup (two := true)
@@ -634,6 +791,9 @@ def all : List (String × Test) :=
    ("anItemIsInTheSetOnce", anItemIsInTheSetOnce),
    ("aRunReservesAllOfItself", aRunReservesAllOfItself),
    ("compareKeepsToOneVersion", compareKeepsToOneVersion),
-   ("aFanoutUsesItsReservationOnce", aFanoutUsesItsReservationOnce)]
+   ("aFanoutUsesItsReservationOnce", aFanoutUsesItsReservationOnce),
+   ("anEvalReviewIsToldNoNumber", anEvalReviewIsToldNoNumber),
+   ("anEvalSubRunIsToldNoNumber", anEvalSubRunIsToldNoNumber),
+   ("theAgentCliReviewsZero", theAgentCliReviewsZero)]
 
 end DiffReviewerTest.Eval

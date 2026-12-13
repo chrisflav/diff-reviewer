@@ -452,7 +452,8 @@ with `diff_reviewer_token` in orchestra's `secrets.json` and the same value in t
 `DIFF_REVIEWER_ORCHESTRA_TOKEN_FILE`. `queue_policy.repos` must list every repository registered
 on the platform: orchestra refuses (`400`) a repository it does not list, and the job stays
 `pending` with that reason in its `error`. Each request names the prompt, a goal, the upstream,
-the pull request (`issue_number`) and the job id as `external_id` — `<id>.2`, `<id>.3`, … for a
+the pull request (`issue_number`; `0` for an eval review, whose number is
+[withheld](#contamination)) and the job id as `external_id` — `<id>.2`, `<id>.3`, … for a
 retry, since orchestra answers an `external_id` it has seen with the entry it already made; a
 [fan-out](#fan-out)'s sub-runs are `<id>.<key>` (`<id>.<key>.2` run again). When a
 pull request moves on, the platform cancels the runs of its older heads
@@ -576,8 +577,10 @@ The platform holds no real credential of GitHub, and agents hold none of the pla
   (`Authorization: Bearer`) into an agent's requests to `/api/agent/v1/` and nothing else, and
   its `reviewer` spec allows them only for the task's own repository and pull request
   (`task_upstream`, `task_issue`). GitHub is read-only to the agent, so an agent can never post
-  anything itself. The extension's setup writes `~/.config/diff-reviewer/agent.json` with the
-  platform's URL and the placeholder token `kleis`, which kleis strips and replaces.
+  anything itself. An eval review's task is queued with `issue_number` `0` and its agent asks about
+  pull request `0` ([withheld](#contamination)), so the binding holds unchanged: `0` against `0`.
+  The extension's setup writes `~/.config/diff-reviewer/agent.json` with the platform's URL and
+  the placeholder token `kleis`, which kleis strips and replaces.
 - **References on request.** `GET /api/agent/v1/repos/{o}/{n}/pulls/{pr}/references/{name}`,
   which `agent reference` asks, is a review route like `…/diff`: the extension must map it to an
   operation (`read_reference`) that the `reviewer` spec allows for the task's repository and pull
@@ -1249,7 +1252,8 @@ without fan-out: within one day of the default cap.
 many runs as the rubric fans it out to, and a judge of each — beside what is left of the day's
 cap. `POST …/eval/runs` (`{"version", "rubricSha", "label"}`) reviews every sample of the version
 with the rubric at `rubricSha`, or the one in use, as a `calibration` job of its own run: the same
-prompt, checkout isolated at the commit, narrowing and fan-out as calibration, scored by place as
+prompt — but for the pull request's number, which it [withholds](#contamination) — checkout
+isolated at the commit, narrowing and fan-out as calibration, scored by place as
 calibration scores (kept beside the judge's verdicts, `byPlace`), never posted. Every review, every
 sub-run and every judge is charged to `--max-eval-jobs-per-day`, a cap apart from calibration's,
 all of it when the run is made: a run is refused (`429`) unless the whole of it fits, and two runs
@@ -1303,6 +1307,27 @@ Only the prompt stops it. What this repository does about it:
   person's words from the code's, and the sample says so (`leakUnknown`) instead of passing as
   clean. `?suspect=exclude` leaves both out: the flagged samples and those not checked, of the
   aggregates and of a comparison's flips.
+- **The pull request's number is withheld from an eval review.** Its task, prompt, goal and
+  commands name pull request `0` (`issue_number` `0` too, so that kleis's `reviewer` spec binds
+  `pull(0)` to `task_issue(0)`), and `agent show` answers `"prNumber": 0` and `"headRepo": null`
+  (the fork's name), with the title as it is
+  and the description without its links to the pull request itself (its URLs as a pull request
+  and as an issue, on GitHub and in its API, `owner/name#n`, `PR#n`, `GH-n`, `#n`). The platform
+  resolves `0` to the pull request of the job the request names (`X-Diff-Reviewer-Job`), which must
+  be an active eval review of that repository; `0` naming any other job, or none, is a `404`. As
+  every eval review's task is `0`, kleis keeps its agent to its repository's eval reviews, no
+  longer to its own pull request's: naming another takes that job's id, which is random and never
+  shown to another agent. The agent CLI already in the image (0.2.0) takes `0` as it takes
+  any number. Its checkout is fetched by `refs/pull/<n>/head`, which orchestra does not show the
+  agent: the isolated checkout keeps no ref, no reflog and no `FETCH_HEAD`. What still says which
+  pull request it is: the title, which an agent can search for, and the head commit, which GitHub
+  resolves to its pull request (`GET /repos/{o}/{n}/commits/{sha}/pulls`) — the agent needs the
+  commit to read the code and submits it as `headSha` — and, for a sample not isolated
+  (`isolated: false`), the default branch it runs on, whose merge commit names the pull request.
+- **The prompt says not to look.** Every calibration job's prompt, an eval review's too, and its
+  `agent show` instructions say not to look for existing reviews, comments or discussion of the
+  pull request, on GitHub or anywhere else, nor to try to find out which pull request it is, and to
+  review from what the platform gives. A review's prompt does not; it needs its pull request.
 - **The judge is the only job shown a person's review**, and is never live beside a job that
   reviews its pull request: it is made only once no review or calibration job of that pull request
   is being run, waits when one starts, and a calibration or eval run of a sample whose pull request
@@ -1815,8 +1840,10 @@ counting a partial half overall and by category and severity, flips between two 
 leak check; the curator queued through the proposals' client, narrowed, reading its candidates and
 submitting picks once, a person accepting and rejecting, a sample in the set once, versions frozen;
 a run reviewed as calibration, judged once its review is in through the same agent routes,
-narrowed and isolated, its recall and scores by place, nothing posted; the eval cap; and a judge
-never live beside a review of its pull request nor named to one — and that
+narrowed and isolated, its recall and scores by place, nothing posted; the eval cap; a judge
+never live beside a review of its pull request nor named to one; and an eval review, its sub-runs
+and the agent CLI naming pull request `0`, never told its number nor its description's links to
+itself, `0` naming nothing but an eval review — and that
 `docs/openapi.json`
 documents exactly the routes the server answers. Nothing in it reaches the network.
 

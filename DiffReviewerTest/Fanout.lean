@@ -422,6 +422,9 @@ def calibrationFansOut : Test := withTempDb do
     ++ checkEq (queued.map (·.kleisNarrow)) (#[0, 1, 2].map fun _ => Workers.calibrationNarrowing)
       "each narrowed"
     ++ check (queued.all (has ·.prompt "never posted")) "each told it is never posted"
+    ++ check (queued.all fun q => has q.prompt Workers.noLookingRule &&
+        has q.prompt "Review pull request #13 of acme/widgets")
+      "and not to look for the pull request's reviews, which it names: no eval review"
     ++ checkEq job.statusRaw "draft" "merged"
     ++ checkEq (← f.gh.posted.get).size 0 "nothing posted"
     ++ checkEq (ratio ["score", "precision"]) (some "0.5") "scored on the merged draft: precision"

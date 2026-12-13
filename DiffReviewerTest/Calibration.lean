@@ -581,6 +581,9 @@ def calibrationJobsAreNeverPosted : Test := withTempDb do
   let listed ← route st (req .get "/api/v1/jobs")
   let listedCal ← route st { req .get "/api/v1/jobs" with query := "kind=calibration" }
   let reviewPrompt := Workers.prompt { job with kindRaw := none }
+  let asZero ← route st { agentReq .get "" (pr := 0) with
+    header := fun k => if k == "x-diff-reviewer-job" then some jobId else
+      (agentReq .get "" (pr := 0)).header k }
   return checkStatus made 201 "the run"
     ++ checkEq (queued.map (·.issueNumber)) #[some 13] "queued, though the pull request is closed"
     ++ checkEq (queued.map (·.kleisNarrow)) #[["services: diff-reviewer"]]
@@ -604,6 +607,14 @@ def calibrationJobsAreNeverPosted : Test := withTempDb do
     ++ check (has "never posted" && !has "posted, once accepted") "and is told it is not posted"
     ++ check ((reviewPrompt.splitOn "posted, once accepted").length > 1)
       "while a review's prompt says it is"
+    ++ check (has Workers.noLookingRule && has "Review pull request #13 of acme/widgets" &&
+        has s!"agent show acme/widgets 13 --job {jobId}")
+      "the prompt says not to look for the pull request's reviews, and names it: no eval review"
+    ++ check ((reviewPrompt.splitOn Workers.noLookingRule).length == 1)
+      "a review's prompt does not"
+    ++ check ((shownText.splitOn "# What you review from").length > 1)
+      "and its instructions say it too"
+    ++ checkStatus asZero 404 "the withheld number names no job but an eval review"
     ++ check (human.all fun t => (prompt.splitOn t).length == 1)
       "the prompt says nothing of alice's"
     ++ checkStatus shown 200 "the agent's read"
