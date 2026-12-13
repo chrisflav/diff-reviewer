@@ -895,6 +895,83 @@ export interface InboxRepo {
   reReviewTriggers: string[];
 }
 
+/** A reviewer's place in a window (API 1.19.0): ties share a rank, and the next is skipped. */
+export interface StatsEntry {
+  rank: number;
+  login: string;
+  reviews: number;
+  pulls: number;
+  /** Of everybody's reviews, 0 to 1; null when there were none. */
+  reviewShare: number | null;
+  /** Of the pull requests anyone reviewed, 0 to 1: these do not add up to 1. */
+  pullShare: number | null;
+}
+
+/** The reviewers ranked: the first ten, and the operator wherever they are. */
+export interface StatsBoard {
+  top: StatsEntry[];
+  me: StatsEntry | null;
+}
+
+export type StatsWindowId = "today" | "7d" | "30d" | "365d";
+
+/** One window: whole days in UTC, today the last of them. */
+export interface StatsWindow {
+  id: StatsWindowId;
+  days: number;
+  since: string;
+  mine: { reviews: number; pulls: number };
+  total: { reviews: number; pulls: number; reviewers: number };
+  byReviews: StatsBoard;
+  byPulls: StatsBoard;
+}
+
+/** A day's counts: the operator's, and everybody's. */
+export interface StatsDay {
+  date: string;
+  reviews: number;
+  pulls: number;
+  allReviews: number;
+  allPulls: number;
+}
+
+/** How far the sync of a repository's reviews has got. */
+export interface StatsSync {
+  syncedAt: string | null;
+  syncedThrough: string | null;
+  backfilled: boolean;
+  backfilledThrough: string | null;
+  walking: boolean;
+  walkStartedAt: string | null;
+  walkUntil: string | null;
+  error: string | null;
+  /** A refusal, GitHub's or the proxy's, rather than no answer. */
+  refused: boolean;
+  resetAt: string | null;
+  retryAt: string | null;
+  reviewsKept: number;
+}
+
+export interface StatsRepo {
+  owner: string;
+  name: string;
+  windows: StatsWindow[];
+  /** The days of the last 365 with a review counted, oldest first. */
+  daily: StatsDay[];
+  sync: StatsSync;
+}
+
+/** `GET /api/v1/stats` (API 1.19.0). */
+export interface ReviewStats {
+  login: string | null;
+  now: string;
+  timeZone: string;
+  /** Today's date in UTC, `YYYY-MM-DD`. */
+  today: string;
+  repos: StatsRepo[];
+  note?: string;
+}
+
 export interface Inbox {
   /** The operator, or null when `DIFF_REVIEWER_GITHUB_LOGIN` is not set (and `note` says so). */
   login: string | null;
@@ -1999,6 +2076,8 @@ export const api = {
       "GET",
       `/api/v1/inbox${rule === null ? "" : `?rule=${encodeURIComponent(rule)}`}`,
     ),
+  /** Review statistics of every registered repository (API 1.19.0). */
+  stats: () => request<ReviewStats>("GET", "/api/v1/stats"),
   /** A pull request of the inbox, with its timeline and threads. */
   pull: (owner: string, name: string, number: number) =>
     request<InboxPull>("GET", pulls(owner, name, number)),

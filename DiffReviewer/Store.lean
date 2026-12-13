@@ -904,6 +904,62 @@ structure PickerRow where
   created_at : String
   deriving Repr
 
+/-- A pull request review of a registered repository, by anyone, as GitHub lists it (`0022`,
+    `DiffReviewer.Stats`): what the statistics count. Kept by GitHub's id of the review, so that a
+    review read twice is one row, its state as last read. One GitHub lists that the statistics do
+    not count is kept with why (`excluded`): a bot's, one on the reviewer's own pull request, one
+    that is only replies in threads, or one with nothing in it. -/
+@[model (dbName := "pr_review") (primaryKey := ["owner", "name", "review_id"]) reviewdb]
+structure PrReviewRow where
+  owner : String
+  name : String
+  /-- GitHub's `databaseId` of the review. -/
+  review_id : Int
+  /-- The pull request's number. -/
+  number : Int
+  /-- The reviewer's login, in lower case; empty for a deleted account. -/
+  reviewer : String
+  /-- `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED` or `DISMISSED`. -/
+  state : String
+  submitted_at : String
+  /-- The pull request's author, in lower case; empty for a deleted account. -/
+  pr_author : String
+  /-- `bot`, `ghost`, `own`, `reply` or `empty`: why it is not counted; none when it is. -/
+  excluded : Option String
+  /-- When it was last read. -/
+  synced_at : String
+  deriving Repr
+
+/-- How far the statistics' sync has got with one registered repository (`0022`): the walk of its
+    pull requests by `updatedAt`, newest first, under way (`cursor`, `walk_until`, `walk_top`),
+    how far the first walk, the year's backfill, reached, every pull request updated up to
+    `synced_through` read, and why the last pass stopped. -/
+@[model (dbName := "stats_sync") (primaryKey := ["owner", "name"]) reviewdb]
+structure StatsSyncRow where
+  owner : String
+  name : String
+  /-- The walk under way, if any: where it goes on from (none: its first page), the pull requests
+      updated before which it stops, and the `updatedAt` of the newest it read. -/
+  cursor : Option String
+  walk_until : Option String
+  walk_top : Option String
+  walk_started_at : Option String
+  /-- Whether the first walk, back a year, is done, and the oldest `updatedAt` it reached. -/
+  backfilled : Bool
+  backfilled_through : Option String
+  /-- Every pull request updated at or before this has been read since; and when the last walk
+      ended. -/
+  synced_through : Option String
+  synced_at : Option String
+  error : Option String
+  /-- Whether the last failure was a refusal, GitHub's or the proxy's, rather than no answer. -/
+  refused : Bool
+  reset_at : Option String
+  failures : Int
+  retry_at : Option String
+  updated_at : String
+  deriving Repr
+
 /-- Calibration's jobs are found by their kind, among every review the platform has made. -/
 def jobKindIndex : TableIndex String :=
   { name := "idx_review_job_kind", keys := [{ column := "kind" }] }
@@ -928,12 +984,18 @@ def jobRuleIndex : TableIndex String :=
 def pickerRuleIndex : TableIndex String :=
   { name := "idx_picker_job_rule", keys := [{ column := "rule_id" }] }
 
+/-- The statistics read a repository's reviews by when they were submitted. -/
+def prReviewWindowIndex : TableIndex String :=
+  { name := "idx_pr_review_window"
+  , keys := [{ column := "owner" }, { column := "name" }, { column := "submitted_at" }] }
+
 def target : DatabaseRecipe :=
   (%database reviewdb).recipe.withIndexes "review_job" [jobKindIndex, jobRuleIndex]
     |>.withIndexes "picker_job" [pickerRuleIndex]
     |>.withIndexes "fanout_run" [subRunJobIndex]
     |>.withIndexes "agent_note" [notePullIndex]
     |>.withIndexes "check_outcome" [checkOutcomeJobIndex]
+    |>.withIndexes "pr_review" [prReviewWindowIndex]
 
 /-- `0001_initial`: the repositories and the review jobs. -/
 def migration0001 : Db.Migration.Migration where
@@ -1610,12 +1672,51 @@ def migration0021 : Db.Migration.Migration where
   steps := [.addColumn "check_outcome" "helper_hash" { type := .text, nullable := true },
             .addColumn "check_outcome" "head_sha" { type := .text, nullable := true }]
 
+/-- `0022_review_stats`: every pull request review of the registered repositories, by anyone
+    (`PrReviewRow`), and how far their sync has got (`StatsSyncRow`). -/
+def migration0022 : Db.Migration.Migration where
+  name := "0022_review_stats"
+  steps := [
+    .createTable "pr_review"
+      { columns := .ofList
+          [("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("review_id", { type := .int, nullable := false }),
+           ("number", { type := .int, nullable := false }),
+           ("reviewer", { type := .text, nullable := false }),
+           ("state", { type := .text, nullable := false }),
+           ("submitted_at", { type := .text, nullable := false }),
+           ("pr_author", { type := .text, nullable := false }),
+           ("excluded", { type := .text, nullable := true }),
+           ("synced_at", { type := .text, nullable := false })],
+        primaryKey := ["owner", "name", "review_id"] },
+    .createIndex "pr_review" prReviewWindowIndex,
+    .createTable "stats_sync"
+      { columns := .ofList
+          [("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("cursor", { type := .text, nullable := true }),
+           ("walk_until", { type := .text, nullable := true }),
+           ("walk_top", { type := .text, nullable := true }),
+           ("walk_started_at", { type := .text, nullable := true }),
+           ("backfilled", { type := .bool, nullable := false }),
+           ("backfilled_through", { type := .text, nullable := true }),
+           ("synced_through", { type := .text, nullable := true }),
+           ("synced_at", { type := .text, nullable := true }),
+           ("error", { type := .text, nullable := true }),
+           ("refused", { type := .bool, nullable := false }),
+           ("reset_at", { type := .text, nullable := true }),
+           ("failures", { type := .int, nullable := false }),
+           ("retry_at", { type := .text, nullable := true }),
+           ("updated_at", { type := .text, nullable := false })],
+        primaryKey := ["owner", "name"] }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
-   migration0018, migration0019, migration0020, migration0021]
+   migration0018, migration0019, migration0020, migration0021, migration0022]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

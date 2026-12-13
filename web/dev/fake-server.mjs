@@ -881,6 +881,105 @@ function inboxPullPage(item) {
     reReviewTriggers: repos.get("chrisflav/diff-reviewer")?.reReviewTriggers ?? [],
   };
 }
+// Review statistics (API 1.19.0): a made-up year of reviews, the same for every repository.
+function statsReply() {
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10);
+  const day = (i) => new Date(Date.parse(`${today}T00:00:00Z`) - i * 86_400_000);
+  const daily = [];
+  for (let i = 364; i >= 0; i--) {
+    const reviews = (i * 7) % 5 === 0 ? 0 : ((i * 13) % 9) + (i % 6 === 0 ? 6 : 0);
+    daily.push({
+      date: day(i).toISOString().slice(0, 10),
+      reviews,
+      pulls: Math.ceil(reviews / 2),
+      allReviews: reviews * 9 + 40,
+      allPulls: 30 + (i % 11),
+    });
+  }
+  const others = ["kim-em", "eric-wieser", "YaelDillies", "jcommelin", "urkud", "j-loreaux",
+    "adomani", "grunweg", "riccardobrasca", "sgouezel", "PatrickMassot", "dagurtomas"];
+  const window = (id, days) => {
+    const ds = daily.slice(-days);
+    const mine = ds.reduce((a, d) => a + d.reviews, 0);
+    const minePulls = ds.reduce((a, d) => a + d.pulls, 0);
+    const total = ds.reduce((a, d) => a + d.allReviews, 0);
+    const pulls = ds.reduce((a, d) => a + d.allPulls, 0);
+    const people = others.map((login, i) => ({
+      login,
+      reviews: Math.round((total * (12 - i)) / 160),
+      pulls: Math.round((pulls * (12 - i)) / 140),
+    }));
+    people.push({ login: "chrisflav", reviews: mine, pulls: minePulls });
+    const rank = (key) => {
+      const sorted = [...people].sort((a, b) => b[key] - a[key] || a.login.localeCompare(b.login));
+      const entries = sorted.map((p) => ({
+        rank: 1 + sorted.filter((q) => q[key] > p[key]).length,
+        login: p.login,
+        reviews: p.reviews,
+        pulls: p.pulls,
+        reviewShare: total === 0 ? null : Math.round((p.reviews / total) * 10000) / 10000,
+        pullShare: pulls === 0 ? null : Math.round((p.pulls / pulls) * 10000) / 10000,
+      }));
+      return {
+        top: entries.slice(0, 10),
+        me: mine === 0 ? null : (entries.find((e) => e.login === "chrisflav") ?? null),
+      };
+    };
+    return {
+      id,
+      days,
+      since: `${day(days - 1).toISOString().slice(0, 10)}T00:00:00Z`,
+      mine: { reviews: mine, pulls: minePulls },
+      total: { reviews: total, pulls, reviewers: people.length + 30 },
+      byReviews: rank("reviews"),
+      byPulls: rank("pulls"),
+    };
+  };
+  return {
+    login: "chrisflav",
+    now: now.toISOString().replace(/\.\d+Z$/, "Z"),
+    timeZone: "UTC",
+    today,
+    repos: [...repos.values()].map((r, i) => ({
+      owner: r.owner,
+      name: r.name,
+      windows: [window("today", 1), window("7d", 7), window("30d", 30), window("365d", 365)],
+      daily: daily.filter((d) => d.allReviews > 0),
+      sync:
+        i === 0
+          ? {
+              syncedAt: hoursAgo(1),
+              syncedThrough: hoursAgo(1.2),
+              backfilled: true,
+              backfilledThrough: `${day(364).toISOString().slice(0, 10)}T00:00:00Z`,
+              walking: false,
+              walkStartedAt: null,
+              walkUntil: null,
+              error: null,
+              refused: false,
+              resetAt: null,
+              retryAt: null,
+              reviewsKept: 48213,
+            }
+          : {
+              syncedAt: null,
+              syncedThrough: null,
+              backfilled: false,
+              backfilledThrough: hoursAgo(24 * 40),
+              walking: true,
+              walkStartedAt: hoursAgo(1),
+              walkUntil: null,
+              error:
+                "reading the pull requests' reviews: the GitHub proxy refused the request (403): kleis: no rule allows this GraphQL document",
+              refused: true,
+              resetAt: null,
+              retryAt: hoursAgo(-0.5),
+              reviewsKept: 5120,
+            },
+    })),
+  };
+}
 function inboxRoute(req, res, parts) {
   if (parts.length === 3 && req.method === "GET")
     return send(res, 200, {
@@ -2141,6 +2240,7 @@ createServer(async (req, res) => {
   if (req.method !== "GET" && delay > 0) await new Promise((r) => setTimeout(r, delay));
   if (url.pathname === "/api/v1/repos") return send(res, 200, { items: [...repos.values()] });
   if (parts[2] === "inbox" || parts[2] === "pulls") return inboxRoute(req, res, parts);
+  if (url.pathname === "/api/v1/stats" && req.method === "GET") return send(res, 200, statsReply());
   if (parts[2] === "repos" && parts.length === 5 && req.method === "GET") {
     const r = repos.get(`${parts[3]}/${parts[4]}`.toLowerCase());
     return r === undefined ? send(res, 404, { error: "not found" }) : send(res, 200, r);

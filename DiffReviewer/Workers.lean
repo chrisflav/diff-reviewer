@@ -7,6 +7,7 @@ import DiffReviewer.Eval
 import DiffReviewer.Proposal
 import DiffReviewer.Fanout
 import DiffReviewer.InboxSync
+import DiffReviewer.StatsSync
 import DiffReviewer.Runs
 import DiffReviewer.Discovery
 
@@ -41,6 +42,9 @@ What `serve` does without being asked, on a loop every `--interval` seconds (`st
     and followed: merged, accepted; closed, rejected (`Proposal.followPulls`).
   * **the inbox** — the pull requests the operator (`DIFF_REVIEWER_GITHUB_LOGIN`) is involved in,
     found by searches and their lifecycle read through GraphQL (`InboxSync.step`).
+  * **statistics** — every review of the registered repositories' pull requests, anyone's, read
+    through GraphQL: a year's backfill a few pages a pass, then what changed every few hours
+    (`StatsSync.step`).
   * **settling** — every claim to post older than its window is settled as
     `POST /api/v1/jobs/{id}/reconcile` would settle it (`settleClaims`): a post whose outcome was
     unknown is not left holding its job until a person looks, which in a `direct` repository
@@ -159,11 +163,23 @@ structure Limits where
   /-- Seconds between the searches of a discovery rule without a picker; and between the attempts
       of one with a picker whose last went wrong. -/
   ruleSearchSeconds : Nat := 300
+  /-- Hours between the review statistics' walks of a repository's pull requests, once its
+      backfill is done (`DiffReviewer.StatsSync`). -/
+  statsSyncHours : Nat := 6
+  /-- Pages of pull requests the statistics read through GraphQL in one pass, over all
+      repositories; `0` keeps no statistics. -/
+  statsPagesPerPass : Nat := 2
 
 /-- How the inbox is kept under `limits`, for the operator `login`. -/
 def Limits.inbox (l : Limits) (login : String) : InboxSync.Settings :=
   { login, searchSeconds := l.inboxSearchSeconds, perPass := l.inboxPullsPerPass
   , reserve := l.githubReserve }
+
+/-- How the review statistics are kept under `limits`: the least urgent of GraphQL's readers,
+    pausing with three times `githubReserve` left. -/
+def Limits.stats (l : Limits) : StatsSync.Settings :=
+  { everySeconds := l.statsSyncHours * 3600, pagesPerPass := l.statsPagesPerPass
+  , reserve := 3 * l.githubReserve }
 
 structure Services where
   github    : Option GitHub.Client
@@ -2578,6 +2594,8 @@ def tick (s : Services) : IO Unit := do
       | s.logOnce "inbox-no-login" "DIFF_REVIEWER_GITHUB_LOGIN is not set: the inbox has nobody's \
 reviews to follow, and is not kept"
     InboxSync.step gh s.log (s.limits.inbox login)
+  let stats : IO Unit := do
+    if let some gh := s.github then StatsSync.step gh s.log s.limits.stats
   for (what, step) in [("following the rubrics", rubrics), ("discovery", discover s),
                        ("discovery rules", runRules s), ("picks", settlePicks s),
                        ("queueing", queuePending s),
@@ -2586,7 +2604,8 @@ reviews to follow, and is not kept"
                        ("settling claims", settleClaims s),
                        ("calibration", calibrate), ("evaluation", evaluate),
                        ("rubric proposals", proposals),
-                       ("labels", fillLabels s), ("inbox", inbox), ("pruning diffs", prune)] do
+                       ("labels", fillLabels s), ("inbox", inbox), ("statistics", stats),
+                       ("pruning diffs", prune)] do
     try step catch e => s.log s!"{what}: {e}"
 
 /-- Run `tick` every `interval` seconds, on a thread of its own, for as long as the process. A pass

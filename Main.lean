@@ -22,6 +22,7 @@ USAGE:
                       [--max-diff-bytes <n>] [--max-calibration-jobs-per-day <n>]
                       [--github-reserve <n>] [--max-proposals-per-day <n>]
                       [--max-eval-jobs-per-day <n>] [--max-picker-jobs-per-day <n>]
+                      [--stats-sync-hours <n>] [--stats-pages-per-pass <n>]
                       [--orchestra-node <name>]
       Run the review platform: the HTTP API, the front-end built into <dir>
       (web/dist), and the workers that find pull requests, queue reviews on
@@ -33,7 +34,10 @@ USAGE:
       discovery and posting), --max-proposals-per-day 2 (rubric proposals a
       person may ask for per repository), --max-eval-jobs-per-day 100 (eval
       reviews, judges and curators per repository), --max-picker-jobs-per-day 4
-      (discovery rules' picker jobs per repository). --trusted-proxy is the reverse proxy whose
+      (discovery rules' picker jobs per repository), --stats-sync-hours 6
+      (hours between the review statistics' reads of what changed),
+      --stats-pages-per-pass 2 (pages of 50 pull requests the statistics read
+      a pass; 0 keeps none). --trusted-proxy is the reverse proxy whose
       X-Forwarded-For names the client, for the login rate limit.
       --orchestra-node (or $DIFF_REVIEWER_ORCHESTRA_NODE) is the cluster node
       every review task is queued on; without it, none is named.
@@ -230,6 +234,15 @@ private def serveFlags : List String → Except String (Server.Config → Server
     let some n := v.toNat? | .error s!"--github-reserve: '{v}' is not a number of requests"
     let f ← serveFlags rest
     return fun c => f { c with limits.githubReserve := n }
+  | "--stats-sync-hours" :: v :: rest => do
+    let some n := v.toNat? | .error s!"--stats-sync-hours: '{v}' is not a number of hours"
+    unless n ≥ 1 do .error "--stats-sync-hours must be at least 1 hour"
+    let f ← serveFlags rest
+    return fun c => f { c with limits.statsSyncHours := n }
+  | "--stats-pages-per-pass" :: v :: rest => do
+    let some n := v.toNat? | .error s!"--stats-pages-per-pass: '{v}' is not a number"
+    let f ← serveFlags rest
+    return fun c => f { c with limits.statsPagesPerPass := n }
   | "--orchestra-node" :: v :: rest => do
     if v.isEmpty then .error "--orchestra-node: the node's name is empty"
     let f ← serveFlags rest

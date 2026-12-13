@@ -2231,3 +2231,107 @@ pre.sent {
   max-height: 16em;
   overflow: auto;
 }
+
+/* Review statistics: the windows as figures, a bar a day, the year's squares, the leaderboard. */
+section.stats-repo {
+  margin: 24px 0 40px;
+}
+
+section.stats-repo h3 {
+  font-size: 1rem;
+  margin: 20px 0 4px;
+}
+
+dl.stats-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+  margin: 12px 0;
+}
+
+dl.stats-tiles .tile {
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--raised);
+  padding: 8px 12px;
+}
+
+dl.stats-tiles .tile.active {
+  border-color: var(--accent);
+}
+
+dl.stats-tiles dt {
+  color: var(--mute);
+  font-size: 0.9em;
+}
+
+dl.stats-tiles dd {
+  margin: 0;
+}
+
+dl.stats-tiles dd.big {
+  font-size: 1.35rem;
+  font-weight: 600;
+}
+
+.tabs .rank-by {
+  margin-left: auto;
+  color: var(--mute);
+}
+
+.tabs .rank-by + button.ghost {
+  margin-left: 0;
+}
+
+figure.stats-chart,
+figure.stats-year {
+  margin: 8px 0;
+}
+
+svg.chart .bar {
+  fill: var(--series-precision);
+}
+
+svg.chart .bar.active {
+  fill: var(--accent);
+}
+
+svg.year-map {
+  display: block;
+}
+
+svg.year-map .day {
+  fill: var(--rule);
+}
+
+svg.year-map .day.l1 {
+  fill: color-mix(in srgb, var(--series-precision) 30%, var(--raised));
+}
+
+svg.year-map .day.l2 {
+  fill: color-mix(in srgb, var(--series-precision) 55%, var(--raised));
+}
+
+svg.year-map .day.l3 {
+  fill: color-mix(in srgb, var(--series-precision) 80%, var(--raised));
+}
+
+svg.year-map .day.l4 {
+  fill: var(--series-precision);
+}
+
+table.leaderboard tr.mine th,
+table.leaderboard tr.mine td {
+  background: var(--pick-bg);
+}
+
+table.leaderboard tr.gap td,
+table.leaderboard tr.gap th {
+  border-top: 2px dashed var(--rule);
+}
+
+table.leaderboard tfoot th,
+table.leaderboard tfoot td {
+  color: var(--mute);
+  border-bottom: none;
+}
