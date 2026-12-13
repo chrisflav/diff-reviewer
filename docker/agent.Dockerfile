@@ -11,7 +11,7 @@
 # The build context is the directory holding the binary, so nothing else of the repository is
 # sent to the builder but the shim's source, docker/shim, as the named context `shim`:
 #
-#   docker build -f docker/agent.Dockerfile --build-context shim=docker/shim \
+#   docker buildx build -f docker/agent.Dockerfile --build-context shim=docker/shim \
 #     --build-arg BINARY=diff-reviewer-v0.1.0-linux-x86_64 dist
 #
 # or, from a local build, `--build-arg BINARY=diff-reviewer .lake/build/bin`.

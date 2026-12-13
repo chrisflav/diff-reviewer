@@ -530,7 +530,7 @@ To build it from a local binary:
 
 ```sh
 lake build
-DOCKER_BUILDKIT=1 docker build -f docker/agent.Dockerfile --build-context shim=docker/shim \
+docker buildx build -f docker/agent.Dockerfile --build-context shim=docker/shim \
   --build-arg BINARY=diff-reviewer \
   -t diff-reviewer-agent:dev .lake/build/bin
 ```
