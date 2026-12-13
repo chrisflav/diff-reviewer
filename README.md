@@ -251,13 +251,12 @@ no Lake project, no toolchain's name, elan failing, no `bwrap`, a bad `--repo`. 
 is recorded in `~/.cache/diff-reviewer/fetch-build.json`, which the sandbox cannot write.
 `agent submit` reminds the agent of `agent cleanup` while that file is there.
 
-`agent cleanup`, run in the checkout, first kills what is left in the user namespaces of the
-fetch's sandboxes, which the record names (a fetch killed before it could), then deletes
-`.lake/build`, `.lake/packages`, `~/.cache/diff-reviewer/fetch-build/`, the record, and the
+`agent cleanup`, run in the checkout, deletes `.lake/build`, `.lake/packages`, `~/.cache/diff-reviewer/fetch-build/`, the record, and the
 toolchain the fetch installed (never one it found installed). Each path is taken as its parent
 really is, and deleted only when that lies strictly inside the checkout — for `.lake/build` and
 `.lake/packages`, and only through a `.lake` that is no link — or `$HOME`, for the rest; `rm -rf`
-deletes a link as a link and follows none.
+deletes a link as a link and follows none. It kills nothing: no process of the fetch's outlives
+its sandbox (below).
 
 `agent try-suggestion <file> --start <n> --end <m> --suggestion <file | -> [--timeout <s>]`
 writes `<file>` with lines `n`..`m` replaced by the suggestion to a scratch directory and
@@ -270,12 +269,18 @@ and the file is the pull request author's, so `lean` runs only in a bubblewrap (
 - its own namespaces (`--unshare-all`): no network, and its own pid namespace, whose `/proc`
   shows only the sandbox's processes. Where bubblewrap cannot mount a `/proc` (in a container,
   "Can't mount proc on /newroot/proc"), probed once per process, the machine's is bound read-only
-  instead, and the pid namespace is the machine's (`lean` and `lake` find themselves through
-  `/proc/<pid>/exe`). Being of a user namespace of its own, the sandbox still cannot read another
-  process's `environ` or `mem`, nor `ptrace` it (`EPERM`, checked in the agent image). The
-  residual risk, accepted: it sees the pod's processes and their command lines, and may signal
-  (kill) the processes of its user — the agent's own — so a malicious pull request can disrupt
-  its own review;
+  instead, the pid namespace still the sandbox's own. There `/proc/<pid>` counts pids as the pod
+  does, while `lean` and `lake` find themselves through `/proc/<getpid()>/exe`
+  (`lean_io_app_path`, which has no setting to say otherwise), with `getpid()` the sandbox's
+  count: "failed to locate application". So the agent image carries a shim,
+  `/usr/local/lib/diff-reviewer/libprocself.so` (`docker/shim/procself.c`, a few lines of C built
+  in the image), which the sandbox preloads (`LD_PRELOAD`) and which reads a process's own
+  `/proc/<getpid()>/exe` as `/proc/self/exe`; without it the fallback is not used. The shim is
+  only what makes `lean` run: code that unsets it breaks only its own run, and confinement is the
+  namespaces'. Being of a user namespace and a pid namespace of its own, the sandbox cannot read
+  another process's `environ` or `mem`, `ptrace` it (`EPERM`), or signal it (its pid names
+  nothing in the sandbox) — checked in the agent image. The residual risk, accepted: it sees the
+  pod's processes and their command lines;
 - started from an empty environment (`env -i`, then `--clearenv`): only `PATH`, `LEAN_PATH`,
   `HOME` (a tmpfs), `ELAN_HOME` and `LANG`, none of the agent's tokens. bubblewrap reads its
   options on standard input (`bwrap --args 0 -- <command>`), so nothing they set is in a command
@@ -287,15 +292,13 @@ and the file is the pull request author's, so `lean` runs only in a bubblewrap (
   operator names in `DIFF_REVIEWER_LEAN_CACHE_ROOTS` (`:`-separated absolute paths; `/lean-cache`,
   orchestra's shared cache, when unset), and any other is refused, naming it. A `lean-toolchain`
   that links out of the checkout or is no toolchain's name is refused too;
-- killed after `--timeout` seconds (300), and with the command (`--die-with-parent`). Without a
-  pid namespace of its own (the read-only `/proc` above) nothing takes a detached child with it,
-  so every sandbox — `try-suggestion`'s and `fetch-build`'s — starts its command only past a gate
-  (a shell reading a FIFO bound at `/.dr-gate`) that diff-reviewer opens once it has recorded the
-  sandbox's user namespace; when the sandbox ends, exited or killed for the time, every process
-  left in that namespace, or in one made under it (by `lsns`'s parents), is killed, again until
-  none is left: a process cannot leave its user namespace but for one under it. With a `/proc` of
-  its own the sandbox makes no namespace either (`--disable-userns`, which the read-only `/proc`
-  refuses). Its output is read for 2 seconds at most after that;
+- killed after `--timeout` seconds (300), and with the command (`--die-with-parent`). Every
+  sandbox — `try-suggestion`'s and `fetch-build`'s, with either `/proc` — has a pid namespace of
+  its own, whose first process is bubblewrap's: when the command exits, or bubblewrap is killed
+  for the time, the kernel kills every process left in it, detached, forking or in a namespace
+  made inside, and nothing is left to find or kill afterwards. With a `/proc` of its own the
+  sandbox makes no namespace either (`--disable-userns`, which the read-only `/proc` refuses).
+  Its output is read for 2 seconds at most after that;
 - what it says kept to 64 KiB per stream, read as it comes and the rest discarded (`… (truncated)`),
   with no control character but newline and tab.
 
@@ -527,7 +530,8 @@ To build it from a local binary:
 
 ```sh
 lake build
-DOCKER_BUILDKIT=1 docker build -f docker/agent.Dockerfile --build-arg BINARY=diff-reviewer \
+DOCKER_BUILDKIT=1 docker build -f docker/agent.Dockerfile --build-context shim=docker/shim \
+  --build-arg BINARY=diff-reviewer \
   -t diff-reviewer-agent:dev .lake/build/bin
 ```
 

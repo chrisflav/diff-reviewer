@@ -205,12 +205,11 @@ scratch directory, never to the checkout, and elaborated as the repository would
 Lean file runs its code — `#eval`, `run_cmd`, any `IO` — and the file is the pull request
 author's, so `lean` runs only in a bubblewrap sandbox, never outside one:
 
-- every namespace of its own (`--unshare-all`): no network, and a pid namespace of its own, whose
-  `/proc` shows the sandbox alone, not the agent's processes — where bubblewrap cannot mount a
-  `/proc` of its own (in a container it often cannot), the machine's is bound read-only instead,
-  and the pid namespace is the machine's (`ProcMode`): the sandbox then sees the processes and
-  their command lines, and may signal its user's, but never reads another process's environment
-  or memory, nor traces it;
+- every namespace of its own (`--unshare-all`): no network, and a pid namespace of its own, which
+  the kernel empties when the sandbox ends, and whose `/proc` shows the sandbox alone — where
+  bubblewrap cannot mount a `/proc` of its own (in a container it often cannot), the machine's is
+  bound read-only instead (`ProcMode`): the sandbox then sees the processes and their command
+  lines, but never signals them, reads their environments or memory, or traces them;
 - started from an empty environment (`env -i`, then `--clearenv`), with only `PATH`, `LEAN_PATH`,
   `HOME` (a tmpfs), `ELAN_HOME` and `LANG` set: none of the agent's tokens. bubblewrap reads its
   options from standard input (`--args 0`), not from its command line, which every process of the
@@ -375,22 +374,31 @@ inductive TryOutcome where
   | unchecked (why : String) (errors : String) (withSuggestion : String := "")
   deriving Repr, BEq
 
-/-- How the sandbox gets its `/proc`. -/
+/-- Where the agent image keeps the shim that `ProcMode.host` preloads (`docker/shim/procself.c`):
+    it has `lean` and `lake`, which find themselves through `/proc/<getpid()>/exe`, read their own
+    `/proc/self/exe` instead. -/
+def procSelfShim : System.FilePath := "/usr/local/lib/diff-reviewer/libprocself.so"
+
+/-- How the sandbox gets its `/proc`. Either way the sandbox has a pid namespace of its own, so
+    that the kernel kills everything in it when its first process ends. -/
 inductive ProcMode where
   /-- A procfs of the sandbox's own pid namespace (`--proc /proc`): its own processes alone. -/
   | fresh
   /-- The machine's, bound read-only (`--ro-bind /proc /proc`), where bubblewrap cannot mount one
-      — in a container, as a rule. The pid namespace is then the machine's too: `lean` and `lake`
-      find themselves through `/proc/<their pid>/exe`, which a pid of a namespace of its own
-      would not name. The sandbox sees the other processes and their command lines, and may
-      signal those of its user, but cannot read their environments or trace them, being of a
-      user namespace of its own. -/
-  | host
+      — in a container, as a rule. There `/proc/<pid>` is numbered as the machine numbers
+      processes, not as the sandbox does, so `lean` and `lake`, which find themselves through
+      `/proc/<getpid()>/exe`, are given `procSelfShim` (`LD_PRELOAD`): it is what makes them run,
+      nothing else, and a process that drops it breaks only itself. The sandbox sees the other
+      processes and their command lines, but cannot signal them (they have no pid in its
+      namespace), nor read their environments or memory, nor trace them (it is of a user
+      namespace of its own). `shim` is the shim's path outside; inside it is `/run/procself.so`. -/
+  | host (shim : System.FilePath := procSelfShim)
   deriving Repr, BEq
 
 def ProcMode.args : ProcMode → Array String
   | .fresh => #["--proc", "/proc"]
-  | .host => #["--ro-bind", "/proc", "/proc"]
+  | .host shim => #["--ro-bind", "/proc", "/proc", "--ro-bind", shim.toString, "/run/procself.so",
+      "--setenv", "LD_PRELOAD", "/run/procself.so"]
 
 /-- What a sandbox is given: what it reads and writes, its environment, where it starts, and
     whether it has the network. -/
@@ -414,14 +422,10 @@ structure Sandbox where
     input (`runBounded`). -/
 def Sandbox.args (s : Sandbox) : Array String :=
   let ro (p : System.FilePath) : Array String := #["--ro-bind", p.toString, p.toString]
-  (match s.proc with
-    | .fresh =>
-      #["--unshare-all", "--unshare-user"] ++ (if s.network then #["--share-net"] else #[])
-    | .host => #["--unshare-user", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"] ++
-      (if s.network then #[] else #["--unshare-net"])) ++
-  -- `--disable-userns` writes `/proc/sys`, which the machine's `/proc`, read-only, refuses: there,
-  -- `killNamespace` follows the namespaces made under the sandbox's.
-  (if s.proc == .fresh then #["--disable-userns"] else #[]) ++
+  #["--unshare-all", "--unshare-user"] ++ (if s.network then #["--share-net"] else #[]) ++
+  -- `--disable-userns` writes `/proc/sys`, which the machine's `/proc`, read-only, refuses. A
+  -- namespace made inside is still inside the sandbox's pid namespace, and goes with it.
+  (if s.proc matches .fresh then #["--disable-userns"] else #[]) ++
   #["--die-with-parent", "--new-session", "--clearenv"] ++
   ((#["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache"] ++ s.readOnlyTry.toArray).flatMap
     fun p => #["--ro-bind-try", p, p]) ++
@@ -487,76 +491,6 @@ private def feed (child : IO.Process.Child { stdin := .piped, stdout := .piped, 
   stdin.flush
   return child
 
-/-- Run `cmd` (from `/`) with `args`, and answer its standard output; empty where it cannot
-    run. -/
-private def outputOf (cmd : String) (args : Array String) : IO String := do
-  try return (← IO.Process.output { cmd, args, cwd := some "/" }).stdout
-  catch _ => return ""
-
-/-- The user namespace of this process, as `/proc/<pid>/ns/user` names it (`user:[…]`). -/
-def ownUserNamespace : IO String :=
-  return (← outputOf "readlink" #["/proc/self/ns/user"]).trimAscii.toString
-
-/-- The command line of `runBounded`'s gate, up to its token. -/
-def gatePrefix : String := "/bin/sh\x00-c\x00read _ < /.dr-gate; exec \"$@\"\x00"
-
-/-- The user namespace of the gate of `token` (`runBounded`), once it runs, in a namespace other
-    than ours. Only the gate's own command line counts: bubblewrap's carries the token too. -/
-private def gateNamespace (token own : String) : IO (Option String) := do
-  let files ← outputOf "sh" #["-c", "grep -laF -- \"$1\" /proc/[0-9]*/cmdline 2>/dev/null", "_",
-    token]
-  for f in files.splitOn "\n" do
-    let some dir := (f : System.FilePath).parent | continue
-    if f.isEmpty then continue
-    let cmdline ← try pure (String.fromUTF8? (← IO.FS.readBinFile f)) catch _ => pure none
-    unless cmdline.any (·.startsWith (gatePrefix ++ token ++ "\x00")) do continue
-    let ns := (← outputOf "readlink" #[(dir / "ns" / "user").toString]).trimAscii.toString
-    if ns.startsWith "user:[" && ns != own then return some ns
-  return none
-
-/-- `ns` and the user namespaces under it, as `user:[…]`, by `lsns`'s parents (`PNS`); `ns`
-    alone where `lsns` does not answer. -/
-private def namespacesUnder (ns : String) : IO (List String) := do
-  let listed ← outputOf "lsns" #["-t", "user", "-n", "-r", "-o", "NS,PNS"]
-  let edges := (listed.splitOn "\n").filterMap fun line =>
-    match line.splitOn " " with
-    | [n, p] => some (s!"user:[{n}]", s!"user:[{p}]")
-    | _ => none
-  let mut found := [ns]
-  let mut grew := true
-  while grew do
-    grew := false
-    for (n, p) in edges do
-      if found.contains p && !found.contains n then
-        found := found ++ [n]
-        grew := true
-  return found
-
-/-- SIGKILL every process of user namespace `ns` (never our own, `own`) or of one under it, again
-    and again until none is left (at most 200 rounds): what a sandbox started, detached or not,
-    goes with it, even without a pid namespace of its own to take it. A process cannot leave its
-    user namespace but for one under it, which `lsns` names with its parent. Answers how many
-    were killed. -/
-def killNamespace (ns own : String) : IO Nat := do
-  unless ns.startsWith "user:[" && ns != own do return 0
-  let mut total := 0
-  for _ in [0:200] do
-    let listed ← outputOf "find" #["/proc", "-mindepth", "3", "-maxdepth", "3", "-path",
-      "/proc/[0-9]*/ns/user", "-printf", "%h %l\n"]
-    let under ← namespacesUnder ns
-    let pids := (listed.splitOn "\n").filterMap fun line =>
-      match line.splitOn " " with
-      | [dir, target] =>
-        if under.contains target && target != own then
-          ((dir.dropSuffix "/ns").toString.dropPrefix "/proc/").toString.toNat?
-        else none
-      | _ => none
-    if pids.isEmpty then break
-    let _ ← outputOf "kill" (#["-9", "--"] ++ (pids.map toString).toArray)
-    total := total + pids.length
-    IO.sleep 10
-  return total
-
 /-- Wait for `t` for at most `ms`. -/
 private def waitFor (t : Task (Except IO.Error α)) (ms : Nat) : IO (Option α) := do
   let deadline := (← IO.monoMsNow) + ms
@@ -573,70 +507,50 @@ def outputGraceMs : Nat := 2000
     the outer one only adds `outerEnv`, which the sandbox never sees — for at most `limitMs`: its
     output, or `none` once killed for the time. The options go to bubblewrap on its standard input
     (`--args 0`), so that what they set — the environment above all — is in no process's command
-    line; the command line is `env -i bwrap --args 0 -- /bin/sh -c <gate> <token> cmd…`.
+    line; the command line is `env -i bwrap --args 0 -- cmd…`.
 
-    The command starts only past a gate: a shell reading a FIFO, bound read-only at `/.dr-gate`,
-    which this side writes once it has found the gate's process (by `token`, in its command line)
-    and its user namespace, handed to `onNamespace`. When the sandbox ends — exited, or killed
-    for the time — every process left in that namespace is killed (`killNamespace`): without a pid
-    namespace (`ProcMode.host`), nothing else would take a detached child. The output is read
-    for `outputGraceMs` at most after that. Each stream is kept to
-    `maxOutput` bytes (`readCapped`), and the output says `… (truncated)` where it was cut. -/
+    The sandbox has a pid namespace of its own (`Sandbox.args`), whose first process is
+    bubblewrap's: when the command ends, it ends, and when it ends — or bubblewrap is killed for
+    the time, which `--die-with-parent` passes on — the kernel kills every process left in the
+    namespace, detached or not. The output is then read for `outputGraceMs` at most. Each stream
+    is kept to `maxOutput` bytes (`readCapped`), and the output says `… (truncated)` where it was
+    cut. -/
 def runBounded (bwrap : System.FilePath) (args : Array String) (cmd : Array String)
-    (limitMs : Nat) (outerEnv : Array (String × Option String) := #[])
-    (onNamespace : String → IO Unit := fun _ => pure ()) : IO (Option IO.Process.Output) := do
-  let start ← IO.monoMsNow
-  let deadline := start + limitMs
-  let gateDir ← IO.FS.createTempDir
-  try
-    let fifo := gateDir / "gate"
-    let _ ← IO.Process.run { cmd := "mkfifo", args := #["-m", "600", fifo.toString] }
-    let token := s!"dr-sandbox-gate-{← IO.monoNanosNow}-{← IO.rand 0 1000000000}"
-    let gated := #["/bin/sh", "-c", "read _ < /.dr-gate; exec \"$@\"", token] ++ cmd
-    let child ← IO.Process.spawn { cmd := "env"
-                                   args := #["-i", bwrap.toString, "--args", "0", "--"] ++ gated
-                                   env := outerEnv, cwd := some "/"
-                                   stdin := .piped, stdout := .piped, stderr := .piped }
-    let child ← feed child (nulSeparated (args ++ #["--ro-bind", fifo.toString, "/.dr-gate"]))
-    let out ← IO.asTask (readCapped child.stdout maxOutput) .dedicated
-    let err ← IO.asTask (readCapped child.stderr maxOutput) .dedicated
-    let own ← ownUserNamespace
-    let mut ns : Option String := none
-    let mut code : Option UInt32 := none
-    repeat
-      if let some c ← child.tryWait then
-        code := some c
-        break
-      if (← IO.monoMsNow) ≥ deadline then break
-      if ns.isNone then
-        if let some n ← gateNamespace token own then
-          ns := some n
-          onNamespace n
-          -- Open the gate: bounded, should the gate be gone.
-          let _ ← outputOf "timeout" #["5", "sh", "-c", "echo go > \"$1\"", "_", fifo.toString]
-      IO.sleep 50
-    if code.isNone then
-      -- bwrap goes, and `--die-with-parent` takes the command with it.
-      child.kill
-      let _ ← child.wait
-    if let some n := ns then discard <| killNamespace n own
-    let some exitCode := code | return none
-    let text (r : Option (ByteArray × Bool)) : String := match r with
-      | some r => printable r.1 ++ (if r.2 then "\n… (truncated)\n" else "")
-      | none => "\n… (the output was not closed in time)\n"
-    let o ← waitFor out outputGraceMs
-    let e ← waitFor err outputGraceMs
-    return some { exitCode, stdout := text o, stderr := text e }
-  finally
-    IO.FS.removeDirAll gateDir
+    (limitMs : Nat) (outerEnv : Array (String × Option String) := #[]) :
+    IO (Option IO.Process.Output) := do
+  let deadline := (← IO.monoMsNow) + limitMs
+  let child ← IO.Process.spawn { cmd := "env"
+                                 args := #["-i", bwrap.toString, "--args", "0", "--"] ++ cmd
+                                 env := outerEnv, cwd := some "/"
+                                 stdin := .piped, stdout := .piped, stderr := .piped }
+  let child ← feed child (nulSeparated args)
+  let out ← IO.asTask (readCapped child.stdout maxOutput) .dedicated
+  let err ← IO.asTask (readCapped child.stderr maxOutput) .dedicated
+  let mut code : Option UInt32 := none
+  repeat
+    if let some c ← child.tryWait then
+      code := some c
+      break
+    if (← IO.monoMsNow) ≥ deadline then break
+    IO.sleep 50
+  if code.isNone then
+    child.kill
+    let _ ← child.wait
+  let some exitCode := code | return none
+  let text (r : Option (ByteArray × Bool)) : String := match r with
+    | some r => printable r.1 ++ (if r.2 then "\n… (truncated)\n" else "")
+    | none => "\n… (the output was not closed in time)\n"
+  let o ← waitFor out outputGraceMs
+  let e ← waitFor err outputGraceMs
+  return some { exitCode, stdout := text o, stderr := text e }
 
 /-- The `ProcMode` this process's sandboxes use, once `procMode` has probed for it. -/
 initialize procModeRef : IO.Ref (Option ProcMode) ← IO.mkRef none
 
 /-- Which `/proc` a sandbox can have here: a fresh one where bubblewrap can mount it, and else the
-    machine's, read-only, where that runs (`ProcMode`). Probed once a process, with `true` in a
-    sandbox holding nothing of anybody's; where neither runs, `fresh`, whose failure the caller's
-    own run then reports. -/
+    machine's, read-only, where that runs and `procSelfShim` is installed (`ProcMode`). Probed
+    once a process, with `true` in a sandbox holding nothing of anybody's; where neither runs,
+    `fresh`, whose failure the caller's own run then reports. -/
 def procMode (bwrap : System.FilePath) : IO ProcMode := do
   if let some m ← procModeRef.get then return m
   let runs (m : ProcMode) : IO Bool := do
@@ -646,7 +560,8 @@ def procMode (bwrap : System.FilePath) : IO ProcMode := do
       return o.exitCode == 0
     catch _ => return false
   let m ← if ← runs .fresh then pure ProcMode.fresh
-    else if ← runs .host then pure ProcMode.host
+    else if (← procSelfShim.pathExists) && (← runs (.host procSelfShim)) then
+      pure (ProcMode.host procSelfShim)
     else pure ProcMode.fresh
   procModeRef.set (some m)
   return m

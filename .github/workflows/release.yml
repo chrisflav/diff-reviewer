@@ -173,6 +173,9 @@ jobs:
           # The directory holding the binary, and nothing else of the repository.
           context: dist
           file: docker/agent.Dockerfile
+          # The shim's source, the only other part of the repository the image is built from.
+          build-contexts: |
+            shim=docker/shim
           build-args: |
             BINARY=${{ steps.inputs.outputs.asset }}
             BASE_IMAGE=${{ steps.inputs.outputs.base_image }}

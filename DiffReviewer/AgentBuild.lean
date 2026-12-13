@@ -41,20 +41,15 @@ structure FetchState where
   root : String
   toolchain : String
   installedToolchain : Bool
-  /-- The user namespaces of the fetch's sandboxes, whose processes `agent cleanup` kills, should
-      a fetch have been killed before it could. -/
-  namespaces : List String := []
   deriving Repr, BEq
 
 def FetchState.toJson (s : FetchState) : Json :=
   .mkObj [("root", s.root), ("toolchain", s.toolchain),
-          ("installedToolchain", s.installedToolchain),
-          ("namespaces", .arr (s.namespaces.map Json.str).toArray)]
+          ("installedToolchain", s.installedToolchain)]
 
 def FetchState.ofJson (j : Json) : Except String FetchState := do
   return { root := ← j.getObjValAs? String "root", toolchain := ← j.getObjValAs? String "toolchain"
-           installedToolchain := ← j.getObjValAs? Bool "installedToolchain"
-           namespaces := ((j.getObjValAs? (Array String) "namespaces").toOption.getD #[]).toList }
+           installedToolchain := ← j.getObjValAs? Bool "installedToolchain" }
 
 /-- The toolchain origins `agent fetch-build` installs from: Lean's releases, its pull requests'
     and its nightlies. A `lean-toolchain` may name any GitHub repository, whose release elan would
@@ -163,13 +158,10 @@ def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
   let installed := earlier.any (fun e => e.toolchain == name && e.installedToolchain) ||
     !(← (dir / "bin" / "lean").pathExists)
   -- Recorded before anything runs: a fetch killed midway is still cleaned up after.
-  let state : IO.Ref FetchState ← IO.mkRef
-    { root := root.toString, toolchain := name, installedToolchain := installed
-      namespaces := (earlier.map (·.namespaces)).getD [] }
-  let save : IO Unit := do
-    if let some d := stateFile.parent then IO.FS.createDirAll d
-    IO.FS.writeFile stateFile (← state.get).toJson.compress
-  save
+  let state : FetchState :=
+    { root := root.toString, toolchain := name, installedToolchain := installed }
+  if let some d := stateFile.parent then IO.FS.createDirAll d
+  IO.FS.writeFile stateFile state.toJson.compress
   unless ← (dir / "bin" / "lean").pathExists do
     IO.eprintln s!"installing the toolchain {name}"
     let left := (deadline - (← IO.monoMsNow)) / 1000
@@ -193,10 +185,7 @@ def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
   IO.eprintln s!"running `{" ".intercalate (cmd.toList.drop 1 |>.cons "lake")}` in {root}, \
 in a sandbox, for at most {(deadline - (← IO.monoMsNow)) / 1000} s"
   let start ← IO.monoMsNow
-  let record (ns : String) : IO Unit := do
-    state.modify fun st => { st with namespaces := st.namespaces ++ [ns] }
-    save
-  let out ← try runBounded bwrap sandbox.args cmd (deadline - start) outerEnv record
+  let out ← try runBounded bwrap sandbox.args cmd (deadline - start) outerEnv
     catch e => return ← cannot s!"bwrap did not run: {e}"
   let secs := ((← IO.monoMsNow) - start) / 1000
   let some out := out | do
@@ -254,9 +243,9 @@ def cleanupTargets (root home elan : System.FilePath) (state : Option FetchState
 
 /-- Delete what `agent fetch-build` made in the Lake project `root` (a real path), with `home`
     the task's home and `elan` elan's (`cleanupTargets`), each only where `deletable` allows it —
-    the build inside `root`, through a `.lake` that is no link, the rest inside `home` — after
-    killing what is left of the fetch's sandboxes (`killNamespace`). Answers whether everything
-    allowed is gone. -/
+    the build inside `root`, through a `.lake` that is no link, the rest inside `home`. Nothing of
+    the fetch's is left running to kill: its sandbox's pid namespace went with it. Answers whether
+    everything allowed is gone. -/
 def cleanupIn (root home elan : System.FilePath) : IO Bool := do
   let homeReal ← IO.FS.realPath home
   let (stateFile, _, _) := fetchDirs home
@@ -265,10 +254,6 @@ def cleanupIn (root home elan : System.FilePath) : IO Bool := do
       pure ((Json.parse (← IO.FS.readFile stateFile)).toOption.bind
         (FetchState.ofJson · |>.toOption))
     else pure none
-  let own ← ownUserNamespace
-  for ns in (state.map (·.namespaces)).getD [] do
-    let n ← killNamespace ns own
-    if n > 0 then IO.println s!"killed {n} processes left by the fetch's sandbox"
   let lake := root / ".lake"
   let lakeLinked := (← lake.pathExists) && (← IO.FS.realPath lake) != lake
   let mut failed := false

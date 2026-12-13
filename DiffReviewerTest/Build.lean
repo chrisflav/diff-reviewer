@@ -22,20 +22,26 @@ private def after (args : Array String) (flag : String) (n : Nat := 2) : List (L
 
 private def has (args : Array String) (flag : String) : Bool := args.contains flag
 
-/-- A sandbox gets a `/proc` of its own (`--proc`), or the machine's read-only (`--ro-bind`), and
-    nothing else changes between the two; `try-suggestion`'s has no network. -/
+/-- A sandbox gets a `/proc` of its own (`--proc`), or the machine's read-only (`--ro-bind`) and
+    the shim preloaded, and either way every namespace of its own, the pid namespace among them;
+    `try-suggestion`'s has no network. -/
 def procModes : Test := do
   let fresh := Agent.sandboxArgs "/tc" "/root" "/scratch" ["/cache"] [("PATH", "/tc/bin")] .fresh
-  let host := Agent.sandboxArgs "/tc" "/root" "/scratch" ["/cache"] [("PATH", "/tc/bin")] .host
+  let host := Agent.sandboxArgs "/tc" "/root" "/scratch" ["/cache"] [("PATH", "/tc/bin")]
+    (.host "/shim.so")
   return check (after fresh "--proc" 1 == [["/proc"]] &&
-      !(after fresh "--ro-bind").contains ["/proc", "/proc"]) s!"fresh: {fresh}"
+      !(after fresh "--ro-bind").contains ["/proc", "/proc"] && !has fresh "LD_PRELOAD")
+      s!"fresh: {fresh}"
     ++ check (!has host "--proc" && (after host "--ro-bind").contains ["/proc", "/proc"])
       s!"host: {host}"
+    ++ check ((after host "--ro-bind").contains ["/shim.so", "/run/procself.so"] &&
+        (after host "--setenv").contains ["LD_PRELOAD", "/run/procself.so"])
+      s!"host: the shim, bound and preloaded: {host}"
     ++ check (!has fresh "--share-net" && has fresh "--unshare-all" && has fresh "--clearenv")
       "no network, every namespace, no environment"
-    ++ check (!has host "--unshare-all" && !has host "--unshare-pid" &&
-        ["--unshare-user", "--unshare-ipc", "--unshare-uts", "--unshare-net", "--clearenv"].all
-          (has host)) "with the machine's /proc, its pid namespace, and no other"
+    ++ check (["--unshare-all", "--unshare-user", "--clearenv"].all (has host) &&
+        !has host "--share-net") "with the machine's /proc too: every namespace, pids among them"
+    ++ checkEq (Agent.ProcMode.host) (.host Agent.procSelfShim) "the image's shim by default"
     ++ checkEq (after fresh "--bind") [["/scratch", "/scratch"]] "only the scratch is writable"
     ++ checkEq (after fresh "--ro-bind") [["/tc", "/tc"], ["/root", "/root"], ["/cache", "/cache"]]
       "the toolchain, the project and the cache, read-only"
@@ -76,7 +82,7 @@ def theFetchIsSandboxed : Test := do
   let env := Agent.fetchEnv tc "/h/scratch" "/h/cache"
   let s := Agent.fetchSandbox tc "/work" "/h/scratch" "/h/cache" env .fresh
   let args := s.args
-  let hostArgs := (Agent.fetchSandbox tc "/work" "/h/scratch" "/h/cache" env .host).args
+  let hostArgs := (Agent.fetchSandbox tc "/work" "/h/scratch" "/h/cache" env (.host "/s")).args
   let keys := env.map (·.1)
   return checkEq keys ["PATH", "HOME", "ELAN_HOME", "MATHLIB_CACHE_DIR", "LANG"]
       "the environment's variables, and no other"
@@ -97,8 +103,8 @@ def theFetchIsSandboxed : Test := do
     ++ check (has args "--share-net" && has args "--unshare-all" && has args "--clearenv")
       "the network, and every other namespace its own"
     ++ check ((after hostArgs "--ro-bind").contains ["/proc", "/proc"] &&
-        !has hostArgs "--unshare-net" && !has hostArgs "--unshare-pid" &&
-        has hostArgs "--unshare-user") "with the machine's /proc: the network, and its pids"
+        has hostArgs "--share-net" && has hostArgs "--unshare-all")
+      "with the machine's /proc: the network, and pids of its own"
     ++ checkEq (after args "--chdir" 1) [["/work"]] "started in the checkout"
     ++ checkEq (Agent.fetchCommand tc (some "someone/mathlib4"))
       #[s!"{tc}/bin/lake", "exe", "cache", "get", "--repo=someone/mathlib4"] "the command"
@@ -128,12 +134,8 @@ cat > {dir / "stdin"}\necho ran\n"
     let argv ← IO.FS.readFile (dir / "argv")
     let stdin ← IO.FS.readBinFile (dir / "stdin")
     return check (out.any (·.stdout == "ran\n")) s!"the fake ran: {out.map (·.stdout)}"
-      ++ check (argv.startsWith "--args\n0\n--\n/bin/sh\n-c\nread _ < /.dr-gate; exec \"$@\"\n\
-dr-sandbox-gate-" && argv.endsWith "\nlake\nexe\ncache\nget\n" &&
-          (argv.splitOn "planted").length == 1) s!"its command line, behind the gate: {argv}"
-      ++ check ((Agent.nulSeparated args).toList.isPrefixOf stdin.toList &&
-          (String.fromUTF8! stdin |>.splitOn "/.dr-gate").length > 1)
-        "its options, and the gate's, on its standard input"
+      ++ checkEq argv "--args\n0\n--\nlake\nexe\ncache\nget\n" "its command line"
+      ++ checkEq stdin.toList (Agent.nulSeparated args).toList "its options, on its standard input"
       ++ checkEq (Agent.nulSeparated #["a", "b"]).toList [97, 0, 98, 0] "each ended by a NUL"
   finally IO.FS.removeDirAll dir
 
@@ -254,7 +256,8 @@ private def fetchSandboxRuns (proc : Agent.ProcMode) : Test := do
     let s := Agent.fetchSandbox tc root scratch cache env proc
     let some bwrap ← Agent.findBwrap | return #["no bwrap on the PATH"]
     let script := "env | sort; for p in .lake/ok \"$HOME/ok\" \"$MATHLIB_CACHE_DIR/ok\" ok \
-/tmp/ok; do touch \"$p\" 2>/dev/null && echo \"wrote $p\"; done; lean --version"
+/tmp/ok; do touch \"$p\" 2>/dev/null && echo \"wrote $p\"; done; lean --version; \
+lake --version"
     let some out ← Agent.runBounded bwrap s.args #["sh", "-c", script] 60000
       planted
       | return #["the fetch's sandbox ran out of time"]
@@ -262,27 +265,54 @@ private def fetchSandboxRuns (proc : Agent.ProcMode) : Test := do
     return check (out.exitCode == 0) s!"the fetch's sandbox ran: {said}"
       ++ check ((said.splitOn "planted-secret").length == 1) s!"no token: {said}"
       ++ check ((said.toLower.splitOn "proxy").length == 1) s!"no proxy: {said}"
-      ++ check ((said.splitOn "Lean (version").length > 1) s!"the toolchain runs: {said}"
+      ++ check ((said.splitOn "Lean (version").length > 1 &&
+          (said.splitOn "Lake version").length > 1) s!"lean and lake run: {said}"
       ++ check (← (root / ".lake" / "ok").pathExists) "the checkout's .lake is written"
       ++ check (← (scratch / "ok").pathExists) "the scratch HOME is written"
       ++ check (← (cache / "ok").pathExists) "the cache is written"
       ++ check (!(← (root / "ok").pathExists)) "the checkout is not"
   finally IO.FS.removeDirAll dir
 
+/-- `ProcMode.host` with the shim of the image (`docker/shim/procself.c`) compiled for the test,
+    where there are `bwrap` and a C compiler; skipped otherwise. -/
+private def withShim (t : Agent.ProcMode → Test) : Test := do
+  let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+  let dir ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let so := dir / "libprocself.so"
+    let o ← try IO.Process.output { cmd := "cc", args := #["-shared", "-fPIC", "-O2", "-Wall",
+        "-Werror", "-o", so.toString, "docker/shim/procself.c", "-ldl"] }
+      catch e => pure { exitCode := 1, stdout := "", stderr := toString e }
+    unless o.exitCode == 0 do
+      IO.println s!"    (skipped: the shim did not compile: {o.stderr.trimAscii})"
+      return #[]
+    t (.host so)
+  finally IO.FS.removeDirAll dir
+
 /-- The sandbox tests of `agent try-suggestion` again, with the machine's `/proc` bound read-only,
-    as in a container: the code still runs, sees no secret, writes nothing. And the fetch's
-    sandbox writes only where it may, and sees only its environment. Skipped without `bwrap`. -/
-def theHostProcSandboxWorks : Test := do
-  let o ← try IO.Process.output { cmd := "sh", args := #["-c", "command -v bwrap"] }
-    catch _ => pure { exitCode := 1, stdout := "", stderr := "" }
-  unless o.exitCode == 0 do
-    IO.println "    (skipped: no bwrap)"
-    return #[]
+    as in a container, in a pid namespace of its own: `lean` finds itself through the shim and
+    elaborates, sees no secret, writes nothing. And the fetch's sandbox writes only where it may,
+    sees only its environment, and runs `lean` and `lake`. Without the shim, `lean` cannot find
+    itself there. -/
+def theHostProcSandboxWorks : Test := withShim fun host => do
   let before ← Agent.procModeRef.get
-  Agent.procModeRef.set (some .host)
+  Agent.procModeRef.set (some host)
   try
     let tried ← Workers.suggestionsAreTriedInASandbox
-    return tried ++ (← fetchSandboxRuns .host)
+    let some bwrap ← Agent.findBwrap | return #["no bwrap"]
+    let tc ← IO.FS.realPath ((← Agent.elanHome) / "toolchains" /
+      Agent.toolchainDirName (← IO.FS.readFile "lean-toolchain").trimAscii.toString)
+    let bare (proc : Agent.ProcMode) : IO String := do
+      let args := Agent.Sandbox.args { readOnly := [tc], env := [("PATH", s!"{tc}/bin:/bin")]
+                                       chdir := "/", proc }
+      let some o ← Agent.runBounded bwrap args #["lean", "--version"] 30000 | return "timeout"
+      return o.stdout ++ o.stderr
+    let withIt ← bare host
+    let without ← bare (.host "/dev/null")
+    return tried ++ (← fetchSandboxRuns host)
+      ++ check ((withIt.splitOn "Lean (version").length > 1) s!"with the shim, lean: {withIt}"
+      ++ check ((without.splitOn "failed to locate application").length > 1)
+        s!"without it, lean cannot find itself: {without}"
   finally Agent.procModeRef.set before
 
 /-- The fetch's sandbox with a `/proc` of its own. Skipped without `bwrap`. -/
@@ -328,12 +358,13 @@ def theFetchSeesNoProxy : Test := do
         s!"no CA bundle of kleis's: {said}"
   finally IO.FS.removeDirAll base
 
-/-- With the machine's `/proc` (the container's fallback), the sandbox cannot read or trace a
-    process of its own user outside it: its `environ` and `mem` are denied, and so is
-    `PTRACE_ATTACH` (with Python, where the machine has it). It can signal it: the residual risk,
-    which the README states. Skipped without `bwrap`. -/
-def theHostProcHidesOtherProcesses : Test := do
-  let some bwrap ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+/-- With the machine's `/proc` (the container's fallback), the sandbox cannot read, trace or
+    signal a process of its own user outside it: its `environ` and `mem` are denied, and so is
+    `PTRACE_ATTACH` (with Python, where the machine has it); its pid names nothing in the
+    sandbox's pid namespace. It sees its command line: the residual risk, which the README
+    states. -/
+def theHostProcHidesOtherProcesses : Test := withShim fun host => do
+  let some bwrap ← Agent.findBwrap | return #["no bwrap"]
   let victim ← IO.Process.spawn { cmd := "sleep", args := #["60"] }
   try
     let pid := victim.pid
@@ -343,15 +374,17 @@ grep -q 'Permission denied' /tmp/e && echo mem-denied || echo mem-open; \
 if command -v python3 >/dev/null; then python3 -c 'import ctypes; \
 l = ctypes.CDLL(None, use_errno=True); r = l.ptrace(16, {pid}, 0, 0); \
 print(\"ptrace-denied\" if r != 0 else \"ptrace-attached\", ctypes.get_errno())'; \
-else echo ptrace-denied no-python; fi; cat /proc/{pid}/cmdline | tr -d '\\0'; echo"
+else echo ptrace-denied no-python; fi; kill -0 {pid} 2>/dev/null && echo signalled \
+|| echo signal-denied; cat /proc/{pid}/cmdline | tr -d '\\0'; echo"
     let args := Agent.Sandbox.args { env := [("PATH", "/usr/bin:/bin")], chdir := "/"
-                                     proc := .host }
+                                     proc := host }
     let some out ← Agent.runBounded bwrap args #["sh", "-c", script] 30000
       | return #["the sandbox ran out of time"]
     let said := out.stdout ++ out.stderr
     return check ((said.splitOn "environ-denied").length > 1) s!"environ: {said}"
       ++ check ((said.splitOn "mem-denied").length > 1) s!"mem: {said}"
       ++ check ((said.splitOn "ptrace-denied").length > 1) s!"ptrace: {said}"
+      ++ check ((said.splitOn "signal-denied").length > 1) s!"signals: {said}"
       ++ check ((said.splitOn "sleep60").length > 1) s!"its command line, visible: {said}"
   finally
     victim.kill
@@ -366,25 +399,27 @@ private def running (marker : String) : IO Bool := do
 private def marker : IO String := do
   return s!"{← IO.rand 100 999}.{← IO.rand 100000 999999}"
 
-/-- Lean code that starts a detached `sleep m`, which holds the output open, and another in a
-    user namespace of its own, where it can make one, and returns. -/
+/-- Lean code that starts a detached `sleep m`, which holds the output open, another in a user
+    namespace of its own, where it can make one, and a runner that forks and exits again and
+    again, never the same pid for long (with `perl`, where the machine has it), and returns. -/
 private def detached (m : String) : String :=
   s!"show IO Unit from do\n  let _ ← IO.Process.spawn \{ cmd := \"sh\", args := #[\"-c\", \
-\"sleep {m} & unshare -U sleep {m} &\"] }"
+\"sleep {m} & unshare -U sleep {m} & perl -e 'while (1) \{ exit if fork }' {m} &\"] }"
 
 private def outOfTime : Except String Agent.TryOutcome → Bool
   | .ok (.cannot w) => (w.splitOn "out of time").length > 1
   | _ => false
 
 /-- What a sandbox starts dies with it, detached or not, in either `ProcMode`: a suggestion's
-    `#eval` and a fetch's `cache` executable that leave a detached `sleep` behind — and then end,
-    or run out of time — return in time, and leave no process behind. Skipped without `bwrap`. -/
-def nothingOutlivesTheSandbox : Test := do
-  let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+    `#eval` and a fetch's `cache` executable that leave detached processes behind — a `sleep`, one
+    in a user namespace of its own, a runner that forks and exits — and then end, or run out of
+    time, return in time, and leave no process behind: the kernel empties the sandbox's pid
+    namespace. -/
+def nothingOutlivesTheSandbox : Test := withShim fun host => do
   let before ← Agent.procModeRef.get
   let mut out := #[]
   try
-    for mode in [Agent.ProcMode.fresh, .host] do
+    for mode in [Agent.ProcMode.fresh, host] do
       Agent.procModeRef.set (some mode)
       let base ← IO.FS.realPath =<< IO.FS.createTempDir
       try
@@ -406,10 +441,10 @@ def nothingOutlivesTheSandbox : Test := do
         out := out
           ++ check (ended matches .ok (.checked true _)) s!"{repr mode}: it ended: {repr ended}"
           ++ check (t1 - t0 < 20000) s!"{repr mode}: and returned in {t1 - t0} ms"
-          ++ check (!(← running s!"sleep {m1}")) s!"{repr mode}: its detached child is gone"
+          ++ check (!(← running m1)) s!"{repr mode}: its detached child is gone"
           ++ check (outOfTime slow) s!"{repr mode}: out of time: {repr slow}"
           ++ check (t2 - t1 < 15000) s!"{repr mode}: and returned in {t2 - t1} ms"
-          ++ check (!(← running s!"sleep {m2}")) s!"{repr mode}: its detached child is gone too"
+          ++ check (!(← running m2)) s!"{repr mode}: its detached child is gone too"
         -- fetch-build: the `cache` executable ends, then one that runs out of time.
         let m3 ← marker
         let root ← toyProject (base / "f1") s!"def main : IO Unit := do
@@ -430,10 +465,10 @@ def nothingOutlivesTheSandbox : Test := do
         out := out
           ++ checkEq code 0 s!"{repr mode}: the fetch"
           ++ check (t4 - t3 < 60000) s!"{repr mode}: returned in {t4 - t3} ms"
-          ++ check (!(← running s!"sleep {m3}")) s!"{repr mode}: the fetch's child is gone"
+          ++ check (!(← running m3)) s!"{repr mode}: the fetch's child is gone"
           ++ checkEq code2 1 s!"{repr mode}: a fetch out of time"
           ++ check (t5 - t4 < 40000) s!"{repr mode}: returned in {t5 - t4} ms"
-          ++ check (!(← running s!"sleep {m4}")) s!"{repr mode}: its child is gone too"
+          ++ check (!(← running m4)) s!"{repr mode}: its child is gone too"
       finally IO.FS.removeDirAll base
     return out
   finally Agent.procModeRef.set before
