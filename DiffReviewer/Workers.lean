@@ -302,14 +302,17 @@ say in the summary which of its points the new commits resolve."
     the change as it was merged. One whose commit its pull request's head no longer reaches
     (`isolated` is `false`) runs on the default branch, which may hold the change as it was merged:
     its agent reviews from the platform's diff, reads files at the commit with `git show` where the
-    clone has it, and is told to read no other ref. What was said of the pull request on GitHub,
-    and GitHub itself, its token's narrowing (`calibrationNarrowing`) keeps from it. -/
+    clone has it, and is told to read no other ref. It is told to look for nothing of the pull
+    request anywhere, but for `agent fetch-build`; what was said of the pull request on GitHub, and
+    the repository there, its token's narrowing (`fetchBuildNarrowing`) keeps from it. -/
 private def checkoutStep (job : Job) (ref : String) (hidden : Bool) : String :=
   let slug := s!"{job.owner}/{job.name}"
   let diff := s!"`diff-reviewer agent diff {slug} {shownPr job hidden} --job {ref}` prints the \
 diff under review."
-  let noGitHub := "Do not fetch anything, and do not use GitHub in any way, not even anonymously: \
-the pull request's later commits, reviews and comments must stay unread."
+  let noGitHub := "Do not look for this pull request, its reviews or its later history anywhere, \
+on GitHub or elsewhere, not even anonymously: no clone or fetch of any repository, no API, no web. \
+The one exception is `diff-reviewer agent fetch-build`, which installs the toolchain and downloads \
+the build the instructions ask for."
   if job.kind? == some .calibration then
     let intro := s!"2. Review the change as it stands at the head commit it names, as if the pull \
 request were open for review now. {diff} Read that diff first."

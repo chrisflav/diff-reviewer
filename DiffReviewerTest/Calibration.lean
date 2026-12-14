@@ -608,8 +608,10 @@ def calibrationJobsAreNeverPosted : Test := withTempDb do
     ++ checkEq job.baseSha (some mergeBase) "with its base"
     ++ checkEq job.kindRaw (some "calibration") "of the kind"
     ++ check (!has "pull/13/head" && !has "git fetch") "the prompt fetches nothing"
-    ++ check (has "read-only at that commit" && has "Do not fetch anything")
-      "it reads files at the commit"
+    ++ check (has "read-only at that commit" && has "Do not look for this pull request")
+      "it reads files at the commit, and looks for nothing of the pull request"
+    ++ check (has "The one exception is `diff-reviewer agent fetch-build`")
+      "but fetches the build"
     ++ check (has "never posted" && !has "posted, once accepted") "and is told it is not posted"
     ++ check ((reviewPrompt.splitOn "posted, once accepted").length > 1)
       "while a review's prompt says it is"
