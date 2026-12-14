@@ -8,6 +8,7 @@ import DiffReviewer.Oidc
 import DiffReviewer.Diff
 import DiffReviewer.Interdiff
 import DiffReviewer.Orchestra
+import DiffReviewer.LakeManifest
 import DiffReviewer.Workers
 import DiffReviewer.Inbox
 import DiffReviewer.InboxSync

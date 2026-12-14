@@ -537,6 +537,12 @@ def resultsOf (r : Reply) : List Json :=
   (((bodyJson r).getObjVal? "results").toOption.bind (·.getArr?.toOption)).map (·.toList)
     |>.getD []
 
+/-- The narrowing of a calibration review whose lake manifest could not be read: the platform,
+    and of GitHub only git and downloads of Lean's releases. -/
+def fallbackNarrowing : List String :=
+  ["services: diff-reviewer, github", "github: only discover, fetch, download",
+   "github: repositories leanprover/lean4"]
+
 /-- A calibration job goes through the queue and the agent like a review — at its sample's commit,
     though the pull request is closed — is scored when it is a draft, and is never approved,
     claimed or posted, even in a `direct` repository; nor is what the agent is given any of the
@@ -586,8 +592,8 @@ def calibrationJobsAreNeverPosted : Test := withTempDb do
       (agentReq .get "" (pr := 0)).header k }
   return checkStatus made 201 "the run"
     ++ checkEq (queued.map (·.issueNumber)) #[some 13] "queued, though the pull request is closed"
-    ++ checkEq (queued.map (·.kleisNarrow)) #[["services: diff-reviewer"]]
-      "with its token narrowed to the platform: nothing of GitHub, not even git"
+    ++ checkEq (queued.map (·.kleisNarrow)) #[fallbackNarrowing]
+      "with its token narrowed to the platform and Lean's releases: no API, not its repository"
     ++ checkEq job.isolated (some true) "decided isolated: the pull request's head is the commit"
     ++ check ((queued[0]?.map (·.toJson.getObjVal? "kleis_narrow" |>.isOk)).getD false)
       "the narrowing is in the request orchestra is sent"
@@ -602,8 +608,10 @@ def calibrationJobsAreNeverPosted : Test := withTempDb do
     ++ checkEq job.baseSha (some mergeBase) "with its base"
     ++ checkEq job.kindRaw (some "calibration") "of the kind"
     ++ check (!has "pull/13/head" && !has "git fetch") "the prompt fetches nothing"
-    ++ check (has "read-only at that commit" && has "Do not fetch anything")
-      "it reads files at the commit"
+    ++ check (has "read-only at that commit" && has "Do not look for this pull request")
+      "it reads files at the commit, and looks for nothing of the pull request"
+    ++ check (has "The one exception is `diff-reviewer agent fetch-build`")
+      "but fetches the build"
     ++ check (has "never posted" && !has "posted, once accepted") "and is told it is not posted"
     ++ check ((reviewPrompt.splitOn "posted, once accepted").length > 1)
       "while a review's prompt says it is"
@@ -825,19 +833,149 @@ def aRateLimitedPostWaits : Test := withTempDb do
     ++ checkStatus posted 200 "and it is posted"
     ++ checkEq (← gh.posted.get).size 1 "once"
 
-/-- The narrowing each kind of job is queued with, pinned: a review's token is the client
-    spec's; a calibration job's and a proposal's reach the platform and nothing of GitHub — no API
-    and no git, so that no later commit can be fetched — since orchestra prepares their checkout. -/
+/-- A lake manifest of acme/widgets: two GitHub packages, one with `.git`, one without; one not on
+    GitHub; the repository itself, in another case; the first again, in another case and with a
+    trailing `/`; a `path` package; and one written as a manifest before version 7 writes it. -/
+def sampleManifest : String :=
+  "{\"version\": \"1.1.0\", \"packagesDir\": \".lake/packages\", \"packages\": [\
+{\"url\": \"https://github.com/leanprover-community/batteries\", \"type\": \"git\", \
+\"name\": \"batteries\", \"rev\": \"0123\"},\
+{\"url\": \"https://github.com/leanprover-community/aesop.git\", \"type\": \"git\", \
+\"name\": \"aesop\"},\
+{\"url\": \"https://gitlab.com/someone/thing\", \"type\": \"git\", \"name\": \"thing\"},\
+{\"url\": \"https://github.com/ACME/Widgets.git\", \"type\": \"git\", \"name\": \"self\"},\
+{\"url\": \"https://GitHub.com/Leanprover-Community/Batteries.git/\", \"type\": \"git\", \
+\"name\": \"again\"},\
+{\"type\": \"path\", \"dir\": \"./local\", \"name\": \"local\"},\
+{\"git\": {\"url\": \"https://github.com/leanprover/lean4-cli\"}, \"name\": \"Cli\"}], \
+\"name\": \"widgets\"}"
+
+/-- What `sampleManifest` lets a calibration review of acme/widgets reach: Lean's releases,
+    `leantar`'s and its GitHub dependencies, each once, in its order — not acme/widgets. -/
+def sampleRepos : List String :=
+  ["leanprover/lean4", "digama0/leangz", "leanprover-community/batteries",
+   "leanprover-community/aesop", "leanprover/lean4-cli"]
+
+/-- The narrowing each kind of job is queued with, pinned: a review's token is the client spec's;
+    a calibration review's — an eval review's too — reaches the platform, and of GitHub only git
+    and downloads of Lean's releases and the dependencies its manifest names, never the
+    repository itself or its head repository, whatever their case, nor anything when nothing is
+    left; a judge's, a proposal's, a curator's and a picker's reach the platform and nothing of
+    GitHub — no API and no git, so that no later commit can be fetched — since orchestra prepares
+    their checkout. -/
 def narrowingsByKind : Test := do
   let job (kind : Option JobKind) : Job :=
     { id := "j", owner := "acme", name := "widgets", prNumber := 13, createdAt := ""
-    , updatedAt := "", kindRaw := kind.map (·.toString) }
+    , updatedAt := "", kindRaw := kind.map (·.toString), headRepo := some "Acme-Bot/Widgets" }
+  let urls := ["https://github.com/leanprover-community/batteries",
+    "https://github.com/acme/WIDGETS", "https://github.com/acme-bot/widgets.git"]
+  let full := ["services: diff-reviewer, github", "github: only discover, fetch, download",
+    "github: repositories leanprover/lean4, digama0/leangz, leanprover-community/batteries"]
+  let lean := { job (some .calibration) with owner := "LeanProver", name := "Lean4" }
   return checkEq (Workers.narrowingFor (job none)) [] "a review: none"
-    ++ checkEq (Workers.narrowingFor (job (some .calibration))) ["services: diff-reviewer"]
-      "a calibration job: the platform only"
-    ++ checkEq (Workers.narrowingFor (job (some .proposal))) ["services: diff-reviewer"]
-      "a proposal: the platform only"
+    ++ checkEq (Workers.narrowingFor (job (some .calibration))) fallbackNarrowing
+      "a calibration review, its manifest not read: Lean's releases"
+    ++ checkEq (Workers.narrowingFor (job (some .calibration)) (some urls)) full
+      "its manifest read: its dependencies, not itself nor its head repository, in any case"
+    ++ checkEq (Workers.narrowingFor lean) ["services: diff-reviewer"]
+      "a review of Lean itself, its manifest not read: nothing of GitHub left"
+    ++ checkEq (Workers.narrowingFor (job (some .proposal)) (some urls))
+      ["services: diff-reviewer"] "a proposal: the platform only"
+    ++ checkEq (Workers.narrowingFor (job (some .judge)) (some urls))
+      ["services: diff-reviewer"] "a judge: the platform only"
+    ++ checkEq (Workers.narrowingFor (job (some .curation)) (some urls))
+      ["services: diff-reviewer"] "a curator: the platform only"
+    ++ checkEq (Workers.narrowingFor (job (some .picker)) (some urls))
+      ["services: diff-reviewer"] "a picker: the platform only"
     ++ checkEq (Workers.narrowingFor (job (some .review))) [] "a review named as one: none"
+
+/-- The repositories of a lake manifest: GitHub's, with and without `.git`, each once whatever its
+    case, never one named as an excluded one is, whatever its owner (a fork), at most 50; a URL
+    that is not exactly a GitHub repository's, or whose name could carry anything into the
+    narrowing, is none. -/
+def manifestsAreParsed : Test := do
+  let urls := LakeManifest.manifestUrls sampleManifest
+  let many := (List.range 60).map (s!"https://github.com/owner/repo{·}")
+  let capped := LakeManifest.fetchRepos [] (some many)
+  let repo := LakeManifest.githubRepoOfUrl?
+  return checkEq (urls.toOption.map (·.length)) (some 6) "every package with a URL"
+    ++ checkEq (LakeManifest.fetchRepos ["acme/widgets"] urls.toOption) sampleRepos
+      "its GitHub repositories, once each, not the repository itself"
+    ++ checkEq (LakeManifest.fetchRepos ["Leanprover-Community/BATTERIES"] urls.toOption)
+      ["leanprover/lean4", "digama0/leangz", "leanprover-community/aesop", "ACME/Widgets",
+       "leanprover/lean4-cli"]
+      "an excluded one left out in any case"
+    ++ checkEq (LakeManifest.fetchRepos ["acme/widgets", "bob/gadgets"]
+        (some ["https://github.com/someone/Widgets", "https://github.com/acme-fork/widgets.git",
+          "https://github.com/carol/GADGETS", "https://github.com/acme/widgets-extra"]))
+      ["leanprover/lean4", "digama0/leangz", "acme/widgets-extra"]
+      "a repository named as the reviewed one or its head is, any owner, any case: left out"
+    ++ checkEq (LakeManifest.fetchRepos ["someone/lean4"] none) []
+      "a fork of Lean reviewed: not even Lean's releases"
+    ++ checkEq capped.length 50 "at most 50"
+    ++ checkEq (capped.take 3) ["leanprover/lean4", "digama0/leangz", "owner/repo0"]
+      "Lean's releases first"
+    ++ checkEq (LakeManifest.fetchRepos ["acme/widgets"] (some [])) ["leanprover/lean4",
+      "digama0/leangz"] "a manifest of no packages: the toolchain and the cache tool"
+    ++ checkEq (repo "https://github.com/a/b") (some "a/b") "without .git"
+    ++ checkEq (repo "https://github.com/a/b.git") (some "a/b") "with .git"
+    ++ checkEq (repo "  https://GITHUB.COM/A/b.git/ ") (some "A/b") "the host in any case"
+    ++ checkEq ([ "http://github.com/a/b", "git@github.com:a/b.git", "https://gitlab.com/a/b",
+        "https://github.com.example/a/b", "https://github.com/a", "https://github.com/a/b/c",
+        "https://github.com/a/b, c/d", "https://github.com/a/b\ngithub: x",
+        "https://github.com/a/.git", "https://github.com/-a/b", "https://github.com/a/b?x=1",
+        "https://user@github.com/a/b"].filterMap repo) [] "anything else: none"
+    ++ check (LakeManifest.manifestUrls "not json" |>.toOption).isNone "not JSON: an error"
+    ++ check (LakeManifest.manifestUrls "{\"name\": \"x\"}" |>.toOption).isNone
+      "no packages: an error"
+
+/-- A calibration review's token reaches what its manifest at its commit names, read once through
+    the platform's GitHub client and kept; a manifest GitHub will not give leaves it Lean's releases
+    alone, says why in the log, and is asked again next time; a commit with no manifest gives the
+    toolchain and the cache tool. -/
+def theManifestNarrowsTheFetch : Test := withTempDb do
+  let f ← FakeHistory.new
+  let orch ← FakeOrchestra.new
+  let reads ← IO.mkRef (#[] : Array (String × String × String))
+  let answer ← IO.mkRef (Except.ok (some sampleManifest) : Except GitHub.Error (Option String))
+  let logged ← IO.mkRef (#[] : Array String)
+  let gh : GitHub.Client := { f.client with
+    fileAt := fun o n path ref => do
+      reads.modify (·.push (s!"{o}/{n}", path, ref))
+      answer.get }
+  let svc ← Workers.Services.new (some gh) (some orch.client) (fun m => logged.modify (·.push m))
+  let st ← State.new cfg svc
+  let _ ← imported st svc f
+  let made ← runOf st [← sampleId st 301]
+  let jobId := ((resultsOf made).head?.bind (str · ["jobId"])).getD ""
+  Workers.queuePending svc
+  let queued ← orch.queued.get
+  let some job ← Platform.findJob jobId | return #["the calibration job is gone"]
+  let kept ← Workers.manifestOf svc job
+  let readsKept := (← reads.get).size
+  let other := { job with headSha := some "0123456789abcdef0123456789abcdef01234567" }
+  answer.set (.error (.definite "GitHub answered 403: refused by kleis"))
+  let refused ← Workers.manifestOf svc other
+  let refusedAgain ← Workers.manifestOf svc other
+  let log ← logged.get
+  answer.set (.ok none)
+  let none_ ← Workers.manifestOf svc { other with headSha := some (String.ofList
+    (List.replicate 40 'e')) }
+  return checkEq (queued.map (·.kleisNarrow)) #[["services: diff-reviewer, github",
+      "github: only discover, fetch, download", s!"github: repositories {", ".intercalate
+        sampleRepos}"]] "queued with its manifest's repositories"
+    ++ checkEq (← reads.get).toList.head? (some ("acme/widgets", "lake-manifest.json", jobHead))
+      "read at the job's commit"
+    ++ checkEq readsKept 1 "once: kept"
+    ++ check (kept.isSome) "and given again"
+    ++ checkEq refused none "a manifest GitHub refuses: none"
+    ++ checkEq (Workers.narrowingFor job refused) fallbackNarrowing "Lean's releases alone"
+    ++ check (log.any fun m => (m.splitOn "could not be read").length > 1 &&
+        (m.splitOn "403").length > 1) "and the log says why"
+    ++ checkEq refusedAgain none "asked again, refused again"
+    ++ checkEq ((← reads.get).size - readsKept) 3 "a refusal is not kept"
+    ++ checkEq (none_.map (LakeManifest.fetchRepos ["acme/widgets"] <| some ·))
+      (some ["leanprover/lean4", "digama0/leangz"]) "no manifest: the toolchain and the cache tool"
 
 /-- A sample whose pull request was force-pushed after the review: its head no longer reaches the
     reviewed commit, which orchestra would refuse to check out, so the job runs without a checkout,
@@ -871,8 +1009,8 @@ def aForcePushedSampleRunsUnisolated : Test := withTempDb do
   return checkEq job.isolated (some false) "not isolated"
     ++ checkStatus submitted 200 "the submission"
     ++ checkEq (queued.map (·.checkout)) #[none] "queued without a checkout"
-    ++ checkEq (queued.map (·.kleisNarrow)) #[["services: diff-reviewer"]]
-      "and with GitHub closed to it all the same"
+    ++ checkEq (queued.map (·.kleisNarrow)) #[fallbackNarrowing]
+      "and with its repository closed to it all the same"
     ++ check ((prompt.splitOn "git show <headSha>:<path>").length > 1 &&
         (prompt.splitOn "at a later state than that commit").length > 1)
       "the prompt: the default branch, read at the commit"
@@ -1258,6 +1396,8 @@ def all : List (String × Test) :=
    ("runsAreAggregated", runsAreAggregated),
    ("aRateLimitedPostWaits", aRateLimitedPostWaits),
    ("narrowingsByKind", narrowingsByKind),
+   ("manifestsAreParsed", manifestsAreParsed),
+   ("theManifestNarrowsTheFetch", theManifestNarrowsTheFetch),
    ("aForcePushedSampleRunsUnisolated", aForcePushedSampleRunsUnisolated),
    ("importsAreByReviewerUnlessAsked", importsAreByReviewerUnlessAsked),
    ("reviewersTakeTurns", reviewersTakeTurns),

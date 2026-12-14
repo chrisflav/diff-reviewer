@@ -515,7 +515,8 @@ def calibrationFansOut : Test := withTempDb do
     ++ checkStatus more 429 "the cap, spent on the sub-runs"
     ++ checkEq (queued.map (·.externalId)) #[s!"{jobId}.default", s!"{jobId}.naming",
       s!"{jobId}.docs"] "its sub-runs, queued"
-    ++ checkEq (queued.map (·.kleisNarrow)) (#[0, 1, 2].map fun _ => Workers.calibrationNarrowing)
+    ++ checkEq (queued.map (·.kleisNarrow))
+      (#[0, 1, 2].map fun _ => DiffReviewerTest.Calibration.fallbackNarrowing)
       "each narrowed"
     ++ check (queued.all (has ·.prompt "never posted")) "each told it is never posted"
     ++ check (queued.all fun q => has q.prompt Workers.noLookingRule &&
