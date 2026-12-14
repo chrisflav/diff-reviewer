@@ -45,12 +45,14 @@ repository trusts (`Repo.trustedReviewers`) wrote on its past pull requests:
     three times is skipped as `unreadable`. A person may cancel an import.
   * **Runs** (`createRun`). A run asks for one `calibration` job per sample, at the sample's commit
     and with its base for the diff. The jobs go through the queue and the agent as any review does,
-    with the same prompt and rubric — and a token narrowed to cloning and fetching from GitHub
-    (`Workers.calibrationNarrowing`) — but the review is never posted (`Job.notPostable`), discovery
-    never makes them `stale`, and they count toward a daily cap of their own per repository
-    (`maxCalibrationJobsPerDay`): a charge when a run makes one and another when a person runs it
-    again (`retryJob`), each checked in one transaction with the write it allows. What the agent is
-    given names no sample and says nothing of the person's review.
+    with the same prompt and rubric — and a token narrowed to the platform and, of GitHub, to
+    git and downloads of Lean's releases and the dependencies its lake manifest names, never its
+    own repository (`Workers.narrowingFor`) — but the review is never posted
+    (`Job.notPostable`), discovery never makes them `stale`, and they count toward a daily cap of
+    their own per repository (`maxCalibrationJobsPerDay`): a charge when a run makes one and
+    another when a person runs it again (`retryJob`), each checked in one transaction with the
+    write it allows. What the agent is given names no sample and says nothing of the person's
+    review.
   * **Held out, by pull request** (`splitOf`, `assignSplits`, `poolSamples`). Every sample is
     `eval` or `pool`, by a stable hash of its pull request against the repository's `evalShare`
     (50 by default), fixed once assigned and stored; a sample of a pull request that has a split

@@ -37,9 +37,10 @@ review caught it. See the README's Evaluation.
     fan-out, every judge — fits in what is left.
   * **Judges** (`judgeStep`, `judgeJson`, `submitJudgement`). Once a review is in, the workers make
     a `judge` job of its sample: of the sample's pull request and commit, queued through the review
-    client with the same narrowing, and read and submitted through the same agent routes as a
-    review (`agent show`, `agent submit`). It is made only while no review or calibration job of
-    that pull request is being run, and is the only job that is shown the person's comments.
+    client, its token narrowed to the platform alone (`Workers.calibrationNarrowing`), and read
+    and submitted through the same agent routes as a review (`agent show`, `agent submit`). It is
+    made only while no review or calibration job of that pull request is being run, and is the
+    only job that is shown the person's comments.
   * **Results** (`runJson`, `compareJson`): recall by the judge's verdicts, overall, by category
     and severity and per sample; the extra comments; the scores by place; and two runs compared,
     comment by comment.

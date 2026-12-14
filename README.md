@@ -653,7 +653,7 @@ platform's `DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE`. A proposal's request n
 a goal, the upstream and the job id as `external_id`, and no `issue_number`: orchestra takes a
 task of a repository with no issue (its `queue_policy` has no rule about one), and the task's
 token then carries `task_upstream` and no `task_issue`. It carries the narrowing
-`"services: diff-reviewer"`, as a calibration job's does: nothing of GitHub, since orchestra
+`"services: diff-reviewer"`, as an eval judge's does: nothing of GitHub, since orchestra
 resets the default branch itself. The platform follows and cancels a
 proposal's entry through the same client. An eval curator and a discovery rule's
 [picker](#pickers) are queued, followed and cancelled through it too, narrowed the same way: give
@@ -729,6 +729,49 @@ The platform holds no real credential of GitHub, and agents hold none of the pla
   operation (`read_reference`) that the `reviewer` spec allows for the task's repository and pull
   request, as it does the others. Until it does, keep `DIFF_REVIEWER_AGENT_REFERENCES` at
   `inline`.
+- **What an eval or calibration review reaches of GitHub.** It runs `agent fetch-build`, which
+  installs the pull request's toolchain with the image's elan, in the agent's own environment and
+  so through kleis: `releases.lean-lang.org` redirects it to
+  `github.com/leanprover/lean4/releases/download/…`. So its token is narrowed to
+  `services: diff-reviewer, github`, `github: only discover, fetch, download` and
+  `github: repositories <list>`, where the list is `leanprover/lean4`, `digama0/leangz` and
+  every package of the `lake-manifest.json` at the job's commit whose URL is
+  `https://github.com/<owner>/<name>` (with or without `.git`; any other host is left out), at
+  most 50, each once — and never a repository named as the repository under review or the pull
+  request's head repository is, whatever its owner, compared without case. The platform reads the manifest itself, through its own
+  client, before it queues the job (`GET /repos/{o}/{n}/contents/lake-manifest.json?ref={sha}`,
+  which the `diff-reviewer-poster` spec's `read` of a reviewed repository allows), and keeps what
+  it read per commit. When it cannot read it, the list is `leanprover/lean4` alone, and the log
+  says why; the fetch then fails on the dependencies, if it needs them through kleis. A judge, a
+  curator, a picker and a proposal keep `services: diff-reviewer`: they fetch nothing.
+
+  **Why this leaks nothing.** `discover`, `fetch` and `download` are git's smart HTTP and
+  release and archive downloads: no REST or GraphQL read, so no review, comment or pull request
+  of any repository. And of the repository under review none of them: no clone, no
+  `refs/pull/<n>/head`, no default branch that merged the change, no release of it. Nor of its
+  forks: GitHub serves the objects and archives of a whole fork network from each of its
+  repositories (`archive/<sha>`, a git `want` of a commit), so a fork of the reviewed repository,
+  or the one it was forked from, would serve its later commits. A fork keeps its name unless
+  renamed, so every repository of the reviewed one's name (or its head repository's) is left
+  out, whatever its owner: `alice/mathlib4` as well as `leanprover-community/mathlib4`. The
+  platform cannot ask GitHub which repositories are in the network — the `diff-reviewer-poster`
+  grant reads only the reviewed repositories, not a dependency's `fork`/`parent`/`source` — so a
+  fork renamed, or a reviewed repository that is itself a renamed fork of a dependency, is not
+  caught by this; a manifest naming one is the pull request author's doing, at a commit before
+  the review. What it may
+  fetch is other repositories' code — Lean's releases, Mathlib's dependencies — none of which
+  holds the human review or what the pull request became. A downstream project's manifest may
+  name Mathlib, which is then fetched like any dependency: Mathlib's history says nothing of
+  another repository's pull requests. The manifest is the pull request's to write, at a commit
+  from before the review, so it names what the author pinned then; a URL whose owner or name has
+  anything but letters, digits and `-_.` is dropped, so it cannot add a clause to the narrowing.
+
+  **Upgrading:** this needs kleis's `github: repositories` narrowing; a kleis without it refuses
+  the narrowing, and orchestra the task. `lake exe cache get` runs in a sandbox with no proxy and
+  reaches GitHub and the Mathlib cache (`cache.mathlib.org`, not a GitHub host) directly, where
+  the runner lets it; the list covers it too, should it ever go through kleis. Elan's download is
+  redirected on from `github.com` to `release-assets.githubusercontent.com`, which kleis's GitHub
+  manifest does not claim: the proxy must pass it through.
 - **A proposal agent's side.** A rubric proposal's routes are of the repository and the job, with
   no pull request, and the extension must add them — repository-bound, emitting
   `repository($o, $n)` and no `pull` fact:
@@ -1201,11 +1244,23 @@ reviewed, without being shown that review, and the two are compared.
    (one commit for every job of the run, however the branch moves meanwhile) — apart
    from how the code is read, and from being told it is not posted. The prompt and what the agent
    reads name no sample and quote nothing of the person's review, and the task cannot read it
-   on GitHub either: its orchestra request carries the kleis narrowing
-   `"services: diff-reviewer"` (`kleis_narrow`), so its token reaches nothing of GitHub — no
-   REST or GraphQL read, no download, and no git, so it cannot clone the repository or fetch
-   `refs/pull/<n>/head` — while the agent API, which gives it the pull request and the diff, is
-   not narrowed. A review job's request carries none. The task is checked out at the sample's
+   on GitHub either: its orchestra request carries the kleis narrowings (`kleis_narrow`)
+
+   ```
+   services: diff-reviewer, github
+   github: only discover, fetch, download
+   github: repositories leanprover/lean4, digama0/leangz, <the dependencies>
+   ```
+
+   so its token reaches no REST or GraphQL read of GitHub, where reviews, comments and the pull
+   request's later commits are, and of git and downloads only the repositories `agent
+   fetch-build` needs to install the pull request's toolchain and fetch its build: Lean's
+   releases, the releases of `leantar` (which Mathlib's cache tool downloads before Lean v4.30),
+   and every GitHub package of the `lake-manifest.json` at the job's commit — never the
+   repository under review, the pull request's head repository nor any other of either's name
+   (a fork), compared without case, even when the manifest names them, so it cannot clone the repository or fetch
+   `refs/pull/<n>/head` (see [Behind kleis](#behind-kleis)). The agent API, which gives it the
+   pull request and the diff, is not narrowed. A review job's request carries none. The task is checked out at the sample's
    commit, isolated (`checkout` with `"isolate": true`): a repository of that commit and its
    history only, with no branch, no tag, no remote and nothing that came after it, so the agent
    sees neither the pull request's later commits nor the default branch that merged it. Orchestra
@@ -1383,7 +1438,7 @@ and their history are calibration's. It is made in three steps.
    the cache is read from GitHub only while its rate limit leaves more than
    `--github-reserve` requests.
 2. **The curator**: `POST …/eval/curations` (`{"target": n}`, 30 by default) queues a `curation`
-   job through the proposals' orchestra client and routes, narrowed like a calibration job. Its
+   job through the proposals' orchestra client and routes, narrowed to the platform alone. Its
    agent reads the best-ranked candidates not in the set yet — three times the target, at least
    30, at most 120: each pull request's title and description, the review's body and comments and
    the pre-filter's assessment — and submits a ranked, diverse set (by area, pull request type,
@@ -1422,8 +1477,8 @@ none of calibration's choices of samples or its summary.
 ### Judges
 
 Once a review is a draft, the workers make a `judge` job of its sample: of the same pull request
-and commit, pinned to the same rubric commit, checked out isolated the same way and narrowed the
-same way, queued through the review client and read and submitted through the same agent routes
+and commit, pinned to the same rubric commit, checked out isolated the same way — but narrowed to
+the platform alone (`services: diff-reviewer`), since it runs no `agent fetch-build` — queued through the review client and read and submitted through the same agent routes
 (`agent show`, `agent diff`, `agent submit` of the CLI as it is). It is shown the diff, the person's
 comments (file, lines, text) as frozen, the agent's review with its comment ids, and the rubric's
 categories, and told to judge substance, not wording or location. Its submission is a review
@@ -1449,8 +1504,9 @@ versions are refused (`409`) unless `force=true`.
 ### Contamination
 
 **A calibration or eval review could read the review it is scored against.** The kleis narrowing
-(`services: diff-reviewer`) takes GitHub away from the task's token, and the checkout holds nothing
-after the commit; but castor's runner pods have public egress outside kleis (its k3s network
+takes GitHub's API away from the task's token — it may only clone and download Lean's releases and
+the project's dependencies, never the repository under review (see [Behind kleis](#behind-kleis))
+— and the checkout holds nothing after the commit; but castor's runner pods have public egress outside kleis (its k3s network
 policy fences private ranges, not the internet), so an agent that bypasses its proxy can read the
 pull request's review comments from GitHub's API without a token, or find them with a web search.
 Only the prompt stops it. What this repository does about it:
@@ -1888,7 +1944,7 @@ exactly those.
    it. It is also told what is under review on the platform and what the rule's pickers picked
    and passed over in the last 14 days (at most 5 of them), so that it does not pick the same
    again. With no candidate, no job is made, and the rule says so.
-2. **Queued** through the proposals' orchestra client, narrowed like a calibration job
+2. **Queued** through the proposals' orchestra client, narrowed to the platform alone
    (`services: diff-reviewer`), with no pull request checked out: as an eval curator is. Its agent
    reads through the proposals' routes, `agent proposal show` (`GET
    /api/agent/v1/repos/{o}/{n}/proposals/{jobId}`), which moves it to `running`, and is told that
@@ -2158,7 +2214,8 @@ and whole sign-ins against a fake provider on loopback: the session they end in,
 forged, refused, late, cross-issuer or unauthorized callback each ending at the same redirect — a review's whole life over the API, the workers —
 discovery, its cap and cancellations, queueing with the checkout each task asks for (and a
 checkout orchestra refuses, in its own words, failing the job) and the narrowing each kind of job
-is queued with, following, posting once whatever GitHub answers,
+is queued with (a calibration review's by its lake manifest, read once a commit, and Lean's
+releases alone when it cannot be read), following, posting once whatever GitHub answers,
 direct mode, settling claims on their own and posting a direct review again at most three times —
 against a fake GitHub and a fake orchestra, rubrics in git — read from a fake rubrics repository
 that serves trees, blobs and commits at their shas and takes pull requests: an empty one, each

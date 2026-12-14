@@ -10,6 +10,7 @@ import DiffReviewer.InboxSync
 import DiffReviewer.StatsSync
 import DiffReviewer.Runs
 import DiffReviewer.Discovery
+import DiffReviewer.LakeManifest
 
 open Lean (Json)
 
@@ -210,6 +211,9 @@ structure Services where
   /-- When each repository's rule-made jobs were last checked for heads their pull requests moved
       on from (`retireMovedOn`), by `owner/name`. -/
   ruleSweeps : IO.Ref (Array (String × Int))
+  /-- The package URLs of the lake manifests read for calibration jobs' narrowings
+      (`manifestOf`), by `owner/name@commit`, the newest `maxManifestsKept`. -/
+  manifests : IO.Ref (Array (String × List String))
 
 def Services.new (github : Option GitHub.Client := none)
     (orchestra : Option Orchestra.Client := none)
@@ -218,7 +222,7 @@ def Services.new (github : Option GitHub.Client := none)
     (rubrics : Option Rubrics.Source := none) : IO Services := do
   return { github, orchestra, proposer, log, limits, rubrics, posting := ← IO.mkRef []
          , logged := ← IO.mkRef [], labelsTried := ← IO.mkRef [], pullInfos := ← IO.mkRef #[]
-         , ruleSweeps := ← IO.mkRef #[] }
+         , ruleSweeps := ← IO.mkRef #[], manifests := ← IO.mkRef #[] }
 
 /-- GitHub and the rubrics repository, when both are configured: what reading a rubric needs. -/
 def Services.rubricsAt (s : Services) : Option (GitHub.Client × Rubrics.Source) := do
@@ -500,14 +504,28 @@ important rather than exceed it.
 
 {postingLine job}"
 
-/-- The narrowing of every job's kleis token but a review's — a calibration, a proposal, an eval
-    judge or curator: the platform's agent API
-    (`diff-reviewer`) and no other service — of GitHub nothing at all, no REST or GraphQL read and
-    no git either, so the agent can neither read the review it is scored against nor clone the
-    repository or fetch `refs/pull/<n>/head` and see what came after the commit. It needs none:
-    orchestra fetches the commit, or for a proposal resets the default branch, itself, before the
-    sandbox exists. kleis compiles it to a reject of every request to another service. -/
+/-- The narrowing of every job's kleis token but a review's and a calibration review's (an eval
+    review's too, `fetchBuildNarrowing`) — a proposal, an eval judge or curator, a picker: the
+    platform's agent API (`diff-reviewer`) and no other service — of GitHub nothing at all, no
+    REST or GraphQL read and no git either, so the agent can neither read the review a review is
+    scored against nor clone the repository or fetch `refs/pull/<n>/head` and see what came after
+    the commit. It needs none: orchestra fetches the commit, or for a proposal resets the default
+    branch, itself, before the sandbox exists. kleis compiles it to a reject of every request to
+    another service. -/
 def calibrationNarrowing : List String := ["services: diff-reviewer"]
+
+/-- The narrowing of a calibration review's token, an eval review's too: the platform's agent API,
+    and of GitHub only git's discovery and fetch and release and archive downloads
+    (`discover`, `fetch`, `download`) — no REST or GraphQL read, where the person's review and
+    the pull request's later history are — of the repositories `repos` alone
+    (`LakeManifest.fetchRepos`): Lean's releases, which elan installs the pull request's toolchain
+    from, and the dependencies its `lake-manifest.json` names, which `agent fetch-build` clones.
+    Never the repository under review, so no later commit of it, no `refs/pull/<n>/head` and no
+    default branch that merged the change. kleis refuses a GitHub request of any other repository,
+    case aside, and one that names none. -/
+def fetchBuildNarrowing (repos : List String) : List String :=
+  ["services: diff-reviewer, github", "github: only discover, fetch, download",
+   s!"github: repositories {", ".intercalate repos}"]
 
 /-- Where orchestra checks a job's task out (`checkout`): at the job's head, fetched by its pull
     request's head ref (`refs/pull/<n>/head`, which GitHub keeps for a closed pull request too,
@@ -530,11 +548,55 @@ def checkoutFor (job : Job) : Option Orchestra.Checkout :=
   job.headSha.map fun sha =>
     { commit := sha, fetchRef := some s!"refs/pull/{job.prNumber}/head", isolate := past }
 
-/-- The narrowings a job's orchestra task is queued with: `calibrationNarrowing` for a
-    calibration job and for a rubric proposal — which reads the repository's code through git and
-    has no use for GitHub's API — and none for a review. -/
-def narrowingFor (job : Job) : List String :=
-  if job.isReview then [] else calibrationNarrowing
+/-- The narrowings a job's orchestra task is queued with: none for a review; for a calibration
+    review, an eval review's too, which runs `agent fetch-build`, `fetchBuildNarrowing` of the
+    repositories `LakeManifest.fetchRepos` lists — from `urls`, the package URLs of its
+    `lake-manifest.json` at its commit (`manifestOf`), or `none` when that could not be read —
+    never a repository named as its own or its head repository is, whatever its owner (a fork
+    serves the commits of its whole network); and `calibrationNarrowing` for every other
+    job — a judge, a proposal, a curator, a picker — which reads the repository's code from its
+    checkout and has no use for GitHub. -/
+def narrowingFor (job : Job) (urls : Option (List String) := none) : List String :=
+  if job.isReview then [] else
+  if job.kind? != some .calibration then calibrationNarrowing else
+  let repos := LakeManifest.fetchRepos (s!"{job.owner}/{job.name}" :: job.headRepo.toList) urls
+  -- Nothing left (a review of `leanprover/lean4` itself, with no manifest): no GitHub at all.
+  if repos.isEmpty then calibrationNarrowing else fetchBuildNarrowing repos
+
+/-- The commits whose manifest URLs `manifestOf` keeps, at most: the newest. -/
+def maxManifestsKept : Nat := 200
+
+/-- The package URLs of `job`'s `lake-manifest.json` at its commit (`LakeManifest.manifestUrls`),
+    read through the platform's own GitHub client (`fileAt`, the contents API of a reviewed
+    repository, which the poster's grant reads); `[]` when the commit has no manifest. Kept per
+    commit (`Services.manifests`): a fan-out's sub-runs, and a job queued again, read it once.
+    `none`, saying why in the log, when it cannot be read — no GitHub client, no commit, GitHub
+    refused it, or it does not parse — and only for a calibration job, the only one that uses it
+    (`narrowingFor`). -/
+def manifestOf (s : Services) (job : Job) : IO (Option (List String)) := do
+  unless job.kind? == some .calibration do return none
+  let slug := s!"{job.owner}/{job.name}"
+  let fallback (why : String) : IO (Option (List String)) := do
+    s.log s!"the lake manifest of {slug} at {job.headSha.getD "no commit"} could not be read \
+({why}): job {job.id}'s token reaches {LakeManifest.toolchainRepo} alone of GitHub"
+    return none
+  let some sha := job.headSha | fallback "the job does not know its commit"
+  let key := s!"{slug}@{sha}"
+  if let some (_, urls) := (← s.manifests.get).find? (·.1 == key) then return some urls
+  let some gh := s.github | fallback "GitHub is not configured"
+  let read ← try gh.fileAt job.owner job.name "lake-manifest.json" sha
+    catch e => pure (.error (.indefinite (toString e)))
+  let urls ← match read with
+    | .error e => return ← fallback e.message
+    | .ok none => pure []
+    | .ok (some text) =>
+      match LakeManifest.manifestUrls text with
+      | .ok us => pure us
+      | .error why => return ← fallback s!"it does not read: {why}"
+  s.manifests.modify fun ms =>
+    let ms := ms.push (key, urls)
+    ms.extract (ms.size - min ms.size maxManifestsKept) ms.size
+  return some urls
 
 /-- The checkable sentence the run is held to; with `hidden`, of `hiddenPr`. -/
 def goal (job : Job) (hidden := false) : String :=
@@ -2119,14 +2181,20 @@ def queueSubRuns (s : Services) (job : Job) : IO Unit := do
   let some orch := s.orchestraFor job | return
   let subs ← Fanout.current job.id
   let hidden ← Eval.isEvalJob job
+  let mut narrowing : Option (List String) := none
   for scope in ← scopesOf s job subs do
     let sub := scope.sub
     unless sub.status == "pending" do continue
+    -- Read once for the sub-runs queued now, and only when one is.
+    let narrow ← match narrowing with
+      | some n => pure n
+      | none => do pure (narrowingFor job (← manifestOf s job))
+    narrowing := some narrow
     let req : Orchestra.QueueRequest :=
       { prompt := prompt job (some scope) hidden, goal := goal job hidden
       , upstream := s!"{job.owner}/{job.name}"
       , issueNumber := some (shownPr job hidden), externalId := sub.externalId
-      , kleisNarrow := narrowingFor job, checkout := checkoutFor job }
+      , kleisNarrow := narrow, checkout := checkoutFor job }
     match ← orch.queue req with
     | .error (.refused why) =>
       if Orchestra.refusesCheckout why then
@@ -2327,12 +2395,14 @@ default and {plan.categories.length} categories), more than {repo.slug}'s maxFan
         continue
     -- An eval review's task names its pull request by `hiddenPr` alone (`prompt`).
     let hidden ← Eval.isEvalJob job
+    -- A calibration review's token reaches what `agent fetch-build` fetches, by its manifest.
+    let narrow := narrowingFor job (← manifestOf s job)
     let req : Orchestra.QueueRequest :=
       { prompt := prompt job none hidden, goal := goal job hidden
       , upstream := s!"{job.owner}/{job.name}"
       , issueNumber := if ofRepo then none else some (shownPr job hidden)
       , externalId := externalId job.id job.attempts
-      , kleisNarrow := narrowingFor job, checkout := checkoutFor job }
+      , kleisNarrow := narrow, checkout := checkoutFor job }
     match ← orch.queue req with
     -- A checkout the backend does not make: asked again, it would be refused again, so the job
     -- fails with why, for a person to run again once that is fixed. Any other refusal is of the
