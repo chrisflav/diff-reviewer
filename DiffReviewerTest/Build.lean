@@ -109,9 +109,23 @@ def theFetchIsSandboxed : Test := do
       "with the machine's /proc: the network, and pids of its own"
     ++ checkEq (after args "--chdir" 1) [["/work"]] "started in the checkout"
     ++ checkEq (Agent.fetchCommand tc (some "someone/mathlib4"))
-      #[s!"{tc}/bin/lake", "exe", "cache", "get", "--repo=someone/mathlib4"] "the command"
+      #[s!"{tc}/bin/lake", "exe", "cache", "--repo=someone/mathlib4", "get"] "the command"
     ++ checkEq (Agent.fetchCommand tc none) #[s!"{tc}/bin/lake", "exe", "cache", "get"]
       "without a head repository, no --repo"
+    ++ checkEq (Agent.fetchCommands tc (some "someone/mathlib4") none)
+      [Agent.fetchCommand tc (some "someone/mathlib4")] "a project that is not Mathlib: once"
+    ++ checkEq (Agent.fetchCommands tc none (some "--repo= --cache-from="))
+      [Agent.fetchCommand tc none] "a tool that reads several caches, left to itself"
+    ++ checkEq (Agent.fetchCommands tc none (some "--repo="))
+      [Agent.fetchCommand tc (some Agent.mathlibRepo)]
+      "a tool that reads one: Mathlib's main cache, named"
+    ++ checkEq (Agent.fetchCommands tc (some "someone/mathlib4") (some "--repo="))
+      [Agent.fetchCommand tc (some Agent.mathlibRepo),
+        Agent.fetchCommand tc (some "someone/mathlib4")] "then the head repository's"
+    ++ checkEq (Agent.fetchCommands tc (some "LeanProver-Community/mathlib4") (some "--repo="))
+      [Agent.fetchCommand tc (some Agent.mathlibRepo)] "which is not fetched twice"
+    ++ checkEq (Agent.fetchCommands tc (some "someone/mathlib4") (some "get, get!"))
+      [Agent.fetchCommand tc none] "a tool without `--repo`: the command alone"
     ++ check (Agent.repoSlugOk "some-one/mathlib4" && Agent.repoSlugOk "a.b/c_d" &&
         !Agent.repoSlugOk "a" && !Agent.repoSlugOk "a/b/c" && !Agent.repoSlugOk "-x/y" &&
         !Agent.repoSlugOk "x/.." && !Agent.repoSlugOk "x/y z" && !Agent.repoSlugOk "x/y;rm")
@@ -358,13 +372,50 @@ def theFetchSeesNoProxy : Test := do
     return checkEq code 0 "the fetch"
       ++ checkEq fetched.errorClass "ok" "reported ok"
       ++ checkEq fetched.lines [] "a fetch that succeeded reports no line, the probe's neither"
-      ++ check ((said.splitOn "[get, --repo=someone/mathlib4]").length > 1)
+      ++ check ((said.splitOn "[--repo=someone/mathlib4, get]").length > 1)
         s!"`cache get` with the head repository: {said}"
       ++ check ((said.splitOn "planted-secret").length == 1) s!"no token: {said}"
       ++ check ((said.toLower.splitOn "proxy").length == 1) s!"no proxy variable: {said}"
       ++ check (["SSL_CERT_FILE", "GIT_SSL_CAINFO", "CURL_CA_BUNDLE"].all
           fun v => (said.splitOn v).length == 1)
         s!"no CA bundle of kleis's: {said}"
+  finally IO.FS.removeDirAll base
+
+/-- `agent fetch-build` with a Mathlib checkout's cache tool of before Lean v4.30: one that takes
+    `--repo` before the command only, and without it fails for want of an `origin` remote. It is
+    run for the main cache, then for the head repository's, whose failure — its cache is gone —
+    does not undo the first. Skipped without `bwrap`. -/
+def anOldCacheToolIsFetchedWith : Test := do
+  let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+  let base ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let root ← toyProject base "def main (args : List String) : IO UInt32 := do
+  let [repo, \"get\"] := args | do IO.eprintln \"No such remote 'origin'\"; return 1
+  unless repo.startsWith \"--repo=\" do return 1
+  IO.FS.createDirAll \".lake/build/lib/lean\"
+  let h ← IO.FS.Handle.mk \".lake/build/lib/lean/A.olean\" .append
+  h.putStrLn repo
+  if repo == \"--repo=slow/mathlib4\" then IO.sleep 600000
+  return if repo == \"--repo=leanprover-community/mathlib4\" then 0 else 1
+"
+    IO.FS.createDirAll (root / "Cache")
+    IO.FS.writeFile (root / "Cache" / "Main.lean") "-- --repo=OWNER/REPO\n"
+    let ran := root / ".lake" / "build" / "lib" / "lean" / "A.olean"
+    let hidden ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome) none 300
+    let runs1 ← IO.FS.readFile ran
+    IO.FS.removeFile ran
+    let known ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome)
+      (some "someone/mathlib4") 300 (force := true)
+    let runs2 ← IO.FS.readFile ran
+    let slow ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome)
+      (some "slow/mathlib4") 40 (force := true)
+    return checkEq (hidden.code, hidden.errorClass) (0, "ok") "with no head repository named"
+      ++ checkEq runs1 "--repo=leanprover-community/mathlib4\n" "the main cache alone"
+      ++ checkEq (known.code, known.errorClass) (0, "ok") "with a fork whose cache is gone"
+      ++ checkEq runs2 "--repo=leanprover-community/mathlib4\n--repo=someone/mathlib4\n"
+        "the main cache, then the fork's"
+      ++ checkEq (slow.code, slow.errorClass) (0, "ok")
+        "a fork's cache that does not answer in time leaves what the main cache gave"
   finally IO.FS.removeDirAll base
 
 /-- A second `agent fetch-build` of a checkout whose build an earlier one fetched fetches nothing,
@@ -466,7 +517,11 @@ def aBuildMustServeThePullRequest : Test := do
     IO.FS.writeFile (root / "ready") ""
     let served ← Agent.fetchBuildIn root home (← Agent.elanHome) none 300 (base := some master)
     let has (o : Agent.FetchOutcome) (t : String) := o.lines.any fun l => (l.splitOn t).length > 1
+    let lib := root / ".lake" / "build" / "lib" / "lean" / "Smoke"
     return checkEq (thin.code, thin.errorClass) (1, "no-build") "no base, a thin build: failed"
+      ++ check (← (lib / "Other.olean").pathExists)
+        "a changed module another changed file imports, which no cache has, is built"
+      ++ check (!(← (lib / "New.olean").pathExists)) "and nothing that no changed file imports"
       ++ check (has thin "fell back" && has thin "no base commit" && has thin "1 object files")
         s!"and says why it fell back: {thin.lines}"
       ++ checkEq (none'.code, none'.errorClass) (1, "no-build") "no build of the head: failed"
@@ -481,6 +536,70 @@ it deletes are not missed: {none'.lines}"
       ++ checkEq (again.code, again.reused) (1, false) "not kept as fetched"
       ++ checkEq (served.code, served.errorClass, served.lines) (0, "ok", [])
         "the cache has the build now: fetched, on the same checkout"
+  finally IO.FS.removeDirAll base
+
+/-- A fork's cache that does not answer in time is not blamed on the pull request's CI: with a
+    module missing that the main cache does not have, the fetch says it ran out of time. Skipped
+    without `bwrap`. -/
+def aSlowForkIsNotNoBuild : Test := do
+  let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+  let base ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let (root, master) ← toyPullRequest base "def main (args : List String) : IO Unit := do
+  if args.head? == some \"--repo=slow/mathlib4\" then IO.sleep 600000
+  IO.FS.createDirAll \".lake/build/lib/lean/Smoke\"
+  IO.FS.writeFile \".lake/build/lib/lean/Smoke/Unrelated.olean\" \"\"
+"
+    IO.FS.createDirAll (root / "Cache")
+    IO.FS.writeFile (root / "Cache" / "Main.lean") "-- --repo=OWNER/REPO\n"
+    let slow ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome)
+      (some "slow/mathlib4") 40 (base := some master)
+    return checkEq (slow.code, slow.errorClass) (1, "timeout") s!"out of time: {slow.lines}"
+  finally IO.FS.removeDirAll base
+
+/-- Which modules `agent fetch-build` builds itself: those the changed files import and the build
+    lacks, not what the library's root file lists, and none when building them would build more
+    than `Agent.maxOwnBuilds`, with what they import in turn. -/
+def theBuildsGapsAreCounted : Test := do
+  let base ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let (root, master) ← toyPullRequest base "def main : IO Unit := pure ()\n"
+    let lib := root / ".lake" / "build" / "lib" / "lean" / "Smoke"
+    IO.FS.createDirAll lib
+    -- A library of 60 modules, `M0` to `M59`, each importing the one before; the build has the
+    -- first `n`, and what the pull request's own files import but for `Smoke.Other`.
+    for i in [0:60] do
+      IO.FS.writeFile (root / "Smoke" / s!"M{i}.lean")
+        (if i == 0 then "" else s!"import Smoke.M{i - 1}\n")
+    let have_ (n : Nat) : IO Unit := do
+      IO.FS.removeDirAll lib
+      IO.FS.createDirAll lib
+      IO.FS.writeFile (lib / "Dep.olean") ""
+      for i in [0:n] do IO.FS.writeFile (lib / s!"M{i}.olean") ""
+    let commit (msg : String) : IO Unit := do
+      -- Not the modules `M0` to `M59`: the pull request changes none of them.
+      discard <| git root #["add", "--", "Smoke.lean"]
+      if ← (root / "Smoke" / "Top.lean").pathExists then
+        discard <| git root #["add", "--", "Smoke/Top.lean"]
+      discard <| git root #["commit", "-q", "-m", msg]
+    let toBuild := Agent.modulesToBuild root (base / "no-toolchain") (some master)
+    IO.FS.writeFile (root / "Smoke.lean")
+      ("\n".intercalate ((List.range 60).map (s!"import Smoke.M{·}")) ++ "\n")
+    commit "the root file lists every module"
+    have_ 35
+    let listed ← toBuild
+    IO.FS.writeFile (root / "Smoke" / "Top.lean") "import Smoke.M45\n"
+    commit "a file over ten modules the build lacks"
+    let few ← toBuild
+    IO.FS.writeFile (root / "Smoke" / "Top.lean") "import Smoke.M59\n"
+    commit "a file over twenty-four"
+    let many ← toBuild
+    let own := ["Smoke.Other"]
+    return checkEq (listed.filter (·.startsWith "Smoke.")) own
+        "the root file's list is not what the pull request needs"
+      ++ check (few.contains "Smoke.M45" && few.contains "Smoke.Other" && few.length == 2)
+        s!"a module, with eleven to build for it: {few}"
+      ++ checkEq many [] "twenty-five to build for one import: none is built"
   finally IO.FS.removeDirAll base
 
 /-- What tells a build that serves the pull request: the imports of a file's header, its module,
@@ -1138,6 +1257,8 @@ def all : List (String × Test) :=
    ("theFetchSandboxRuns", theFetchSandboxRuns),
    ("theHostProcSandboxWorks", theHostProcSandboxWorks),
    ("theFetchSeesNoProxy", theFetchSeesNoProxy),
+   ("anOldCacheToolIsFetchedWith", anOldCacheToolIsFetchedWith),
+   ("theBuildsGapsAreCounted", theBuildsGapsAreCounted),
    ("theHostProcHidesOtherProcesses", theHostProcHidesOtherProcesses),
    ("nothingOutlivesTheSandbox", nothingOutlivesTheSandbox),
    ("cleanupRefusesALinkedLake", cleanupRefusesALinkedLake),
@@ -1157,6 +1278,7 @@ def all : List (String × Test) :=
    ("reportsAreRetried", reportsAreRetried),
    ("aFetchedBuildIsKept", aFetchedBuildIsKept),
    ("aBuildMustServeThePullRequest", aBuildMustServeThePullRequest),
+   ("aSlowForkIsNotNoBuild", aSlowForkIsNotNoBuild),
    ("buildsAreToldFromThePullRequest", buildsAreToldFromThePullRequest),
    ("aFetchWithNoBuildIsNoBuild", aFetchWithNoBuildIsNoBuild)]
 

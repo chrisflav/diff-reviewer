@@ -306,7 +306,7 @@ other than `leanprover-community/mathlib4`, and the checkout's origin is not the
   `leanprover/lean4`, `leanprover/lean4-pr-releases` or `leanprover/lean4-nightly` — never
   another GitHub repository's release, which elan would download and run. One installed already
   is used as it is;
-- `lake exe cache get [--repo=<owner/name>]`, which elaborates the pull request's
+- `lake exe cache [--repo=<owner/name>] get`, which elaborates the pull request's
   `lakefile.lean` and runs its `Cache` tool, runs in the bubblewrap sandbox below, but with the
   network (`--share-net`), the checkout read-only except its `.lake`, and writable only that `.lake`,
   a scratch `HOME` and `MATHLIB_CACHE_DIR`, both under `~/.cache/diff-reviewer/fetch-build/`. Its
@@ -318,6 +318,19 @@ other than `leanprover-community/mathlib4`, and the checkout's origin is not the
   with `/etc/resolv.conf`, `/etc/hosts` and `/etc/nsswitch.conf`;
 - a `.lake` that links out of the checkout is refused; the elan install and the fetch together
   have `--timeout` seconds (1200), the install killed with what is left.
+
+A Mathlib checkout whose cache tool reads one cache a run (before `--cache-from`) is fetched for
+twice: from Mathlib's main cache, named, and then from the head repository's, when it is known.
+Left to itself, the tool of a Lean before v4.30 asks git for the `origin` remote, which a
+calibration checkout does not have. The main cache has everything but the pull request's own files
+and what depends on them, so an eval review of an old pull request has a build to check against,
+and is told nothing of the fork.
+
+A changed file that another changed file imports is in no cache but the fork's. When the fetched
+build lacks such modules, `fetch-build` builds them itself (`lake build <module> …`, in the same
+sandbox, for half the time left at most): at most 20 with what they need built in turn, and only on
+top of a build that has at least half of the project's modules. One that fails costs the checks of
+the files that import it, not the rest.
 
 The fetch takes minutes — the toolchain, then about 0.5 GB to download and 7 GB to unpack — and
 an agent's Bash tool kills a foreground command after 2 minutes (10 at most), so the instructions

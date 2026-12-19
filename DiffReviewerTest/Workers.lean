@@ -919,6 +919,64 @@ def aSuggestionIsTriedWithItsLemma : Test := do
   finally
     IO.FS.removeDirAll dir
 
+/-- What a pull request's code leaves in the scratch directory never steers what is written outside
+    the sandbox: it puts a link to a file of the machine's in the place of its own copy, or at the
+    directory above it, and fails, so that the file is elaborated again as it was. The linked file
+    stays as it is. Skipped without `bwrap`. -/
+def aLinkLeftBehindIsNotWrittenThrough : Test := do
+  unless ← haveBwrap do
+    IO.println "    (skipped: no bwrap)"
+    return #[]
+  let dir ← scratchProject "theorem t : True := trivial\n"
+  let away ← IO.FS.createTempDir
+  try
+    IO.FS.createDirAll (dir / "Smoke")
+    let file := (dir / "Smoke" / "B.lean").toString
+    let victim := away / "B.lean"
+    let attack (script : String) : IO (Except String Agent.TryOutcome × String) := do
+      IO.FS.writeFile victim "untouched"
+      -- The copy is the one argument of the sandbox's `lean` that ends in the file's name.
+      IO.FS.writeFile file s!"#eval show IO Unit from do\n\
+\x20 let o ← IO.Process.output \{ cmd := \"/bin/sh\", args := #[\"-c\", {script.quote}] }\n\
+\x20 IO.println s!\"attack \{o.exitCode} \{o.stderr}\"\ntheorem t : True := trivial\n"
+      let said ← Agent.checkSuggestion file 4 4 "theorem t : True := not_a_lemma"
+      return (said, ← IO.FS.readFile victim)
+    let find := "f=$(find /tmp -path '*Smoke/B.lean' 2>/dev/null | head -1); test -n \"$f\" && "
+    let (atFile, kept1) ← attack s!"{find}rm \"$f\" && ln -s {victim} \"$f\""
+    let (atDir, kept2) ← attack
+      s!"{find}d=$(dirname \"$f\") && rm -r \"$d\" && ln -s {away} \"$d\""
+    let ran (o : Except String Agent.TryOutcome) : Bool :=
+      ((toString (repr o)).splitOn "attack 0").length > 1
+    return check (ran atFile) s!"the link was put in the copy's place: {repr atFile}"
+      ++ checkEq kept1 "untouched" "and not written through"
+      ++ check (ran atDir) s!"the link was put in its directory's place: {repr atDir}"
+      ++ checkEq kept2 "untouched" "nor that one"
+  finally
+    IO.FS.removeDirAll dir
+    IO.FS.removeDirAll away
+
+/-- A file is elaborated as the module it is of its project: an instance it leaves unnamed has the
+    name it has in the project's build, which the file itself may use. Skipped without `bwrap`. -/
+def aFileIsCheckedAsItsModule : Test := do
+  let paths := checkEq (Agent.pathInProject "/w" "/w/Smoke/Deep/B.lean") "Smoke/Deep/B.lean"
+      "a file's path in its project"
+    ++ checkEq (Agent.pathInProject "/w" "/work/B.lean") "B.lean" "a file that is not in it"
+  unless ← haveBwrap do
+    IO.println "    (skipped: no bwrap)"
+    return paths
+  let dir ← scratchProject "theorem t : True := trivial\n"
+  try
+    IO.FS.createDirAll (dir / "Smoke")
+    let file := (dir / "Smoke" / "B.lean").toString
+    IO.FS.writeFile file "instance : Add Bool := ⟨or⟩\n\n\
+theorem t : True := by\n  have := instAddBool_smoke\n  trivial\n"
+    let good ← Agent.checkSuggestion file 5 5 "  exact True.intro"
+    let bad ← Agent.checkSuggestion file 5 5 "  exact not_a_lemma"
+    return paths ++ check (good matches .ok (.checked true _)) s!"a good one: {repr good}"
+      ++ check (bad matches .ok (.checked false _)) s!"a bad one: {repr bad}"
+  finally
+    IO.FS.removeDirAll dir
+
 /-- `agent try-suggestion` elaborates the patched copy in the sandbox: a suggestion that
     elaborates is clean, one that does not has its error at the file's own path. The pull request's
     code runs there with nothing of the agent's: not a variable of the environment it was started
@@ -1362,6 +1420,8 @@ def all : List (String × Test) :=
    ("suggestionsNeedAProject", suggestionsNeedAProject),
    ("suggestionsAreTriedInASandbox", suggestionsAreTriedInASandbox),
    ("aSuggestionIsTriedWithItsLemma", aSuggestionIsTriedWithItsLemma),
+   ("aFileIsCheckedAsItsModule", aFileIsCheckedAsItsModule),
+   ("aLinkLeftBehindIsNotWrittenThrough", aLinkLeftBehindIsNotWrittenThrough),
    ("tryLeanArgsAreRead", tryLeanArgsAreRead),
    ("filesAreNamedAsReviewsNameThem", filesAreNamedAsReviewsNameThem),
    ("claimsAreTriedInTheSandbox", claimsAreTriedInTheSandbox),
