@@ -328,8 +328,8 @@ and is told nothing of the fork.
 
 A changed file that another changed file imports is in no cache but the fork's. When the fetched
 build lacks such modules, `fetch-build` builds them itself (`lake build <module> …`, in the same
-sandbox, for half the time left at most): at most 20, and only on top of a build that has at least
-half of the project's modules, so that it never builds Mathlib. One that fails costs the checks of
+sandbox, for half the time left at most): at most 20 with what they need built in turn, and only on
+top of a build that has at least half of the project's modules. One that fails costs the checks of
 the files that import it, not the rest.
 
 The fetch takes minutes — the toolchain, then about 0.5 GB to download and 7 GB to unpack — and

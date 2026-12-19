@@ -942,12 +942,16 @@ def firstErrors (said file : String) (n : Nat := 3) : String := Id.run do
     `limitMs`, and answered with whether `lean` found no error and what it said, the copy's path
     written `shown` — `none` once out of time. The sandbox is tried first with nothing of the pull
     request's in it, and a sandbox that does not start is said (`TryOutcome.cannot`). What `agent
-    try-suggestion` and `agent try-lean` share. -/
+    try-suggestion` and `agent try-lean` share.
+
+    Each elaboration has a directory of its own below `dir`, made new, and its sandbox sees and
+    writes that one alone. What ran in an earlier one can have left nothing in the place of a file
+    written here, outside the sandbox: a link there, or at a directory above it, would have this
+    process write wherever it points. -/
 private def withLean (dir root toolchain : System.FilePath)
     (leanPath readable : List System.FilePath) (copyName shown : String) (limitMs : Nat)
     (outerEnv : Array (String × Option String))
     (k : (String → IO (Option (Bool × String))) → IO TryOutcome) : IO TryOutcome := do
-  let copy := dir / copyName
   let lean := (toolchain / "bin" / "lean").toString
   let env := [("PATH", s!"{toolchain / "bin"}:/usr/bin:/bin"),
     ("LEAN_PATH", System.SearchPath.toString leanPath), ("HOME", "/home/sandbox"),
@@ -955,8 +959,15 @@ private def withLean (dir root toolchain : System.FilePath)
     ("LANG", "C.UTF-8")]
   let some bwrap ← findBwrap
     | return .cannot "cannot check safely here: bubblewrap (bwrap) is not installed"
-  let args := sandboxArgs toolchain root dir readable env (← procMode bwrap)
+  let mode ← procMode bwrap
+  let made ← IO.mkRef 0
+  let fresh : IO System.FilePath := do
+    let d := dir / s!"run{← made.modifyGet fun n => (n, n + 1)}"
+    -- Fails when it is there already.
+    IO.FS.createDir d
+    return d
   -- The sandbox, tried first with nothing of the pull request's in it.
+  let args := sandboxArgs toolchain root (← fresh) readable env mode
   let probe ← try runBounded bwrap args #[lean, "--version"] 60000 outerEnv
     catch e => return .cannot s!"cannot check safely here: bwrap did not run: {e}"
   match probe with
@@ -965,9 +976,13 @@ private def withLean (dir root toolchain : System.FilePath)
 {(o.stderr ++ o.stdout).trimAscii}"
   | none => return .cannot "cannot check safely here: the sandbox did not start in time"
   k fun contents => do
+    let scratch ← fresh
+    let copy := scratch / copyName
     if let some parent := copy.parent then IO.FS.createDirAll parent
     IO.FS.writeFile copy contents
-    let some out ← runBounded bwrap args #[lean, s!"--root={dir}", copy.toString] limitMs outerEnv
+    let args := sandboxArgs toolchain root scratch readable env mode
+    let some out ← runBounded bwrap args #[lean, s!"--root={scratch}", copy.toString] limitMs
+        outerEnv
       | return none
     let said := replaceAll (out.stdout ++ out.stderr) copy.toString shown
     let said := if said.utf8ByteSize ≤ maxOutput then said
