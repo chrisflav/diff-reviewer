@@ -935,6 +935,11 @@ def firstErrors (said file : String) (n : Nat := 3) : String := Id.run do
   return if text.length ≤ 2000 then text ++ more
     else String.ofList (text.toList.take 2000) ++ "\n… (truncated)"
 
+/-- Delete the scratch directory `dir`. What ran in it may have left something that cannot be
+    deleted (a directory closed to its owner): that costs the answer nothing. -/
+private def removeScratch (dir : System.FilePath) : IO Unit := do
+  try IO.FS.removeDirAll dir catch _ => pure ()
+
 /-- `k`, given what elaborates a Lean file's contents in the sandbox: written into the scratch
     directory `dir` as `copyName`, a path below it, which `lean` takes the module's name from (an
     instance left unnamed is named after its project too), elaborated at the project `root` with
@@ -1097,7 +1102,7 @@ def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
       return .ok (.unchecked why (mapLines ofOriginal file errors)
         (mapLines ofPatched file withSuggestion))
     | other => return .ok other
-  finally IO.FS.removeDirAll dir
+  finally removeScratch dir
 
 /-- The innermost directory holding `dir` (itself included) with a `.git` — a directory, or a
     worktree's file: the root of the repository a file of `dir` is in. -/
@@ -1277,7 +1282,7 @@ the base branch has none of the modules the pull request adds or changes)" (firs
         return .unchecked s!"the checkout's build is missing or out of date for what {file} \
 imports" (firstErrors said file)
       return .checked false said
-  finally IO.FS.removeDirAll dir
+  finally removeScratch dir
 
 /-- The most of a scratch file `agent try-lean` reads, in bytes: 1 MiB. -/
 def maxScratchBytes : Nat := 1048576

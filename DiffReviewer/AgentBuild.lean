@@ -575,25 +575,32 @@ def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
   let start ← IO.monoMsNow
   -- One command that succeeded is enough: what the build serves is looked at below.
   let mut exitCode : UInt32 := 1
-  let mut failed := false
+  -- The class of a pass that failed, if one did.
+  let mut failed : Option String := none
   let mut said := ""
   for cmd in commands do
-    let now ← IO.monoMsNow
+    let left := deadline - (← IO.monoMsNow)
+    -- Once there is a build, what is left is also for the modules to build below.
+    let limit := if exitCode == 0 then left / 2 else left
     IO.eprintln s!"running `{" ".intercalate (cmd.toList.drop 1 |>.cons "lake")}` in {root}, \
-in a sandbox, for at most {(deadline - now) / 1000} s"
-    let out ← try runBounded bwrap sandbox.args cmd (deadline - now) outerEnv
+in a sandbox, for at most {limit / 1000} s"
+    let out ← try runBounded bwrap sandbox.args cmd limit outerEnv
       catch e =>
-        if exitCode == 0 then break
+        if exitCode == 0 then
+          IO.eprintln s!"it did not run ({e}): going on with what was fetched before it"
+          failed := some "no-sandbox"
+          break
         return ← cannot "no-sandbox" s!"bwrap did not run: {e}" probe
     let some out := out | do
       if exitCode == 0 then
         IO.eprintln "it ran out of time: going on with what was fetched before it"
+        failed := some "timeout"
         break
       IO.eprintln s!"`lake exe cache get` ran out of time ({timeoutSecs} s); check no suggestion, \
 and mark each \"Untested.\""
       return { code := 1, errorClass := "timeout", lines := probe }
     if exitCode != 0 then exitCode := out.exitCode
-    if out.exitCode != 0 then failed := true
+    if out.exitCode != 0 then failed := some (failureClass probe (out.stdout ++ out.stderr))
     said := said ++ out.stdout ++ "\n" ++ out.stderr
   let secs := ((← IO.monoMsNow) - start) / 1000
   -- What the changed files import of each other is built here, for half the time left at most. A
@@ -617,10 +624,10 @@ and the cache does not have, for at most {ms / 1000} s"
     let why ← noBuildReason root toolchain oleans base
     if let some why := why then
       -- A fetch that failed beside one that did not says nothing of the pull request's CI.
-      if failed then
+      if let some cls := failed then
         IO.eprintln s!"a fetch failed, and {why}:\n{lastLines said 30}\n\
 check no suggestion, and mark each \"Untested.\""
-        return { code := 1, errorClass := failureClass probe said, lines := reportLines probe said }
+        return { code := 1, errorClass := cls, lines := reportLines probe said }
       let hints := cacheHints said
       IO.eprintln s!"{lastLines said 10}\n\ncannot use the build: {noBuildMessage why hints}"
       return { code := 1, errorClass := "no-build"
@@ -628,9 +635,10 @@ check no suggestion, and mark each \"Untested.\""
                  ((s!"no build: {why}" :: hints) ++ Outcome.lastLinesOf said
                    |>.take Outcome.maxLines) }
     IO.eprintln (lastLines said 10)
+    let named := ([repo, some mathlibRepo].filterMap id).find? fun r =>
+      commands.contains (fetchCommand toolchain (some r))
     IO.println s!"fetched the build of {root} in {secs} s: {oleans} object files, toolchain \
-{name}, cache of {repo.getD (if commands.contains (fetchCommand toolchain (some mathlibRepo))
-      then mathlibRepo else "the repository the cache tool picked")}"
+{name}, cache of {named.getD "the repository the cache tool picked"}"
     IO.FS.writeFile stateFile { state with fetched := true }.toJson.compress
     -- What the probe found diagnoses nothing here, and is not reported.
     return { code := 0, errorClass := "ok" }

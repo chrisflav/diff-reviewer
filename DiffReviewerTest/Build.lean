@@ -408,7 +408,7 @@ def anOldCacheToolIsFetchedWith : Test := do
       (some "someone/mathlib4") 300 (force := true)
     let runs2 ← IO.FS.readFile ran
     let slow ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome)
-      (some "slow/mathlib4") 20 (force := true)
+      (some "slow/mathlib4") 40 (force := true)
     return checkEq (hidden.code, hidden.errorClass) (0, "ok") "with no head repository named"
       ++ checkEq runs1 "--repo=leanprover-community/mathlib4\n" "the main cache alone"
       ++ checkEq (known.code, known.errorClass) (0, "ok") "with a fork whose cache is gone"
@@ -536,6 +536,25 @@ it deletes are not missed: {none'.lines}"
       ++ checkEq (again.code, again.reused) (1, false) "not kept as fetched"
       ++ checkEq (served.code, served.errorClass, served.lines) (0, "ok", [])
         "the cache has the build now: fetched, on the same checkout"
+  finally IO.FS.removeDirAll base
+
+/-- A fork's cache that does not answer in time is not blamed on the pull request's CI: with a
+    module missing that the main cache does not have, the fetch says it ran out of time. Skipped
+    without `bwrap`. -/
+def aSlowForkIsNotNoBuild : Test := do
+  let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+  let base ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let (root, master) ← toyPullRequest base "def main (args : List String) : IO Unit := do
+  if args.head? == some \"--repo=slow/mathlib4\" then IO.sleep 600000
+  IO.FS.createDirAll \".lake/build/lib/lean/Smoke\"
+  IO.FS.writeFile \".lake/build/lib/lean/Smoke/Unrelated.olean\" \"\"
+"
+    IO.FS.createDirAll (root / "Cache")
+    IO.FS.writeFile (root / "Cache" / "Main.lean") "-- --repo=OWNER/REPO\n"
+    let slow ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome)
+      (some "slow/mathlib4") 40 (base := some master)
+    return checkEq (slow.code, slow.errorClass) (1, "timeout") s!"out of time: {slow.lines}"
   finally IO.FS.removeDirAll base
 
 /-- Which modules `agent fetch-build` builds itself: those the changed files import and the build
@@ -1259,6 +1278,7 @@ def all : List (String × Test) :=
    ("reportsAreRetried", reportsAreRetried),
    ("aFetchedBuildIsKept", aFetchedBuildIsKept),
    ("aBuildMustServeThePullRequest", aBuildMustServeThePullRequest),
+   ("aSlowForkIsNotNoBuild", aSlowForkIsNotNoBuild),
    ("buildsAreToldFromThePullRequest", buildsAreToldFromThePullRequest),
    ("aFetchWithNoBuildIsNoBuild", aFetchWithNoBuildIsNoBuild)]
 
