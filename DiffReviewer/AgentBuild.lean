@@ -98,10 +98,32 @@ def repoSlugOk (repo : String) : Bool :=
   | _ => false
 
 /-- The command the sandbox runs: `lake exe cache get`, with `--repo=<owner/name>` when the head
-    repository is known. -/
+    repository is known — before `get`, where every version of the cache tool takes it: those
+    before Lean v4.30 refuse an option after the command. -/
 def fetchCommand (toolchain : System.FilePath) (repo : Option String) : Array String :=
-  #[(toolchain / "bin" / "lake").toString, "exe", "cache", "get"] ++
-    (repo.map (s!"--repo={·}")).toArray
+  #[(toolchain / "bin" / "lake").toString, "exe", "cache"] ++
+    (repo.map (s!"--repo={·}")).toArray ++ #["get"]
+
+/-- The repository whose CI fills Mathlib's main cache. -/
+def mathlibRepo : String := "leanprover-community/mathlib4"
+
+/-- Whether `main`, the `Cache/Main.lean` of a Mathlib checkout, is a cache tool that reads one
+    repository's cache a run: those before `--cache-from`, which reads several. -/
+def readsOneCache (main : String) : Bool :=
+  (main.splitOn "cache-from").length == 1
+
+/-- The commands the sandbox runs, in order, for the head repository `repo`. One, but for a
+    Mathlib checkout whose cache tool reads one cache a run (`oneCache`): then Mathlib's main
+    cache, named — left to find it, such a tool asks git for the `origin` remote, which a
+    calibration checkout does not have — and after it the head repository's, for the pull
+    request's own files and what depends on them. The main cache has the rest, also of an old pull
+    request whose fork's cache is gone. -/
+def fetchCommands (toolchain : System.FilePath) (repo : Option String) (oneCache : Bool) :
+    List (Array String) :=
+  if oneCache then
+    fetchCommand toolchain (some mathlibRepo) ::
+      (repo.filter (·.toLower != mathlibRepo)).toList.map (fetchCommand toolchain <| some ·)
+  else [fetchCommand toolchain repo]
 
 /-- The sandbox's whole environment: `PATH`, `HOME`, `ELAN_HOME`, `MATHLIB_CACHE_DIR` and `LANG`,
     and nothing of the agent's — no proxy (its URL carries the task's kleis token), no token, no
@@ -318,11 +340,11 @@ def changedLeanFiles (root : System.FilePath) (base : String) :
 
 /-- The modules of `roots` that `files` (Lean files of the Lake project `root`, by their paths
     from it) of `roots` import whose object files are in none of `libs` — the build's directories
-    and the toolchain's — but for the modules `files` are themselves. A file that is a link, or
-    over 4 MiB, is not read. -/
+    and the toolchain's — but for the modules `files` are themselves, unless `withOwn`. A file
+    that is a link, or over 4 MiB, is not read. -/
 def missingImports (root : System.FilePath) (roots files : List String)
-    (libs : List System.FilePath) : IO (List String) := do
-  let own := files.filterMap moduleOfPath
+    (libs : List System.FilePath) (withOwn := false) : IO (List String) := do
+  let own := if withOwn then [] else files.filterMap moduleOfPath
   let mut missing := []
   for f in files do
     unless (moduleOfPath f).any (underRoots roots) do continue
@@ -396,6 +418,27 @@ def noBuildReason (root toolchain : System.FilePath) (oleans : Nat) (base : Opti
         ← countFiles (rootPaths root roots "lean") "lean", ", ".intercalate roots)
   return if thinBuild built sources then some s!"the build has {built} object files of \
 {what}, for {sources} Lean files; the import check fell back to this count: {fallback}" else none
+
+/-- The most modules `agent fetch-build` builds itself. -/
+def maxOwnBuilds : Nat := 20
+
+/-- The modules the changed files of the pull request import that the fetched build of `root`
+    lacks, for `agent fetch-build` to build: those the pull request changes itself, which
+    Mathlib's main cache never has and a fork's may have no longer, and what lies between them.
+    None where the changed files are not known, where the build is too thin to be one of the
+    project (`thinBuild`) — building the rest would be building the project — or where more than
+    `maxOwnBuilds` are missing. -/
+def modulesToBuild (root toolchain : System.FilePath) (base : Option String) :
+    IO (List String) := do
+  let roots ← projectRoots root
+  let some base := base | return []
+  let .ok files ← changedLeanFiles root base | return []
+  let lib := root / ".lake" / "build" / "lib" / "lean"
+  if roots.isEmpty || thinBuild (← countFiles (rootPaths lib roots "olean") "olean")
+      (← countFiles (rootPaths root roots "lean") "lean") then return []
+  let libs := (← leanPathOf root) ++ [toolchain / "lib" / "lean"]
+  let missing ← missingImports root roots files libs (withOwn := true)
+  return if missing.length > maxOwnBuilds then [] else missing
 
 /-- The lines of the cache tool's output `said` that say why there is no build of the head: its
     hints, as Mathlib's cache tool words them. -/
@@ -511,20 +554,42 @@ def fetchBuildIn (root home elan : System.FilePath) (repo : Option String)
         return { code := 2, errorClass := "no-sandbox"
                  lines := reportLines [] (o.stderr ++ "\n" ++ o.stdout) }
       pure (Outcome.lastLinesOf o.stdout)
-  let cmd := fetchCommand toolchain repo
-  IO.eprintln s!"running `{" ".intercalate (cmd.toList.drop 1 |>.cons "lake")}` in {root}, \
-in a sandbox, for at most {(deadline - (← IO.monoMsNow)) / 1000} s"
+  let oneCache ← try readsOneCache <$> IO.FS.readFile (root / "Cache" / "Main.lean")
+    catch _ => pure false
   let start ← IO.monoMsNow
-  let out ← try runBounded bwrap sandbox.args cmd (deadline - start) outerEnv
-    catch e => return ← cannot "no-sandbox" s!"bwrap did not run: {e}" probe
-  let secs := ((← IO.monoMsNow) - start) / 1000
-  let some out := out | do
-    IO.eprintln s!"`lake exe cache get` ran out of time ({timeoutSecs} s); check no suggestion, \
+  -- One command that succeeded is enough: what the build serves is looked at below.
+  let mut exitCode : UInt32 := 1
+  let mut said := ""
+  for cmd in fetchCommands toolchain repo oneCache do
+    let now ← IO.monoMsNow
+    IO.eprintln s!"running `{" ".intercalate (cmd.toList.drop 1 |>.cons "lake")}` in {root}, \
+in a sandbox, for at most {(deadline - now) / 1000} s"
+    let out ← try runBounded bwrap sandbox.args cmd (deadline - now) outerEnv
+      catch e => return ← cannot "no-sandbox" s!"bwrap did not run: {e}" probe
+    let some out := out | do
+      IO.eprintln s!"`lake exe cache get` ran out of time ({timeoutSecs} s); check no suggestion, \
 and mark each \"Untested.\""
-    return { code := 1, errorClass := "timeout", lines := probe }
+      return { code := 1, errorClass := "timeout", lines := probe }
+    if exitCode != 0 then exitCode := out.exitCode
+    said := said ++ out.stdout ++ "\n" ++ out.stderr
+  let secs := ((← IO.monoMsNow) - start) / 1000
+  -- What the changed files import of each other is built here, for half the time left at most. A
+  -- build that fails or is cut short undoes nothing: `try-suggestion` says what it lacks.
+  if exitCode == 0 then
+    let own ← try modulesToBuild root toolchain base catch _ => pure []
+    unless own.isEmpty do
+      let ms := (deadline - (← IO.monoMsNow)) / 2
+      IO.eprintln s!"building {namedModules own}, which the pull request's changed files import \
+and the cache does not have, for at most {ms / 1000} s"
+      let cmd := #[(toolchain / "bin" / "lake").toString, "build"] ++ own.toArray
+      match ← (runBounded bwrap sandbox.args cmd ms outerEnv).toBaseIO with
+      | .ok (some o) => unless o.exitCode == 0 do
+        IO.eprintln s!"`lake build` failed (exit {o.exitCode}):\n\
+{lastLines (o.stdout ++ "\n" ++ o.stderr) 10}"
+      | .ok none => IO.eprintln "`lake build` ran out of time"
+      | .error e => IO.eprintln s!"`lake build` did not run: {e}"
   let oleans ← countOleans (root / ".lake" / "build" / "lib" / "lean")
-  let said := out.stdout ++ "\n" ++ out.stderr
-  if out.exitCode == 0 && oleans > 0 then
+  if exitCode == 0 && oleans > 0 then
     -- Whether the build serves the pull request: its changed files' imports, or its size.
     let why ← noBuildReason root toolchain oleans base
     if let some why := why then
@@ -536,14 +601,15 @@ and mark each \"Untested.\""
                    |>.take Outcome.maxLines) }
     IO.eprintln (lastLines said 10)
     IO.println s!"fetched the build of {root} in {secs} s: {oleans} object files, toolchain \
-{name}, cache of {repo.getD "the repository the cache tool picked"}"
+{name}, cache of {repo.getD (if oneCache then mathlibRepo
+      else "the repository the cache tool picked")}"
     IO.FS.writeFile stateFile { state with fetched := true }.toJson.compress
     -- What the probe found diagnoses nothing here, and is not reported.
     return { code := 0, errorClass := "ok" }
-  IO.eprintln s!"`lake exe cache get` failed (exit {out.exitCode}, {oleans} object files of \
+  IO.eprintln s!"`lake exe cache get` failed (exit {exitCode}, {oleans} object files of \
 the project's own) after {secs} s:\n{lastLines said 30}\n\
 check no suggestion, and mark each \"Untested.\""
-  let cls := if out.exitCode == 0 then "no-oleans" else failureClass probe said
+  let cls := if exitCode == 0 then "no-oleans" else failureClass probe said
   return { code := 1, errorClass := cls, lines := reportLines probe said }
 
 /-- `agent fetch-build`: `fetchBuildIn` the Lake project holding the working directory, with

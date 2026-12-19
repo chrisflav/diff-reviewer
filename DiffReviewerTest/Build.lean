@@ -109,9 +109,22 @@ def theFetchIsSandboxed : Test := do
       "with the machine's /proc: the network, and pids of its own"
     ++ checkEq (after args "--chdir" 1) [["/work"]] "started in the checkout"
     ++ checkEq (Agent.fetchCommand tc (some "someone/mathlib4"))
-      #[s!"{tc}/bin/lake", "exe", "cache", "get", "--repo=someone/mathlib4"] "the command"
+      #[s!"{tc}/bin/lake", "exe", "cache", "--repo=someone/mathlib4", "get"] "the command"
     ++ checkEq (Agent.fetchCommand tc none) #[s!"{tc}/bin/lake", "exe", "cache", "get"]
       "without a head repository, no --repo"
+    ++ checkEq (Agent.fetchCommands tc (some "someone/mathlib4") false)
+      [Agent.fetchCommand tc (some "someone/mathlib4")] "a tool that reads several caches: once"
+    ++ checkEq (Agent.fetchCommands tc none false) [Agent.fetchCommand tc none]
+      "and left to itself without a head repository"
+    ++ checkEq (Agent.fetchCommands tc none true) [Agent.fetchCommand tc (some Agent.mathlibRepo)]
+      "a tool that reads one: Mathlib's main cache, named"
+    ++ checkEq (Agent.fetchCommands tc (some "someone/mathlib4") true)
+      [Agent.fetchCommand tc (some Agent.mathlibRepo),
+        Agent.fetchCommand tc (some "someone/mathlib4")] "then the head repository's"
+    ++ checkEq (Agent.fetchCommands tc (some "LeanProver-Community/mathlib4") true)
+      [Agent.fetchCommand tc (some Agent.mathlibRepo)] "which is not fetched twice"
+    ++ check (Agent.readsOneCache "  --repo=OWNER/REPO" &&
+        !Agent.readsOneCache "  --cache-from=LIST") "which tools those are"
     ++ check (Agent.repoSlugOk "some-one/mathlib4" && Agent.repoSlugOk "a.b/c_d" &&
         !Agent.repoSlugOk "a" && !Agent.repoSlugOk "a/b/c" && !Agent.repoSlugOk "-x/y" &&
         !Agent.repoSlugOk "x/.." && !Agent.repoSlugOk "x/y z" && !Agent.repoSlugOk "x/y;rm")
@@ -358,13 +371,45 @@ def theFetchSeesNoProxy : Test := do
     return checkEq code 0 "the fetch"
       ++ checkEq fetched.errorClass "ok" "reported ok"
       ++ checkEq fetched.lines [] "a fetch that succeeded reports no line, the probe's neither"
-      ++ check ((said.splitOn "[get, --repo=someone/mathlib4]").length > 1)
+      ++ check ((said.splitOn "[--repo=someone/mathlib4, get]").length > 1)
         s!"`cache get` with the head repository: {said}"
       ++ check ((said.splitOn "planted-secret").length == 1) s!"no token: {said}"
       ++ check ((said.toLower.splitOn "proxy").length == 1) s!"no proxy variable: {said}"
       ++ check (["SSL_CERT_FILE", "GIT_SSL_CAINFO", "CURL_CA_BUNDLE"].all
           fun v => (said.splitOn v).length == 1)
         s!"no CA bundle of kleis's: {said}"
+  finally IO.FS.removeDirAll base
+
+/-- `agent fetch-build` with a Mathlib checkout's cache tool of before Lean v4.30: one that takes
+    `--repo` before the command only, and without it fails for want of an `origin` remote. It is
+    run for the main cache, then for the head repository's, whose failure — its cache is gone —
+    does not undo the first. Skipped without `bwrap`. -/
+def anOldCacheToolIsFetchedWith : Test := do
+  let some _ ← Agent.findBwrap | do IO.println "    (skipped: no bwrap)"; return #[]
+  let base ← IO.FS.realPath =<< IO.FS.createTempDir
+  try
+    let root ← toyProject base "def main (args : List String) : IO UInt32 := do
+  let [repo, \"get\"] := args | do IO.eprintln \"No such remote 'origin'\"; return 1
+  unless repo.startsWith \"--repo=\" do return 1
+  IO.FS.createDirAll \".lake/build/lib/lean\"
+  let h ← IO.FS.Handle.mk \".lake/build/lib/lean/A.olean\" .append
+  h.putStrLn repo
+  return if repo == \"--repo=leanprover-community/mathlib4\" then 0 else 1
+"
+    IO.FS.createDirAll (root / "Cache")
+    IO.FS.writeFile (root / "Cache" / "Main.lean") "-- --repo=OWNER/REPO\n"
+    let ran := root / ".lake" / "build" / "lib" / "lean" / "A.olean"
+    let hidden ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome) none 300
+    let runs1 ← IO.FS.readFile ran
+    IO.FS.removeFile ran
+    let known ← Agent.fetchBuildIn root (base / "home") (← Agent.elanHome)
+      (some "someone/mathlib4") 300 (force := true)
+    let runs2 ← IO.FS.readFile ran
+    return checkEq (hidden.code, hidden.errorClass) (0, "ok") "with no head repository named"
+      ++ checkEq runs1 "--repo=leanprover-community/mathlib4\n" "the main cache alone"
+      ++ checkEq (known.code, known.errorClass) (0, "ok") "with a fork whose cache is gone"
+      ++ checkEq runs2 "--repo=leanprover-community/mathlib4\n--repo=someone/mathlib4\n"
+        "the main cache, then the fork's"
   finally IO.FS.removeDirAll base
 
 /-- A second `agent fetch-build` of a checkout whose build an earlier one fetched fetches nothing,
@@ -466,7 +511,11 @@ def aBuildMustServeThePullRequest : Test := do
     IO.FS.writeFile (root / "ready") ""
     let served ← Agent.fetchBuildIn root home (← Agent.elanHome) none 300 (base := some master)
     let has (o : Agent.FetchOutcome) (t : String) := o.lines.any fun l => (l.splitOn t).length > 1
+    let lib := root / ".lake" / "build" / "lib" / "lean" / "Smoke"
     return checkEq (thin.code, thin.errorClass) (1, "no-build") "no base, a thin build: failed"
+      ++ check (← (lib / "Other.olean").pathExists)
+        "a changed module another changed file imports, which no cache has, is built"
+      ++ check (!(← (lib / "New.olean").pathExists)) "and nothing that no changed file imports"
       ++ check (has thin "fell back" && has thin "no base commit" && has thin "1 object files")
         s!"and says why it fell back: {thin.lines}"
       ++ checkEq (none'.code, none'.errorClass) (1, "no-build") "no build of the head: failed"
@@ -1138,6 +1187,7 @@ def all : List (String × Test) :=
    ("theFetchSandboxRuns", theFetchSandboxRuns),
    ("theHostProcSandboxWorks", theHostProcSandboxWorks),
    ("theFetchSeesNoProxy", theFetchSeesNoProxy),
+   ("anOldCacheToolIsFetchedWith", anOldCacheToolIsFetchedWith),
    ("theHostProcHidesOtherProcesses", theHostProcHidesOtherProcesses),
    ("nothingOutlivesTheSandbox", nothingOutlivesTheSandbox),
    ("cleanupRefusesALinkedLake", cleanupRefusesALinkedLake),
