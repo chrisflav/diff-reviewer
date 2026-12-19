@@ -919,6 +919,28 @@ def aSuggestionIsTriedWithItsLemma : Test := do
   finally
     IO.FS.removeDirAll dir
 
+/-- A file is elaborated as the module it is of its project: an instance it leaves unnamed has the
+    name it has in the project's build, which the file itself may use. Skipped without `bwrap`. -/
+def aFileIsCheckedAsItsModule : Test := do
+  let paths := checkEq (Agent.pathInProject "/w" "/w/Smoke/Deep/B.lean") "Smoke/Deep/B.lean"
+      "a file's path in its project"
+    ++ checkEq (Agent.pathInProject "/w" "/work/B.lean") "B.lean" "a file that is not in it"
+  unless ← haveBwrap do
+    IO.println "    (skipped: no bwrap)"
+    return paths
+  let dir ← scratchProject "theorem t : True := trivial\n"
+  try
+    IO.FS.createDirAll (dir / "Smoke")
+    let file := (dir / "Smoke" / "B.lean").toString
+    IO.FS.writeFile file "instance : Add Bool := ⟨or⟩\n\n\
+theorem t : True := by\n  have := instAddBool_smoke\n  trivial\n"
+    let good ← Agent.checkSuggestion file 5 5 "  exact True.intro"
+    let bad ← Agent.checkSuggestion file 5 5 "  exact not_a_lemma"
+    return paths ++ check (good matches .ok (.checked true _)) s!"a good one: {repr good}"
+      ++ check (bad matches .ok (.checked false _)) s!"a bad one: {repr bad}"
+  finally
+    IO.FS.removeDirAll dir
+
 /-- `agent try-suggestion` elaborates the patched copy in the sandbox: a suggestion that
     elaborates is clean, one that does not has its error at the file's own path. The pull request's
     code runs there with nothing of the agent's: not a variable of the environment it was started
@@ -1362,6 +1384,7 @@ def all : List (String × Test) :=
    ("suggestionsNeedAProject", suggestionsNeedAProject),
    ("suggestionsAreTriedInASandbox", suggestionsAreTriedInASandbox),
    ("aSuggestionIsTriedWithItsLemma", aSuggestionIsTriedWithItsLemma),
+   ("aFileIsCheckedAsItsModule", aFileIsCheckedAsItsModule),
    ("tryLeanArgsAreRead", tryLeanArgsAreRead),
    ("filesAreNamedAsReviewsNameThem", filesAreNamedAsReviewsNameThem),
    ("claimsAreTriedInTheSandbox", claimsAreTriedInTheSandbox),

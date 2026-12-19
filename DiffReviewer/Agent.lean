@@ -936,12 +936,13 @@ def firstErrors (said file : String) (n : Nat := 3) : String := Id.run do
     else String.ofList (text.toList.take 2000) ++ "\n… (truncated)"
 
 /-- `k`, given what elaborates a Lean file's contents in the sandbox: written into the scratch
-    directory `dir` as `copyName`, elaborated at the project `root` with `leanPath` (real paths) and
-    `readable` (those of them in a cache root) bound, for at most `limitMs`, and answered with
-    whether `lean` found no error and what it said, the copy's path written `shown` — `none` once
-    out of time. The sandbox is tried first with nothing of the pull request's in it, and a sandbox
-    that does not start is said (`TryOutcome.cannot`). What `agent try-suggestion` and
-    `agent try-lean` share. -/
+    directory `dir` as `copyName`, a path below it, which `lean` takes the module's name from (an
+    instance left unnamed is named after its project too), elaborated at the project `root` with
+    `leanPath` (real paths) and `readable` (those of them in a cache root) bound, for at most
+    `limitMs`, and answered with whether `lean` found no error and what it said, the copy's path
+    written `shown` — `none` once out of time. The sandbox is tried first with nothing of the pull
+    request's in it, and a sandbox that does not start is said (`TryOutcome.cannot`). What `agent
+    try-suggestion` and `agent try-lean` share. -/
 private def withLean (dir root toolchain : System.FilePath)
     (leanPath readable : List System.FilePath) (copyName shown : String) (limitMs : Nat)
     (outerEnv : Array (String × Option String))
@@ -964,8 +965,9 @@ private def withLean (dir root toolchain : System.FilePath)
 {(o.stderr ++ o.stdout).trimAscii}"
   | none => return .cannot "cannot check safely here: the sandbox did not start in time"
   k fun contents => do
+    if let some parent := copy.parent then IO.FS.createDirAll parent
     IO.FS.writeFile copy contents
-    let some out ← runBounded bwrap args #[lean, copy.toString] limitMs outerEnv
+    let some out ← runBounded bwrap args #[lean, s!"--root={dir}", copy.toString] limitMs outerEnv
       | return none
     let said := replaceAll (out.stdout ++ out.stderr) copy.toString shown
     let said := if said.utf8ByteSize ≤ maxOutput then said
@@ -973,16 +975,15 @@ private def withLean (dir root toolchain : System.FilePath)
     return some (out.exitCode == 0, said)
 
 /-- `lean` on `file`'s contents with the suggestion applied (`patched`) and, when that has errors,
-    as they are (`original`), each written into the scratch directory `dir` under `file`'s name, in
+    as they are (`original`), each written into the scratch directory `dir` at `copyName`, in
     the sandbox (`withLean`), for at most `limitMs` each; what it said names the copy as `file`. The
     patched file's errors are the suggestion's only where the original has none: where it has some,
     the build lacks what the file imports, or the file was broken already, and that is said
     instead. -/
 private def runLean (dir root toolchain : System.FilePath)
-    (leanPath readable : List System.FilePath) (file original patched : String) (limitMs : Nat)
-    (outerEnv : Array (String × Option String)) : IO TryOutcome :=
-  withLean dir root toolchain leanPath readable
-    ((file : System.FilePath).fileName.getD "Suggestion.lean") file limitMs outerEnv
+    (leanPath readable : List System.FilePath) (copyName file original patched : String)
+    (limitMs : Nat) (outerEnv : Array (String × Option String)) : IO TryOutcome :=
+  withLean dir root toolchain leanPath readable copyName file limitMs outerEnv
     fun elaborate => do
     let some (ok, said) ← elaborate patched
       | return .cannot s!"`lean` ran out of time ({limitMs / 1000} s)"
@@ -1002,6 +1003,14 @@ changes)"
       else s!"{file} has errors without the suggestion too, which would be blamed on it"
     let withSuggestion := if buildIsStale originalSaid then "" else firstErrors said file
     return .unchecked why (firstErrors originalSaid file) withSuggestion
+
+/-- The path from the Lake project `root` to its file `abs`, both real paths: what the module's
+    name is read from. The file's name alone where it is not below `root`. -/
+def pathInProject (root abs : System.FilePath) : String :=
+  if abs.components.take root.components.length == root.components &&
+      abs.components.length > root.components.length then
+    "/".intercalate (abs.components.drop root.components.length)
+  else abs.fileName.getD "Suggestion.lean"
 
 /-- What `lean` runs with for the Lake project `root` (a real path): its pinned toolchain, its build
     as `LEAN_PATH` (real paths) and those of the build's entries that lie in a cache root, to bind
@@ -1059,7 +1068,8 @@ def checkSuggestion (file : String) (start stop : Nat) (suggestion : String)
   -- Removed on every path, a timeout's too; only the command killed itself leaves it behind.
   let dir ← IO.FS.createTempDir
   try
-    match ← runLean dir root toolchain leanPath readable file original patched limitMs outerEnv with
+    match ← runLean dir root toolchain leanPath readable (pathInProject root abs) file original
+        patched limitMs outerEnv with
     | .checked ok said =>
       let said := mapLines ofPatched file said
       -- A declaration of the suggestion's or the helper's that uses `sorry` (a tactic that left
