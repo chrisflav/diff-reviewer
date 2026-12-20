@@ -3,7 +3,7 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import type { EvalResult, HumanComment } from "../api";
 import { Results } from "../pages/Eval";
-import { LabelFields, LabelTag } from "./EvalLabels";
+import { LabelFields, LabelTag, SplitButton } from "./EvalLabels";
 
 const comment = (id: number): HumanComment => ({
   id,
@@ -67,6 +67,17 @@ describe("LabelFields", () => {
     expect(fields({ id: 9, label: "wrong", reason: "x" })).toContain("Why");
     const repeat = fields({ id: 9, label: "repeat", reason: "x", of: 10 });
     expect(repeat).toContain("A.lean:10 (10)");
+  });
+});
+
+describe("SplitButton", () => {
+  it("asks for the split, none chosen, and waits for it", () => {
+    const html = renderToStaticMarkup(
+      <SplitButton action="Accept" what="#12" onPick={() => {}} />,
+    );
+    expect(html).toContain('<option value="" selected="">split…</option>');
+    expect(html.match(/selected/g)).toHaveLength(1);
+    expect(html).toMatch(/<button[^>]*disabled[^>]*aria-label="Accept #12"/);
   });
 });
 

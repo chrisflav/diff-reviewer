@@ -1514,7 +1514,11 @@ private def evalRoute (st : State) (repo : Repo) (rest : List String) (m : Metho
     let some sid := (j.getObjValAs? String "sampleId").toOption
       | return .error "'sampleId' must name an eval sample" .badRequest
     let rationale := (j.getObjValAs? String "rationale").toOption.getD ""
-    match ← Eval.addItem repo sid rationale with
+    let split ← match j.getObjVal? "split" with
+      | .error _ | .ok .null => pure Eval.defaultSplit
+      | .ok (.str s) => pure s
+      | .ok _ => return .error "'split' must be dev or test" .badRequest
+    match ← Eval.addItem repo sid rationale split with
     | .ok i => return .json (Eval.itemJson i (← Calibration.findSample sid) none) .created
     | .error e => return evalError e
   | ["items", id], .post =>

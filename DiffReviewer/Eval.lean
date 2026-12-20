@@ -382,8 +382,10 @@ inductive Error where
   | capped (why : String)
 
 /-- Add `eval` sample `sampleId` of `repo` to the set by hand: an `accepted` item from the
-    operator. Refused for a sample of the pool, deleted, or in the set already. -/
-def addItem (repo : Repo) (sampleId rationale : String) : IO (Except Error Item) := do
+    operator, of `split`. Refused for a sample of the pool, deleted, or in the set already. -/
+def addItem (repo : Repo) (sampleId rationale : String) (split := defaultSplit) :
+    IO (Except Error Item) := do
+  unless splits.contains split do return .error (.invalid "'split' must be dev or test")
   if rationale.length > maxRationaleChars then
     return .error (.invalid s!"'rationale' is longer than {maxRationaleChars} characters")
   let some s ← Calibration.findSample sampleId
@@ -401,7 +403,7 @@ of eval samples, which nothing the agent learns from draws on")
     { id := ← randomHex 8, owner := repo.owner, name := repo.name, sampleId, status := "accepted"
     , source := "operator", curationJob := none, rationale := rationale.trimAscii.toString
     , potential := none, facets := .mkObj (facetsOf s row), createdAt := now
-    , decidedAt := some now }
+    , decidedAt := some now, split }
   Store.transact do
     if let some i := (← fetchItems repo.owner repo.name).find? fun i =>
         i.sampleId == sampleId && i.status != "rejected" then

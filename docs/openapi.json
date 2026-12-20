@@ -4591,6 +4591,14 @@
                   "rationale": {
                     "type": "string",
                     "maxLength": 1000
+                  },
+                  "split": {
+                    "type": "string",
+                    "enum": [
+                      "dev",
+                      "test"
+                    ],
+                    "description": "The split the item is of; `dev` by default (API 1.21.0)."
                   }
                 }
               }

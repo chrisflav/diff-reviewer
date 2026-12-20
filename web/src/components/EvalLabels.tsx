@@ -1,5 +1,12 @@
 import { useCallback, useState, type ReactNode } from "react";
-import { api, type CommentLabel, type EvalItem, type EvalLabel, type HumanComment } from "../api";
+import {
+  api,
+  type CommentLabel,
+  type EvalItem,
+  type EvalLabel,
+  type EvalSplit,
+  type HumanComment,
+} from "../api";
 import { commentLabels, labelProblem, labelText, MAX_REASON, withLabel } from "../eval";
 import { useLoad } from "../useLoad";
 
@@ -133,6 +140,45 @@ export function LabelEditor({
           Save labels
         </button>
       </div>
+    </>
+  );
+}
+
+/**
+ * A button that puts a sample in the set, and the split it goes to: none is chosen at first, and
+ * the button waits for one, so that an item meant to be held out is never `dev` by oversight.
+ */
+export function SplitButton({
+  action,
+  what,
+  onPick,
+}: {
+  action: string;
+  /** The sample, for the names of the controls. */
+  what: string;
+  onPick: (split: EvalSplit) => void;
+}) {
+  const [split, setSplit] = useState<EvalSplit | "">("");
+  return (
+    <>
+      <select
+        aria-label={`Split of ${what}`}
+        value={split}
+        onChange={(e) => setSplit(e.target.value as EvalSplit | "")}
+      >
+        <option value="">split…</option>
+        <option value="dev">dev</option>
+        <option value="test">test (held out)</option>
+      </select>
+      <button
+        type="button"
+        disabled={split === ""}
+        title={split === "" ? "Choose its split first" : undefined}
+        aria-label={`${action} ${what}`}
+        onClick={() => split !== "" && onPick(split)}
+      >
+        {action}
+      </button>
     </>
   );
 }

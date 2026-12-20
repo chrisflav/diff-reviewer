@@ -1491,8 +1491,9 @@ Freezing a version freezes the labels with it. A version frozen before there wer
 its scores do not change.
 
 **Splits** (API 1.21.0). An item is of the `dev` split, whose results may be read comment by comment
-and learnt from, or of the `test` split, held out (`{"split": "test"}` on the same route); `dev`
-unless a person said otherwise, so hold items out before anybody reads their results. The page keeps
+and learnt from, or of the `test` split, held out (`{"split": "test"}` on the same route, or when it is added). The page asks for the split when an
+item is added or accepted, with none preselected; through the API it is `dev` unless the request
+says otherwise, so hold items out before anybody reads their results. The page keeps
 the test split's comment-by-comment results shut behind a note that reading them to change the rubric
 spoils the split; its aggregates are open. Nothing but that note keeps them from being read.
 

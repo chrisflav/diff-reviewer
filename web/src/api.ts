@@ -2238,16 +2238,22 @@ export const api = {
   evalItems: (owner: string, name: string) =>
     request<Page<EvalItem>>("GET", `${evalPath(owner, name)}/items?limit=200`),
   /** Add an `eval` sample to the set by hand, accepted as it is added. */
-  addEvalItem: (owner: string, name: string, sampleId: string, rationale: string) =>
-    request<EvalItem>("POST", `${evalPath(owner, name)}/items`, { sampleId, rationale }),
-  decideEvalItem: (owner: string, name: string, id: string, status: "accepted" | "rejected") =>
-    request<EvalItem>("POST", `${evalPath(owner, name)}/items/${seg(id)}`, { status }),
-  /** Label an item's comments (all its labels: one left out is gone), or move it to a split. */
+  addEvalItem: (
+    owner: string,
+    name: string,
+    sampleId: string,
+    rationale: string,
+    split: EvalSplit,
+  ) => request<EvalItem>("POST", `${evalPath(owner, name)}/items`, { sampleId, rationale, split }),
+  /**
+   * Decide on an item, label its comments (all its labels: one left out is gone), or move it to a
+   * split: each only when given.
+   */
   updateEvalItem: (
     owner: string,
     name: string,
     id: string,
-    body: { labels?: EvalLabel[]; split?: EvalSplit },
+    body: { status?: "accepted" | "rejected"; labels?: EvalLabel[]; split?: EvalSplit },
   ) => request<EvalItem>("POST", `${evalPath(owner, name)}/items/${seg(id)}`, body),
   evalVersions: (owner: string, name: string) =>
     request<Page<EvalVersion>>("GET", `${evalPath(owner, name)}/versions?limit=200`),

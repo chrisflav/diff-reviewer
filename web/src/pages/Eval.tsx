@@ -16,7 +16,7 @@ import {
   type EvalTally,
 } from "../api";
 import { AggregateFigures } from "../components/CalibrationParts";
-import { HeldOut, LabelEditor, LabelTag } from "../components/EvalLabels";
+import { HeldOut, LabelEditor, LabelTag, SplitButton } from "../components/EvalLabels";
 import {
   candidateFacts,
   costLine,
@@ -243,13 +243,6 @@ function SetItems({ owner, name, nonce, onChanged, onUnauthorized }: SectionProp
   const fetch = useCallback(() => api.evalItems(owner, name), [owner, name, nonce]);
   const { data, error } = useLoad(fetch, onUnauthorized);
   const [msg, setMsg] = useState<string | null>(null);
-  const decide = (i: EvalItem, status: "accepted" | "rejected") => {
-    setMsg(null);
-    api
-      .decideEvalItem(owner, name, i.id, status)
-      .then(onChanged)
-      .catch((err: unknown) => setMsg(refusal(err, onUnauthorized)));
-  };
   const update = (i: EvalItem, body: Parameters<typeof api.updateEvalItem>[3]) => {
     setMsg(null);
     api
@@ -313,29 +306,35 @@ function SetItems({ owner, name, nonce, onChanged, onUnauthorized }: SectionProp
                     </span>
                   </td>
                   <td>
-                    <select
-                      aria-label={`Split of #${i.sample?.prNumber ?? "?"}`}
-                      value={i.split ?? "dev"}
-                      onChange={(e) => update(i, { split: e.target.value as EvalSplit })}
-                    >
-                      <option value="dev">dev</option>
-                      <option value="test">test</option>
-                    </select>
+                    {i.status === "accepted" ? (
+                      <select
+                        aria-label={`Split of #${i.sample?.prNumber ?? "?"}`}
+                        value={i.split ?? "dev"}
+                        onChange={(e) => update(i, { split: e.target.value as EvalSplit })}
+                      >
+                        <option value="dev">dev</option>
+                        <option value="test">test</option>
+                      </select>
+                    ) : (
+                      <span className="mute small-text">chosen when accepted</span>
+                    )}
                   </td>
                   <td className="body small-text">{i.rationale}</td>
                   <td className="small-text">{candidateFacts(i.assessment)}</td>
                   <td>
                     <div className="actions">
                       {i.status !== "accepted" && (
-                        <button type="button" onClick={() => decide(i, "accepted")}>
-                          Accept
-                        </button>
+                        <SplitButton
+                          action="Accept"
+                          what={`#${i.sample?.prNumber ?? "?"}`}
+                          onPick={(split) => update(i, { status: "accepted", split })}
+                        />
                       )}
                       {i.status !== "rejected" && (
                         <button
                           type="button"
                           className="ghost"
-                          onClick={() => decide(i, "rejected")}
+                          onClick={() => update(i, { status: "rejected" })}
                         >
                           Reject
                         </button>
@@ -372,10 +371,10 @@ function Candidates({ owner, name, nonce, onChanged, onUnauthorized }: SectionPr
   );
   const { data, error } = useLoad(fetch, onUnauthorized);
   const [msg, setMsg] = useState<string | null>(null);
-  const add = (sampleId: string) => {
+  const add = (sampleId: string, split: EvalSplit) => {
     setMsg(null);
     api
-      .addEvalItem(owner, name, sampleId, "")
+      .addEvalItem(owner, name, sampleId, "", split)
       .then(onChanged)
       .catch((err: unknown) => setMsg(refusal(err, onUnauthorized)));
   };
@@ -426,9 +425,13 @@ function Candidates({ owner, name, nonce, onChanged, onUnauthorized }: SectionPr
                     )}
                   </td>
                   <td>
-                    <button type="button" className="ghost" onClick={() => add(c.sampleId)}>
-                      Add
-                    </button>
+                    <div className="actions">
+                      <SplitButton
+                        action="Add"
+                        what={`#${c.prNumber}`}
+                        onPick={(split) => add(c.sampleId, split)}
+                      />
+                    </div>
                   </td>
                 </tr>
               ))}

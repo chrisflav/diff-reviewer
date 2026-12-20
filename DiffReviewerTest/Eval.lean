@@ -970,9 +970,12 @@ def aRunMayBeOfAPart : Test := withTempDb do
   let (_, _, _, st, sa) ← setup (two := true)
   let sb ← sampleId st 302
   let a ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sa}\"}")
-  let b ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sb}\"}")
-  let (a, b) := ((field a "id").getD "", (field b "id").getD "")
-  let _ ← route st (req .post s!"{evalPath}/items/{b}" "{\"split\": \"test\"}")
+  let badSplit ← route st (req .post s!"{evalPath}/items"
+    s!"\{\"sampleId\": \"{sb}\", \"split\": \"train\"}")
+  let b ← route st (req .post s!"{evalPath}/items"
+    s!"\{\"sampleId\": \"{sb}\", \"split\": \"test\"}")
+  let (splitA, splitB) := (field a "split", field b "split")
+  let a := (field a "id").getD ""
   let _ ← route st (req .post s!"{evalPath}/versions" "{}")
   let estimate (query : String) := do
     return bodyJson (← route st { req .get s!"{evalPath}/estimate" with query })
@@ -987,7 +990,9 @@ def aRunMayBeOfAPart : Test := withTempDb do
   let held ← run "{\"split\": \"test\"}"
   let one ← run s!"\{\"items\": [\"{a}\"]}"
   let samples (r : Reply) := (arr (bodyJson r) "results").filterMap (str · ["sampleId"])
-  return checkEq (num whole ["samples"], num whole ["agentRuns"]) (some 2, some 4) "the whole"
+  return checkStatus badSplit 400 "an item added to a split that is not one"
+    ++ checkEq (splitA, splitB) (some "dev", some "test") "added to one; to dev when none is named"
+    ++ checkEq (num whole ["samples"], num whole ["agentRuns"]) (some 2, some 4) "the whole"
     ++ checkEq (num test ["samples"], num test ["agentRuns"]) (some 1, some 2) "the test split"
     ++ checkEq (num named ["samples"]) (some 2) "items by either id"
     ++ checkStatus both 400 "a split and items"
