@@ -85,7 +85,8 @@ def checkDir (root : System.FilePath) : IO (Nat × Array FileError) := do
   return (count, errors)
 
 /-- What a run of each type of `doc`, the rubric of `dir`, is given, a line each: the rubric and the
-    concerns, the references, and the sub-runs a fan-out makes of it, each a run charged as one. -/
+    concerns, the references, and the sub-runs a fan-out makes of it, with the editor of their merge
+    when the rubric asks for one, each a run charged as one. -/
 def sizeLines (dir : String) (doc : Rubric) (rs : List RunSize) : List String :=
   rs.filterMap fun r =>
     let name := r.prType.getD "(no type)"
@@ -97,7 +98,8 @@ def sizeLines (dir : String) (doc : Rubric) (rs : List RunSize) : List String :=
       let concerns := if r.concerns == 0 then "" else
         s!" with {r.concerns} concern{if r.concerns == 1 then "" else "s"}"
       let fan := match doc.fanoutPlan r.prType with
-        | some p => if r.prType.isNone then "" else s!"; fans out to {p.size} runs"
+        | some p => if r.prType.isNone then "" else
+            s!"; fans out to {p.reviews} runs{if p.edit then ", then 1 editor" else ""}"
         | none => ""
       some s!"{dir}: {name}: {bytesText (r.rubricBytes + r.referenceBytes)} a run \
 (rubric {bytesText r.rubricBytes}{concerns}{refs}){fan}"

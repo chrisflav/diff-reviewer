@@ -38,6 +38,7 @@ import {
 } from "../agentRuns";
 import { NoteCard, NoteForm, NotesPanel, RunPanel } from "../components/AgentPanel";
 import { ChecksFacts } from "../components/Checks";
+import { EditedComments, SubRunsFact } from "../components/Edited";
 import { ActionResults, ApprovePanel } from "../components/PostActionsPanel";
 import { CommentList } from "../components/CommentList";
 import { PickerView } from "../components/Picker";
@@ -756,6 +757,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
         <dd className="data">{job.attempts}</dd>
         <dt>Queue entry</dt>
         <dd className="data">{job.queueEntry ?? "—"}</dd>
+        <SubRunsFact subRuns={job.subRuns ?? []} />
         {job.checks != null && <ChecksFacts checks={job.checks} />}
         <dt>Updated</dt>
         <dd className="data">{job.updatedAt}</dd>
@@ -1031,6 +1033,16 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
             </SuggestionChecksContext.Provider>
           </SuggestionWarningsContext.Provider>
         </CategoryContext.Provider>
+      )}
+
+      {job.edited != null && job.reviewError === null && !proposalJob && (
+        <EditedComments
+          edited={job.edited}
+          comments={current.comments}
+          editable={editable}
+          atCap={atCap}
+          onRestore={actions.add}
+        />
       )}
 
       {(editable || edits !== null) && (

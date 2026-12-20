@@ -9,6 +9,7 @@ import DiffReviewerTest.Calibration
 import DiffReviewerTest.Style
 import DiffReviewerTest.Validity
 import DiffReviewerTest.Fanout
+import DiffReviewerTest.Editor
 import DiffReviewerTest.Incremental
 import DiffReviewerTest.GitRubrics
 import DiffReviewerTest.Oidc

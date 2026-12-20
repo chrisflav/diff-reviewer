@@ -662,13 +662,14 @@ merge it.
   comments are filed under. A type, or the document, may carry `fanout: true`: its reviews run
   as one sub-run per category plus one by the default rubric, each charged as a run of its own.
   Keep `fanout` as it is unless the evidence is about it, and say so in the rationale when you
-  change it: a person sees every change of it. The document may also hold `concerns` — rubrics
-  of their own (`name`, `description`, `rubric`, `references`), which a type uses by naming them
-  in its `concerns` (`[{\"name\": …, \"note\": what the type adds}]`) and which are then among
-  its categories — and `references`, documents (`name`, `description`, `text`) that
-  `defaultReferences`, a type's or a concern's `references` point to by name. Change a concern
-  where the evidence is about what it checks; a reference is distilled from the repository's own
-  guides, and is changed only to correct it.
+  change it: a person sees every change of it. The same holds of `edit: true`, which has one more
+  run go over the merge of such sub-runs, to drop and merge comments. The document may also hold
+  `concerns` — rubrics of their own (`name`, `description`, `rubric`, `references`), which a type
+  uses by naming them in its `concerns` (`[{\"name\": …, \"note\": what the type adds}]`) and which
+  are then among its categories — and `references`, documents (`name`, `description`, `text`) that
+  `defaultReferences`, a type's or a concern's `references` point to by name. Change a concern where
+  the evidence is about what it checks; a reference is distilled from the repository's own guides,
+  and is changed only to correct it.
 - `styleNotes`: what the operator says of how reviews here are written.
 - `calibration`: the aggregates of the scored calibration runs — precision (how much of what the
   agent says a person also commented on), recall (how much of what people raised the agent

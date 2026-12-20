@@ -166,6 +166,8 @@ export interface PrType {
    * only when the repository fixes this type. Absent is false (API 0.7.0).
    */
   fanout?: boolean;
+  /** Whether an editor goes over the merge of its reviews that fan out (API 1.20.0). */
+  edit?: boolean;
   /**
    * The concerns of the document it uses, in order, each with what the type adds to its rubric:
    * categories of the type with a rubric of their own. Absent is none (API 1.9.0).
@@ -269,6 +271,8 @@ export interface RubricView {
   prTypes: PrType[];
   /** Whether every review fans out, over the fixed type's categories. */
   fanout: boolean;
+  /** Whether an editor goes over the merge of every review that fans out (API 1.20.0). */
+  edit?: boolean;
   /** The concerns the types may use (API 1.9.0; absent from an older server). */
   concerns?: Concern[];
   /** The references (API 1.9.0). */
@@ -430,6 +434,11 @@ export interface Job {
    * answers of `GET /api/v1/jobs` and `GET /api/v1/jobs/{id}` (API 0.7.0).
    */
   subRuns?: SubRun[];
+  /**
+   * What the editor of the fan-out left out of the review (API 1.20.0); null with no editor, with
+   * nothing to edit, and until it is done. In the same answers as `subRuns`.
+   */
+  edited?: Edited | null;
   /** An incremental re-review: the job whose posted review it follows up (API 0.8.0). */
   previousJob?: string | null;
   /** The head that review was of, from which the diff it reviews starts. */
@@ -1085,24 +1094,49 @@ export interface PullChanges {
 
 /** One sub-run of a fan-out review (API 0.7.0). */
 export interface SubRun {
-  /** `default`, or made of the category's name; the agent names it `<job>.<key>`. */
+  /**
+   * `default`, or made of the category's name; `editor` for the editor of the others' merge (API
+   * 1.20.0). The agent names it `<job>.<key>`.
+   */
   key: string;
-  /** The category it reviews; null for the default review. */
+  /** The category it reviews; null for the default review and the editor. */
   category: string | null;
+  /** The editor is `waiting` until the others are in, and `skipped` with nothing to edit. */
   status:
+    | "waiting"
     | "pending"
     | "queued"
     | "running"
     | "submitted"
     | "failed"
     | "cancelled"
+    | "skipped"
     | string;
   queueEntry: string | null;
   attempts: number;
   error: string | null;
-  /** How many comments its partial review has, once submitted. */
+  /** How many comments its partial review has, once submitted; the editor's, how many it kept. */
   comments: number | null;
   updatedAt: string;
+}
+
+/** A comment the editor of a fan-out left out of the review, and why (API 1.20.0). */
+export interface EditedComment {
+  action: "drop" | "merge";
+  reason: string;
+  /** Of a merged one, the id of the kept comment it was merged into. */
+  into?: string;
+  /** The key of the sub-run that wrote it. */
+  subRun: string | null;
+  comment: InlineComment;
+}
+
+/** What the editor of a fan-out did (API 1.20.0). Never posted. */
+export interface Edited {
+  dropped: EditedComment[];
+  merged: EditedComment[];
+  /** Why the editor failed, when the review is the merge unedited. */
+  error: string | null;
 }
 
 /** `proposal`: a rubric proposal of the repository (`prNumber` 0), never posted (API 0.6.0). */
@@ -1391,6 +1425,8 @@ export interface RubricProposalDiff {
   defaultRubric: TextChange;
   /** The document's `fanout`, when it changes (API 0.7.0). */
   fanout?: FlagChange;
+  /** The document's `edit`, when it changes (API 1.20.0). */
+  edit?: FlagChange;
   typesAdded: PrType[];
   /** Their names. */
   typesRemoved: string[];
@@ -1400,6 +1436,8 @@ export interface RubricProposalDiff {
     rubric: TextChange;
     /** The type's `fanout`, when the proposal changes it (API 0.7.0). */
     fanout?: FlagChange;
+    /** The type's `edit`, when it changes (API 1.20.0). */
+    edit?: FlagChange;
     categoriesAdded: Category[];
     categoriesRemoved: string[];
     /** Categories whose description changed. */
@@ -1683,6 +1721,8 @@ export interface EvalResult {
   /** Judged with no diff to check against: whether it leaked is not known. */
   leakUnknown: boolean;
   leaks: EvalLeak[];
+  /** What the editor of the review's fan-out did, counted (API 1.20.0); null without one. */
+  edited?: { kept: number; dropped: number; merged: number; error: string | null } | null;
   aggregate: EvalAggregate | null;
   humanBody?: string | null;
   human?: EvalHumanResult[];

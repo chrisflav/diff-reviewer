@@ -477,9 +477,10 @@ structure SubRunRow where
   /-- Unique within the round, made of the category's name: what the agent names it by (`--job
       <job>.<key>`), and the end of its orchestra `external_id`. -/
   key : String
-  /-- The category it reviews; none for the default review. -/
+  /-- The category it reviews; none for the default review, and for the editor. -/
   category : Option String
-  /-- `pending`, `queued`, `running`, `submitted`, `failed` or `cancelled`. -/
+  /-- `waiting` (the editor, until the others are in), `pending`, `queued`, `running`, `submitted`,
+      `failed`, `cancelled` or `skipped` (the editor, with nothing to edit). -/
   status : String
   queue_entry : Option String
   /-- How many times it has been queued on orchestra. -/
@@ -487,7 +488,8 @@ structure SubRunRow where
   /-- What its orchestra `external_id`s start with: the job's own for the attempt that fanned
       out. -/
   external_base : String
-  /-- The partial review it submitted, as `Review.toJson`. -/
+  /-- The partial review it submitted, as `Review.toJson`; of the editor, the review it was given
+      and what it submitted (`Edit.State`). -/
   review : Option String
   error : Option String
   created_at : String

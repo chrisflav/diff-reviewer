@@ -1851,10 +1851,12 @@ function proposalDiff(before, after, notes) {
         : [{ name: c.name, before: o.description, after: c.description }];
     });
     const fanout = flagChange(b.fanout, a.fanout);
+    const edit = flagChange(b.edit, a.edit);
     if (
       b.description === a.description &&
       b.rubric === a.rubric &&
       fanout === null &&
+      edit === null &&
       added.length + removed.length + changed.length === 0
     )
       return [];
@@ -1864,6 +1866,7 @@ function proposalDiff(before, after, notes) {
         description: textChange(b.description, a.description),
         rubric: textChange(b.rubric, a.rubric),
         fanout,
+        edit,
         categoriesAdded: added,
         categoriesRemoved: removed.map((c) => c.name),
         categoriesChanged: changed,
@@ -1873,6 +1876,7 @@ function proposalDiff(before, after, notes) {
   return {
     defaultRubric: textChange(before.defaultRubric, after.defaultRubric),
     fanout: flagChange(before.fanout, after.fanout),
+    edit: flagChange(before.edit, after.edit),
     typesAdded: after.prTypes.filter((t) => find(before, t.name) === undefined),
     typesRemoved: before.prTypes
       .filter((t) => find(after, t.name) === undefined)

@@ -26,7 +26,10 @@ the review is read — so that an edit shows at once — never stored, and never
   job's first draft by the agent (its first `agent` revision) has a comment of its id. A comment of
   neither is the person's own, and has no status. Of a job, or a run, fanned out, the sub-run
   whose partial review holds the comment as it was drafted — the same file, lines and suggestion
-  — wrote it;
+  — wrote it. An editor that went over the merge (`DiffReviewer.Edit`) changes none of this: the
+  comments it kept are as they were drafted, its own checks are of no suggestion of its own, and a
+  comment it dropped that a person put back is the agent's again, found by its id in the merge the
+  editor was given;
 - `edited`, when its suggestion, file or lines are no longer what the agent drafted: a person
   changed it after the check;
 - else, from that run's reports from its last fetch on (`gateOf`): `noBuild` when the fetch
@@ -281,13 +284,21 @@ def sameSuggestion (c drafted : InlineComment) : Bool :=
     (c.suggestion.map normaliseSuggestion) == (drafted.suggestion.map normaliseSuggestion)
 
 /-- What a run that drafted suggestions holds of them, read once per answer: its first draft by
-    the agent (its first `agent` revision), the partial reviews of its fan-out's current round by
-    key, and its reports of the head it is at now (and those kept before `0021`, which name none),
-    oldest first. -/
+    the agent (its first `agent` revision), the merge its editor was given, when it had one, which
+    has the comments the editor left out of that draft, the partial reviews of its fan-out's
+    current round by key, and its reports of the head it is at now (and those kept before `0021`,
+    which name none), oldest first. -/
 structure RunData where
   draft : Option Review
+  merged : Option Review := none
   partials : List (String × Review)
   reports : Array Recorded
+
+/-- The comment with id `id` as the run drafted it: in its first draft, or left out of that by its
+    editor. -/
+def RunData.drafted? (d : RunData) (id : String) : Option InlineComment :=
+  let find (r : Option Review) := r.bind (·.comments.find? (·.id == some id))
+  find d.draft <|> find d.merged
 
 /-- Those of `recorded`, job `job`'s reports, of the head it is at now, and those kept before
     `0021`, which name none: an attempt at another head fetched another build. -/
@@ -307,7 +318,8 @@ def fetchRunData (job : Job) (recorded : Array Recorded) : Sqlite.M RunData := d
   let partials := subs.toList.filterMap fun s => match s.review? with
     | some (.ok r) => some (s.key, r)
     | _ => none
-  return { draft, partials, reports := ofHead job recorded }
+  let merged := (subs.findSome? (·.edit?)).map (·.merged)
+  return { draft, merged, partials, reports := ofHead job recorded }
 
 /-- The status of `c`'s suggestion, which the run `data` drafted as `drafted`: `edited` when it
     is no longer that, `unknown` where the repository does not check suggestions, and else by the
@@ -365,13 +377,19 @@ def fetchVerdicts (job : Job) (recorded : Array Recorded) (review : Review)
           let d ← fetchRunData run (← fetchOfJob runId)
           loaded := (runId, d) :: loaded
           pure d
-      let some drafted := data.draft.bind (·.comments.find? (·.id == some commentId)) | continue
+      let some drafted := data.drafted? commentId | continue
       out := out ++ [(i, c, verdictIn data c drafted checkSuggestions)]
     | none =>
-      let some drafted := c.id.bind fun id => own.draft.bind (·.comments.find? (·.id == some id))
-        | continue
+      let some drafted := c.id.bind own.drafted? | continue
       out := out ++ [(i, c, verdictIn own c drafted checkSuggestions)]
   return out
+
+/-- The statuses of the suggestions of `merged`, the merge of `job`'s sub-runs its editor is given:
+    each comment with a suggestion by its index, judged by the sub-run that drafted it. -/
+def ofMerged (job : Job) (merged : Review) : IO (List (Nat × Verdict)) := do
+  let data ← Store.run do fetchRunData job (← fetchOfJob job.id)
+  return merged.comments.zipIdx.filterMap fun ((c : InlineComment), i) =>
+    if c.suggestion.isSome then some (i, verdictIn data c c true) else none
 
 /-- A comment's status as a job's answer shows it (`checks.suggestions`): its place in the review
     (from 1), id, file and lines, and its `Verdict`. -/

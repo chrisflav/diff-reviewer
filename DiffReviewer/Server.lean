@@ -610,11 +610,13 @@ labelRemoved:<label>" .badRequest
   | .error .notFound => return .error "not found" .notFound
 
 /-- A job as `GET` answers it: with the states of its sub-runs, when it is fanned out (empty when
-    it is not), the agent runs a person started on it (`agentRuns`, newest first, at most
+    it is not), what the editor dropped and merged of their reviews (`edited`,
+    `Fanout.editedJson`), the agent runs a person started on it (`agentRuns`, newest first, at most
     `Runs.maxRunsShown`), and — for a job of before rubrics lived in git — the commit its rubric
     version was exported as (`Rubrics.withLegacySha`). -/
 private def jobJson (job : Job) (subs : Array Fanout.SubRun) (runs : Array Job) : IO Json :=
   Rubrics.withLegacySha job (job.toJson.setObjVal! "subRuns" (.arr (subs.map (·.toJson)))
+    |>.setObjVal! "edited" (Fanout.editedJson subs)
     |>.setObjVal! "agentRuns" (.arr ((runs.extract 0 Runs.maxRunsShown).map Runs.runJson)))
 
 /-- `job` as `GET /api/v1/jobs/{id}` answers it, with whether its run is an eval run
@@ -1978,8 +1980,16 @@ private def incrementalJson (job : Job) (ref : String) : IO Json := do
                  ("diffCommand", s!"diff-reviewer agent diff {job.owner}/{job.name} \
 {job.prNumber} --since {since} --job {ref}")]
 
-/-- What an incremental re-review's `instructions` end with. -/
-private def incrementalInstructions (since : String) : String :=
+/-- What an incremental re-review's `instructions` end with; the `editor`'s, of the merge of one. -/
+private def incrementalInstructions (since : String) (editor := false) : String :=
+  if editor then
+    s!"\n\n# This review follows up an earlier one\n\nThe pull request was reviewed at \
+`{since}`, and that review was posted: `incremental` holds it as GitHub does, with its comments, \
+and the commits since. The merged review is of the changes since, whose diff \
+`incremental.diffCommand` prints. Drop a comment that only repeats a point of the earlier review. \
+Keep in the summary what `merged.summary` says of which earlier points the new commits resolve, \
+and which still stand."
+  else
   s!"\n\n# This review follows up an earlier one\n\nThe pull request was reviewed at `{since}`, \
 and that review was posted: `incremental` holds it as GitHub does, with its comments, and the \
 commits since. Review the changes since — `incremental.diffCommand` prints their diff, and every \
@@ -2044,7 +2054,7 @@ structure RunRubric where
     it is (`Workers.withoutOwnLinks`). -/
 private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
     (examples : Array Style.Example) (checkSuggestions := false) (run : RunRubric := {})
-    (hidden := false) : Json :=
+    (hidden := false) (editor := false) : Json :=
   let doc := rubric.rubric
   let own (text : String) : String :=
     if hidden then Workers.withoutOwnLinks job.owner job.name job.prNumber text else text
@@ -2057,7 +2067,7 @@ private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
           ("body", own (Workers.stripHtmlComments (job.prBody.getD ""))),
           ("status", job.statusRaw),
           ("instructions",
-            Workers.instructionsFor doc rubric.styleNotes checkSuggestions run.extra),
+            Workers.instructionsFor doc rubric.styleNotes checkSuggestions run.extra editor),
           ("prTypes", .arr ((doc.map fun d => d.prTypes.map d.agentTypeJson).getD []).toArray),
           ("references", .arr (run.references.map (referenceJson · !run.onRequest)).toArray),
           ("rubricSha", (rubric.sha.map Json.str).getD .null),
@@ -2100,17 +2110,35 @@ def promptSizeText (answer : Json) : String :=
 private def fixedType (repo : Repo) (doc : Option Rubric) : Option String :=
   repo.prType.filter fun t => (doc.bind (·.findType? t)).isSome
 
-/-- What a sub-run is told beside the job: its scope, at the end of its instructions and as
-    `subRun`, and the type its review is of (`prType`), which the platform fixed. -/
+/-- What a sub-run is told beside the job: its scope, at the end of its instructions — but an
+    editor's, which are of the whole review — and as `subRun`, and the type its review is of
+    (`prType`), which the platform fixed. -/
 private def withScope (answer : Json) (job : Job) (scope : Workers.Scope) : Json :=
   let instructions := (answer.getObjValAs? String "instructions").toOption.getD ""
-  answer.setObjVal! "instructions" (instructions ++ Workers.scopeInstructions scope)
+  let scopeText := if scope.isEditor then "" else Workers.scopeInstructions scope
+  answer.setObjVal! "instructions" (instructions ++ scopeText)
     |>.setObjVal! "prType" ((job.prType.map Json.str).getD .null)
     |>.setObjVal! "subRun" (.mkObj [
       ("key", scope.sub.key), ("id", scope.ref),
       ("category", ((scope.category.map (·.name)).map Json.str).getD .null),
       ("description", ((scope.category.map (·.description)).map Json.str).getD .null),
       ("others", .arr (scope.others.map Json.str).toArray)])
+
+/-- What the editor of job `job` is given to edit (`merged` of its `agent show`): the merge of the
+    sub-runs' reviews, each comment with the `subRun` that wrote it and — where the repository
+    checks suggestions — what the platform knows of its suggestion's `check`
+    (`Checks.ofMerged`); and the sub-runs that failed. -/
+private def mergedJson (job : Job) (state : Edit.State) (checkSuggestions : Bool) : IO Json := do
+  let checks ← if checkSuggestions then Checks.ofMerged job state.merged else pure []
+  let comments := state.merged.comments.zipIdx.map fun ((c : InlineComment), i) =>
+    let j := c.toJson.setObjVal! "subRun"
+      (((c.id.bind state.originOf).map Json.str).getD .null)
+    match checks.lookup i with
+    | some (v : Checks.Verdict) => j.setObjVal! "check" v.status.toString
+    | none => j
+  return .mkObj [("decision", state.merged.decision.toJson), ("summary", state.merged.body),
+                 ("notReviewed", .arr (state.notReviewed.map Json.str).toArray),
+                 ("comments", .arr comments.toArray)]
 
 /-- What an eval judge reads (`Eval.judgeJson`); the first read of a queued one moves it to
     `running`, as a review's does. -/
@@ -2148,7 +2176,8 @@ private def withHeadRepo (st : State) (job : Job) : IO Job := do
 /-- The first read of a queued job is the run starting: it moves to `running`; so does a sub-run,
     and its job with it. The examples of the repository's review style leave out every sample of
     the job's pull request (`Style.examplesFor`). A sub-run is shown the rubric its job fanned out
-    under, and its scope. A review is given the operator's notes for it (`Notes.forRun`). -/
+    under, and its scope; the editor, the merged review (`mergedJson`). A review is given the
+    operator's notes for it (`Notes.forRun`). -/
 private def agentShow (st : State) (job : Job) (named : Option (Fanout.SubRun × Nat)) :
     IO Reply := do
   if job.kind? == some .judge then return ← judgeShow st job
@@ -2162,6 +2191,13 @@ private def agentShow (st : State) (job : Job) (named : Option (Fanout.SubRun ×
     | some (s, n) => pure (((← Workers.scopesOf st.services job (← Fanout.current job.id))
         |>.find? (·.sub.id == s.id)).map fun sc => { sc with ref := s.agentIdFor n })
     | none => pure none
+  let editor := scope.any (·.isEditor)
+  let merged ← match scope.bind (·.sub.edit?) with
+    | some state => some <$> mergedJson job state repo.checkSuggestions
+    | none =>
+      if editor then
+        return .error "the merged review cannot be read by this build" .conflict
+      pure none
   let fixed := fixedType repo rubric.rubric
   -- An eval review is told nothing of which pull request it is (`Workers.hiddenPr`).
   let hidden ← Eval.isEvalJob job
@@ -2172,7 +2208,10 @@ private def agentShow (st : State) (job : Job) (named : Option (Fanout.SubRun ×
   let run := if job.kind? != some .calibration then run else
     { run with extra := run.extra ++ s!"\n\n# What you review from\n\n{Workers.noLookingRule}" }
   let answer (j : Job) :=
-    let a := agentJobJson j rubric examples repo.checkSuggestions run hidden
+    let a := agentJobJson j rubric examples repo.checkSuggestions run hidden editor
+    let a := match merged with
+      | some m => a.setObjVal! "merged" m
+      | none => a
     match scope, fixed with
     | some sc, _ => withScope a j sc
     | none, some t =>
@@ -2188,8 +2227,10 @@ submit with `prType` `{t}`.")
     let instructions := (a.getObjValAs? String "instructions").toOption.getD ""
     a.setObjVal! "incremental" incremental
       |>.setObjVal! "instructions"
-        (instructions ++ incrementalInstructions (j.incrementalSince.getD ""))
-  let (previous, offered) ← previousCommentsOf st job (scope.bind (·.category.map (·.name)))
+        (instructions ++ incrementalInstructions (j.incrementalSince.getD "") editor)
+  -- The general review reports on them, not the editor.
+  let (previous, offered) ← if editor then pure (#[], []) else
+    previousCommentsOf st job (scope.bind (·.category.map (·.name)))
   -- What the submission is checked against, whatever becomes of the threads before it.
   Platform.addPreviousOffered job.id offered
   let answer (j : Job) : Json :=
@@ -2334,11 +2375,67 @@ def submittedJson (job : Job) (message : String) : List (String × Json) :=
    ("error", (job.error.map Json.str).getD .null),
    ("postedUrl", (job.postedUrl.map Json.str).getD .null), ("message", message)]
 
+/-- Keep `raw` as what run `attempt` of sub-run `sub` of `job` submitted, of the head `headSha`:
+    then settle the job, which may make its draft or queue its editor at once
+    (`Workers.settleFanout`). `before` is run between the two; `accepted` is what the answer says
+    of it. -/
+private def keepSubmission (st : State) (job : Job) (sub : Fanout.SubRun) (attempt : Nat)
+    (headSha raw accepted : String) (before : IO Unit := pure ()) : IO Reply := do
+  let headSha := headSha.toLower
+  let submitted ← Fanout.update sub.id fun j cur => do
+    -- Its latest run once it has started; a run given up on whenever it is still unsettled.
+    let given := attempt < cur.attempts || cur.status == "pending"
+    unless cur.status == "running" ||
+        (given && ["pending", "queued", "running"].contains cur.status) do
+      throw s!"sub-run {cur.agentIdFor attempt} is {cur.status}, not running; run \
+`diff-reviewer agent show` first"
+    unless j.status? == some .queued || j.status? == some .running do
+      throw s!"job {j.id} is {j.statusRaw}, not being run"
+    unless j.headSha == some headSha do
+      throw s!"the review is of {headSha}, but job {j.id} is of {j.headSha.getD "no commit"}"
+    return { cur with status := "submitted", reviewRaw := some raw
+                      error := none }
+  let done ← match submitted with
+    | .ok d => pure d
+    | .error why => return .error why .conflict
+  before
+  -- A run given up on submitted after all: the run that replaced it, as the row now holds it, is
+  -- not wanted.
+  if attempt < done.attempts then
+    if let (some entry, some orch) := (done.queueEntry, st.services.orchestraFor job) then
+      if let .error e ← orch.cancel entry then
+        IO.eprintln s!"diff-reviewer: cancelling entry {entry} of sub-run {done.agentId}: {e}"
+  Workers.settleFanout st.services job.id
+  let after := (← Platform.findJob job.id).getD job
+  let running := after.status? == some .running || after.status? == some .queued
+  let message := accepted ++ " " ++
+    if running then s!"Job {job.id} is still running." else submittedMessage after
+  return .json (.mkObj ([("subRun", (sub.key : Json)), ("subRunStatus", "submitted")] ++
+    submittedJson after message))
+
+/-- What the editor submits (`DiffReviewer.Edit`): `{"headSha", "edit"}`, checked against the
+    merged review it was given (`Edit.State.check`) and kept with it on its sub-run. -/
+private def editorSubmit (st : State) (job : Job) (sub : Fanout.SubRun) (attempt : Nat)
+    (headSha : String) (j : Json) : IO Reply := do
+  let some state := sub.edit?
+    | return .error "the merged review cannot be read by this build" .conflict
+  let edit ← match j.getObjVal? "edit" with
+    | .ok e => pure e
+    | .error _ => return .error "this run edits the merged review: submit {\"headSha\", \
+\"edit\"}, as its instructions describe, not a review" .badRequest
+  let edit ← match Edit.Submission.ofJson edit with
+    | .ok e => pure e
+    | .error e => return .error s!"'edit': {e}" .badRequest
+  if let .error e := state.check edit then return .error s!"'edit': {e}" .badRequest
+  keepSubmission st job sub attempt headSha
+    { state with submission := some edit }.toJson.compress
+    "Accepted the edit: the platform makes the comments it keeps the job's review."
+
 /-- A sub-run's partial review, checked as the agent's review is — against the rubric commit its
     job fanned out under, with `prType` the job's (or left out) — and, for a category's sub-run,
     with every comment of its category. It is kept on the sub-run, not the job: once every sub-run
     is in, the platform merges them into the job's draft (`Workers.settleFanout`), which may be at
-    once. -/
+    once. The editor's is another (`editorSubmit`). -/
 private def subRunSubmit (st : State) (job : Job) (sub : Fanout.SubRun) (attempt : Nat)
     (body : String) : IO Reply := do
   let j ← match parseBody body with
@@ -2346,6 +2443,7 @@ private def subRunSubmit (st : State) (job : Job) (sub : Fanout.SubRun) (attempt
     | .error e => return .error e .badRequest
   let some headSha := (j.getObjValAs? String "headSha").toOption
     | return .error "the body must name the 'headSha' that was reviewed" .badRequest
+  if sub.isEditor then return ← editorSubmit st job sub attempt headSha j
   match j.getObjVal? "prType" with
   | .error _ | .ok .null => if job.prType.isSome then
       return .error s!"'prType' is '{job.prType.getD ""}', the type this review is of" .badRequest
@@ -2377,40 +2475,13 @@ give every comment the category '{c}'" .badRequest
     | .ok a => pure a
     | .error e => return .error e .badRequest
   let review ← review.assignIds
-  let headSha := headSha.toLower
-  let submitted ← Fanout.update sub.id fun j cur => do
-    -- Its latest run once it has started; a run given up on whenever it is still unsettled.
-    let given := attempt < cur.attempts || cur.status == "pending"
-    unless cur.status == "running" ||
-        (given && ["pending", "queued", "running"].contains cur.status) do
-      throw s!"sub-run {cur.agentIdFor attempt} is {cur.status}, not running; run \
-`diff-reviewer agent show` first"
-    unless j.status? == some .queued || j.status? == some .running do
-      throw s!"job {j.id} is {j.statusRaw}, not being run"
-    unless j.headSha == some headSha do
-      throw s!"the review is of {headSha}, but job {j.id} is of {j.headSha.getD "no commit"}"
-    return { cur with status := "submitted", reviewRaw := some review.toJson.compress
-                      error := none }
-  let done ← match submitted with
-    | .ok d => pure d
-    | .error why => return .error why .conflict
   -- What the general sub-run said of the earlier comments is the job's: the merge carries reviews.
-  if let some raw := assessments then
-    let _ ← Platform.setPreviousComments job.id raw
-  -- A run given up on submitted after all: the run that replaced it, as the row now holds it, is
-  -- not wanted.
-  if attempt < done.attempts then
-    if let (some entry, some orch) := (done.queueEntry, st.services.orchestraFor job) then
-      if let .error e ← orch.cancel entry then
-        IO.eprintln s!"diff-reviewer: cancelling entry {entry} of sub-run {done.agentId}: {e}"
-  Workers.settleFanout st.services job.id
-  let after := (← Platform.findJob job.id).getD job
-  let running := after.status? == some .running || after.status? == some .queued
-  let message := s!"Accepted sub-run {sub.key}'s review: the platform merges it with the other \
-sub-runs' into the job's review once they are all in. " ++
-    if running then s!"Job {job.id} is still running." else submittedMessage after
-  return .json (.mkObj ([("subRun", (sub.key : Json)), ("subRunStatus", "submitted")] ++
-    submittedJson after message))
+  let before : IO Unit := do
+    if let some raw := assessments then
+      let _ ← Platform.setPreviousComments job.id raw
+  keepSubmission st job sub attempt headSha review.toJson.compress
+    s!"Accepted sub-run {sub.key}'s review: the platform merges it with the other sub-runs' into \
+the job's review once they are all in." before
 
 /-- An eval judge's submission (`Eval.submitJudgement`): checked against what it was shown, its
     review's comments looked over for leaks against the diff, and kept with its eval run. -/

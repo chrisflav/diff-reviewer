@@ -328,6 +328,7 @@ function ShownType({ t }: { t: PrType }) {
       <h4 className="data">
         {t.name}
         {t.fanout === true && <span className="tag">fan-out</span>}
+        {t.edit === true && <span className="tag">editor</span>}
       </h4>
       {t.description !== "" && <p className="body">{t.description}</p>}
       <div className="preview body">
@@ -473,6 +474,7 @@ export function ShownRubric({ v }: { v: RubricView }) {
       <p className="mute small-text">
         Fan-out of every review: <strong>{v.fanout ? "on" : "off"}</strong>
         {v.fanout && " (one sub-run per category of the fixed type, and one by the default rubric)"}
+        {v.edit === true && "; an editor goes over the merge of each"}
         .
       </p>
       <div className="preview body">

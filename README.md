@@ -75,7 +75,7 @@ It is built in milestones. The first six are here:
   [Rubric proposals](#rubric-proposals).
 - **Fan-out**: a pull request type — or the rubric, for every review — may ask for its reviews to
   be run as one sub-run per category plus one by the default rubric, side by side, and merged into
-  one draft. See [Fan-out](#fan-out).
+  one draft, which an editor may go over first. See [Fan-out](#fan-out).
 - **Incremental re-review**: a new head of a pull request whose review was posted is reviewed for
   the changes since, with the posted review in the agent's context. See
   [Incremental re-review](#incremental-re-review).
@@ -893,11 +893,12 @@ reviewed against.
 
 ```
 acme/widgets/
-  rubric.md            the default rubric; front matter: fanout, types (their order), references
+  rubric.md            the default rubric; front matter: fanout, edit, types (their order),
+                         references
   style.md             the style notes
   types/
-    feature.md         a pull request type; front matter: description, fanout, categories,
-    refactor.md          concerns, references
+    feature.md         a pull request type; front matter: description, fanout, edit,
+    refactor.md          categories, concerns, references
   concerns/            optional: rubrics shared between types (see below)
     naming.md          a concern; front matter: description, references
   references/          optional: documents the rubrics point to
@@ -933,24 +934,23 @@ the API a user needs.
 ```
 
 - **The files.** A file is YAML front matter between a first line `---` and the next `---`, and a
-  markdown body. `rubric.md`'s body is the default rubric; its front matter may set `fanout` (see
-  [Fan-out](#fan-out)) and `types`, the order the types are listed in (those it leaves out follow,
-  by name). A type is named by its file, `types/<name>.md`: its front matter has its
-  `description`, `fanout` and `categories`, a mapping of each category's name to its description
-  in the order they are listed; its body is its rubric. `style.md` is the style notes, the whole
-  file (see [Review style](#review-style)). A directory that is not there is no rubric; a missing
-  `rubric.md` is an empty default rubric. Front matter keys the platform does not know — of
-  `rubric.md`, of a type, or of a category written as a mapping (`docs: {description: …,
-  weight: 2}`) — are kept and passed on as fields of the document, the type or the category, so
-  that what a newer platform reads passes through an older one. The YAML read is what front matter
-  needs: mappings and lists by indentation, plain and quoted strings, `|` and `>` blocks, and flow
+  markdown body. `rubric.md`'s body is the default rubric; its front matter may set `fanout` and
+  `edit` (see [Fan-out](#fan-out)) and `types`, the order the types are listed in (those it leaves
+  out follow, by name). A type is named by its file, `types/<name>.md`: its front matter has its
+  `description`, `fanout`, `edit` and `categories`, a mapping of each category's name to its
+  description in the order they are listed; its body is its rubric. `style.md` is the style notes,
+  the whole file (see [Review style](#review-style)). A directory that is not there is no rubric; a
+  missing `rubric.md` is an empty default rubric. Front matter keys the platform does not know — of
+  `rubric.md`, of a type, or of a category written as a mapping (`docs: {description: …, weight:
+  2}`) — are kept and passed on as fields of the document, the type or the category, so that what a
+  newer platform reads passes through an older one. The YAML read is what front matter needs:
+  mappings and lists by indentation, plain and quoted strings, `|` and `>` blocks, and flow
   collections written as JSON; anchors, aliases, tags and tabs are refused rather than guessed at,
   and a byte order mark is dropped. The bounds: front matter of at most 64 KiB and 1000 keys and
   items, at most 50 types and 50 categories a type, names of at most 100 characters — two types'
-  names must differ in more than case, and `types/` holds nothing but `<type>.md` files, no
-  dotfile — rubrics of at most 64 KiB, style notes of at most 16 KiB. `concerns/` and
-  `references/` are read as `types/` is, and bounded as
-  [Concerns and references](#concerns-and-references) says.
+  names must differ in more than case, and `types/` holds nothing but `<type>.md` files, no dotfile
+  — rubrics of at most 64 KiB, style notes of at most 16 KiB. `concerns/` and `references/` are read
+  as `types/` is, and bounded as [Concerns and references](#concerns-and-references) says.
 - **What to write.** The *default rubric* is what every review of the repository should look at:
   the conventions a maintainer checks first, what the repository cares about and what it does not.
   A *pull request type* is a kind of change that is reviewed differently: its `description` says
@@ -1068,7 +1068,8 @@ most of them are the same for several types. So a rubrics directory may hold:
   the file it is in.
 - **Size.** `diff-reviewer rubrics check` prints, for each type and for a review of no type, what
   a run is given — the rubric, its concerns, its references, in bytes — and how many runs a type
-  that fans out makes. The rubric page and `GET …/rubrics` (`runSizes`) show the same, and the
+  that fans out makes, with the editor of their merge where `edit` asks for one ("fans out to 3
+  runs, then 1 editor"). The rubric page and `GET …/rubrics` (`runSizes`) show the same, and the
   log says what each `agent show` weighs.
 - **An older platform.** A platform without them (0.4.1, and any release before the one that
   adds them) leaves `concerns/` and `references/` unread and
@@ -1714,15 +1715,61 @@ categories:
   changes, then a comment, then an approval — and never an approval when a sub-run failed. Past
   200 comments, the least severe are dropped first (no severity counting as the least), the last
   first, and the summary says how many of which. When every sub-run failed, the job fails.
+- **The editor.** Several narrow runs find more than one run does, say some of it twice, and say
+  more that is not worth reading. `edit: true` beside `fanout`, in a type's front matter or in
+  `rubric.md` (API 1.20.0), has one more run go over the merge before it is the draft:
+
+  ```markdown
+  ---
+  fanout: true
+  edit: true
+  ---
+  ```
+
+  It is a sub-run like the others, with the key `editor` and no category (a category named
+  `editor` gets the key `editor-2`): `waiting` until every other has submitted or failed, then
+  queued as `<job>.editor`. It means something only for a review that fans out. With no comment in
+  the merge — or every sub-run failed — it is `skipped`, and the job goes on without it.
+  - *What it sees.* `agent show` gives it how to edit, in place of how to review, with the rubric
+    and the style notes as the general review is given them, and the merged review (`merged`): each
+    comment with its id, the sub-run that wrote it and, where the repository checks suggestions,
+    what the platform knows of its suggestion's `check`; and the sub-runs that failed
+    (`notReviewed`). It has the checkout and the diff, and may check a claim with Lean, but need
+    not. A calibration or eval review's editor is isolated as its sub-runs are, and never sees the
+    person's review.
+  - *What it does.* It only decides: for every comment, `keep`, `drop` with a reason, or `merge`
+    into a kept comment of the same file, with a reason (at most 300 characters each); and it writes
+    the summary and the decision. It never rewrites a comment. It is told to keep what it is unsure
+    of, and never to drop a correct comment for being a nit. It submits
+    `{"headSha", "edit": {"summary", "decision", "comments": [{"id", "action", "into"?,
+    "reason"?}]}}` by the same command and route as a review; the platform refuses an edit that
+    leaves a comment out, requests changes with no `major` or `blocker` kept, or approves when a
+    sub-run failed, saying what to fix.
+  - *What comes of it.* The draft is the comments it kept, unchanged, in order and under their ids,
+    with its summary and decision; a calibration job is scored, and an eval review judged, on that.
+    What it left out stays with the job (`edited`: `dropped` and `merged`, each comment whole, with
+    why) and is never posted. The job's page lists it, closed, under "Dropped by the editor", with a
+    button to put a comment back: an edit of the review as any other, after which its suggestion's
+    check shows as before. An eval run says of each sample how many comments its editor `kept`,
+    `dropped` and `merged`.
+  - *When it fails.* It is run once more, as any sub-run; after that the merge is the draft, as it
+    would be without an editor, and the job says why (`edited.error`).
+  - *The agent image.* The edit is submitted by `diff-reviewer agent submit`, which checks a
+    submission before it sends it: a CLI from before API 1.20.0 refuses an edit, and every editor
+    would fail, twice, charged. Deploy the platform **and the agent image** before merging `edit:
+    true` into the rubrics branch. A platform from before it keeps the key as front matter it does
+    not know, and reviews without an editor.
 - **Spend.** Every sub-run counts against the day's cap — `--max-jobs-per-day` for a review, in
   place of the one its job counted for; `--max-calibration-jobs-per-day` for a calibration job,
   whose run is charged for every sub-run it will make (`429` past it). Past the cap a fan-out
   waits, `pending`, saying why. A repository's `maxFanout` (8 by default, 1 to 51) bounds the
   sub-runs of one review, the default's among them: a review that would make more fails, saying
-  so — raise it, or fix a type with fewer categories. Running a failed job again fans it out anew.
-- **Rubric proposals** show a change of `fanout`, of the document or of a type, in their diff: a
-  proposal that turns fan-out on multiplies what reviews cost, and one that turns it off drops
-  what a person set.
+  so — raise it, or fix a type with fewer categories. The editor counts in both, from when the
+  review fans out, though it runs last: a review whose sub-runs are paid for never stops for want
+  of its editor. One that had nothing to edit is not refunded. Running a failed job again fans it out anew.
+- **Rubric proposals** show a change of `fanout` or `edit`, of the document or of a type, in their
+  diff: a proposal that turns fan-out on multiplies what reviews cost, and one that turns it off
+  drops what a person set.
 - **Calibration** jobs fan out as review jobs do — each sub-run narrowed and told it is not
   posted — and are scored on the merged draft.
 
@@ -2257,7 +2304,12 @@ person's change not, by style notes alone, and by pull request — left out; the
 own posts kept out of the samples; the job header required — fan-out: planned from the fixed type or the document, queued as sub-runs
 under their own external ids and cancelled with their job, each bound to its job and itself on the
 agent API, merged by the rules above, one failing and all failing, run again, `maxFanout` and the
-day's cap, and calibration scored on the merged draft — concerns and references: read from
+day's cap, and calibration scored on the merged draft; its editor: planned and charged with the
+sub-runs, queued once they are in, with one or all of them failed and with no comment, every rule
+an edit is checked by, the draft of what it kept and the job's record of what it did not, run
+again, given up on, late, refused by orchestra, stale with its job, each suggestion's check after
+the edit and once a person put a comment back, a person's draft it goes into, and an eval review
+edited, told nothing of its pull request and judged on the edit — concerns and references: read from
 their files with every error in the file naming what is missing, bounded one by one and together,
 a concern a category of the types that use it, written back and diffed, the ordered checklist a
 run is given and its size, the references whole or listed and `agent reference` reading one, a
