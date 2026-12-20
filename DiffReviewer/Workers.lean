@@ -156,6 +156,16 @@ structure Limits where
       (and each sub-run it fans out to), each judge, each curator, and each run again
       (`DiffReviewer.Eval`). A run is refused unless the whole of it fits. -/
   maxEvalJobsPerDay : Nat := 100
+  /-- The models an eval run may name for its reviews, as orchestra's `queue_policy.models` names
+      them (`DIFF_REVIEWER_EVAL_MODELS`); none, and a run may name none. -/
+  evalModels : List String := []
+  /-- What every task may spend, in US cents (`DIFF_REVIEWER_ORCHESTRA_BUDGET`), sent with each
+      request: at most the client files' `max_budget`, above which orchestra refuses. `none` names
+      none, and the client file's applies. -/
+  budgetCents : Option Nat := some 300
+  /-- What a review of an eval run that names a model may spend instead
+      (`DIFF_REVIEWER_EVAL_MODEL_BUDGET`). -/
+  evalModelBudgetCents : Option Nat := some 800
   /-- Seconds between the inbox's searches of a repository (`DiffReviewer.InboxSync`). -/
   inboxSearchSeconds : Nat := 300
   /-- Pull requests the inbox reads through GraphQL in one pass, over all repositories. -/
@@ -182,6 +192,37 @@ def Limits.inbox (l : Limits) (login : String) : InboxSync.Settings :=
 def Limits.stats (l : Limits) : StatsSync.Settings :=
   { everySeconds := l.statsSyncMinutes * 60, pagesPerPass := l.statsPagesPerPass
   , reserve := 3 * l.githubReserve }
+
+/-- An amount of US dollars as the environment gives it, in cents: `3`, `3.5`, `3.50`, at least
+    0.01; or `none`, to name no budget. -/
+def parseBudget (s : String) : Except String (Option Nat) :=
+  let bad := .error s!"'{s}' is not an amount of US dollars, such as 3.00 (at least 0.01), or none"
+  let digits (t : String) := !t.isEmpty && t.all Char.isDigit
+  let cents? : Option Nat := match s.trimAscii.toString.splitOn "." with
+    | [d] => if digits d then d.toNat?.map (· * 100) else none
+    | [d, c] =>
+      if digits d && digits c && c.length ≤ 2 then do
+        return (← d.toNat?) * 100 + (← c.toNat?) * (if c.length == 1 then 10 else 1)
+      else none
+    | _ => none
+  if s.trimAscii.toString == "none" then .ok none else
+  match cents? with
+  | some n => if n == 0 then bad else .ok (some n)
+  | none => bad
+
+/-- The models `DIFF_REVIEWER_EVAL_MODELS` lists, comma-separated, each once. -/
+def parseModels (s : String) : List String :=
+  ((s.splitOn ",").map (·.trimAscii.toString)).filter (!·.isEmpty) |>.eraseDups
+
+/-- `r` with what it may spend and, when it is of a review of `run`, an eval run that names a model,
+    that model and its own budget. `run` is `Eval.runOfReview` of the request's job: none for
+    anything but a review of an eval run — a judge, a live review, a proposal — which names no
+    model. -/
+def Limits.spending (l : Limits) (run : Option Eval.Run) (r : Orchestra.QueueRequest) :
+    Orchestra.QueueRequest :=
+  match run.bind (·.model) with
+  | some m => { r with model := some m, budgetCents := l.evalModelBudgetCents }
+  | none => { r with budgetCents := l.budgetCents }
 
 structure Services where
   github    : Option GitHub.Client
@@ -2312,7 +2353,8 @@ it to be fixed"
 def queueSubRuns (s : Services) (job : Job) : IO Unit := do
   let some orch := s.orchestraFor job | return
   let subs ← Fanout.current job.id
-  let hidden ← Eval.isEvalJob job
+  let evalRun ← Eval.runOfReview job
+  let hidden := evalRun.isSome
   let mut narrowing : Option (List String) := none
   for scope in ← scopesOf s job subs do
     let sub := scope.sub
@@ -2322,7 +2364,7 @@ def queueSubRuns (s : Services) (job : Job) : IO Unit := do
       | some n => pure n
       | none => do pure (narrowingFor job (← manifestOf s job))
     narrowing := some narrow
-    let req : Orchestra.QueueRequest :=
+    let req : Orchestra.QueueRequest := s.limits.spending evalRun
       { prompt := prompt job (some scope) hidden, goal := goal job hidden scope.isEditor
       , upstream := s!"{job.owner}/{job.name}"
       , issueNumber := some (shownPr job hidden), externalId := sub.externalId
@@ -2547,10 +2589,11 @@ more than {repo.slug}'s maxFanout, \
           queueSubRuns s j
         continue
     -- An eval review's task names its pull request by `hiddenPr` alone (`prompt`).
-    let hidden ← Eval.isEvalJob job
+    let evalRun ← Eval.runOfReview job
+    let hidden := evalRun.isSome
     -- A calibration review's token reaches what `agent fetch-build` fetches, by its manifest.
     let narrow := narrowingFor job (← manifestOf s job)
-    let req : Orchestra.QueueRequest :=
+    let req : Orchestra.QueueRequest := s.limits.spending evalRun
       { prompt := prompt job none hidden, goal := goal job hidden
       , upstream := s!"{job.owner}/{job.name}"
       , issueNumber := if ofRepo then none else some (shownPr job hidden)
@@ -2607,6 +2650,48 @@ private def latestEntry (orch : Orchestra.Client) (id : String) :
     | .ok n => e := n
     | .error err => return .error err
   return .ok e
+
+/-- The entries of one run, from the one `id` names to the last that carries it on
+    (`continuedBy`), a bounded number; or why one could not be read. -/
+private def entryChain (orch : Orchestra.Client) (id : String) :
+    IO (Except String (List Orchestra.Entry)) := do
+  let mut out := []
+  let mut next := some id
+  for _ in [0:16] do
+    let some n := next | break
+    match ← orch.entry n with
+    | .ok e =>
+      out := out ++ [e]
+      next := e.continuedBy
+    | .error err => return .error err
+  return .ok out
+
+/-- The most eval reviews whose usage one pass asks orchestra for, and for how many days after its
+    run was made a review is asked for. -/
+def usagePerPass : Nat := 10
+def usageDays : Nat := 3
+
+/-- What the reviews of eval runs cost (`Eval.Usage`), read from orchestra's queue entries once every
+    run of a review has ended, which is a little after it submitted. A review whose entries cannot
+    be read, or still run, is asked for again on the next pass, for `usageDays` days. -/
+def recordUsage (s : Services) : IO Unit := do
+  let some orch := s.orchestra | return
+  let since := isoOfEpoch ((← nowEpoch) - usageDays * 86400)
+  for (result, job) in ← Eval.awaitingUsage since usagePerPass do
+    let subs := (← Fanout.current job.id).filter (·.attempts > 0)
+    let ids := if subs.isEmpty then job.queueEntry.toList else subs.toList.filterMap (·.queueEntry)
+    if ids.isEmpty then continue
+    let mut entries : List Orchestra.Entry := []
+    let mut ended := true
+    for id in ids do
+      match ← entryChain orch id with
+      | .ok es =>
+        entries := entries ++ es
+        unless es.getLast?.any (Orchestra.terminal ·.status) do ended := false
+      | .error _ => ended := false
+    if !ended then continue
+    let all := job.attempts ≤ 1 && subs.all (·.attempts == 1)
+    Eval.setUsage result.run_id result.sample_id (Eval.Usage.ofEntries entries all)
 
 /-- What a run of `job` that ended `status` may have failed of, for its error: orchestra fails a
     task whose checkout cannot be had — a commit its fetch ref no longer reaches, after a
@@ -2811,9 +2896,10 @@ def tick (s : Services) : IO Unit := do
     if let some (gh, src) := s.rubricsAt then Rubrics.refresh gh src s.logOnce
   let proposals : IO Unit := do
     if let some (gh, src) := s.rubricsAt then Proposal.followPulls gh src s.logOnce
-  let evaluate : IO Unit :=
+  let evaluate : IO Unit := do
     Eval.step s.github s.limits.maxDiffBytes s.limits.githubReserve s.limits.maxEvalJobsPerDay
       s.log
+    recordUsage s
   let inbox : IO Unit := do
     let some gh := s.github | return
     let some login := s.limits.githubLogin

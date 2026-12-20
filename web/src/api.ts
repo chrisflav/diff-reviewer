@@ -1628,6 +1628,8 @@ export interface EvalOverview {
   maxSetSize: number;
   cap: number;
   chargedToday: number;
+  /** The models a run may name for its reviews (API 1.21.0); empty when it may name none. */
+  models?: string[];
 }
 
 export interface EvalEstimate {
@@ -1723,6 +1725,11 @@ export interface EvalResult {
   leaks: EvalLeak[];
   /** What the editor of the review's fan-out did, counted (API 1.20.0); null without one. */
   edited?: { kept: number; dropped: number; merged: number; error: string | null } | null;
+  /**
+   * What the review's runs cost and the models they were queued with, once they have all ended
+   * (API 1.21.0). `complete` is false when a run is missing from it, or does not say its cost.
+   */
+  usage?: { costUsd: number | null; models: string[]; runs: number; complete: boolean } | null;
   aggregate: EvalAggregate | null;
   humanBody?: string | null;
   human?: EvalHumanResult[];
@@ -1735,6 +1742,8 @@ export interface EvalRun {
   id: string;
   setVersion: number;
   rubricSha: string | null;
+  /** The model its reviews run on; null for orchestra's default (API 1.21.0). Judges never do. */
+  model?: string | null;
   label: string;
   createdAt: string;
   progress: {
@@ -1767,6 +1776,8 @@ export interface EvalCompareSide {
   id: string;
   setVersion: number;
   rubricSha: string | null;
+  /** API 1.21.0. */
+  model?: string | null;
   label: string;
   createdAt: string;
   aggregate: EvalAggregate;
@@ -2182,7 +2193,7 @@ export const api = {
   createEvalRun: (
     owner: string,
     name: string,
-    body: { version: number; rubricSha: string | null; label: string },
+    body: { version: number; rubricSha: string | null; label: string; model?: string },
   ) => request<EvalRun>("POST", `${evalPath(owner, name)}/runs`, body),
   evalRun: (owner: string, name: string, id: string, suspect = true) =>
     request<EvalRun>(

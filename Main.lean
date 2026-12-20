@@ -302,6 +302,19 @@ every request"
   let github ← GitHub.Client.fromEnv cfg.limits.maxDiffBytes
   if github.isNone then
     log "no DIFF_REVIEWER_GITHUB_TOKEN_FILE: no discovery, no diffs, no posting"
+  let budget (var : String) (default : Option Nat) : IO (Option Nat) := do
+    let some v := (← IO.getEnv var).filter (!·.isEmpty) | return default
+    match Workers.parseBudget v with
+    | .ok b => return b
+    | .error e =>
+      IO.eprintln s!"error: {var}: {e}"
+      IO.Process.exit 1
+  let budgetCents ← budget "DIFF_REVIEWER_ORCHESTRA_BUDGET" cfg.limits.budgetCents
+  let evalModelBudgetCents ← budget "DIFF_REVIEWER_EVAL_MODEL_BUDGET"
+    cfg.limits.evalModelBudgetCents
+  let evalModels := Workers.parseModels ((← IO.getEnv "DIFF_REVIEWER_EVAL_MODELS").getD "")
+  let limits := { cfg.limits with budgetCents, evalModelBudgetCents, evalModels }
+  let cfg := { cfg with limits }
   let orchestraUrl ← IO.getEnv "DIFF_REVIEWER_ORCHESTRA_URL"
   let orchestraToken ← tokenFromEnv "DIFF_REVIEWER_ORCHESTRA_TOKEN_FILE"
   let proposerToken ← tokenFromEnv "DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE"

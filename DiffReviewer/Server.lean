@@ -1460,6 +1460,7 @@ private def evalOverview (st : State) (repo : Repo) : IO Reply := do
     ("curator", (← live.mapM Eval.curationJson).getD .null),
     ("defaultSetSize", Eval.defaultSetSize), ("maxSetSize", Eval.maxSetSize),
     ("cap", st.services.limits.maxEvalJobsPerDay),
+    ("models", .arr (st.services.limits.evalModels.map Json.str).toArray),
     ("chargedToday", ← Eval.chargesSince repo.owner repo.name)])
 
 /-- The routes under `/api/v1/repos/{owner}/{name}/eval`, of a registered repository. -/
@@ -1558,13 +1559,25 @@ private def evalRoute (st : State) (repo : Repo) (rest : List String) (m : Metho
       | .ok (.str s) => pure (some s)
       | .ok _ => return .error "'rubricSha' must be a commit id, or null" .badRequest
     let label := (j.getObjValAs? String "label").toOption.getD ""
+    let models := st.services.limits.evalModels
+    let model ← match j.getObjVal? "model" with
+      | .error _ | .ok .null => pure none
+      | .ok (.str m) =>
+        if models.isEmpty then
+          return .error "'model' is not taken: this server lists no models for eval runs \
+(DIFF_REVIEWER_EVAL_MODELS)" .badRequest
+        unless models.contains m do
+          return .error s!"'model' is '{m}'; this server's eval runs may name \
+{", ".intercalate models}, or none" .badRequest
+        pure (some m)
+      | .ok _ => return .error "'model' must be a model's name, or null" .badRequest
     let some ver ← versionNamed repo n
       | return .error s!"{repo.slug} has no such frozen version of its eval set; freeze \
 one first" .notFound
     match ← evalPin st repo sha with
     | .error reply => return reply
     | .ok (pin, doc) =>
-      match ← Eval.createRun repo ver pin doc label cap with
+      match ← Eval.createRun repo ver pin doc label cap model with
       | .ok run => return .json (← Eval.runJson run (detail := true)) .created
       | .error e => return evalError e
   | ["runs", id], .get =>

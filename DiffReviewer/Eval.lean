@@ -3,6 +3,7 @@ import DiffReviewer.Calibration
 import DiffReviewer.EvalFilter
 import DiffReviewer.EvalJudge
 import DiffReviewer.Fanout
+import DiffReviewer.Orchestra
 
 open Lean (Json)
 
@@ -776,11 +777,16 @@ structure Run where
   sampleIds  : List String
   label      : String
   createdAt  : String
+  /-- The model its reviews run on, one orchestra's `queue_policy.models` lists; `none` for
+      orchestra's default. Its judges are on the default whatever it says, so that the verdicts of
+      two runs are of one judge. -/
+  model      : Option String := none
 
 private def Run.ofRow (r : Store.EvalRunRow) : Run :=
   { id := r.id, owner := r.owner, name := r.name, setVersion := r.set_version.toNat
   , rubricSha := if r.rubric_sha.isEmpty then none else some r.rubric_sha
-  , sampleIds := stringsOfRaw r.sample_ids, label := r.label, createdAt := r.created_at }
+  , sampleIds := stringsOfRaw r.sample_ids, label := r.label, createdAt := r.created_at
+  , model := r.model }
 
 private def fetchRuns : Sqlite.M (Array Run) := do
   let rows ← HasModel.fetch <| query% do
@@ -797,11 +803,15 @@ def runsOf (owner name : String) : IO (Array Run) := do
 def findRun (owner name id : String) : IO (Option Run) := do
   return (← runsOf owner name).find? (·.id == id)
 
-/-- Whether `job` is a review of an eval run: a calibration job whose run is an eval run's. -/
-def isEvalJob (job : Job) : IO Bool := do
-  unless job.kind? == some .calibration do return false
-  let some runId := job.runId | return false
-  return (← Store.run fetchRuns).any (·.id == runId)
+/-- The eval run `job` is a review of: a calibration job's, when its run is an eval run's. None for
+    a judge, whose run is one too. -/
+def runOfReview (job : Job) : IO (Option Run) := do
+  unless job.kind? == some .calibration do return none
+  let some runId := job.runId | return none
+  return (← Store.run fetchRuns).find? (·.id == runId)
+
+/-- Whether `job` is a review of an eval run. -/
+def isEvalJob (job : Job) : IO Bool := return (← runOfReview job).isSome
 
 private def fetchResults (runId : String) : Sqlite.M (Array Store.EvalResultRow) :=
   HasModel.fetch <| query% do
@@ -831,9 +841,10 @@ def estimateJson (repo : Repo) (v : Version) (doc : Option Rubric) (cap : Nat) :
     — a judge is the only job shown a person's review — and that the whole run fits the day's cap:
     every review, as many runs as it fans out to, and every judge, all of it charged now: two
     runs in a row cannot both start and leave their judges waiting on the cap. A fan-out wider
-    than the rubric planned is charged the difference when it fans out. -/
+    than the rubric planned is charged the difference when it fans out. `model` is what its reviews
+    run on (`Run.model`), one the caller found the server to list. -/
 def createRun (repo : Repo) (v : Version) (pin : Option String) (doc : Option Rubric)
-    (label : String) (cap : Nat) : IO (Except Error Run) := do
+    (label : String) (cap : Nat) (model : Option String := none) : IO (Except Error Run) := do
   if label.length > maxLabelChars then
     return .error (.invalid s!"'label' is longer than {maxLabelChars} characters")
   if v.items.isEmpty then return .error (.invalid s!"version {v.version} holds no samples")
@@ -874,16 +885,16 @@ shown its person's review; the run waits until it is done")
       chargeIn repo.owner repo.name (judgeReservation j.id) now
       HasModel.save ({ run_id := runId, sample_id := j.sampleId.getD "", owner := repo.owner
                      , name := repo.name, review_job := j.id, judge_job := none
-                     , judgement := none, leak := none, judged_at := none, error := none }
+                     , judgement := none, leak := none, judged_at := none, error := none, usage := none }
                      : Store.EvalResultRow)
     let sampleIds := v.items.map (·.sampleId)
     HasModel.save ({ id := runId, owner := repo.owner, name := repo.name
                    , set_version := v.version, rubric_sha := pin.getD ""
                    , sample_ids := rawOfStrings sampleIds, label := label.trimAscii.toString
-                   , created_at := now } : Store.EvalRunRow)
+                   , created_at := now, model } : Store.EvalRunRow)
     return .ok { id := runId, owner := repo.owner, name := repo.name, setVersion := v.version
                , rubricSha := pin, sampleIds, label := label.trimAscii.toString
-               , createdAt := now }
+               , createdAt := now, model }
 
 /-- A person's `failed → pending` of an eval job — a review of an eval run, or a judge — read at
     `version`: run it again, charged to the eval cap. Refused while another live job does its
@@ -924,6 +935,54 @@ job {id} is not run again")
     let under := if job.kind? == some .calibration then reviewReservation id else id
     chargeIn job.owner job.name under now
     return .ok next
+
+/-! ## What a review cost -/
+
+/-- What orchestra says of the runs of one eval review, once they have all ended: its single run's, or
+    each sub-run's, its editor's among them. -/
+structure Usage where
+  /-- What they spent together, in millionths of a US dollar; `none` when no run says. -/
+  costMicros : Option Nat
+  /-- The models they were queued with, each once; none for runs on a default orchestra does not
+      name. -/
+  models     : List String
+  /-- How many runs are counted. -/
+  runs       : Nat
+  /-- Whether that is every run of the review: not when one ended without a submission and was run
+      again, whose first run the platform no longer knows, or when one does not say its cost. -/
+  complete   : Bool
+
+def Usage.toJson (u : Usage) : Json :=
+  .mkObj [("costUsd", (u.costMicros.map fun c => Json.num ⟨c, 6⟩).getD .null),
+          ("models", .arr (u.models.map Json.str).toArray), ("runs", u.runs),
+          ("complete", u.complete)]
+
+/-- The usage of runs whose entries are `entries`, all of them the review's when `all`. -/
+def Usage.ofEntries (entries : List Orchestra.Entry) (all : Bool) : Usage :=
+  let costs := entries.filterMap (·.costMicros)
+  { costMicros := if costs.isEmpty then none else some costs.sum
+  , models := (entries.filterMap (·.model)).eraseDups, runs := entries.length
+  , complete := all && costs.length == entries.length }
+
+/-- The results made since `since` whose review is in and whose usage is not known yet, with the
+    review's job: at most `most`. -/
+def awaitingUsage (since : String) (most : Nat) : IO (Array (Store.EvalResultRow × Job)) := do
+  let runs := (← Store.run fetchRuns).filter (·.createdAt ≥ since)
+  let mut out := #[]
+  for run in runs do
+    for r in ← resultsOf run.id do
+      if out.size ≥ most then return out
+      if r.usage.isSome then continue
+      let some job ← Platform.findJob r.review_job | continue
+      if job.status? == some .draft then out := out.push (r, job)
+  return out
+
+/-- Keep `u` as the usage of sample `sampleId`'s review in run `runId`. -/
+def setUsage (runId sampleId : String) (u : Usage) : IO Unit :=
+  Store.transact do
+    let rows ← fetchResults runId
+    let some cur := rows.find? (·.sample_id == sampleId) | return
+    HasModel.save { cur with usage := some u.toJson.compress }
 
 /-! ## Judges -/
 
@@ -1302,6 +1361,7 @@ def Result.toJson (r : Result) (detail : Bool) : Json :=
      ("leakUnknown", r.leakUnknown),
      ("leaks", .arr r.leaks.toArray),
      ("edited", r.edited),
+     ("usage", (r.row.usage.bind (Json.parse · |>.toOption)).getD .null),
      ("aggregate", (r.aggregate.map (·.toJson)).getD .null)]
   if !detail then .mkObj base else
   let verdictOf (id : Nat) := r.judgement.bind fun j => j.human.find? (·.id == id)
@@ -1357,7 +1417,8 @@ def runJson (run : Run) (detail : Bool) (includeSuspect := true) : IO Json := do
   let spent := (charges.filter (jobIds.contains ·.job_id)).size
   let fields : List (String × Json) :=
     [("id", run.id), ("owner", run.owner), ("name", run.name), ("setVersion", run.setVersion),
-     ("rubricSha", optStr run.rubricSha), ("label", run.label), ("createdAt", run.createdAt),
+     ("rubricSha", optStr run.rubricSha), ("model", optStr run.model), ("label", run.label),
+     ("createdAt", run.createdAt),
      ("progress", progressJson results), ("agentRuns", spent),
      ("aggregate", (aggregateOf results includeSuspect).toJson),
      ("suspectIncluded", includeSuspect),
@@ -1404,7 +1465,7 @@ def compareJson (a b : Run) (includeSuspect := true) (force := false) :
       fun x => Json.str x.row.sample_id
   let side (r : Run) (rs : Array Result) : Json :=
     .mkObj [("id", r.id), ("setVersion", r.setVersion), ("rubricSha", optStr r.rubricSha),
-      ("label", r.label), ("createdAt", r.createdAt),
+      ("model", optStr r.model), ("label", r.label), ("createdAt", r.createdAt),
       ("aggregate", (aggregateOf rs includeSuspect).toJson)]
   return .ok <| .mkObj [("a", side a (shared ra rb)), ("b", side b (shared rb ra)),
     ("sameVersion", a.setVersion == b.setVersion),

@@ -773,6 +773,8 @@ structure EvalRunRow where
   sample_ids : String
   label : String
   created_at : String
+  /-- The model its reviews run on (`0023`); none for orchestra's default. -/
+  model : Option String
   deriving Repr
 
 /-- One sample's result in an eval run (`0016`): its review job, its judge job once the review is
@@ -792,6 +794,9 @@ structure EvalResultRow where
   judged_at : Option String
   /-- Why no judge job could be made yet (the day's cap), until one is. -/
   error : Option String
+  /-- What its review's runs cost and the models they were queued with (`Eval.Usage`), as JSON, once
+      they have ended (`0023`). -/
+  usage : Option String
   deriving Repr
 
 /-- The category and severity of one of the person's comments in a frozen version (`0016`): set
@@ -1727,12 +1732,19 @@ def migration0022 : Db.Migration.Migration where
            ("updated_at", { type := .text, nullable := false })],
         primaryKey := ["owner", "name"] }]
 
+/-- `0023_eval_models`: the model an eval run's reviews run on, and what each review's runs cost. -/
+def migration0023 : Db.Migration.Migration where
+  name := "0023_eval_models"
+  steps := [.addColumn "eval_run" "model" { type := .text, nullable := true },
+            .addColumn "eval_result" "usage" { type := .text, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
-   migration0018, migration0019, migration0020, migration0021, migration0022]
+   migration0018, migration0019, migration0020, migration0021, migration0022,
+   migration0023]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

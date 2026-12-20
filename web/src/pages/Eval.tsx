@@ -18,9 +18,11 @@ import {
   deltaText,
   flipsBySample,
   flipText,
+  modelText,
   recallDelta,
   recallOf,
   shareText,
+  usageText,
   verdictClass,
 } from "../eval";
 import { useLoad } from "../useLoad";
@@ -142,7 +144,7 @@ export function EvalPage({ onUnauthorized }: { onUnauthorized: () => void }) {
       <SetItems {...section} />
       <Candidates {...section} />
       <Versions {...section} />
-      <Runs {...section} />
+      <Runs {...section} models={o?.models ?? []} />
     </>
   );
 }
@@ -452,6 +454,7 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
   const [version, setVersion] = useState<string>("");
   const [sha, setSha] = useState("");
   const [label, setLabel] = useState("");
+  const [model, setModel] = useState("");
   const [estimate, setEstimate] = useState<EvalEstimate | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -473,7 +476,12 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
     setBusy(true);
     setMsg(null);
     api
-      .createEvalRun(owner, name, { version: v, rubricSha: shaOrNull, label })
+      .createEvalRun(owner, name, {
+        version: v,
+        rubricSha: shaOrNull,
+        label,
+        ...(model === "" ? {} : { model }),
+      })
       .then(() => {
         setEstimate(null);
         onChanged();
@@ -522,6 +530,7 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
           <label>
             Label <input value={label} maxLength={200} onChange={(e) => setLabel(e.target.value)} />
           </label>
+          <ModelChoice models={models} model={model} onChange={setModel} />
           <button type="button" className="ghost" onClick={estimateIt}>
             What it costs
           </button>
@@ -547,6 +556,7 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
                   <th scope="col">Run</th>
                   <th scope="col">Version</th>
                   <th scope="col">Rubric</th>
+                  <th scope="col">Model</th>
                   <th scope="col">Recall</th>
                   <th scope="col">Extras valid</th>
                   <th scope="col">Progress</th>
@@ -578,6 +588,35 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
         </>
       )}
     </section>
+  );
+}
+
+/**
+ * The model a run's reviews are to run on, of those the server lists; nothing where it lists none.
+ * The judges stay on the default whatever is chosen.
+ */
+export function ModelChoice({
+  models,
+  model,
+  onChange,
+}: {
+  models: string[];
+  model: string;
+  onChange: (model: string) => void;
+}) {
+  if (models.length === 0) return null;
+  return (
+    <label title="Of the reviews alone: the judges stay on the default, so that runs compare">
+      Model{" "}
+      <select value={model} onChange={(e) => onChange(e.target.value)}>
+        <option value="">default</option>
+        {models.map((m) => (
+          <option key={m} value={m}>
+            {m}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 }
 
@@ -620,6 +659,7 @@ function RunRow({
       </td>
       <td className="data">{r.setVersion}</td>
       <td className="data">{r.rubricSha === null ? "none" : r.rubricSha.slice(0, 10)}</td>
+      <td className="data">{modelText(r.model)}</td>
       <td>
         <Recall t={r.aggregate.overall} />
       </td>
@@ -726,6 +766,8 @@ export function EvalRunPage({ onUnauthorized }: { onUnauthorized: () => void }) 
             <dd className="data">{run.setVersion}</dd>
             <dt>Rubric</dt>
             <dd className="data">{run.rubricSha ?? "none"}</dd>
+            <dt>Model of the reviews</dt>
+            <dd className="data">{modelText(run.model)}</dd>
             <dt>Started</dt>
             <dd className="data">{run.createdAt}</dd>
             <dt>Progress</dt>
@@ -927,6 +969,11 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
                   <th scope="row">Rubric</th>
                   <td className="data">{c.a.rubricSha ?? "none"}</td>
                   <td className="data">{c.b.rubricSha ?? "none"}</td>
+                </tr>
+                <tr>
+                  <th scope="row">Model of the reviews</th>
+                  <td className="data">{modelText(c.a.model)}</td>
+                  <td className="data">{modelText(c.b.model)}</td>
                 </tr>
                 <tr>
                   <th scope="row">Recall of substantive comments</th>

@@ -49,6 +49,18 @@ export function costLine(e: EvalEstimate): string {
   return e.fits ? `${runs}; ${left}.` : `${runs}: more than the ${e.left} left (${left}).`;
 }
 
+/** The model an eval run's reviews run on, in words; the default is orchestra's to name. */
+export function modelText(model: string | null | undefined): string {
+  return model ?? "default";
+}
+
+/** What a review's runs cost, in words; empty until they have ended, or when no run says. */
+export function usageText(u: EvalResult["usage"]): string {
+  if (u == null || u.costUsd === null) return "";
+  const of = u.models.length === 0 ? "" : ` on ${u.models.join(", ")}`;
+  return `${u.complete ? "" : "at least "}$${u.costUsd.toFixed(2)}${of}`;
+}
+
 /** The facts of a candidate, in a line: its substantive comments, size, area and topics. */
 export function candidateFacts(a: EvalAssessment | null): string {
   if (a === null) return "";

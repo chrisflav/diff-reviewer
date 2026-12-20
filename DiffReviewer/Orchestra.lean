@@ -9,8 +9,13 @@ open Lean (Json)
 The platform is one of orchestra's API clients: it queues a review with `POST /api/v1/queue` and
 follows the entry with `GET /api/v1/queue/{id}`. The client file on orchestra's side
 (`<config>/clients/diff-reviewer.json`) decides everything the platform does not ask for — the
-backend, the budget, that the task is read-only and which kleis spec its credentials derive from —
-so a request here names only the prompt, the pull request and the platform's own id for the work.
+backend, that the task is read-only and which kleis spec its credentials derive from — so a request
+here names only the prompt, the pull request, the platform's own id for the work, what it may spend
+(`budget`) and, for a review of an eval run that names one, the model.
+
+The client file's `queue_policy.max_budget` is both the budget of a request that names none and
+the ceiling of one that does: orchestra refuses (`400`) a budget above it, or any budget when it
+sets none, rather than lower it. Its `queue_policy.models` lists the models a request may name.
 
 A rubric proposal is of a repository, not of a pull request: its request names no
 `issue_number`, which orchestra takes (a task with an upstream and no issue), and its task's
@@ -63,6 +68,11 @@ structure QueueRequest where
   /-- The cluster node to run the task on (`node`), which the client's `queue_policy.nodes` must
       list; `none` sends nothing, and the task runs where orchestra's configuration puts it. -/
   node        : Option String := none
+  /-- The model to run it with (`model`), which the client's `queue_policy.models` must list; `none`
+      names none, and the client file's, or orchestra's default, runs it. -/
+  model       : Option String := none
+  /-- What it may spend (`budget`), in US cents; `none` names none. -/
+  budgetCents : Option Nat := none
   deriving Repr
 
 /-- `r` pinned to `node`, unless it names a node itself. -/
@@ -79,6 +89,8 @@ def QueueRequest.toJson (r : QueueRequest) : Json :=
   let fields := match r.checkout with
     | some c => fields ++ [("checkout", c.toJson)]
     | none => fields
+  let fields := fields ++ (r.model.map fun m => [("model", (m : Json))]).getD [] ++
+    (r.budgetCents.map fun c => [("budget", Json.num ⟨c, 2⟩)]).getD []
   .mkObj (fields ++ (r.node.map fun n => [("node", (n : Json))]).getD [])
 
 /-- What the platform reads of a queue entry. -/
@@ -88,13 +100,21 @@ structure Entry where
   status      : String
   /-- The entry that carries this one's run on, after a restart resume or a retry. -/
   continuedBy : Option String := none
+  /-- The model orchestra queued it with, when it names one. -/
+  model       : Option String := none
+  /-- What its run reported spending, in millionths of a US dollar, once its log says so. -/
+  costMicros  : Option Nat := none
   deriving Repr, BEq
 
 def Entry.ofJson (j : Json) : Except String Entry := do
   let id ← j.getObjValAs? String "id"
   let status ← j.getObjValAs? String "status"
   let continuedBy := (j.getObjValAs? String "continuedBy").toOption
-  return { id, status, continuedBy }
+  let model := (j.getObjValAs? String "model").toOption
+  let costMicros := match j.getObjVal? "task" >>= (·.getObjVal? "costUsd") with
+    | .ok (.num n) => some (n.toFloat * 1000000).round.toUInt64.toNat
+    | _ => none
+  return { id, status, continuedBy, model, costMicros }
 
 /-- Whether an entry in this status will do nothing more. -/
 def terminal (status : String) : Bool :=
