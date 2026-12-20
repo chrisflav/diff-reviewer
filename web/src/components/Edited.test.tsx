@@ -132,10 +132,10 @@ describe("EditedComments", () => {
     expect(renderToStaticMarkup(<EditedComments {...props} atCap />)).toContain("disabled");
   });
 
-  it("says that the editor failed, and shows nothing when it left nothing out", () => {
+  it("says that the review is unedited, and shows nothing when it left nothing out", () => {
     const failed = { dropped: [], merged: [], error: "the run ended (failed)" };
     const html = renderToStaticMarkup(<EditedComments {...props} edited={failed} />);
-    expect(html).toContain("The editor failed");
+    expect(html).toContain("Unedited: the editor did not finish");
     expect(html).toContain("the run ended (failed)");
     expect(html).not.toContain("<details");
     expect(

@@ -284,21 +284,20 @@ def sameSuggestion (c drafted : InlineComment) : Bool :=
     (c.suggestion.map normaliseSuggestion) == (drafted.suggestion.map normaliseSuggestion)
 
 /-- What a run that drafted suggestions holds of them, read once per answer: its first draft by
-    the agent (its first `agent` revision), the merge its editor was given, when it had one, which
-    has the comments the editor left out of that draft, the partial reviews of its fan-out's
+    the agent (its first `agent` revision), the comments its editor or the platform left out of that
+    draft, the partial reviews of its fan-out's
     current round by key, and its reports of the head it is at now (and those kept before `0021`,
     which name none), oldest first. -/
 structure RunData where
   draft : Option Review
-  merged : Option Review := none
+  left : List InlineComment := []
   partials : List (String × Review)
   reports : Array Recorded
 
-/-- The comment with id `id` as the run drafted it: in its first draft, or left out of that by its
-    editor. -/
+/-- The comment with id `id` as the run drafted it: in its first draft, or left out of that. -/
 def RunData.drafted? (d : RunData) (id : String) : Option InlineComment :=
-  let find (r : Option Review) := r.bind (·.comments.find? (·.id == some id))
-  find d.draft <|> find d.merged
+  let find (cs : List InlineComment) := cs.find? (·.id == some id)
+  find ((d.draft.map (·.comments)).getD []) <|> find d.left
 
 /-- Those of `recorded`, job `job`'s reports, of the head it is at now, and those kept before
     `0021`, which name none: an attempt at another head fetched another build. -/
@@ -318,8 +317,8 @@ def fetchRunData (job : Job) (recorded : Array Recorded) : Sqlite.M RunData := d
   let partials := subs.toList.filterMap fun s => match s.review? with
     | some (.ok r) => some (s.key, r)
     | _ => none
-  let merged := (subs.findSome? (·.edit?)).map (·.merged)
-  return { draft, merged, partials, reports := ofHead job recorded }
+  let left := (Fanout.leftOut subs).map (·.1)
+  return { draft, left, partials, reports := ofHead job recorded }
 
 /-- The status of `c`'s suggestion, which the run `data` drafted as `drafted`: `edited` when it
     is no longer that, `unknown` where the repository does not check suggestions, and else by the

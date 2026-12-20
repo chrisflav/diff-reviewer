@@ -436,7 +436,7 @@ export interface Job {
   subRuns?: SubRun[];
   /**
    * What the editor of the fan-out left out of the review (API 1.20.0); null with no editor, with
-   * nothing to edit, and until it is done. On `GET /jobs/{id}`; a list has `editedCounts`.
+   * nothing to edit, and until it is done; without an editor, what the platform cut alone. On `GET /jobs/{id}`; a list has `editedCounts`.
    */
   edited?: Edited | null;
   editedCounts?: EditedCounts | null;
@@ -1149,7 +1149,7 @@ export interface Edited {
   dropped: EditedComment[];
   merged: EditedComment[];
   cut?: EditedComment[];
-  /** Why the editor failed, when the review is the merge unedited. */
+  /** Why the review is the merge unedited: the editor failed, or the job went stale first. */
   error: string | null;
 }
 

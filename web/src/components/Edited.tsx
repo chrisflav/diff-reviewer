@@ -71,7 +71,7 @@ export function leftOutText(es: EditedComment[]): string {
 }
 
 /**
- * The comments the editor of a fan-out left out of the review, each with why, and a way to put it
+ * The comments the editor of a fan-out, or the platform, left out of the review, each with why, and a way to put it
  * back: an edit of the review as any other, saved with the rest. A comment goes back whole, by its
  * id, by which the server knows its suggestion's check; one of an agent `run` on a person's draft
  * goes back as a merge of the run brings its comments, named by `fromRun`. A major or a blocker is
@@ -175,8 +175,11 @@ export function EditedComments({
     >
       {edited.error !== null && (
         <p className="notice warn-notice">
-          {run === undefined ? "The editor failed" : `The editor of agent run ${run} failed`}, so
-          the sub-runs' reviews were merged unedited: <span className="body">{edited.error}</span>
+          {run === undefined
+            ? "Unedited: the editor did not finish"
+            : `The review of agent run ${run} is unedited: its editor did not finish`}
+          , so it is the sub-runs' reviews, merged.{" "}
+          <span className="body">{edited.error}</span>
         </p>
       )}
       {open.length > 0 && (

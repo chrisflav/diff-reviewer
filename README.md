@@ -1713,10 +1713,11 @@ categories:
   — of all the words of the two (lower case, letters and digits), at least four fifths are in both
   — and the more severe is kept, in the first's place. Ids stay unique: a later comment repeating
   an id is given a fresh one. The summary is the default's, then each category's after its name;
-  a sub-run that failed is named as not reviewed. The decision is the strictest — a request for
+  before it, the parts of sub-runs that failed are named as not covered, in words for the pull
+  request's author, who reads them once the review is posted. The decision is the strictest — a request for
   changes, then a comment, then an approval — and never an approval when a sub-run failed. Past
   200 comments, the least severe are dropped first (no severity counting as the least), the last
-  first, and the summary says how many of which. When every sub-run failed, the job fails.
+  first; the job's page lists them, each with a button to put it back. When every sub-run failed, the job fails.
 - **The editor.** Several narrow runs find more than one run does, say some of it twice, and say
   more that is not worth reading. `edit: true` beside `fanout`, in a type's front matter or in
   `rubric.md` (API 1.20.0), has one more run go over the merge before it is the draft:
@@ -1752,9 +1753,8 @@ categories:
     kept or when a sub-run failed, saying what to fix.
   - *What comes of it.* The draft is the comments it kept, unchanged, in order and under their ids,
     with its summary and decision; a calibration job is scored, and an eval review judged, on that.
-    The platform adds to the summary what it knows itself, whatever the editor wrote: which part was
-    not reviewed, and how many comments were cut to the 200 a review may carry, which is done after
-    the edit. What was left out stays with the job (`edited`: `dropped`, `merged` and `cut`, each
+    Before the summary, whatever the editor wrote, the platform says which part of the change the
+    review does not cover. Only then are the comments cut to the 200 a review may carry. What was left out stays with the job (`edited`: `dropped`, `merged` and `cut`, each
     comment whole, with why; a list of jobs has only `editedCounts`) and is never posted. The job's
     page lists it, a `major` or a `blocker` openly and the rest closed, with a button to put a
     comment back: an edit of the review as any other, after which its suggestion's check shows as
@@ -1769,7 +1769,7 @@ categories:
   - *When it fails.* It is run once more, as any sub-run; after that the merge is the draft, as it
     would be without an editor, and the job says why (`edited.error`). So it is when the editor
     cannot be queued on orchestra for `--editor-queue-minutes` (30 by default). A job made `stale`
-    while its editor runs keeps the merge as its review, to be read.
+    while its editor runs keeps the merge as its review, to be read, and says that it is unedited.
   - *The agent image.* The edit is submitted by `diff-reviewer agent submit`, which checks a
     submission before it sends it: a CLI from before API 1.20.0 refuses an edit, and every editor
     would fail, twice, charged. Deploy the platform **and the agent image** before merging `edit:

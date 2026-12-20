@@ -17,10 +17,11 @@ rewrites a comment: those kept are in the draft unchanged, in order, under their
 became of each suggestion's check (`DiffReviewer.Checks`) still holds of it. Those dropped and
 merged stay with the job, each with why, where a person may read them and put one back.
 
-What the platform knows it says itself, whatever the editor wrote (`complete`): which part of the
-change nobody reviewed, and how many comments were cut. The editor is given every comment, up to
-`maxGiven`, and the draft is cut to what a review may carry only after the edit, so that a duplicate
-does not push out a comment of its own.
+What the platform knows it says itself, before whatever the editor wrote (`complete`): which part of
+the change the review did not cover. The editor is given every comment, up to `maxGiven`, and the
+draft is cut to what a review may carry only after the edit, so that a duplicate does not push out a
+comment of its own. What was cut is the platform's to show, on the job's page: the review is read by
+the pull request's author, who cannot see the comments it would speak of.
 
 `State` is what the platform keeps of it, on the editor's sub-run: the review it was given, who
 wrote each comment, and, once it submitted, its `Submission`. `State.check` says why a submission
@@ -112,23 +113,16 @@ def Submission.ofJson (j : Json) : Except String Submission := do
 /-- The most comments an editor is given: past it the least severe are cut before it sees them. -/
 def maxGiven : Nat := 400
 
-/-- `r` as it becomes a draft: its comments cut to `cap`, the least severe first, and its summary
-    followed by `notes`, what the platform says itself, and by how many were cut — `earlier`, which
-    were cut before, among them. A line the summary has already, word for word, is not repeated.
-    Answers the comments cut now too. -/
-def complete (r : Review) (notes : List String) (cap : Nat := maxInlineComments)
-    (earlier : List InlineComment := []) : Review × List InlineComment :=
+/-- `r` as it becomes a draft: its comments cut to `cap`, the least severe first, and `notes`, what
+    the platform says itself, before its summary — before, so that nothing in a summary an agent
+    wrote, an HTML comment it left open, say, can hide them; and where the summary has the same
+    words, they are said once, by the platform. Answers the comments cut too. -/
+def complete (r : Review) (notes : List String) (cap : Nat := maxInlineComments) :
+    Review × List InlineComment :=
   let (comments, dropped) := splitAtCap r.comments cap
-  let all := dropped ++ earlier
-  let cutNote := if all.isEmpty then [] else
-    let parts := (bySeverity all).map fun (sev, k) =>
-      s!"{(sev.map (·.toString)).getD "no severity"}: {k}"
-    [s!"_{all.length} comment(s) were dropped to stay within {cap} inline comments, the least \
-severe first ({", ".intercalate parts})._"]
-  let said (line : String) : Bool := (r.body.splitOn line).length > 1
-  let lines := (notes ++ cutNote).filter (!said ·)
-  let body := "\n\n".intercalate ((if r.body.isEmpty then [] else [r.body]) ++ lines)
-  ({ r with comments, body }, dropped)
+  let own := (notes.foldl (fun (b : String) n => b.replace n "") r.body).trimAscii.toString
+  ({ r with comments, body := "\n\n".intercalate (notes ++ if own.isEmpty then [] else [own]) }
+  , dropped)
 
 /-- What the platform keeps of an edit. -/
 structure State where
@@ -139,7 +133,7 @@ structure State where
   origins     : List (String × String) := []
   /-- The keys of the sub-runs that failed, whose part of the change nobody reviewed. -/
   notReviewed : List String := []
-  /-- What the platform says in the summary itself: that those parts were not reviewed. -/
+  /-- What the platform says in the summary itself: that those parts were not covered. -/
   notes       : List String := []
   /-- The comments past `maxGiven`, which the editor was not given. -/
   cut         : List InlineComment := []
@@ -189,7 +183,7 @@ def State.apply (s : State) (e : Submission) : Review :=
 
 /-- The draft submission `e` makes, as the platform completes it, and what that cut. -/
 def State.completed (s : State) (e : Submission) : Review × List InlineComment :=
-  complete (s.apply e) s.notes (earlier := s.cut)
+  complete (s.apply e) s.notes
 
 /-- The edited draft, once the editor submitted. -/
 def State.edited? (s : State) : Option Review := s.submission.map fun e => (s.completed e).1
@@ -281,9 +275,6 @@ def State.removed (s : State) (action : Action) : List (InlineComment × Entry) 
       let x ← e.entries.find? fun x => c.id == some x.id && x.action == action
       return (c, x)
 
-/-- Every comment the editor did not keep, with its entry for it. -/
-def State.left (s : State) : List (InlineComment × Entry) := s.removed .drop ++ s.removed .merge
-
 /-- A comment the editor did not keep, as the job's answer shows it: the `comment` whole, the
     `subRun` that wrote it, the `action`, its `reason`, and for a merged one `into`. -/
 private def removedJson (s : State) (c : InlineComment) (e : Entry) : Json :=
@@ -292,9 +283,14 @@ private def removedJson (s : State) (c : InlineComment) (e : Entry) : Json :=
     (e.into.map fun i => [("into", (i : Json))]).getD [])
 
 /-- Why a comment was cut, as `edited` says it. -/
-private def cutReason : String :=
+def cutReason : String :=
   s!"Cut by the platform, not the editor: a review carries at most {maxInlineComments} inline \
 comments, and the least severe go first."
+
+/-- Every comment left out of the draft, by the editor or by the platform, and why. -/
+def State.left (s : State) : List (InlineComment × String) :=
+  (s.removed .drop ++ s.removed .merge).map (fun (c, e) => (c, e.reason.getD "")) ++
+    s.allCut.map (·, cutReason)
 
 /-- `edited` of a job: the comments the editor `dropped` and `merged`, those the platform `cut`, and
     why the editor failed (`error`), when the draft is the merge unedited. -/
@@ -310,7 +306,9 @@ def State.editedJson (s : State) (error : Option String) : Json :=
 def State.countsJson (s : State) (error : Option String) : Json :=
   let dropped := (s.removed .drop).length
   let merged := (s.removed .merge).length
-  .mkObj [("kept", s.merged.comments.length - dropped - merged), ("dropped", dropped),
+  -- Of those it was given, what is in the draft: less what was cut of them after the edit.
+  let cutNow := s.allCut.length - s.cut.length
+  .mkObj [("kept", s.merged.comments.length - dropped - merged - cutNow), ("dropped", dropped),
           ("merged", merged), ("cut", s.allCut.length), ("error", (error.map Json.str).getD .null)]
 
 end DiffReviewer.Edit

@@ -51,13 +51,13 @@ are merged (`merge`):
     one kept is the more severe, the earlier of two alike, in the earlier's place.
   * **the ids** stay unique: the first comment to carry an id keeps it, and a later one with the
     same id is given a fresh one.
-  * **the summary** is the default's, then each category's under its name; a sub-run that failed
-    is named as not reviewed.
+  * **the summary** is the default's, then each category's under its name; what
+    sub-runs that failed were to review is named before it, as not covered.
   * **the decision** is the strictest: a request for changes over a comment over an approval —
     and never an approval when a sub-run failed, since part of the change went unread.
   * **the cap** (after the edit, when there is an editor) of `maxInlineComments` is kept by dropping
-    the least severe comments first (no severity counts as the least), the last of them first, and
-    the summary says how many.
+    the least severe comments first (no severity counts as the least), the last of them first;
+    the job says which (`cutOf`).
 
 A job that fails every sub-run fails. Until it is merged the job is `running` (`queued` until a
 sub-run starts), and its sub-runs' states are shown on it (`subRuns`).
@@ -315,16 +315,16 @@ def combine (parts : List Part) : Review :=
     else some s!"**{heading p.category}.** {b}"
   { decision, body := "\n\n".intercalate sections, comments := uniqueIds comments }
 
-/-- What the platform says in the summary of the parts nobody reviewed: a line each. -/
+/-- What the platform says in the summary of the parts nobody reviewed, when there are any. It is
+    posted with the review, and worded for who reads it there, the pull request's author. -/
 def partNotes (parts : List Part) : List String :=
-  (parts.filter (·.review.isNone)).map fun p =>
-    s!"_Not reviewed: the {(heading p.category).toLower} review did not finish._"
+  let missing := (parts.filter (·.review.isNone)).map fun p => p.category.getD "general points"
+  if missing.isEmpty then [] else
+    [s!"Part of this change ({", ".intercalate missing}) was not covered by this review."]
 
-/-- `combined`, the reviews of a fan-out put together, as the draft of one that is not edited;
-    `earlier`, the comments cut from it already. -/
-def unedited (combined : Review) (notes : List String) (cap : Nat := maxInlineComments)
-    (earlier : List InlineComment := []) : Review :=
-  let (r, _) := Edit.complete combined notes cap earlier
+/-- `combined`, the reviews of a fan-out put together, as the draft of one that is not edited. -/
+def unedited (combined : Review) (notes : List String) (cap : Nat := maxInlineComments) : Review :=
+  let (r, _) := Edit.complete combined notes cap
   if r.body.isEmpty && r.decision != .approve then
     { r with body := "Reviewed category by category; see the inline comments." }
   else r
@@ -526,7 +526,7 @@ private def originOf (subs : List SubRun) (c : InlineComment) : Option String :=
 
 /-- The draft `s` comes to: the edit, or the merge the editor was given, when it submitted none. -/
 def draftOf (s : Edit.State) : Review :=
-  s.edited?.getD (unedited s.merged s.notes (earlier := s.cut))
+  s.edited?.getD (unedited s.merged s.notes)
 
 /-- Settle fan-out job `jobId`: once every current sub-run that reviews is final, merge their
     partial reviews into its draft — written as the agent's, the first revision of its history,
@@ -616,17 +616,40 @@ def settle (jobId : String) (finish : Job → Review → IO Review := fun _ r =>
   | some j => return .drafted j
   | none => return .waiting
 
-/-- What the editor of `subs`, a job's current sub-runs, came to (`edited` of the job's answer):
-    the comments it dropped and merged, or why it failed; `null` with no editor, with nothing to
-    edit, and until it is done. -/
+/-- What the platform cut of the merge of `subs`, a fan-out no editor was given: the least severe
+    comments past what a review may carry. None while one is still to submit, nor of one that was
+    cancelled. -/
+def cutOf (subs : Array SubRun) : List InlineComment :=
+  let reviews := subs.toList.filterMap fun s => (s.review?.bind (·.toOption)).map fun r =>
+    ({ category := s.category, review := some r } : Part)
+  -- Most fan-outs are far from it: those are not merged again to find nothing.
+  let count := (reviews.map fun p => ((p.review.map (·.comments.length)).getD 0)).sum
+  let unsettled (s : SubRun) : Bool := !s.isEditor && (!s.isFinal || s.status == "cancelled")
+  if count ≤ maxInlineComments || subs.any unsettled then [] else
+    (splitAtCap (combine reviews).comments maxInlineComments).2
+
+/-- Every comment of `subs`, a job's current sub-runs, that is not in its draft, and why: those its
+    editor, or the platform, left out. -/
+def leftOut (subs : Array SubRun) : List (InlineComment × String) :=
+  match subs.findSome? (·.edit?) with
+  | some s => s.left
+  | none => (cutOf subs).map (·, Edit.cutReason)
+
+/-- What the editor of `subs`, a job's current sub-runs, came to (`edited` of the job's answer): the
+    comments it dropped and merged and those the platform cut, or why it did not finish — it failed,
+    or its job was made `stale` first, and the review is the merge unedited. Without an editor, what
+    the platform cut alone; `null` with nothing to say, and until the editor is done. -/
 def editedJson (subs : Array SubRun)
     (shown : Edit.State → Option String → Json := Edit.State.editedJson) : Json :=
-  match subs.find? (·.isEditor) with
-  | none => .null
-  | some e => match e.status, e.edit? with
-    | "submitted", some s => shown s none
-    | "failed", some s => shown s (some (e.error.getD "the editor did not finish"))
-    | _, _ => .null
+  match subs.findSome? fun e => e.edit?.map (e, ·) with
+  | some (e, s) => match e.status with
+    | "submitted" => shown s none
+    | "failed" | "cancelled" => shown s (some (e.error.getD "the editor did not finish"))
+    | _ => .null
+  | none =>
+    let cut := cutOf subs
+    if cut.isEmpty then .null else
+      shown { merged := { decision := .comment, body := "", comments := [] }, cut } none
 
 /-- What the editor of job `jobId`'s current round was given and did, once it was given anything. -/
 def editOf (jobId : String) : IO (Option Edit.State) := return (← current jobId).findSome? (·.edit?)

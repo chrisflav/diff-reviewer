@@ -6364,7 +6364,7 @@
                 "type": "null"
               }
             ],
-            "description": "What the editor of the fan-out left out of the review (API 1.20.0); null with no editor, with nothing to edit, and until the editor has submitted or failed. In `GET /api/v1/jobs/{id}`; a list of jobs has `editedCounts`."
+            "description": "What the editor of the fan-out left out of the review (API 1.20.0); null with no editor (but for what the platform `cut`), with nothing to edit, and until the editor has submitted or failed. In `GET /api/v1/jobs/{id}`; a list of jobs has `editedCounts`."
           },
           "editedCounts": {
             "$ref": "#/components/schemas/EditedCounts",
@@ -6736,7 +6736,7 @@
               },
               "summary": {
                 "type": "string",
-                "description": "The sub-runs' summaries, one after the other. What was not reviewed the platform adds to the editor's own."
+                "description": "The sub-runs' summaries, one after the other. Which parts the review does not cover the platform says before the editor's own."
               },
               "notReviewed": {
                 "type": "array",
@@ -9299,14 +9299,14 @@
             "items": {
               "$ref": "#/components/schemas/EditedComment"
             },
-            "description": "The least severe comments past the 400 an editor is given, and past the 200 a review may carry once edited."
+            "description": "The least severe comments past the 400 an editor is given, and past the 200 a review may carry once edited, or with no editor once merged. The review does not speak of them: its author could not see them."
           },
           "error": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Why the editor failed, when the review is the merge unedited; `dropped` and `merged` are then empty."
+            "description": "Why the review is the merge unedited: the editor failed or could not be queued, the job became `stale` first (which keeps the merge it was given as its review), or the repository became `direct`. `dropped` and `merged` are then empty."
           }
         }
       },
@@ -9326,7 +9326,7 @@
         "properties": {
           "kept": {
             "type": "integer",
-            "description": "Neither dropped nor merged, those cut after the edit among them."
+            "description": "In the draft as it was made, so less what was cut after the edit."
           },
           "dropped": {
             "type": "integer"
@@ -9336,14 +9336,15 @@
             "description": "Merged into a kept comment."
           },
           "cut": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Cut by the platform, before the edit and after."
           },
           "error": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Why the editor failed, when the review is the merge unedited."
+            "description": "Why the review is the merge unedited: the editor failed or could not be queued, the job became `stale` first (which keeps the merge it was given as its review), or the repository became `direct`."
           }
         }
       },

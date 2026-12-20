@@ -592,8 +592,9 @@ private def extraString (c : InlineComment) (key : String) : Option String :=
     followed to what was posted, by `fromRun`. Nothing there is `added`: the person's comments
     were not edits of the agent's draft, which left out every comment repeating one of theirs.
 
-    A comment the editor of a fan-out left out of the draft and a person put back is `restored`, not
-    `added`: the agent wrote it, and the person overruled the editor, whose `reason` is given. -/
+    A comment the editor of a fan-out, or the platform's cap, left out of the draft and a person put
+    back is `restored`, not `added`: the agent wrote it, and the `reason` it was left out for is
+    given. -/
 def personEdits (owner name : String) : IO (Array Json × List Nat) := do
   let held ← Calibration.evalPulls owner name
   let all ← Platform.listJobs
@@ -611,11 +612,12 @@ def personEdits (owner name : String) : IO (Array Json × List Nat) := do
       .mkObj [("jobId", j.id), ("prNumber", j.prNumber), ("change", kind),
               ("before", (before.map commentJson).getD .null),
               ("after", (after.map commentJson).getD .null)]
-    -- `a`, as posted, when it is comment `id` of those the editor of job `of` left out.
-    let restored (edit : Option Edit.State) (id : Option String) (a : InlineComment) :
-        Option Json := do
-      let (c, e) ← ((← edit).left).find? fun (_, e) => id == some e.id
-      return (item "restored" (some c) (some a)).setObjVal! "reason" (e.reason.getD "")
+    -- `a`, as posted, when it is comment `id` of those `left` out of the agent's draft.
+    let restored (left : List (InlineComment × String)) (id : Option String)
+        (a : InlineComment) : Option Json := do
+      guard id.isSome
+      let (c, reason) ← left.find? (·.1.id == id)
+      return (item "restored" (some c) (some a)).setObjVal! "reason" reason
     let changed (c a : InlineComment) : Bool :=
       a.body != c.body || a.suggestion != c.suggestion || a.category != c.category ||
         a.severity != c.severity || a.file != c.file || a.range != c.range
@@ -626,10 +628,10 @@ def personEdits (owner name : String) : IO (Array Json × List Nat) := do
         match after with
         | none => out := out.push (item "removed" (some c) none)
         | some a => if changed c a then out := out.push (item "changed" (some c) (some a))
-      let edit ← Fanout.editOf j.id
+      let left := Fanout.leftOut (← Fanout.current j.id)
       for a in p.comments do
         unless a.id.any fun i => d.comments.any (·.id == some i) do
-          out := out.push ((restored edit a.id a).getD (item "added" none (some a)))
+          out := out.push ((restored left a.id a).getD (item "added" none (some a)))
       continue
     -- A person's review: what each merge offered, from its run's own draft.
     let offered : List String := revs.toList.flatMap fun r =>
@@ -639,11 +641,11 @@ def personEdits (owner name : String) : IO (Array Json × List Nat) := do
       | .error _ => []
     let runs := all.filter (·.runFor == some j.id) |>.qsort (·.createdAt < ·.createdAt)
     for run in runs do
-      let edit ← Fanout.editOf run.id
+      let left := Fanout.leftOut (← Fanout.current run.id)
       for a in p.comments do
         let some ref := extraString a "fromRun" | continue
         unless ref.startsWith s!"{run.id}/" do continue
-        if let some r := restored edit (some (ref.drop (run.id.length + 1)).toString) a then
+        if let some r := restored left (some (ref.drop (run.id.length + 1)).toString) a then
           out := out.push r
       if offered.isEmpty then continue
       let some draft := (← Platform.revisions run.id).find? (·.author == Author.agent.toString)
@@ -694,9 +696,10 @@ merge it.
 - `missedHuman`: comments trusted reviewers made that the agent did not, in recent runs.
 - `unmatchedAgent`: comments the agent made that no trusted reviewer did.
 - `personEdits`: what a person changed in the agent's drafts before posting them — each comment
-  before and after, or removed, or added; or `restored`, a comment the agents wrote and the editor
-  of their reviews left out, for the `reason` given, that the person put back: the editor was
-  wrong there, not the comment.
+  before and after, or removed, or added; or `restored`, a comment the agents wrote that was left
+  out of the draft, for the `reason` given — by the editor of their reviews, or past the number of
+  comments a review may carry — and that the person put back: leaving it out was wrong, not the
+  comment.
 
 A comment's text longer than 2 KiB is cut, and marked `bodyTruncated` (or
 `suggestionTruncated`).
