@@ -1574,6 +1574,35 @@ export interface EvalCandidate {
 
 export type EvalItemStatus = "proposed" | "accepted" | "rejected";
 
+/** What a person's comment is worth as ground truth (API 1.21.0). Only `valid` ones count. */
+export type CommentLabel = "valid" | "disputed" | "wrong" | "outOfScope" | "repeat";
+
+/** The label of one comment of an eval item's sample; one not labelled is `valid`. */
+export interface EvalLabel {
+  /** GitHub's id of the comment. */
+  id: number;
+  label: CommentLabel;
+  /** Why; needed for all but `valid`, at most 300 characters. */
+  reason: string;
+  /** The comment a `repeat` repeats, and counts with. */
+  of?: number;
+}
+
+/** `dev` may be read and learnt from; `test` is held out (API 1.21.0). */
+export type EvalSplit = "dev" | "test";
+
+/** A 95% interval, bootstrapped over pull requests; null with fewer than two (API 1.21.0). */
+export type EvalInterval = { low: number; high: number } | null;
+
+export interface EvalRecallInterval {
+  pulls: number;
+  overall: EvalInterval;
+  substantive: EvalInterval;
+}
+
+/** Recall in B less recall in A, over the same pull requests, with its interval (API 1.21.0). */
+export type EvalDifference = { value: number; low: number | null; high: number | null } | null;
+
 export interface EvalItem {
   id: string;
   sampleId: string;
@@ -1585,6 +1614,9 @@ export interface EvalItem {
   facets: Record<string, unknown> | null;
   createdAt: string;
   decidedAt: string | null;
+  /** Absent before API 1.21.0, as `split` is. */
+  labels?: EvalLabel[];
+  split?: EvalSplit;
   sample: {
     prNumber: number;
     title: string;
@@ -1608,12 +1640,18 @@ export interface EvalFrozenItem {
   comments: HumanComment[];
   facets: Record<string, unknown> | null;
   rationale: string;
+  labels?: EvalLabel[];
+  split?: EvalSplit;
 }
 
 export interface EvalVersion {
   version: number;
   samples: number;
   comments: number;
+  /** The comments that count, by their labels (API 1.21.0). */
+  counted?: number;
+  /** The samples of the test split (API 1.21.0). */
+  testSamples?: number;
   note: string;
   createdAt: string;
   items?: EvalFrozenItem[];
@@ -1685,8 +1723,22 @@ export interface EvalAggregate {
   };
   agentComments: number;
   agentMatched: number;
-  /** agentMatched / agentComments: the share of the agent's comments that caught something. */
+  /**
+   * The share of the agent's comments that caught something: agentMatched of agentComments, less
+   * `excluded.agentComments`.
+   */
   matchedShare: number | null;
+  /**
+   * The person's comments that do not count, by their labels, and the agent comments that made one
+   * of those points and none that counts (API 1.21.0).
+   */
+  excluded?: {
+    count: number;
+    caught: number;
+    partial: number;
+    missed: number;
+    agentComments: number;
+  };
 }
 
 export type EvalVerdict = "caught" | "partial" | "missed";
@@ -1707,6 +1759,10 @@ export interface EvalHumanResult extends HumanComment {
   category: string | null;
   severity: Severity | null;
   note: string | null;
+  /** The comment's label when the version was frozen (API 1.21.0). */
+  label?: CommentLabel;
+  of?: number | null;
+  labelReason?: string | null;
 }
 
 export interface EvalAgentResult extends InlineComment {
@@ -1726,6 +1782,8 @@ export interface EvalResult {
   title: string | null;
   reviewer: string | null;
   facets: Record<string, unknown> | null;
+  /** API 1.21.0. */
+  split?: EvalSplit | null;
   reviewJob: EvalJobBrief | null;
   judgeJob: EvalJobBrief | null;
   error: string | null;
@@ -1763,6 +1821,10 @@ export interface EvalRun {
   };
   agentRuns: number;
   aggregate: EvalAggregate;
+  /** API 1.21.0. */
+  recallInterval?: EvalRecallInterval;
+  /** The split it was asked to run; null for a whole version, or samples named (API 1.21.0). */
+  split?: EvalSplit | null;
   suspectIncluded: boolean;
   /** Calibration's location-based aggregate of the same reviews. */
   byPlace: CalibrationAggregate | null;
@@ -1784,11 +1846,16 @@ export interface EvalCompareSide {
   label: string;
   createdAt: string;
   aggregate: EvalAggregate;
+  /** API 1.21.0. */
+  recallInterval?: EvalRecallInterval;
+  split?: EvalSplit | null;
 }
 
 export interface EvalCompare {
   a: EvalCompareSide;
   b: EvalCompareSide;
+  /** API 1.21.0. */
+  difference?: { overall: EvalDifference; substantive: EvalDifference };
   sameVersion: boolean;
   flips: EvalFlip[];
   up: number;
@@ -1800,6 +1867,8 @@ export interface EvalCompare {
     recallA: number | null;
     recallB: number | null;
     suspect: boolean;
+    /** API 1.21.0. */
+    split?: EvalSplit | null;
     flips: EvalFlip[];
   }[];
   onlyA: string[];
@@ -2173,6 +2242,13 @@ export const api = {
     request<EvalItem>("POST", `${evalPath(owner, name)}/items`, { sampleId, rationale }),
   decideEvalItem: (owner: string, name: string, id: string, status: "accepted" | "rejected") =>
     request<EvalItem>("POST", `${evalPath(owner, name)}/items/${seg(id)}`, { status }),
+  /** Label an item's comments (all its labels: one left out is gone), or move it to a split. */
+  updateEvalItem: (
+    owner: string,
+    name: string,
+    id: string,
+    body: { labels?: EvalLabel[]; split?: EvalSplit },
+  ) => request<EvalItem>("POST", `${evalPath(owner, name)}/items/${seg(id)}`, body),
   evalVersions: (owner: string, name: string) =>
     request<Page<EvalVersion>>("GET", `${evalPath(owner, name)}/versions?limit=200`),
   /** Freeze the accepted items as the next version. */
@@ -2181,12 +2257,18 @@ export const api = {
   evalVersion: (owner: string, name: string, version: number) =>
     request<EvalVersion>("GET", `${evalPath(owner, name)}/versions/${Math.trunc(version)}`),
   /** What a run of `version` would cost, reviewed by `rubricSha` (the rubric in use by default). */
-  evalEstimate: (owner: string, name: string, version: number, rubricSha: string | null) =>
+  evalEstimate: (
+    owner: string,
+    name: string,
+    version: number,
+    rubricSha: string | null,
+    split: EvalSplit | null = null,
+  ) =>
     request<EvalEstimate>(
       "GET",
       `${evalPath(owner, name)}/estimate?version=${Math.trunc(version)}${
         rubricSha ? `&rubricSha=${seg(rubricSha)}` : ""
-      }`,
+      }${split === null ? "" : `&split=${split}`}`,
     ),
   evalRuns: (owner: string, name: string, suspect = true) =>
     request<Page<EvalRun>>(
@@ -2196,7 +2278,7 @@ export const api = {
   createEvalRun: (
     owner: string,
     name: string,
-    body: { version: number; rubricSha: string | null; label: string },
+    body: { version: number; rubricSha: string | null; label: string; split?: EvalSplit },
   ) => request<EvalRun>("POST", `${evalPath(owner, name)}/runs`, body),
   evalRun: (owner: string, name: string, id: string, suspect = true) =>
     request<EvalRun>(

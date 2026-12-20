@@ -1473,18 +1473,43 @@ about 6 comments each, 3 or 4 of them substantive, so 30 samples are some 170 of
 comments — one comment moves recall by about half a point — and a run of 30 is 60 agent runs
 without fan-out: within one day of the default cap.
 
+**Labels** (API 1.21.0). Not every comment of a trusted reviewer is what a review should have said:
+one was overruled in its thread, one is wrong of that pull request, one says again what the next
+one says. Counted, they pull recall down and punish the agent that got it right. So an item labels
+its sample's comments, by id: `disputed`, `wrong` (of this pull request), `outOfScope` (not this
+pull request's to do) or `repeat` (`of` another comment of the sample, which counts itself), each
+with a reason of at most 300 characters; a comment without a label is `valid`. They are set on the
+page, or with all the item's labels at once:
+
+```json
+POST …/eval/items/{id}
+{"labels": [{"id": 2101, "label": "disputed", "reason": "Overruled in the thread."},
+            {"id": 2102, "label": "repeat", "of": 2100, "reason": "The same lemma."}]}
+```
+
+Freezing a version freezes the labels with it. A version frozen before there were any has none, and
+its scores do not change.
+
+**Splits** (API 1.21.0). An item is of the `dev` split, whose results may be read comment by comment
+and learnt from, or of the `test` split, held out (`{"split": "test"}` on the same route); `dev`
+unless a person said otherwise, so hold items out before anybody reads their results. The page keeps
+the test split's comment-by-comment results shut behind a note that reading them to change the rubric
+spoils the split; its aggregates are open. Nothing but that note keeps them from being read.
+
 ### Runs
 
 `GET …/eval/estimate?version=n[&rubricSha=…]` says what a run costs — a review of each sample, as
-many runs as the rubric fans it out to, and a judge of each — beside what is left of the day's
-cap. `POST …/eval/runs` (`{"version", "rubricSha", "label"}`) reviews every sample of the version
-with the rubric at `rubricSha`, or the one in use, as a `calibration` job of its own run: the same
-prompt — but for the pull request's number, which it [withholds](#contamination) — checkout
-isolated at the commit, narrowing and fan-out as calibration, scored by place as
-calibration scores (kept beside the judge's verdicts, `byPlace`), never posted. Every review, every
-sub-run and every judge is charged to `--max-eval-jobs-per-day`, a cap apart from calibration's,
-all of it when the run is made: a run is refused (`429`) unless the whole of it fits, and two runs
-in a row cannot both start and leave their judges waiting. A review's first fan-out uses what was
+many runs as the rubric fans it out to, and a judge of each — beside what is left of the day's cap.
+`POST …/eval/runs` (`{"version", "rubricSha", "label"}`) reviews every sample of the version, or a
+part of it — `{"split": "test"}`, or `{"items": [...]}`, items by their ids or their samples', which
+the estimate takes too (`split=`, `items=` comma-separated; API 1.21.0) — with the rubric at
+`rubricSha`, or the one in use, as a `calibration` job of its own run: the same prompt — but for the
+pull request's number, which it [withholds](#contamination) — checkout isolated at the commit,
+narrowing and fan-out as calibration, scored by place as calibration scores (kept beside the judge's
+verdicts, `byPlace`), never posted. Every review, every sub-run and every judge is charged to
+`--max-eval-jobs-per-day`, a cap apart from calibration's, all of it when the run is made: a run is
+refused (`429`) unless the whole of it fits, and two runs in a row cannot both start and leave their
+judges waiting. A review's first fan-out uses what was
 reserved for it, once (a retry reserves one charge more, and its fan-out is charged the rest); a
 reservation is never refunded, so a review that fails, a judge never made and a run abandoned keep
 their charges until they leave the 24-hour window. Eval runs' reviews are calibration jobs, but count in
@@ -1502,7 +1527,10 @@ placeholder (which the CLI checks for) and a `judgement`: for each of the person
 `caught`, `partial` or `missed`, the agent comments that caught it, a category, a severity and a
 line of why; for each agent comment that caught none `valid`, `doubtful` or `wrong`, with a line of
 why. Each of the person's comments judged once, each other agent comment an extra once, every id
-one it was shown: anything else is refused with what to fix. A comment's category and severity are
+one it was shown: anything else is refused with what to fix. Labelled comments are shown to it
+marked, with the reason, and judged like any other, so that an agent comment making a disputed point
+is matched to it rather than called a wrong extra; a judge of a sample with no label is told nothing
+of labels. A comment's category and severity are
 fixed by the first judge of its version to file it: later judges are shown them, and what they
 give is replaced by them, so that every run of a version counts each comment in the same bucket.
 
@@ -1513,9 +1541,24 @@ headline is the recall of the **substantive** comments — those the pre-filter 
 fixed when the version was frozen, the same in every run — beside the recall of all of them, the
 share of the agent's comments that caught something (`matchedShare`) and the share of the others
 the judge found valid (`extras.validShare`); then by category and severity, and per sample.
-`GET …/eval/compare?a=…&b=…` puts two runs of one version side by side, over the samples both
-have judged, and lists every comment of the person's whose verdict flipped, up or down; runs of two
-versions are refused (`409`) unless `force=true`.
+
+Only `valid` comments count, in every one of these. A `repeat` is one with the comment it repeats,
+under that one's category and severity: caught if either is, and substantive if either is. The
+others are told apart (`excluded`: `count`, `caught`, `partial`, `missed`), and an agent comment that
+made only such a point (`excluded.agentComments`) is neither a catch nor an extra: it is left out of
+`matchedShare` altogether. The scores by place (`byPlace`) are calibration's and know no labels.
+
+**How sure it is** (API 1.21.0). `recallInterval` gives the 95% interval of both recalls: the pull
+requests judged are drawn 2000 times with replacement and recall worked out of each draw, and the
+middle 95% is the interval. Whole pull requests are drawn, since the comments of one stand or fall
+together; the seed is fixed, so it does not jump from one read to the next. With fewer than two
+pull requests there is none.
+
+`GET …/eval/compare?a=…&b=…` puts two runs of one version side by side, over the samples both have
+judged, and lists every comment of the person's that counts whose verdict flipped, up or down, with
+the `difference` of the two recalls and its interval, the same pull requests drawn for both: an
+interval that holds 0 does not tell the runs apart. Runs of two versions are refused (`409`) unless
+`force=true`.
 
 ### Contamination
 

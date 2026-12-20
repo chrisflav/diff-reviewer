@@ -1521,9 +1521,19 @@ private def evalRoute (st : State) (repo : Repo) (rest : List String) (m : Metho
     let j ← match parseBody r.body with
       | .ok j => pure j
       | .error e => return .error e .badRequest
-    let some status := (j.getObjValAs? String "status").toOption
-      | return .error "'status' must be accepted or rejected" .badRequest
-    match ← Eval.decide repo id status with
+    let text (k : String) : Except String (Option String) := match j.getObjVal? k with
+      | .error _ | .ok .null => .ok none
+      | .ok (.str s) => .ok (some s)
+      | .ok _ => .error s!"'{k}' must be a string"
+    let labels : Except String (Option (List EvalLabel.Label)) := match j.getObjVal? "labels" with
+      | .error _ | .ok .null => .ok none
+      | .ok ls => some <$> EvalLabel.listOfJson ls
+    let update : Except String Eval.ItemUpdate := do
+      return { status := ← text "status", split := ← text "split", labels := ← labels }
+    let update ← match update with
+      | .ok u => pure u
+      | .error e => return .error e .badRequest
+    match ← Eval.updateItem repo id update with
     | .ok i => return .json (Eval.itemJson i (← Calibration.findSample i.sampleId) none)
     | .error e => return evalError e
   | ["versions"], .get =>
@@ -1548,6 +1558,15 @@ private def evalRoute (st : State) (repo : Repo) (rest : List String) (m : Metho
         | none => return .error "'version' must be a whole number" .badRequest
     let some ver ← versionNamed repo n
       | return .error s!"{repo.slug} has no such frozen version of its eval set" .notFound
+    let items := (queryParam r.query "items").map fun s => (s.splitOn ",").filter (!·.isEmpty)
+    let part ← match queryParam r.query "split", items with
+      | none, none => pure Eval.Part.whole
+      | some s, none => pure (.split s)
+      | none, some ids => pure (.items ids)
+      | some _, some _ => return .error "name 'split' or 'items', not both" .badRequest
+    let ver ← match ← ver.only part with
+      | .ok v => pure v
+      | .error e => return evalError e
     match ← evalPin st repo (queryParam r.query "rubricSha") with
     | .error reply => return reply
     | .ok (pin, doc) =>
@@ -1573,10 +1592,27 @@ private def evalRoute (st : State) (repo : Repo) (rest : List String) (m : Metho
     let some ver ← versionNamed repo n
       | return .error s!"{repo.slug} has no such frozen version of its eval set; freeze \
 one first" .notFound
+    let split ← match j.getObjVal? "split" with
+      | .error _ | .ok .null => pure none
+      | .ok (.str s) => pure (some s)
+      | .ok _ => return .error "'split' must be dev or test" .badRequest
+    let items ← match j.getObjVal? "items" with
+      | .error _ | .ok .null => pure none
+      | .ok v => match v.getArr?.bind (·.mapM (·.getStr?)) with
+        | .ok ids => pure (some ids.toList)
+        | .error _ => return .error "'items' must be an array of items' ids" .badRequest
+    let part ← match split, items with
+      | none, none => pure Eval.Part.whole
+      | some s, none => pure (.split s)
+      | none, some ids => pure (.items ids)
+      | some _, some _ => return .error "name 'split' or 'items', not both" .badRequest
+    let ver ← match ← ver.only part with
+      | .ok v => pure v
+      | .error e => return evalError e
     match ← evalPin st repo sha with
     | .error reply => return reply
     | .ok (pin, doc) =>
-      match ← Eval.createRun repo ver pin doc label cap with
+      match ← Eval.createRun repo ver pin doc label cap split with
       | .ok run => return .json (← Eval.runJson run (detail := true)) .created
       | .error e => return evalError e
   | ["runs", id], .get =>

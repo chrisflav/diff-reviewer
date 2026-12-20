@@ -1,7 +1,9 @@
 import Lean.Data.Json
 import DiffReviewer.Calibration
 import DiffReviewer.EvalFilter
+import DiffReviewer.EvalInterval
 import DiffReviewer.EvalJudge
+import DiffReviewer.EvalLabel
 import DiffReviewer.Fanout
 
 open Lean (Json)
@@ -300,6 +302,13 @@ again"
 
 /-! ## Items and versions -/
 
+/-- The splits of the set: `dev`, which may be read comment by comment and learnt from, and `test`,
+    held out. -/
+def splits : List String := ["dev", "test"]
+
+/-- The split of an item that was given none: nobody held it out. -/
+def defaultSplit : String := "dev"
+
 /-- One sample of the set. -/
 structure Item where
   id          : String
@@ -314,18 +323,25 @@ structure Item where
   facets      : Json
   createdAt   : String
   decidedAt   : Option String
+  /-- What its sample's comments are worth as ground truth. -/
+  labels      : List EvalLabel.Label := []
+  split       : String := defaultSplit
 
 private def Item.ofRow (r : Store.EvalItemRow) : Item :=
   { id := r.id, owner := r.owner, name := r.name, sampleId := r.sample_id, status := r.status
   , source := r.source, curationJob := r.curation_job, rationale := r.rationale
   , potential := r.potential.map (·.toNat), facets := (Json.parse r.facets).toOption.getD .null
-  , createdAt := r.created_at, decidedAt := r.decided_at }
+  , createdAt := r.created_at, decidedAt := r.decided_at
+  , labels := (r.labels.bind fun s => ((Json.parse s).bind EvalLabel.listOfJson).toOption).getD []
+  , split := r.split.getD defaultSplit }
 
 private def Item.toRow (i : Item) : Store.EvalItemRow :=
   { id := i.id, owner := i.owner, name := i.name, sample_id := i.sampleId, status := i.status
   , source := i.source, curation_job := i.curationJob, rationale := i.rationale
   , potential := i.potential.map Int.ofNat, facets := i.facets.compress
-  , created_at := i.createdAt, decided_at := i.decidedAt }
+  , created_at := i.createdAt, decided_at := i.decidedAt
+  , labels := if i.labels.isEmpty then none else some (EvalLabel.listJson i.labels).compress
+  , split := some i.split }
 
 private def fetchItems (owner name : String) : Sqlite.M (Array Item) := do
   let rows ← HasModel.fetch <| query% do
@@ -345,6 +361,7 @@ def itemJson (i : Item) (s : Option Sample) (row : Option Store.EvalCandidateRow
           ("curationJob", optStr i.curationJob), ("rationale", i.rationale),
           ("potential", (i.potential.map fun (n : Nat) => (n : Json)).getD .null),
           ("facets", i.facets), ("createdAt", i.createdAt), ("decidedAt", optStr i.decidedAt),
+          ("labels", EvalLabel.listJson i.labels), ("split", i.split),
           ("sample", (s.map fun s => Json.mkObj [("prNumber", s.prNumber), ("title", s.title),
             ("reviewer", s.reviewer), ("state", s.state), ("comments", s.comments.length),
             ("deleted", s.deletedAt.isSome), ("split", optStr s.split)]).getD .null),
@@ -393,15 +410,37 @@ of eval samples, which nothing the agent learns from draws on")
     HasModel.save item.toRow
     return .ok item
 
-/-- A person's decision on item `id`: `accepted` or `rejected`. Any item may be decided again;
-    what a frozen version holds does not change. -/
-def decide (repo : Repo) (id status : String) : IO (Except Error Item) := do
-  unless status == "accepted" || status == "rejected" do
-    return .error (.invalid "'status' must be accepted or rejected")
+/-- What a person changes of an item: each only when given. -/
+structure ItemUpdate where
+  /-- `accepted` or `rejected`. -/
+  status : Option String := none
+  /-- Its sample's labels, all of them: what is left out is unlabelled. -/
+  labels : Option (List EvalLabel.Label) := none
+  split  : Option String := none
+
+/-- A person's write of item `id`: their decision on it, its sample's labels (`EvalLabel.check`),
+    its split. Any item may be written again; what a frozen version holds does not change. -/
+def updateItem (repo : Repo) (id : String) (u : ItemUpdate) : IO (Except Error Item) := do
+  if u.status.isNone && u.labels.isNone && u.split.isNone then
+    return .error (.invalid "name what to change: 'status', 'labels' or 'split'")
+  if let some s := u.status then
+    unless s == "accepted" || s == "rejected" do
+      return .error (.invalid "'status' must be accepted or rejected")
+  if let some s := u.split then
+    unless splits.contains s do return .error (.invalid "'split' must be dev or test")
+  let samples ← Calibration.listSamples repo.owner repo.name (deleted := true)
   let now ← nowIso
   Store.transact do
     let items ← fetchItems repo.owner repo.name
     let some i := items.find? (·.id == id) | return .error .notFound
+    if let some ls := u.labels then
+      let ids := ((samples.find? (·.id == i.sampleId)).map (·.comments.map (·.id))).getD []
+      if let .error e := EvalLabel.check ls ids then
+        return .error (.invalid s!"'labels': {e}")
+    let i := { i with labels := u.labels.getD i.labels, split := u.split.getD i.split }
+    let some status := u.status
+      | HasModel.save i.toRow
+        return .ok i
     if status == "accepted" && i.status != "accepted" then
       if let some other := items.find? fun o =>
           o.id != id && o.sampleId == i.sampleId && o.status != "rejected" then
@@ -428,6 +467,13 @@ structure FrozenItem where
   substantiveIds : List Nat
   facets    : Json
   rationale : String
+  /-- Its comments' labels when it was frozen; none in a version of before there were any. -/
+  labels    : List EvalLabel.Label := []
+  split     : String := defaultSplit
+
+/-- How many of its comments count: a repeat counts with the one it repeats. -/
+def FrozenItem.counted (f : FrozenItem) : Nat :=
+  (f.comments.filter fun c => EvalLabel.countsAs f.labels c.id == some c.id).length
 
 /-- The substantive comments of `cs`, as the pre-filter reads them. -/
 def substantiveOf (cs : List HumanComment) : List Nat :=
@@ -439,7 +485,8 @@ def FrozenItem.toJson (f : FrozenItem) : Json :=
           ("baseSha", f.baseSha), ("title", f.title), ("prBody", f.prBody),
           ("comments", .arr (f.comments.map HumanComment.toJson).toArray),
           ("substantiveIds", .arr (f.substantiveIds.map fun (n : Nat) => (n : Json)).toArray),
-          ("facets", f.facets), ("rationale", f.rationale)]
+          ("facets", f.facets), ("rationale", f.rationale),
+          ("labels", EvalLabel.listJson f.labels), ("split", f.split)]
 
 def FrozenItem.ofJson (j : Json) : Except String FrozenItem := do
   let str (k : String) : String := (j.getObjValAs? String k).toOption.getD ""
@@ -454,7 +501,9 @@ def FrozenItem.ofJson (j : Json) : Except String FrozenItem := do
          , baseSha := ← j.getObjValAs? String "baseSha"
          , title := str "title", prBody := str "prBody"
          , comments, substantiveIds := subs.getD (substantiveOf comments)
-         , facets := (j.getObjVal? "facets").toOption.getD .null, rationale := str "rationale" }
+         , facets := (j.getObjVal? "facets").toOption.getD .null, rationale := str "rationale"
+         , labels := ((j.getObjVal? "labels").bind EvalLabel.listOfJson).toOption.getD []
+         , split := (j.getObjValAs? String "split").toOption.getD defaultSplit }
 
 /-- A frozen version of a repository's set. -/
 structure Version where
@@ -475,7 +524,9 @@ private def Version.ofRow (r : Store.EvalVersionRow) : Version :=
 def Version.toJson (v : Version) (detail : Bool) : Json :=
   let base : List (String × Json) :=
     [("version", v.version), ("samples", v.items.length),
-     ("comments", ((v.items.map (·.comments.length)).sum : Nat)), ("note", v.note),
+     ("comments", ((v.items.map (·.comments.length)).sum : Nat)),
+     ("counted", ((v.items.map (·.counted)).sum : Nat)),
+     ("testSamples", (v.items.filter (·.split == "test")).length), ("note", v.note),
      ("createdAt", v.createdAt)]
   if detail then .mkObj (base ++ [("items", .arr (v.items.map FrozenItem.toJson).toArray)])
   else .mkObj base
@@ -496,7 +547,8 @@ def findVersion (owner name : String) (version : Nat) : IO (Option Version) := d
   return (← versionsOf owner name).find? (·.version == version)
 
 /-- Freeze `repo`'s accepted items as its next version, with `note`. Refused with none accepted,
-    more than `maxSetSize`, or one whose sample has been deleted since. -/
+    more than `maxSetSize`, one whose sample has been deleted since, or one whose labels no longer
+    fit its sample's comments. -/
 def freeze (repo : Repo) (note : String) : IO (Except Error Version) := do
   if note.length > maxRationaleChars then
     return .error (.invalid s!"'note' is longer than {maxRationaleChars} characters")
@@ -519,12 +571,15 @@ def freeze (repo : Repo) (note : String) : IO (Except Error Version) := do
       if s.deletedAt.isSome then
         return .error (.conflict s!"item {i.id}'s sample {i.sampleId} was deleted; reject it \
 first")
+      if let .error e := EvalLabel.check i.labels (s.comments.map (·.id)) then
+        return .error (.conflict s!"item {i.id}'s labels no longer fit its sample ({e}); label it \
+again first")
       items := items.push
         { sampleId := s.id, prNumber := s.prNumber, reviewer := s.reviewer, state := s.state
         , body := s.body, commitId := s.commitId, baseSha := s.baseSha, title := s.title
         , prBody := s.prBody, comments := s.comments
         , substantiveIds := substantiveOf s.comments, facets := i.facets
-        , rationale := i.rationale }
+        , rationale := i.rationale, labels := i.labels, split := i.split }
     let next := ((← fetchVersions repo.owner repo.name).map (·.version)).foldl max 0 + 1
     HasModel.save ({ owner := repo.owner, name := repo.name, version := next
                    , items := (Json.arr (items.map FrozenItem.toJson)).compress
@@ -776,11 +831,14 @@ structure Run where
   sampleIds  : List String
   label      : String
   createdAt  : String
+  /-- The split it was asked to run, when it was. -/
+  split      : Option String := none
 
 private def Run.ofRow (r : Store.EvalRunRow) : Run :=
   { id := r.id, owner := r.owner, name := r.name, setVersion := r.set_version.toNat
   , rubricSha := if r.rubric_sha.isEmpty then none else some r.rubric_sha
-  , sampleIds := stringsOfRaw r.sample_ids, label := r.label, createdAt := r.created_at }
+  , sampleIds := stringsOfRaw r.sample_ids, label := r.label, createdAt := r.created_at
+  , split := r.split }
 
 private def fetchRuns : Sqlite.M (Array Run) := do
   let rows ← HasModel.fetch <| query% do
@@ -811,6 +869,36 @@ private def fetchResults (runId : String) : Sqlite.M (Array Store.EvalResultRow)
 
 def resultsOf (runId : String) : IO (Array Store.EvalResultRow) := Store.run (fetchResults runId)
 
+/-- Which samples of a version a run is of. -/
+inductive Part where
+  | whole
+  /-- The items of a split. -/
+  | split (s : String)
+  /-- Items of the set by their ids, or samples by theirs. -/
+  | items (ids : List String)
+
+/-- Version `v` with the samples of `part` alone, in its order: refused when that names a split or
+    an item there is none of, or no sample at all. -/
+def Version.only (v : Version) (part : Part) : IO (Except Error Version) := do
+  match part with
+  | .whole => return .ok v
+  | .split s =>
+    unless splits.contains s do return .error (.invalid "'split' must be dev or test")
+    let items := v.items.filter (·.split == s)
+    if items.isEmpty then
+      return .error (.invalid s!"version {v.version} has no {s} samples")
+    return .ok { v with items }
+  | .items ids =>
+    if ids.isEmpty then return .error (.invalid "'items' names no item")
+    let set ← itemsOf v.owner v.name
+    let mut samples : List String := []
+    for id in ids do
+      let sample := ((set.find? (·.id == id)).map (·.sampleId)).getD id
+      unless v.items.any (·.sampleId == sample) do
+        return .error (.invalid s!"'{id}' is no item of version {v.version}")
+      samples := sample :: samples
+    return .ok { v with items := v.items.filter (samples.contains ·.sampleId) }
+
 /-- What a run of version `v` of `repo` would cost, reviewed by `doc` (the rubric it would be
     pinned to): a review of each sample — as many runs as it fans out to — and a judge of each,
     beside what is left of the day's cap. -/
@@ -831,9 +919,10 @@ def estimateJson (repo : Repo) (v : Version) (doc : Option Rubric) (cap : Nat) :
     — a judge is the only job shown a person's review — and that the whole run fits the day's cap:
     every review, as many runs as it fans out to, and every judge, all of it charged now: two
     runs in a row cannot both start and leave their judges waiting on the cap. A fan-out wider
-    than the rubric planned is charged the difference when it fans out. -/
+    than the rubric planned is charged the difference when it fans out. For a run of part of a
+    version, `v` holds that part (`Version.only`), and `split` is the split it was asked of. -/
 def createRun (repo : Repo) (v : Version) (pin : Option String) (doc : Option Rubric)
-    (label : String) (cap : Nat) : IO (Except Error Run) := do
+    (label : String) (cap : Nat) (split : Option String := none) : IO (Except Error Run) := do
   if label.length > maxLabelChars then
     return .error (.invalid s!"'label' is longer than {maxLabelChars} characters")
   if v.items.isEmpty then return .error (.invalid s!"version {v.version} holds no samples")
@@ -880,10 +969,10 @@ shown its person's review; the run waits until it is done")
     HasModel.save ({ id := runId, owner := repo.owner, name := repo.name
                    , set_version := v.version, rubric_sha := pin.getD ""
                    , sample_ids := rawOfStrings sampleIds, label := label.trimAscii.toString
-                   , created_at := now } : Store.EvalRunRow)
+                   , created_at := now, split } : Store.EvalRunRow)
     return .ok { id := runId, owner := repo.owner, name := repo.name, setVersion := v.version
                , rubricSha := pin, sampleIds, label := label.trimAscii.toString
-               , createdAt := now }
+               , createdAt := now, split }
 
 /-- A person's `failed → pending` of an eval job — a review of an eval run, or a judge — read at
     `version`: run it again, charged to the eval cap. Refused while another live job does its
@@ -986,6 +1075,21 @@ def judgeStep (cap : Nat) (log : String → IO Unit) : IO Nat := do
         n := n + 1
         log s!"new judge job {id} of eval run {run.id}, sample {r.sample_id}"
   return n
+
+/-- What a judge's instructions add for a sample with labelled comments: none are said of for any
+    other, so that what judged the versions of before there were labels does not change. -/
+def labelInstructions : String :=
+"
+
+## Comments with a label
+
+A person went over the reviewer's comments again, and some carry a `label`, with a `reason`:
+`disputed`, `wrong` (of this pull request) and `outOfScope` (not this pull request's to do) are not
+what a review should have said; a `repeat` says again what the comment `of` says. Judge each like
+any other: whether the agent's review makes that point, whoever is right about it, in `human`, with
+the agent comments that make it in `agentIds`. An agent comment that makes a disputed, wrong or
+out-of-scope point is named there, and is not an extra. When the agent makes a point that a comment
+and its repeat share, name it for both."
 
 /-- What a judge is told. -/
 def judgeInstructions : String :=
@@ -1125,16 +1229,21 @@ def judgeJson (job : Job) (doc : Option Rubric) (stripBody : String → String) 
     ("jobId", job.id), ("kind", "judge"), ("owner", job.owner), ("name", job.name),
     ("prNumber", job.prNumber), ("headSha", optStr job.headSha), ("baseSha", optStr job.baseSha),
     ("title", job.title.getD ""), ("body", cut (stripBody (job.prBody.getD "")) maxShownChars),
-    ("status", job.statusRaw), ("instructions", judgeInstructions),
+    ("status", job.statusRaw),
+    ("instructions", judgeInstructions ++ if item.labels.isEmpty then "" else labelInstructions),
     ("categories", .arr catJson.toArray),
     ("humanReview", .mkObj [("reviewer", item.reviewer), ("state", item.state),
       ("body", cut item.body maxShownChars),
       ("comments", .arr (item.comments.map fun c =>
         let fixed := labels.find? (·.comment_id == (c.id : Int))
-        Json.mkObj [("id", c.id), ("path", c.path), ("startLine", c.startLine), ("line", c.line),
-          ("body", cut c.body maxShownChars),
+        let label := (item.labels.find? (·.id == c.id)).filter (·.kind != .valid)
+        Json.mkObj ([("id", (c.id : Json)), ("path", (c.path : Json)), ("startLine", c.startLine),
+          ("line", c.line), ("body", cut c.body maxShownChars),
           ("category", optStr (fixed.map (·.category))),
-          ("severity", optStr (fixed.map (·.severity)))]).toArray)]),
+          ("severity", optStr (fixed.map (·.severity)))] ++
+          (label.map fun l => [("label", (l.kind.toString : Json)),
+              ("reason", (l.reason : Json))] ++
+            (l.of.map fun n => [("of", (n : Json))]).getD []).getD [])).toArray)]),
     ("agentReview", .mkObj [("prType", optStr review.prType), ("decision", r.decision.toJson),
       ("body", r.body), ("comments", .arr (r.comments.map InlineComment.toJson).toArray)]),
     ("diffCommand", s!"diff-reviewer agent diff {slug} {job.prNumber} --job {job.id}")]
@@ -1225,9 +1334,12 @@ def Result.suspect (r : Result) : Bool := !r.leaks.isEmpty
     check. -/
 def Result.doubtful (r : Result) : Bool := r.suspect || r.leakUnknown
 
+/-- The labels its sample's comments were frozen with. -/
+def Result.labels (r : Result) : List EvalLabel.Label := (r.item.map (·.labels)).getD []
+
 def Result.aggregate (r : Result) : Option EvalJudge.Aggregate :=
   r.judgement.map fun j => j.aggregate ((r.agent.map (·.comments.length)).getD 0)
-    ((r.item.map (·.substantiveIds)).getD [])
+    ((r.item.map (·.substantiveIds)).getD []) r.labels
 
 /-- What the editor of review job `job`'s fan-out did to its merged review, counted: how many of its
     comments it `kept`, `dropped` and `merged` into others, how many the platform `cut`, and why it
@@ -1273,6 +1385,23 @@ def aggregateOf (results : Array Result) (includeSuspect : Bool) : EvalJudge.Agg
     | some x => a.add x
     | none => a
 
+/-- What the judged `results` say of recall, a cluster each with its pull request: over all the
+    comments that count, or the substantive ones. -/
+private def clustersOf (results : Array Result) (tally : EvalJudge.Aggregate → EvalJudge.Tally) :
+    List (Nat × EvalInterval.Cluster) :=
+  results.toList.filterMap fun r => do
+    let t := tally (← r.aggregate)
+    return ((← r.item).prNumber, { credit := t.credit, comments := t.comments })
+
+/-- The 95% interval of the recall of `results` (`DiffReviewer.EvalInterval`), of all the comments
+    that count and of the substantive ones, and over how many pull requests. -/
+def intervalJson (results : Array Result) (includeSuspect : Bool) : Json :=
+  let rs := results.filter fun r => r.judgement.isSome && (includeSuspect || !r.doubtful)
+  let pulls := (rs.toList.filterMap fun r => r.item.map (·.prNumber)).eraseDups
+  let of (tally : EvalJudge.Aggregate → EvalJudge.Tally) : Json :=
+    EvalInterval.toJson (EvalInterval.ofRecall (clustersOf rs tally))
+  .mkObj [("pulls", pulls.length), ("overall", of (·.overall)), ("substantive", of (·.substantive))]
+
 private def jobBrief (j : Option Job) : Json :=
   match j with
   | some j => .mkObj [("id", j.id), ("status", j.statusRaw), ("error", optStr j.error),
@@ -1289,6 +1418,7 @@ def Result.toJson (r : Result) (detail : Bool) : Json :=
      ("title", (it.map fun i => (i.title : Json)).getD .null),
      ("reviewer", (it.map fun i => (i.reviewer : Json)).getD .null),
      ("facets", (it.map (·.facets)).getD .null),
+     ("split", (it.map fun i => (i.split : Json)).getD .null),
      ("reviewJob", jobBrief r.review), ("judgeJob", jobBrief r.judge),
      ("error", optStr r.row.error), ("judged", r.judgement.isSome),
      ("judgedAt", optStr r.row.judged_at), ("suspect", r.suspect),
@@ -1301,7 +1431,11 @@ def Result.toJson (r : Result) (detail : Bool) : Json :=
   let extraOf (id : String) := r.judgement.bind fun j => j.extra.find? (·.id == id)
   let human := ((it.map (·.comments)).getD []).map fun c =>
     let v := verdictOf c.id
-    c.toJson.setObjVal! "verdict" ((v.map fun v => (v.verdict.toString : Json)).getD .null)
+    let l := r.labels.find? (·.id == c.id)
+    c.toJson.setObjVal! "label" (EvalLabel.kindOf r.labels c.id).toString
+      |>.setObjVal! "of" (((l.bind (·.of)).map fun n => (n : Json)).getD .null)
+      |>.setObjVal! "labelReason" (optStr ((l.map (·.reason)).filter (!·.isEmpty)))
+      |>.setObjVal! "verdict" ((v.map fun v => (v.verdict.toString : Json)).getD .null)
       |>.setObjVal! "agentIds" ((v.map fun v => Json.arr (v.agentIds.map Json.str).toArray).getD
           (.arr #[]))
       |>.setObjVal! "category" ((v.map fun v => (v.category : Json)).getD .null)
@@ -1351,8 +1485,10 @@ def runJson (run : Run) (detail : Bool) (includeSuspect := true) : IO Json := do
   let fields : List (String × Json) :=
     [("id", run.id), ("owner", run.owner), ("name", run.name), ("setVersion", run.setVersion),
      ("rubricSha", optStr run.rubricSha), ("label", run.label), ("createdAt", run.createdAt),
+     ("split", optStr run.split),
      ("progress", progressJson results), ("agentRuns", spent),
      ("aggregate", (aggregateOf results includeSuspect).toJson),
+     ("recallInterval", intervalJson results includeSuspect),
      ("suspectIncluded", includeSuspect),
      ("byPlace", (place.getObjVal? "aggregate").toOption.getD .null)]
   if !detail then return .mkObj fields
@@ -1382,7 +1518,8 @@ def compareJson (a b : Run) (includeSuspect := true) (force := false) :
     let some y := rb.find? (·.row.sample_id == x.row.sample_id) | continue
     if !includeSuspect && (x.doubtful || y.doubtful) then continue
     let fs := match x.judgement, y.judgement with
-      | some ja, some jb => EvalJudge.flips x.row.sample_id ja jb
+      | some ja, some jb =>
+        EvalJudge.flips x.row.sample_id (ja.counted x.labels) (jb.counted y.labels)
       | _, _ => []
     flips := flips ++ fs.toArray
     let recall (r : Result) : Json := (r.aggregate.map (·.overall.recall)).getD .null
@@ -1391,15 +1528,27 @@ def compareJson (a b : Run) (includeSuspect := true) (force := false) :
       ("title", (x.item.map fun i => (i.title : Json)).getD .null),
       ("recallA", recall x), ("recallB", recall y),
       ("suspect", x.suspect || y.suspect),
+      ("split", (x.item.map fun i => (i.split : Json)).getD .null),
       ("flips", .arr (fs.map (·.toJson)).toArray)])
   let onlyIn (xs ys : Array Result) : Array Json :=
     (xs.filter fun x => !ys.any (·.row.sample_id == x.row.sample_id)).map
       fun x => Json.str x.row.sample_id
   let side (r : Run) (rs : Array Result) : Json :=
     .mkObj [("id", r.id), ("setVersion", r.setVersion), ("rubricSha", optStr r.rubricSha),
-      ("label", r.label), ("createdAt", r.createdAt),
-      ("aggregate", (aggregateOf rs includeSuspect).toJson)]
-  return .ok <| .mkObj [("a", side a (shared ra rb)), ("b", side b (shared rb ra)),
+      ("label", r.label), ("createdAt", r.createdAt), ("split", optStr r.split),
+      ("aggregate", (aggregateOf rs includeSuspect).toJson),
+      ("recallInterval", intervalJson rs includeSuspect)]
+  -- The difference over the same pull requests in both.
+  let (sa, sb) := (shared ra rb, shared rb ra)
+  let difference (tally : EvalJudge.Aggregate → EvalJudge.Tally) : Json :=
+    EvalInterval.differenceJson <| sa.toList.filterMap fun x => do
+      let y ← sb.find? (·.row.sample_id == x.row.sample_id)
+      let of (r : Result) : Option EvalInterval.Cluster := r.aggregate.map fun a =>
+        { credit := (tally a).credit, comments := (tally a).comments }
+      return ((← x.item).prNumber, (← of x, ← of y))
+  return .ok <| .mkObj [("a", side a sa), ("b", side b sb),
+    ("difference", .mkObj [("overall", difference (·.overall)),
+      ("substantive", difference (·.substantive))]),
     ("sameVersion", a.setVersion == b.setVersion),
     ("flips", .arr (flips.map (·.toJson))),
     ("up", (flips.filter fun f => f.before.better f.after).size),

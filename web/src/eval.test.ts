@@ -4,11 +4,15 @@ import {
   candidateFacts,
   costLine,
   deltaText,
+  differenceText,
   flipsBySample,
+  intervalText,
+  labelProblem,
   recallDelta,
   recallOf,
   shareText,
   verdictClass,
+  withLabel,
 } from "./eval";
 
 describe("recallOf", () => {
@@ -121,5 +125,39 @@ describe("comparisons", () => {
     expect(deltaText(recallDelta(0.5, 0.47))).toBe("−3");
     expect(deltaText(recallDelta(0.5, 0.5))).toBe("0");
     expect(deltaText(recallDelta(null, 0.5))).toBe("—");
+  });
+});
+
+describe("labels", () => {
+  const wrong = { id: 1, label: "wrong", reason: "Not of this one." } as const;
+
+  it("keeps one label a comment, and none for a valid one", () => {
+    expect(withLabel([wrong], { ...wrong, reason: "No." })).toEqual([{ ...wrong, reason: "No." }]);
+    expect(withLabel([wrong], { id: 1, label: "valid", reason: "" })).toEqual([]);
+  });
+
+  it("says what the server would refuse", () => {
+    expect(labelProblem([wrong])).toBeNull();
+    expect(labelProblem([{ ...wrong, reason: " " }])).toContain("Say why");
+    expect(labelProblem([wrong, { id: 2, label: "repeat", of: 1, reason: "x" }])).toContain(
+      "does not count",
+    );
+    expect(labelProblem([{ id: 2, label: "repeat", of: 3, reason: "x" }])).toBeNull();
+  });
+});
+
+describe("intervals", () => {
+  it("shows an interval, and nothing without one", () => {
+    expect(intervalText({ low: 0.4123, high: 0.63 })).toBe("95%: 41.2% to 63%");
+    expect(intervalText(null)).toBe("");
+    expect(intervalText(undefined)).toBe("");
+  });
+
+  it("says when a difference does not tell the runs apart", () => {
+    expect(differenceText({ value: 0.1, low: 0.02, high: 0.2 })).toBe("95%: +2 to +20");
+    expect(differenceText({ value: 0.1, low: -0.05, high: 0.2 })).toBe(
+      "95%: −5 to +20, no clear difference",
+    );
+    expect(differenceText({ value: 0.1, low: null, high: null })).toBe("");
   });
 });

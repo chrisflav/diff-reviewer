@@ -5,11 +5,15 @@
  */
 
 import type {
+  CommentLabel,
   EvalAssessment,
   EvalCompare,
+  EvalDifference,
   EvalEstimate,
   EvalExtraVerdict,
   EvalFlip,
+  EvalInterval,
+  EvalLabel,
   EvalTally,
   EvalVerdict,
 } from "./api";
@@ -108,4 +112,58 @@ export function deltaText(d: number | null): string {
   if (d === null) return "—";
   if (d === 0) return "0";
   return d > 0 ? `+${d}` : `−${-d}`;
+}
+
+/** The labels, the default first. */
+export const commentLabels: CommentLabel[] = [
+  "valid",
+  "disputed",
+  "wrong",
+  "outOfScope",
+  "repeat",
+];
+
+/** The longest reason the server takes. */
+export const MAX_REASON = 300;
+
+/** A label in words. */
+export function labelText(label: string, of: number | null): string {
+  if (label === "outOfScope") return "out of scope";
+  return label === "repeat" && of !== null ? `repeat of ${of}` : label;
+}
+
+/** `labels` with `l` in place of the comment's own; a valid comment needs no label. */
+export function withLabel(labels: EvalLabel[], l: EvalLabel): EvalLabel[] {
+  const rest = labels.filter((x) => x.id !== l.id);
+  return l.label === "valid" ? rest : [...rest, l];
+}
+
+/** Why the server would refuse `labels`, or null; it checks them again. */
+export function labelProblem(labels: EvalLabel[]): string | null {
+  for (const l of labels) {
+    if (l.label !== "valid" && l.reason.trim() === "")
+      return `Say why comment ${l.id} is ${labelText(l.label, null)}.`;
+    const target = labels.find((x) => x.id === l.of);
+    if (l.label === "repeat" && target !== undefined && target.label !== "valid")
+      return `Comment ${l.id} repeats comment ${l.of}, which does not count itself.`;
+  }
+  return null;
+}
+
+/** An interval as the pages show it, or nothing: `95%: 41% to 63%`. */
+export function intervalText(i: EvalInterval | undefined): string {
+  if (i == null) return "";
+  return `95%: ${percent(i.low)} to ${percent(i.high)}`;
+}
+
+function percent(x: number): string {
+  return `${Math.round(x * 1000) / 10}%`;
+}
+
+/** A difference's interval in points, with whether it tells the runs apart. */
+export function differenceText(d: EvalDifference | undefined): string {
+  if (d == null || d.low === null || d.high === null) return "";
+  const points = (x: number) => deltaText(Math.round(x * 1000) / 10);
+  const apart = d.low > 0 || d.high < 0;
+  return `95%: ${points(d.low)} to ${points(d.high)}${apart ? "" : ", no clear difference"}`;
 }

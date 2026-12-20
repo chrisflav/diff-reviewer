@@ -792,6 +792,215 @@ def anEvalReviewIsEdited : Test := withTempDb do
     ++ checkEq (num result ["edited", "kept"], num result ["edited", "dropped"],
         num result ["edited", "merged"]) (some 1, some 1, some 1) "and what it lost is counted"
 
+/-! ## Labels, splits and intervals -/
+
+/-- What a label may say: of a comment of the sample, once, with why, and a repeat of one that
+    counts. -/
+def labelsAreChecked : Test := do
+  let l (id : Nat) (kind : EvalLabel.Kind) (of : Option Nat := none) (reason := "why") :
+      EvalLabel.Label := { id, kind, of, reason }
+  let long := String.ofList (List.replicate 301 'x')
+  let refused (what words : String) (ls : List EvalLabel.Label) : Array String :=
+    match EvalLabel.check ls [1, 2, 3] with
+    | .ok _ => #[s!"{what}: accepted"]
+    | .error e => check (has e words) s!"{what}: refused with '{e}'"
+  let all := [l 1 .disputed, l 2 .repeat (some 3), l 3 .valid (reason := "")]
+  return check (EvalLabel.check all [1, 2, 3] matches .ok _) "labels that fit"
+    ++ check ((EvalLabel.listOfJson (EvalLabel.listJson all)).toOption == some all) "read back"
+    ++ refused "another sample's comment" "not a comment of the sample" [l 9 .wrong]
+    ++ refused "one labelled twice" "labelled twice" [l 1 .wrong, l 1 .disputed]
+    ++ refused "no reason" "say why" [l 1 .outOfScope (reason := "")]
+    ++ refused "a reason too long" "at most 300" [l 1 .wrong (reason := long)]
+    ++ refused "a repeat of nothing" "in 'of'" [l 1 .repeat]
+    ++ refused "a repeat of itself" "repeats itself" [l 1 .repeat (some 1)]
+    ++ refused "a repeat of another sample's" "names 9" [l 1 .repeat (some 9)]
+    ++ refused "a repeat of a repeat" "does not count itself"
+      [l 1 .repeat (some 2), l 2 .repeat (some 3)]
+    ++ refused "a repeat of one left out" "does not count itself"
+      [l 1 .repeat (some 2), l 2 .disputed]
+    ++ refused "an 'of' on another label" "is for a repeat" [l 1 .wrong (some 2)]
+    ++ check (((Json.parse "[{\"id\": 1, \"label\": \"odd\"}]").bind EvalLabel.listOfJson)
+      matches .error _) "a label not known"
+
+/-- Only the comments that count are scored, in every figure; a repeat is one with the comment it
+    repeats, caught if either is; the rest are apart, and an agent comment that only made such a
+    point is neither a catch nor an extra. With no label, a judgement counts as it always did. -/
+def onlyValidCommentsCount : Test := do
+  let h (id : Nat) (verdict : EvalJudge.Verdict) (agentIds : List String) (category : String)
+      (severity : Severity := .minor) : EvalJudge.HumanVerdict :=
+    { id, verdict, agentIds, category, severity, note := "n" }
+  let j : EvalJudge.Judgement :=
+    { human := [h 1 .missed [] "api" .major, h 2 .caught ["a1"] "naming", h 3 .caught ["a2"] "docs",
+        h 4 .missed [] "docs", h 5 .partly ["a1", "a3"] "api", h 6 .missed [] "naming"]
+    , extra := [{ id := "a4", verdict := .valid, note := "n" }] }
+  -- 2 repeats 1, so that together they are caught; 3, 4 and 5 do not count; 6 does.
+  let labels : List EvalLabel.Label := [{ id := 2, kind := .repeat, of := some 1, reason := "r" },
+    { id := 3, kind := .disputed, reason := "r" }, { id := 4, kind := .wrong, reason := "r" },
+    { id := 5, kind := .outOfScope, reason := "r" }]
+  let a := j.aggregate 4 [2, 3] labels
+  let plain := j.aggregate 4 [2, 3]
+  let tally (t : EvalJudge.Tally) := (t.comments, t.caught, t.partly, t.missed)
+  let cats (a : EvalJudge.Aggregate) := a.byCategory.map fun (k, t) => (k, tally t)
+  let counted := j.counted labels
+  return checkEq (tally a.overall) (2, 1, 0, 1) "two that count, one caught by its repeat"
+    ++ checkEq (tally a.substantive) (1, 1, 0, 0) "substantive by its repeat, and one"
+    ++ checkEq (cats a) [("api", (1, 1, 0, 0)), ("naming", (1, 0, 0, 1))]
+      "filed under the comment repeated"
+    ++ checkEq (a.bySeverity.map fun (k, t) => (k, t.comments)) [("major", 1), ("minor", 1)]
+      "and at its severity"
+    ++ checkEq (tally a.excluded) (3, 1, 1, 1) "the others apart"
+    ++ checkEq (a.agentMatched, a.agentExcluded) (1, 2)
+      "a1 caught one that counts; a2 and a3 only others"
+    ++ checkEq (a.toJson.getObjValD "matchedShare").compress "0.5" "one of the two left"
+    ++ checkEq a.extras.total 1 "no more extras than the judge named"
+    ++ checkEq (counted.human.map fun v => (v.id, v.verdict, v.agentIds))
+      [(1, .caught, ["a1"]), (6, .missed, [])] "what two runs are compared by"
+    ++ checkEq (tally plain.overall) (6, 2, 1, 3) "unlabelled, all count"
+    ++ checkEq (tally plain.excluded, plain.agentExcluded) ((0, 0, 0, 0), 0) "and none is apart"
+    ++ check (j.counted [] == j) "as they were judged"
+    ++ checkEq (tally (a.add a).excluded, (a.add a).agentExcluded) ((6, 2, 2, 2), 4) "added up"
+
+/-- The interval is of pull requests, the same every time, around the recall and narrower with
+    more of them; that of a difference is of the same pull requests in both runs. -/
+def intervalsAreSteady : Test := do
+  let c (credit comments : Nat) : EvalInterval.Cluster := { credit, comments }
+  let run (n : Nat) : List (Nat × EvalInterval.Cluster) :=
+    (List.range n).map fun i => (i, if i % 2 == 0 then c 4 4 else c 0 1)
+  let width (x : Option (Int × Int)) : Int := (x.map fun (lo, hi) => hi - lo).getD 0
+  let some (lo, hi) := EvalInterval.ofRecall (run 10) | return #["no interval of ten"]
+  let one := EvalInterval.ofRecall [(7, c 2 4), (7, c 0 4)]
+  let same := (List.range 8).map fun i => (i, (c i 4, c i 4))
+  let better := (List.range 8).map fun i => (i, (c i 10, c (i + 5) 10))
+  let d := EvalInterval.differenceJson better
+  let num (j : Json) (k : String) : Float :=
+    ((j.getObjValAs? Float k).toOption).getD 99
+  return checkEq (EvalInterval.ofRecall (run 10)) (some (lo, hi)) "the same each time"
+    ++ checkEq (EvalInterval.ofRecall (run 10).reverse) (some (lo, hi)) "in any order"
+    ++ check (lo < 4000 && 4000 < hi && 0 ≤ lo && hi ≤ 10000) s!"around 0.4: {lo} to {hi}"
+    ++ check (width (EvalInterval.ofRecall (run 40)) < hi - lo) "narrower over forty"
+    ++ checkEq one none "none of one pull request, however many samples"
+    ++ checkEq (EvalInterval.ofRecall [(1, c 0 0), (2, c 0 0)]) none "nor of no comment"
+    ++ checkEq (EvalInterval.differenceJson same).compress "{\"high\":0,\"low\":0,\"value\":0}"
+      "two runs alike do not differ, whatever is drawn"
+    ++ checkEq (num d "value") 0.25 "a difference"
+    ++ check (num d "low" > 0.2 && num d "high" < 0.3)
+      s!"sure of it where each pull request has it: {d.compress}"
+    ++ checkEq (EvalInterval.differenceJson []).compress "null" "none over nothing"
+
+/-- An item is labelled and moved to a split through its route, checked; a version freezes both,
+    and what is changed after moves nothing frozen. The judge is shown the labels and told of them
+    only where there are some; the run is scored by them, and says so on each comment. -/
+def aRunIsScoredByItsLabels : Test := withTempDb do
+  let (_, _, svc, st, sid) ← setup
+  let item ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sid}\"}")
+  let itemId := (field item "id").getD ""
+  let write (body : String) := route st (req .post s!"{evalPath}/items/{itemId}" body)
+  let nothing ← write "{}"
+  let badLabel ← write "{\"labels\": [{\"id\": 77, \"label\": \"wrong\", \"reason\": \"x\"}]}"
+  let badSplit ← write "{\"split\": \"train\"}"
+  let _ ← route st (req .post s!"{evalPath}/versions" "{\"note\": \"unlabelled\"}")
+  let labelled ← write "{\"labels\": [{\"id\": 10, \"label\": \"disputed\", \"reason\": \
+\"Overruled.\"}], \"split\": \"test\"}"
+  let v2 ← route st (req .post s!"{evalPath}/versions" "{}")
+  let kept ← write "{\"status\": \"accepted\"}"
+  let cleared ← write "{\"labels\": []}"
+  let frozen ← route st (req .get s!"{evalPath}/versions/2")
+  let before ← route st (req .get s!"{evalPath}/versions/1")
+  let itemOf (r : Reply) := (arr (bodyJson r) "items").head?.getD .null
+  -- One run of each version, judged alike: 9 caught, 10 missed.
+  let judged (version : Nat) : IO (Json × Json) := do
+    let made ← route st (req .post s!"{evalPath}/runs" s!"\{\"version\": {version}}")
+    Workers.queuePending svc
+    let _ ← routeAgent st (agentReq .get "" (pr := 13))
+    let _ ← routeAgent st (agentReq .post "/review" (submission jobHead evalReview) (pr := 13))
+    let _ ← Eval.judgeStep 100 (fun _ => pure ())
+    Workers.queuePending svc
+    let shown := bodyJson (← routeAgent st (agentReq .get "" (pr := 13)))
+    let ids := (arr (shown.getObjValD "agentReview") "comments").filterMap (str · ["id"])
+    let h := hs [v 9 "caught" [ids[0]?.getD ""], v 10 "missed" [] (cat := "duplication")]
+    let _ ← routeAgent st (agentReq .post "/review" (s!"\{\"headSha\": \"{jobHead}\", \"review\": \
+\{\"decision\": \"comment\", \"body\": \"Judged.\", \"comments\": []}, \"judgement\": \{\"human\": \
+{h}, \"extra\": [\{\"id\": \"{ids[1]?.getD ""}\", \"verdict\": \"valid\", \"note\": \"fair\"}], \
+\"summary\": \"One.\"}}") (pr := 13))
+    return (shown, bodyJson (← route st (req .get
+      s!"{evalPath}/runs/{(field made "id").getD ""}")))
+  let (shown1, run1) ← judged 1
+  let (shown2, run2) ← judged 2
+  let compare ← route st { req .get s!"{evalPath}/compare" with
+    query := s!"a={(str run1 ["id"]).getD ""}&b={(str run2 ["id"]).getD ""}&force=true" }
+  let instructions (j : Json) := (str j ["instructions"]).getD ""
+  let shownLabel (j : Json) :=
+    ((arr (j.getObjValD "humanReview") "comments")[1]?.bind (str · ["label"]))
+  let human := (arr ((arr run2 "results").head?.getD .null) "human")
+  return checkStatus nothing 400 "a write that changes nothing"
+    ++ checkStatus badLabel 400 "a label of no comment of the sample"
+    ++ checkStatus badSplit 400 "a split that is not one"
+    ++ checkStatus labelled 200 "labelled, and held out"
+    ++ checkStatus v2 201 "frozen"
+    ++ checkEq (num (bodyJson v2) ["counted"], num (bodyJson v2) ["testSamples"]) (some 1, some 1)
+      "with one comment that counts, and the split"
+    ++ checkEq ((arr (bodyJson kept) "labels").length) 1 "a decision leaves the labels"
+    ++ checkEq ((arr (bodyJson cleared) "labels").length) 0 "a person takes them off"
+    ++ checkEq ((arr (itemOf frozen) "labels").length, str (itemOf frozen) ["split"])
+      (1, some "test") "the version keeps its own"
+    ++ checkEq ((arr (itemOf before) "labels").length, str (itemOf before) ["split"])
+      (0, some "dev") "as does the one before, which has none"
+    ++ check (!has (instructions shown1) "Comments with a label" && shownLabel shown1 == none)
+      "a judge of no label is told of none"
+    ++ check (has (instructions shown2) "Comments with a label") "one of a label is"
+    ++ checkEq (shownLabel shown2) (some "disputed") "and shown it"
+    ++ checkEq (ratioOf run1 ["aggregate", "overall", "recall"]) (some "0.5")
+      "unlabelled: one of two"
+    ++ checkEq (ratioOf run2 ["aggregate", "overall", "recall"]) (some "1") "labelled: one of one"
+    ++ checkEq (num run2 ["aggregate", "excluded", "count"],
+        num run2 ["aggregate", "excluded", "missed"]) (some 1, some 1) "the disputed one apart"
+    ++ checkEq (human.map (str · ["label"])) [some "valid", some "disputed"] "each says its label"
+    ++ checkEq (str (human[1]?.getD .null) ["labelReason"]) (some "Overruled.") "and why"
+    ++ checkEq (num run2 ["recallInterval", "pulls"]) (some 1) "over one pull request"
+    ++ check (((run2.getObjValD "recallInterval").getObjValD "overall") matches .null)
+      "which gives no interval"
+    ++ checkStatus compare 200 "compared"
+    ++ checkEq ((arr (bodyJson compare) "flips").length) 0 "no flip of one that counts"
+    ++ checkEq (ratioOf (bodyJson compare) ["difference", "overall", "value"]) (some "0.5")
+      "the difference"
+
+/-- A run may be of one split, or of items named, by their ids or their samples'; what it costs
+    and what it reviews follow. -/
+def aRunMayBeOfAPart : Test := withTempDb do
+  let (_, _, _, st, sa) ← setup (two := true)
+  let sb ← sampleId st 302
+  let a ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sa}\"}")
+  let b ← route st (req .post s!"{evalPath}/items" s!"\{\"sampleId\": \"{sb}\"}")
+  let (a, b) := ((field a "id").getD "", (field b "id").getD "")
+  let _ ← route st (req .post s!"{evalPath}/items/{b}" "{\"split\": \"test\"}")
+  let _ ← route st (req .post s!"{evalPath}/versions" "{}")
+  let estimate (query : String) := do
+    return bodyJson (← route st { req .get s!"{evalPath}/estimate" with query })
+  let whole ← estimate ""
+  let test ← estimate "split=test"
+  let named ← estimate s!"items={a},{sb}"
+  let run (body : String) := route st (req .post s!"{evalPath}/runs" body)
+  let both ← run s!"\{\"split\": \"dev\", \"items\": [\"{a}\"]}"
+  let odd ← run "{\"split\": \"train\"}"
+  let unknown ← run "{\"items\": [\"nope\"]}"
+  let empty ← run "{\"items\": []}"
+  let held ← run "{\"split\": \"test\"}"
+  let one ← run s!"\{\"items\": [\"{a}\"]}"
+  let samples (r : Reply) := (arr (bodyJson r) "results").filterMap (str · ["sampleId"])
+  return checkEq (num whole ["samples"], num whole ["agentRuns"]) (some 2, some 4) "the whole"
+    ++ checkEq (num test ["samples"], num test ["agentRuns"]) (some 1, some 2) "the test split"
+    ++ checkEq (num named ["samples"]) (some 2) "items by either id"
+    ++ checkStatus both 400 "a split and items"
+    ++ checkStatus odd 400 "a split that is not one"
+    ++ checkStatus unknown 400 "an item there is not"
+    ++ checkStatus empty 400 "no item"
+    ++ checkStatus held 201 "a run of the test split"
+    ++ checkEq (samples held) [sb] "of its sample alone"
+    ++ checkEq (str (bodyJson held) ["split"]) (some "test") "which it says"
+    ++ checkStatus one 201 "a run of one item"
+    ++ checkEq (samples one) [sa] "of that one"
+    ++ checkEq (str (bodyJson one) ["split"]) none "of no split"
+
 /-- The agent CLI as the image carries it (0.2.0's requests: `<owner/name> <pr>`, the job in
     `X-Diff-Reviewer-Job`), against a real server on loopback: an eval review's agent reads, reads
     the diff of and submits pull request `0`. -/
@@ -857,6 +1066,11 @@ def all : List (String × Test) :=
    ("anEvalReviewIsToldNoNumber", anEvalReviewIsToldNoNumber),
    ("anEvalSubRunIsToldNoNumber", anEvalSubRunIsToldNoNumber),
    ("anEvalReviewIsEdited", anEvalReviewIsEdited),
+   ("labelsAreChecked", labelsAreChecked),
+   ("onlyValidCommentsCount", onlyValidCommentsCount),
+   ("intervalsAreSteady", intervalsAreSteady),
+   ("aRunIsScoredByItsLabels", aRunIsScoredByItsLabels),
+   ("aRunMayBeOfAPart", aRunMayBeOfAPart),
    ("theAgentCliReviewsZero", theAgentCliReviewsZero)]
 
 end DiffReviewerTest.Eval
