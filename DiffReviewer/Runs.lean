@@ -117,7 +117,7 @@ def proposed (mine agent : Review) : List InlineComment × Nat := Id.run do
     above). Comments left without an id get one from `Review.assignIds` when written. -/
 def merge (mine agent : Review) (runId : String) : Review :=
   let (fresh, repeats) := proposed mine agent
-  let (kept, dropped) := Fanout.capComments fresh (maxInlineComments - mine.comments.length)
+  let (kept, dropped) := capComments fresh (maxInlineComments - mine.comments.length)
   let left : Nat := dropped.foldl (fun n (_, k) => n + k) 0
   let note : Json := .mkObj [
     ("run", runId), ("decision", agent.decision.toJson), ("body", agent.body),

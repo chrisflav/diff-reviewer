@@ -10,11 +10,11 @@ open Lean (Json)
 A repository's rubric lives in the rubrics repository (`DiffReviewer.Rubrics`) as a directory of
 markdown files, `<owner>/<name>/`:
 
-  * `rubric.md` — the default rubric, in its body; its front matter may set `fanout` and
+  * `rubric.md` — the default rubric, in its body; its front matter may set `fanout`, `edit` and
     `types`, the order the pull request types are listed in (those it leaves out follow, by name).
   * `types/<type>.md` — one pull request type, named by its file: in its front matter its
-    `description`, `fanout` and `categories`, a mapping of each category's name to its description
-    in the order they are listed; in its body its rubric.
+    `description`, `fanout`, `edit` and `categories`, a mapping of each category's name to its
+    description in the order they are listed; in its body its rubric.
   * `concerns/<concern>.md` — a concern, named by its file, which types share: in its front matter
     its `description` (what belongs in it, in a line: its description as a category) and
     `references`; in its body its rubric. A type uses it by naming it in its `concerns`, a list of
@@ -475,22 +475,25 @@ private def asNames (file : String) (k : String) (line : Nat) : Yaml →
 private structure RubricMd where
   body       : String := ""
   fanout     : Bool := false
+  edit       : Bool := false
   order      : Option (List (String × Nat)) := none
   references : List String := []
   extra      : List (String × Json) := []
 
-/-- `rubric.md`: the default rubric, `fanout`, the order of the types (each with its line), the
-    references, and the keys this build does not know. -/
+/-- `rubric.md`: the default rubric, `fanout`, `edit`, the order of the types (each with its line),
+    the references, and the keys this build does not know. -/
 private def readRubricMd (file content : String) : Except FileError RubricMd := do
   let sp ← splitOf file content
   bodySize file sp "the default rubric"
   let mut fanout := false
+  let mut edit := false
   let mut order := none
   let mut references := []
   let mut extra := #[]
   for (k, line, v) in sp.keys do
     match k with
     | "fanout" => fanout ← asBool file k line v
+    | "edit" => edit ← asBool file k line v
     | "references" => references ← asNames file k line v
     | "types" =>
       let items ← match v with
@@ -502,7 +505,7 @@ private def readRubricMd (file content : String) : Except FileError RubricMd := 
         | _ => fail file line "'types' must be a list of the types' names, in order"
       order := some items.toList
     | _ => extra := extra.push (k, v.toJson)
-  return { body := sp.body, fanout, order, references, extra := extra.toList }
+  return { body := sp.body, fanout, edit, order, references, extra := extra.toList }
 
 /-- A category, `name: description` — or `name: {description: …, …}`, which keeps the rest. -/
 private def readCategory (file : String) (name : String) (line : Nat) (v : Yaml) :
@@ -558,6 +561,7 @@ private def readType (file name content : String) : Except FileError PrType := d
     match k with
     | "description" => t := { t with description := ← asString file k line v }
     | "fanout" => t := { t with fanout := ← asBool file k line v }
+    | "edit" => t := { t with edit := ← asBool file k line v }
     | "categories" =>
       let cats ← match v with
         | .null => pure #[]
@@ -733,7 +737,7 @@ types/{n}.md" }
   let rest := (types.filter fun t => !ordered.any (·.name == t.name)).qsort (·.name < ·.name)
   let rubric : Rubric :=
     { defaultRubric := md.body, prTypes := (ordered ++ rest).toList, fanout := md.fanout
-    , concerns := (concerns.qsort (·.name < ·.name)).toList
+    , edit := md.edit, concerns := (concerns.qsort (·.name < ·.name)).toList
     , references := (references.qsort (·.name < ·.name)).toList
     , defaultReferences := md.references, extra := md.extra }
   let mut notes := ""
@@ -849,6 +853,7 @@ def renderType (t : PrType) : String :=
 {(Json.mkObj ([("description", (c.description : Json))] ++ c.extra)).compress}"]
   let keys := (if t.description.isEmpty then [] else yamlEntry "description" 0 t.description true)
     ++ (if t.fanout then ["fanout: true"] else [])
+    ++ (if t.edit then ["edit: true"] else [])
     ++ (if cats.isEmpty then [] else "categories:" :: cats)
     ++ concernLines t.concerns
     ++ namesLines "references" t.references
@@ -870,6 +875,7 @@ def renderReference (x : Reference) : String :=
 /-- `rubric.md` of `r`: its `types` list every type, so that the order is the document's. -/
 def renderRubricMd (r : Rubric) : String :=
   let keys := (if r.fanout then ["fanout: true"] else [])
+    ++ (if r.edit then ["edit: true"] else [])
     ++ (if r.prTypes.isEmpty then [] else "types:" :: r.prTypes.map (s!"  - {yamlString ·.name}"))
     ++ namesLines "references" r.defaultReferences
     ++ extraLines r.extra

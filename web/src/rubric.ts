@@ -144,6 +144,7 @@ const viewFields = new Set([
   "defaultRubric",
   "prTypes",
   "fanout",
+  "edit",
   "concerns",
   "references",
   "defaultReferences",
@@ -162,6 +163,7 @@ const typeFields = new Set([
   "rubric",
   "categories",
   "fanout",
+  "edit",
   "concerns",
   "references",
 ]);

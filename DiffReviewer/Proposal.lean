@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import DiffReviewer.Calibration
+import DiffReviewer.Fanout
 import DiffReviewer.Rubrics
 
 open Lean (Json)
@@ -589,7 +590,11 @@ private def extraString (c : InlineComment) (key : String) : Option String :=
     the agent's drafts are its runs' own first revisions, and of each only the comments the merge
     offered the person — those a `merge` revision of the job holds, by their `fromRun` — are
     followed to what was posted, by `fromRun`. Nothing there is `added`: the person's comments
-    were not edits of the agent's draft, which left out every comment repeating one of theirs. -/
+    were not edits of the agent's draft, which left out every comment repeating one of theirs.
+
+    A comment the editor of a fan-out, or the platform's cap, left out of the draft and a person put
+    back is `restored`, not `added`: the agent wrote it, and the `reason` it was left out for is
+    given. -/
 def personEdits (owner name : String) : IO (Array Json × List Nat) := do
   let held ← Calibration.evalPulls owner name
   let all ← Platform.listJobs
@@ -607,6 +612,12 @@ def personEdits (owner name : String) : IO (Array Json × List Nat) := do
       .mkObj [("jobId", j.id), ("prNumber", j.prNumber), ("change", kind),
               ("before", (before.map commentJson).getD .null),
               ("after", (after.map commentJson).getD .null)]
+    -- `a`, as posted, when it is comment `id` of those `left` out of the agent's draft.
+    let restored (left : List (InlineComment × String)) (id : Option String)
+        (a : InlineComment) : Option Json := do
+      guard id.isSome
+      let (c, reason) ← left.find? (·.1.id == id)
+      return (item "restored" (some c) (some a)).setObjVal! "reason" reason
     let changed (c a : InlineComment) : Bool :=
       a.body != c.body || a.suggestion != c.suggestion || a.category != c.category ||
         a.severity != c.severity || a.file != c.file || a.range != c.range
@@ -617,9 +628,10 @@ def personEdits (owner name : String) : IO (Array Json × List Nat) := do
         match after with
         | none => out := out.push (item "removed" (some c) none)
         | some a => if changed c a then out := out.push (item "changed" (some c) (some a))
+      let left := Fanout.leftOut (← Fanout.current j.id)
       for a in p.comments do
         unless a.id.any fun i => d.comments.any (·.id == some i) do
-          out := out.push (item "added" none (some a))
+          out := out.push ((restored left a.id a).getD (item "added" none (some a)))
       continue
     -- A person's review: what each merge offered, from its run's own draft.
     let offered : List String := revs.toList.flatMap fun r =>
@@ -627,9 +639,15 @@ def personEdits (owner name : String) : IO (Array Json × List Nat) := do
       match Review.ofJsonString r.reviewRaw with
       | .ok m => m.comments.filterMap (extraString · "fromRun")
       | .error _ => []
-    if offered.isEmpty then continue
     let runs := all.filter (·.runFor == some j.id) |>.qsort (·.createdAt < ·.createdAt)
     for run in runs do
+      let left := Fanout.leftOut (← Fanout.current run.id)
+      for a in p.comments do
+        let some ref := extraString a "fromRun" | continue
+        unless ref.startsWith s!"{run.id}/" do continue
+        if let some r := restored left (some (ref.drop (run.id.length + 1)).toString) a then
+          out := out.push r
+      if offered.isEmpty then continue
       let some draft := (← Platform.revisions run.id).find? (·.author == Author.agent.toString)
         | continue
       let .ok d := Review.ofJsonString draft.reviewRaw | continue
@@ -662,13 +680,14 @@ merge it.
   comments are filed under. A type, or the document, may carry `fanout: true`: its reviews run
   as one sub-run per category plus one by the default rubric, each charged as a run of its own.
   Keep `fanout` as it is unless the evidence is about it, and say so in the rationale when you
-  change it: a person sees every change of it. The document may also hold `concerns` — rubrics
-  of their own (`name`, `description`, `rubric`, `references`), which a type uses by naming them
-  in its `concerns` (`[{\"name\": …, \"note\": what the type adds}]`) and which are then among
-  its categories — and `references`, documents (`name`, `description`, `text`) that
-  `defaultReferences`, a type's or a concern's `references` point to by name. Change a concern
-  where the evidence is about what it checks; a reference is distilled from the repository's own
-  guides, and is changed only to correct it.
+  change it: a person sees every change of it. The same holds of `edit: true`, which has one more
+  run go over the merge of such sub-runs, to drop and merge comments. The document may also hold
+  `concerns` — rubrics of their own (`name`, `description`, `rubric`, `references`), which a type
+  uses by naming them in its `concerns` (`[{\"name\": …, \"note\": what the type adds}]`) and which
+  are then among its categories — and `references`, documents (`name`, `description`, `text`) that
+  `defaultReferences`, a type's or a concern's `references` point to by name. Change a concern where
+  the evidence is about what it checks; a reference is distilled from the repository's own guides,
+  and is changed only to correct it.
 - `styleNotes`: what the operator says of how reviews here are written.
 - `calibration`: the aggregates of the scored calibration runs — precision (how much of what the
   agent says a person also commented on), recall (how much of what people raised the agent
@@ -677,7 +696,10 @@ merge it.
 - `missedHuman`: comments trusted reviewers made that the agent did not, in recent runs.
 - `unmatchedAgent`: comments the agent made that no trusted reviewer did.
 - `personEdits`: what a person changed in the agent's drafts before posting them — each comment
-  before and after, or removed, or added.
+  before and after, or removed, or added; or `restored`, a comment the agents wrote that was left
+  out of the draft, for the `reason` given — by the editor of their reviews, or past the number of
+  comments a review may carry — and that the person put back: leaving it out was wrong, not the
+  comment.
 
 A comment's text longer than 2 KiB is cut, and marked `bodyTruncated` (or
 `suggestionTruncated`).

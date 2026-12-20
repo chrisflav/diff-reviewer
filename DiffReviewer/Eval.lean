@@ -2,6 +2,7 @@ import Lean.Data.Json
 import DiffReviewer.Calibration
 import DiffReviewer.EvalFilter
 import DiffReviewer.EvalJudge
+import DiffReviewer.Fanout
 
 open Lean (Json)
 
@@ -246,7 +247,7 @@ allowed, {cap} (--max-eval-jobs-per-day)"
 
 /-- How many runs a review of `repo` costs under `doc`: the sub-runs it fans out to, or one. -/
 def fanoutWeight (repo : Repo) (doc : Option Rubric) : Nat :=
-  match doc.bind (·.fanoutPlan repo.prType) with
+  match doc.bind repo.fanoutPlan with
   | some plan => if plan.size ≤ repo.maxFanout then plan.size else 1
   | none => 1
 
@@ -1213,6 +1214,8 @@ structure Result where
   judgement : Option EvalJudge.Judgement
   agent     : Option Review
   leaks     : List Json
+  /-- What the editor of the review's fan-out did (`editedCounts`). -/
+  edited    : Json := .null
   /-- Judged with no diff to check against: whether it leaked is not known. -/
   leakUnknown : Bool
 
@@ -1225,6 +1228,13 @@ def Result.doubtful (r : Result) : Bool := r.suspect || r.leakUnknown
 def Result.aggregate (r : Result) : Option EvalJudge.Aggregate :=
   r.judgement.map fun j => j.aggregate ((r.agent.map (·.comments.length)).getD 0)
     ((r.item.map (·.substantiveIds)).getD [])
+
+/-- What the editor of review job `job`'s fan-out did to its merged review, counted: how many of its
+    comments it `kept`, `dropped` and `merged` into others, how many the platform `cut`, and why it
+    failed (`error`), when it did and the review scored is the merge unedited. `null` for a review
+    with no editor, with nothing to edit, and until it is done. -/
+def editedCounts (job : Job) : IO Json := do
+  return Fanout.editedJson (← Fanout.current job.id) Edit.State.countsJson
 
 /-- The results of `run`, in the version's order. -/
 def resultsOfRun (run : Run) : IO (Array Result) := do
@@ -1240,6 +1250,9 @@ def resultsOfRun (run : Run) : IO (Array Result) := do
     let agent ← match review with
       | some j => agentReview j
       | none => pure none
+    let edited ← match review with
+      | some j => editedCounts j
+      | none => pure .null
     let judgement := row.judgement.bind fun s =>
       (Json.parse s).toOption.map EvalJudge.Judgement.ofStored
     let leakJ := row.leak.bind (Json.parse · |>.toOption)
@@ -1247,7 +1260,7 @@ def resultsOfRun (run : Run) : IO (Array Result) := do
       | some (.arr xs) => xs.toList
       | _ => []
     let leakUnknown := leakJ == some (Json.str "unknown")
-    out := out.push { row, review, judge, judgement, agent, leaks, leakUnknown
+    out := out.push { row, review, judge, judgement, agent, leaks, leakUnknown, edited
                     , item := version.bind fun v => v.items.find? (·.sampleId == sid) }
   return out
 
@@ -1281,6 +1294,7 @@ def Result.toJson (r : Result) (detail : Bool) : Json :=
      ("judgedAt", optStr r.row.judged_at), ("suspect", r.suspect),
      ("leakUnknown", r.leakUnknown),
      ("leaks", .arr r.leaks.toArray),
+     ("edited", r.edited),
      ("aggregate", (r.aggregate.map (·.toJson)).getD .null)]
   if !detail then .mkObj base else
   let verdictOf (id : Nat) := r.judgement.bind fun j => j.human.find? (·.id == id)

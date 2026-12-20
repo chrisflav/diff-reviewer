@@ -1078,6 +1078,27 @@ ol.overview .excerpt {
   color: var(--mute);
 }
 
+/* What the editor of a fan-out left out, read whole. */
+
+ol.overview .left-out {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+ol.overview .left-out p {
+  margin: 4px 0;
+}
+
+ol.overview .left-out .body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+ol.overview .left-out pre {
+  margin: 4px 0;
+  overflow-x: auto;
+}
+
 ol.overview button.where {
   color: var(--accent);
   overflow-wrap: anywhere;

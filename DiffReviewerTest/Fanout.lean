@@ -99,7 +99,8 @@ def theFanoutIsPlanned : Test := do
     ++ checkEq (str? (diffJson doc { doc with prTypes := doc.prTypes.map fun t =>
         { t with fanout := false } }) ["typesChanged"])
       (some "[{\"categoriesAdded\":[],\"categoriesChanged\":[],\"categoriesRemoved\":[],\
-\"concerns\":null,\"description\":null,\"fanout\":{\"after\":false,\"before\":true},\
+\"concerns\":null,\"description\":null,\"edit\":null,\
+\"fanout\":{\"after\":false,\"before\":true},\
 \"name\":\"feature\",\"references\":null,\"rubric\":null}]")
       "a type whose fanout alone changed is changed"
     ++ checkEq (Fanout.keysOf ["Correctness", "naming!", "default", "42", "naming?", ""])
@@ -146,12 +147,11 @@ def theMergeRules : Test := do
     ++ checkEq m.body "General.\n\n**correctness.** Wrong." "the summaries, by category"
     ++ check (assigned.validate matches .ok ()) "the merge is a valid review"
     ++ checkEq failed.decision .comment "an approval with a sub-run missing is a comment"
-    ++ check (has failed.body "_Not reviewed: the naming review did not finish._")
+    ++ check (has failed.body "Part of this change (naming) was not covered by this review.")
       "the summary names what was not reviewed"
     ++ checkEq (capped.comments.map (·.body)) ["one", "two", "four"]
       "the cap drops no severity, then the last nit"
-    ++ check (has capped.body "2 comment(s) were dropped" &&
-        has capped.body "no severity: 1, nit: 1") "and says so"
+    ++ checkEq capped.body "Many." "which the author is not told: they could not see them"
     ++ check (Fanout.nearIdentical "Rename this, please." "rename this please")
       "near-identical bodies"
     ++ check (!Fanout.nearIdentical "Rename this." "Delete this.") "different bodies"
@@ -418,7 +418,7 @@ def aSubRunFails : Test := withTempDb do
       s!"{id}.correctness.2"] "run again under a new external id"
     ++ checkEq job.statusRaw "draft" "merged without the failed sub-run"
     ++ checkEq (review.map (·.decision)) (some .comment) "as a comment, not an approval"
-    ++ check ((review.map (has ·.body "the correctness review did not finish")).getD false)
+    ++ check ((review.map (has ·.body "change (correctness) was not covered")).getD false)
       "the summary says what was not reviewed"
     ++ checkEq failed.statusRaw "failed" "a job all of whose sub-runs failed"
     ++ check (failed.error.any (has · "every sub-run failed")) "and why"

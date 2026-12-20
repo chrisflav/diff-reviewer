@@ -5,6 +5,7 @@ def main : IO UInt32 := do
     DiffReviewerTest.Workers.all ++ DiffReviewerTest.Safety.all ++ DiffReviewerTest.Rubrics.all ++
     DiffReviewerTest.Calibration.all ++ DiffReviewerTest.Style.all ++
     DiffReviewerTest.Validity.all ++ DiffReviewerTest.Fanout.all ++
+    DiffReviewerTest.Editor.all ++
     DiffReviewerTest.Incremental.all ++ DiffReviewerTest.GitRubrics.all ++
     DiffReviewerTest.Oidc.all ++ DiffReviewerTest.Inbox.all ++ DiffReviewerTest.Interdiff.all ++
     DiffReviewerTest.Runs.all ++ DiffReviewerTest.PostActions.all ++

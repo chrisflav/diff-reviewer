@@ -221,6 +221,12 @@ structure Repo where
 
 def Repo.slug (r : Repo) : String := s!"{r.owner}/{r.name}"
 
+/-- How a review of the repository under `doc` is fanned out (`Rubric.fanoutPlan`), for the type it
+    fixes. Without an editor in `direct` mode, whatever the rubric says: its reviews are posted as
+    they are drafted, so nobody would read what an editor dropped before they are out. -/
+def Repo.fanoutPlan (r : Repo) (doc : Rubric) : Option FanoutPlan :=
+  (doc.fanoutPlan r.prType).map fun p => { p with edit := p.edit && r.mode != .direct }
+
 def Repo.toJson (r : Repo) : Json :=
   .mkObj [("owner", r.owner), ("name", r.name), ("mode", r.mode.toString),
           ("autoReview", r.autoReview),

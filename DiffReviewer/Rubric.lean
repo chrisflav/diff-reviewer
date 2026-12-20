@@ -66,6 +66,9 @@ structure PrType where
   categories  : List Category := []
   /-- Whether a review of this type is run as one sub-run per category, plus the default. -/
   fanout      : Bool := false
+  /-- Whether the merge of a review of this type that fans out is gone over by an editor
+      (`DiffReviewer.Edit`). -/
+  edit        : Bool := false
   /-- The concerns of the document it uses, in order: categories with a rubric of their own. -/
   concerns    : List ConcernUse := []
   /-- The references its rubric points to. -/
@@ -101,6 +104,8 @@ structure Rubric where
   /-- Whether every review of the repository is run as sub-runs, one per category of its type
       plus the default. -/
   fanout        : Bool := false
+  /-- Whether the merge of every review that fans out is gone over by an editor. -/
+  edit          : Bool := false
   /-- The concerns the types may use, in the order they are listed in. -/
   concerns      : List Concern := []
   /-- The references, by name. -/
@@ -110,12 +115,17 @@ structure Rubric where
   extra         : List (String × Json) := []
   deriving Repr, BEq
 
--- The unknown fields first, so that a known field is never shadowed by one of them. `fanout` is
--- written only when it is on, so that a document that never asked for it reads back as it was.
+-- The unknown fields first, so that a known field is never shadowed by one of them. `fanout` and
+-- `edit` are written only when they are on, so that a document that never asked for either reads
+-- back as it was.
 
 /-- `[("fanout", true)]` when `on`, and nothing otherwise. -/
 private def fanoutField (on : Bool) : List (String × Json) :=
   if on then [("fanout", true)] else []
+
+/-- `[("edit", true)]` when `on`, and nothing otherwise. -/
+private def editField (on : Bool) : List (String × Json) :=
+  if on then [("edit", true)] else []
 
 def Category.toJson (c : Category) : Json :=
   let known : List (String × Json) := [("name", c.name), ("description", c.description)]
@@ -146,13 +156,13 @@ def PrType.toJson (t : PrType) : Json :=
   let known : List (String × Json) :=
     [("name", t.name), ("description", t.description), ("rubric", t.rubric),
      ("categories", .arr (t.categories.map Category.toJson).toArray)]
-  .mkObj (t.extra ++ known ++ fanoutField t.fanout ++
+  .mkObj (t.extra ++ known ++ fanoutField t.fanout ++ editField t.edit ++
     listField "concerns" (t.concerns.map ConcernUse.toJson) ++ namesField "references" t.references)
 
 def Rubric.toJson (r : Rubric) : Json :=
   let known : List (String × Json) :=
     [("defaultRubric", r.defaultRubric), ("prTypes", .arr (r.prTypes.map PrType.toJson).toArray)]
-  .mkObj (r.extra ++ known ++ fanoutField r.fanout ++
+  .mkObj (r.extra ++ known ++ fanoutField r.fanout ++ editField r.edit ++
     listField "concerns" (r.concerns.map Concern.toJson) ++
     listField "references" (r.references.map Reference.toJson) ++
     namesField "defaultReferences" r.defaultReferences)
@@ -223,9 +233,10 @@ def PrType.ofJson (j : Json) (what : String) : Except String PrType := do
     ConcernUse.ofJson u s!"{what}, concern {i + 1}"
   return { name, description := ← strField j "description" what
          , rubric := ← strField j "rubric" what, categories, fanout := ← boolField j "fanout" what
+         , edit := ← boolField j "edit" what
          , concerns, references := ← namesFieldOf j "references" what
          , extra := unknownFields j ["name", "description", "rubric", "categories", "fanout",
-                                     "concerns", "references"] }
+                                     "edit", "concerns", "references"] }
 
 /-- The document in `j`. `ignore` names fields that are not the document's — the `version` a write
     carries beside it — and are neither read nor kept. -/
@@ -238,9 +249,10 @@ def Rubric.ofJson (j : Json) (ignore : List String := []) : Except String Rubric
   let references ← (← arrField j "references" "the document").zipIdx.mapM fun (r, i) =>
     Reference.ofJson r s!"reference {i + 1}"
   return { defaultRubric := ← strField j "defaultRubric" "the document", prTypes
-         , fanout := ← boolField j "fanout" "the document", concerns, references
+         , fanout := ← boolField j "fanout" "the document"
+         , edit := ← boolField j "edit" "the document", concerns, references
          , defaultReferences := ← namesFieldOf j "defaultReferences" "the document"
-         , extra := unknownFields j (["defaultRubric", "prTypes", "fanout", "concerns",
+         , extra := unknownFields j (["defaultRubric", "prTypes", "fanout", "edit", "concerns",
                                       "references", "defaultReferences"] ++ ignore) }
 
 /-- `j` without the fields `ks`, and those fields: what is not an object has none. -/
@@ -462,22 +474,27 @@ def Rubric.referencesFor (r : Rubric) (prType : Option String) (concerns : List 
   let named := r.defaultReferences ++ typeRefs ++ concerns.flatMap (·.references)
   r.references.filter fun x => named.contains x.name
 
-/-- What a fan-out review is run as: the type its sub-runs are of, and the categories, one sub-run
-    each beside the default's. -/
+/-- What a fan-out review is run as: the type its sub-runs are of, the categories, one sub-run
+    each beside the default's, and whether an editor goes over their merge. -/
 structure FanoutPlan where
   prType     : Option String
   categories : List Category
+  edit       : Bool := false
   deriving Repr, BEq
 
-/-- How many sub-runs the plan makes: one per category, and the default. -/
-def FanoutPlan.size (p : FanoutPlan) : Nat := p.categories.length + 1
+/-- How many of the plan's sub-runs review: one per category, and the default. -/
+def FanoutPlan.reviews (p : FanoutPlan) : Nat := p.categories.length + 1
+
+/-- How many sub-runs the plan makes, each charged as one: those that review, and the editor. -/
+def FanoutPlan.size (p : FanoutPlan) : Nat := p.reviews + if p.edit then 1 else 0
 
 /-- How a review under `r` is fanned out, or `none` when it is one run. `fixed` is the type the
     repository fixes for its reviews (`Repo.prType`): the agent picks a type only while it
     reviews, and a fan-out has to know it before anything is queued. It fans out when the fixed
     type asks for it, or when the document does (`fanout` beside the default rubric); its
     categories are the fixed type's, its concerns included, or — with no type fixed, or one the
-    document no longer names — every category of the document, as a review of no type may use. -/
+    document no longer names — every category of the document, as a review of no type may use. It
+    is edited when either asks for that (`edit`), which by itself fans nothing out. -/
 def Rubric.fanoutPlan (r : Rubric) (fixed : Option String) : Option FanoutPlan :=
   let t := fixed.bind r.findType?
   if !(r.fanout || t.any (·.fanout)) then none
@@ -485,7 +502,7 @@ def Rubric.fanoutPlan (r : Rubric) (fixed : Option String) : Option FanoutPlan :
     let categories := match t with
       | some t => r.allCategories t
       | none => r.everyCategory
-    some { prType := t.map (·.name), categories }
+    some { prType := t.map (·.name), categories, edit := r.edit || t.any (·.edit) }
 
 /-- Why `prType` is not a type a submission under `r` may name, if it is not: one of the
     document's types, or `null` when it names none. -/
@@ -532,17 +549,22 @@ private def concernSection (i : Nat) (c : Concern) (notes : List (String × Stri
 /-- The concerns a review of type `prType` is given, as the markdown its instructions end with: an
     ordered checklist, one section per concern, each with its rubric and what the type adds to it.
     For a review of no type, every concern a type uses, each with the types it is for and what
-    each adds. Empty when there are none. -/
-def Rubric.concernsMarkdown (r : Rubric) (prType : Option String) : String :=
+    each adds. Empty when there are none. With `editing`, for the editor of reviews that were made
+    by them, which is told to judge by them rather than to go through them. -/
+def Rubric.concernsMarkdown (r : Rubric) (prType : Option String) (editing := false) : String :=
   let cs := r.concernsFor prType
   if cs.isEmpty then "" else
   let t := prType.bind r.findType?
-  let intro := match t with
+  let intro := if editing then s!"The agents reviewed by {cs.length} concerns: categories with a \
+rubric of their own, below." else match t with
     | some t => s!"The type of this review, `{t.name}`, has {cs.length} concerns: categories with \
 a rubric of their own, below, in the order to go through them."
     | none => "A pull request type may list `concerns` beside its own `categories`: categories \
 with a rubric of their own, below. The type you pick has those its `concerns` name, in that order."
-  let how := "Go through them one at a time, in order. For each, read its rubric, work through \
+  let how := if editing then "Hold each comment against the concern it is filed under: what a \
+check there asks for is a convention of this repository, not taste, however small the point. A \
+comment that a check does not support, or speaks against, may be wrong."
+    else "Go through them one at a time, in order. For each, read its rubric, work through \
 its checks in order against the whole change, and file what you find under its name before you go \
 on to the next; skip a check that does not apply. A point that belongs to two concerns is made \
 once, under the first. When you have been through all of them, read your comments together \
@@ -617,13 +639,13 @@ private def namesChange (before after : List String) : Json :=
   listChange (before.map Json.str) (after.map Json.str)
 
 /-- What `after` changes of `before`: the default rubric's text, the references it points to and
-    the document's `fanout`; the pull request types added, removed and changed — a type by its
-    name, changed in its description, its rubric, its `fanout`, its categories (added, removed, or
-    with another description), the concerns it uses (with what it adds to each) or its references;
-    the concerns and the references added, removed and changed — and the style notes, when `notes`
-    has both: what a rubric proposal and a compare of two commits of the rubrics repository show.
-    Fan-out is shown on its own: turning it on multiplies the runs a review is charged for, and
-    turning it off drops what a person set, so neither may pass unseen. -/
+    the document's `fanout` and `edit`; the pull request types added, removed and changed — a type
+    by its name, changed in its description, its rubric, its `fanout`, its `edit`, its categories
+    (added, removed, or with another description), the concerns it uses (with what it adds to each)
+    or its references; the concerns and the references added, removed and changed — and the style
+    notes, when `notes` has both: what a rubric proposal and a compare of two commits of the rubrics
+    repository show. Fan-out is shown on its own: turning it on multiplies the runs a review is
+    charged for, and turning it off drops what a person set, so neither may pass unseen. -/
 def diffJson (before after : Rubric) (notes : Option (String × String) := none) : Json :=
   let typeChange (b a : PrType) : Option Json :=
     let added := a.categories.filter fun c => !b.categories.any (·.name == c.name)
@@ -634,11 +656,13 @@ def diffJson (before after : Rubric) (notes : Option (String × String) := none)
       else some (Json.mkObj [("name", c.name), ("before", old.description),
                              ("after", c.description)])
     if b.description == a.description && b.rubric == a.rubric && b.fanout == a.fanout &&
+        b.edit == a.edit &&
         added.isEmpty && removed.isEmpty && changed.isEmpty && b.concerns == a.concerns &&
         b.references == a.references then none
     else some (.mkObj [("name", a.name), ("description", change b.description a.description),
                        ("rubric", change b.rubric a.rubric),
                        ("fanout", flagChange b.fanout a.fanout),
+                       ("edit", flagChange b.edit a.edit),
                        ("categoriesAdded", .arr (added.map Category.toJson).toArray),
                        ("categoriesRemoved", namesJson (·.name) removed),
                        ("categoriesChanged", .arr changed.toArray),
@@ -664,6 +688,7 @@ def diffJson (before after : Rubric) (notes : Option (String × String) := none)
   .mkObj [("defaultRubric", change before.defaultRubric after.defaultRubric),
           ("defaultReferences", namesChange before.defaultReferences after.defaultReferences),
           ("fanout", flagChange before.fanout after.fanout),
+          ("edit", flagChange before.edit after.edit),
           ("typesAdded", .arr (added.map PrType.toJson).toArray),
           ("typesRemoved", namesJson (·.name) removed),
           ("typesChanged", .arr changed.toArray),

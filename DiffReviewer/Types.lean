@@ -204,6 +204,40 @@ def validCommentId (s : String) : Bool :=
     many. -/
 def maxInlineComments : Nat := 200
 
+/-- How severe a comment is, for keeping the more severe of two and dropping the least severe
+    first: no severity is below `nit`. -/
+def severityRank : Option Severity → Nat
+  | none => 0
+  | some .nit => 1
+  | some .minor => 2
+  | some .major => 3
+  | some .blocker => 4
+
+/-- `cs` cut to `cap`: the least severe dropped first, and of those the last first. Answers what is
+    kept and what was dropped, each in order. -/
+def splitAtCap (cs : List InlineComment) (cap : Nat) :
+    List InlineComment × List InlineComment :=
+  if cs.length ≤ cap then (cs, []) else
+  let order := cs.zipIdx.toArray.qsort fun (a, i) (b, j) =>
+    severityRank a.severity < severityRank b.severity ||
+      (severityRank a.severity == severityRank b.severity && i > j)
+  let gone := ((order.extract 0 (cs.length - cap)).map (·.2)).toList
+  let pick (dropped : Bool) : List InlineComment :=
+    (cs.zipIdx.filter fun (p : InlineComment × Nat) => gone.contains p.2 == dropped).map (·.1)
+  (pick false, pick true)
+
+/-- How many of `cs` have each severity, the least severe first. -/
+def bySeverity (cs : List InlineComment) : List (Option Severity × Nat) :=
+  ([none] ++ Severity.all.map some).filterMap fun (sev : Option Severity) =>
+    let n := (cs.filter fun (c : InlineComment) => c.severity == sev).length
+    if n == 0 then none else some (sev, n)
+
+/-- `splitAtCap`, answering of what was dropped how many of each severity. -/
+def capComments (cs : List InlineComment) (cap : Nat) :
+    List InlineComment × List (Option Severity × Nat) :=
+  let (kept, dropped) := splitAtCap cs cap
+  (kept, bySeverity dropped)
+
 /-- Why `r` could not be posted as a GitHub review, or `ok`: a comment or a request for changes
     says something, in its summary or in an inline comment (GitHub refuses either with neither),
     and every comment names a file and a line range starting at 1 with its end at or after its

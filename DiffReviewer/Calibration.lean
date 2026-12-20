@@ -1145,7 +1145,7 @@ private def capError (slug : String) (made more cap : Nat) : RunError :=
 /-- How many charges a calibration job of `repo` will cost under `doc`, the rubric its run is
     pinned to: the sub-runs it fans out to (`Rubric.fanoutPlan`), or one. -/
 private def fanoutWeight (repo : Repo) (doc : Option Rubric) : Nat :=
-  match doc.bind (·.fanoutPlan repo.prType) with
+  match doc.bind repo.fanoutPlan with
   | some plan => if plan.size ≤ repo.maxFanout then plan.size else 1
   | none => 1
 

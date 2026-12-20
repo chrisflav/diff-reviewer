@@ -730,6 +730,68 @@ def anEvalSubRunIsToldNoNumber : Test := withTempDb do
       "its instructions say not to look"
     ++ checkStatus whole 409 "the job itself is run by its sub-runs"
 
+/-- An eval review that is edited: its run reserves the editor with the sub-runs, the editor is told
+    no more than they are of which pull request it is, and nothing of the person's review; the
+    edited draft is what is judged, and the run says what the editor left out of it. -/
+def anEvalReviewIsEdited : Test := withTempDb do
+  let (_, orch, svc, _, sid) ← setup
+  let svc ← DiffReviewerTest.FakeGit.withGit svc
+  let st ← State.new cfg svc
+  let _ ← DiffReviewerTest.FakeGit.commitRubric "acme" "widgets"
+    "{\"fanout\": true, \"edit\": true, \"prTypes\": [{\"name\": \"feature\", \"categories\": [\
+{\"name\": \"naming\"}]}]}"
+  let reviewId ← hiddenRun st svc sid
+  let estimate ← route st (req .get s!"{evalPath}/estimate")
+  let charged ← Eval.chargesSince "acme" "widgets"
+  let a (key : String) (r : Req) := route st (named r s!"{reviewId}.{key}")
+  let comment (line : Nat) (body : String) := s!"\{\"file\": \"A.lean\", \"start_line\": {line}, \
+\"end_line\": {line}, \"body\": \"{body}\", \"category\": \"naming\", \"severity\": \"nit\"}"
+  for (key, comments) in [("default", []), ("naming", [comment 4 "Call it foo.",
+      comment 5 "Hm.", comment 6 "Or so."])] do
+    let _ ← a key (agentReq .get "" (pr := 0))
+    let _ ← a key (agentReq .post "/review" (submission jobHead s!"\{\"decision\": \"comment\", \
+\"body\": \"x\", \"comments\": [{", ".intercalate comments}]}") (pr := 0))
+  let some q := (← orch.queued.get).back? | return #["nothing was queued"]
+  let early ← Eval.judgeStep 100 (fun _ => pure ())
+  let shown ← a "editor" (agentReq .get "" (pr := 0))
+  let shownText := String.fromUTF8! shown.body
+  let sj := bodyJson shown
+  let ids := (arr (sj.getObjValD "merged") "comments").filterMap (str · ["id"])
+  let (c4, c6, c8) := (ids[0]?.getD "", ids[1]?.getD "", ids[2]?.getD "")
+  let entries := [s!"\{\"id\": \"{c4}\", \"action\": \"keep\"}",
+    s!"\{\"id\": \"{c6}\", \"action\": \"drop\", \"reason\": \"It says nothing.\"}",
+    s!"\{\"id\": \"{c8}\", \"action\": \"merge\", \"into\": \"{c4}\", \"reason\": \"The same.\"}"]
+  let submitted ← a "editor" (agentReq .post "/review" s!"\{\"headSha\": \"{jobHead}\", \
+\"edit\": \{\"summary\": \"One name.\", \"decision\": \"comment\", \
+\"comments\": [{", ".intercalate entries}]}}" (pr := 0))
+  let judges ← Eval.judgeStep 100 (fun _ => pure ())
+  let spent ← Eval.chargesSince "acme" "widgets"
+  let runs ← route st (req .get s!"{evalPath}/runs")
+  let runId := ((items runs).head?.bind (str · ["id"])).getD ""
+  let result := resultOf (← route st (req .get s!"{evalPath}/runs/{runId}"))
+  return checkEq (num (bodyJson estimate) ["fanoutWeight"], num (bodyJson estimate) ["agentRuns"])
+      (some 3, some 4) "two sub-runs, the editor and the judge, estimated"
+    ++ checkEq charged 4 "and reserved"
+    ++ checkEq q.externalId s!"{reviewId}.editor" "the editor, queued"
+    ++ checkEq (q.issueNumber, q.kleisNarrow, q.checkout.map (·.isolate))
+      ((← orch.queued.get)[0]?.map (fun d => (d.issueNumber, d.kleisNarrow,
+        d.checkout.map (·.isolate))) |>.getD (none, [], none)) "under the sub-runs' isolation"
+    ++ check (q.issueNumber == some 0 && has q.prompt "Its number is withheld" &&
+        has q.prompt Workers.noLookingRule && !has q.prompt "#13") "told no number, and not to look"
+    ++ checkEq early 0 "no judge before the edit"
+    ++ checkStatus shown 200 "its read"
+    ++ checkEq (num sj ["prNumber"]) (some 0) "of 0"
+    ++ check (has ((str sj ["instructions"]).getD "") Workers.noLookingRule) "not to look"
+    ++ check (!has shownText generality && !has shownText duplicate)
+      "nothing of the person's review"
+    ++ checkStatus submitted 200 "the edit"
+    ++ checkEq judges 1 "then a judge"
+    ++ checkEq spent 4 "on what was reserved"
+    ++ checkEq ((arr result "agent").filterMap (str · ["body"])) ["Call it foo."]
+      "the edited draft is what is judged"
+    ++ checkEq (num result ["edited", "kept"], num result ["edited", "dropped"],
+        num result ["edited", "merged"]) (some 1, some 1, some 1) "and what it lost is counted"
+
 /-- The agent CLI as the image carries it (0.2.0's requests: `<owner/name> <pr>`, the job in
     `X-Diff-Reviewer-Job`), against a real server on loopback: an eval review's agent reads, reads
     the diff of and submits pull request `0`. -/
@@ -794,6 +856,7 @@ def all : List (String × Test) :=
    ("aFanoutUsesItsReservationOnce", aFanoutUsesItsReservationOnce),
    ("anEvalReviewIsToldNoNumber", anEvalReviewIsToldNoNumber),
    ("anEvalSubRunIsToldNoNumber", anEvalSubRunIsToldNoNumber),
+   ("anEvalReviewIsEdited", anEvalReviewIsEdited),
    ("theAgentCliReviewsZero", theAgentCliReviewsZero)]
 
 end DiffReviewerTest.Eval

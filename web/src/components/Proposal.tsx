@@ -238,6 +238,7 @@ export function ProposalDiffView({
         <Change label="Default rubric" change={diff.defaultRubric} />
       )}
       <FlagChangeView label="Fan-out of every review" change={diff.fanout} />
+      <FlagChangeView label="Editor of every fan-out" change={diff.edit} />
       {diff.typesAdded.length > 0 && (
         <section aria-labelledby="types-added-h">
           <h4 id="types-added-h">Types added ({diff.typesAdded.length})</h4>
@@ -268,6 +269,7 @@ export function ProposalDiffView({
               <Change label={`Description of ${t.name}`} change={t.description} />
               <Change label={`Rubric of ${t.name}`} change={t.rubric} />
               <FlagChangeView label={`Fan-out of ${t.name}`} change={t.fanout} />
+              <FlagChangeView label={`Editor of ${t.name}`} change={t.edit} />
               {t.categoriesAdded.length > 0 && (
                 <div className="change">
                   <h5>Categories added</h5>

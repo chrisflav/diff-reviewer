@@ -22,6 +22,7 @@ import DiffReviewer.GitHub
 import DiffReviewer.Git
 import DiffReviewer.Store
 import DiffReviewer.Platform
+import DiffReviewer.Edit
 import DiffReviewer.Fanout
 import DiffReviewer.Discovery
 import DiffReviewer.Notes

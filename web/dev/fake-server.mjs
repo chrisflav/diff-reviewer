@@ -290,6 +290,66 @@ for (const [id, status, prNumber, r] of [
   revisions.set(id, revs);
 }
 
+// The draft is of a fan-out: three sub-runs and the editor, which dropped a major among others.
+{
+  const job = jobs.get("j-draft");
+  const sub = (key, category, comments, status = "submitted") => ({
+    key,
+    category,
+    status,
+    queueEntry: null,
+    attempts: 1,
+    error: null,
+    comments,
+    updatedAt: now(),
+  });
+  job.subRuns = [
+    sub("default", null, 3),
+    sub("correctness", "correctness", 4),
+    sub("style", "style", null, "failed"),
+    sub("editor", null, review.comments.length),
+  ];
+  const comment = (id, line, severity, category, body, more = {}) => ({
+    file: "DiffReviewer/Types.lean",
+    start_line: line,
+    end_line: line,
+    body,
+    id,
+    category,
+    severity,
+    ...more,
+  });
+  job.edited = {
+    dropped: [
+      {
+        action: "drop",
+        reason: "`Decision.ofJson` refuses an unknown string already, two lines below.",
+        subRun: "correctness",
+        comment: comment("ed000001", 10, "major", "correctness", "An unknown decision is accepted."),
+      },
+      {
+        action: "drop",
+        reason: "It names nothing the author could act on.",
+        subRun: "default",
+        comment: comment("ed000002", 44, "nit", "style", "<b>Hmm.</b>"),
+      },
+    ],
+    merged: [
+      {
+        action: "merge",
+        into: "c0ffee01",
+        reason: "The same missing case.",
+        subRun: "default",
+        comment: comment("ed000003", 9, "minor", "correctness", "`dismiss` is not handled here.", {
+          suggestion: '  | "dismiss" => .ok .dismiss',
+        }),
+      },
+    ],
+    cut: [],
+    error: null,
+  };
+}
+
 function labelsOf(prNumber) {
   const all = [
     { name: "t-algebra", color: "d4c5f9", description: "Algebra (groups, rings, fields, …)" },
@@ -1851,10 +1911,12 @@ function proposalDiff(before, after, notes) {
         : [{ name: c.name, before: o.description, after: c.description }];
     });
     const fanout = flagChange(b.fanout, a.fanout);
+    const edit = flagChange(b.edit, a.edit);
     if (
       b.description === a.description &&
       b.rubric === a.rubric &&
       fanout === null &&
+      edit === null &&
       added.length + removed.length + changed.length === 0
     )
       return [];
@@ -1864,6 +1926,7 @@ function proposalDiff(before, after, notes) {
         description: textChange(b.description, a.description),
         rubric: textChange(b.rubric, a.rubric),
         fanout,
+        edit,
         categoriesAdded: added,
         categoriesRemoved: removed.map((c) => c.name),
         categoriesChanged: changed,
@@ -1873,6 +1936,7 @@ function proposalDiff(before, after, notes) {
   return {
     defaultRubric: textChange(before.defaultRubric, after.defaultRubric),
     fanout: flagChange(before.fanout, after.fanout),
+    edit: flagChange(before.edit, after.edit),
     typesAdded: after.prTypes.filter((t) => find(before, t.name) === undefined),
     typesRemoved: before.prTypes
       .filter((t) => find(after, t.name) === undefined)
