@@ -23,7 +23,7 @@ USAGE:
                       [--github-reserve <n>] [--max-proposals-per-day <n>]
                       [--max-eval-jobs-per-day <n>] [--max-picker-jobs-per-day <n>]
                       [--stats-sync-minutes <n>] [--stats-pages-per-pass <n>]
-                      [--orchestra-node <name>]
+                      [--orchestra-node <name>] [--editor-queue-minutes <n>]
       Run the review platform: the HTTP API, the front-end built into <dir>
       (web/dist), and the workers that find pull requests, queue reviews on
       orchestra and follow them, every --interval seconds. Configured by the
@@ -41,6 +41,8 @@ USAGE:
       X-Forwarded-For names the client, for the login rate limit.
       --orchestra-node (or $DIFF_REVIEWER_ORCHESTRA_NODE) is the cluster node
       every review task is queued on; without it, none is named.
+      --editor-queue-minutes 30 is how long the editor of a fan-out may wait
+      to be queued before the unedited merge becomes the draft.
 
   diff-reviewer agent show   <owner/repo> <pr-number> --job <id>
   diff-reviewer agent diff   <owner/repo> <pr-number> [--since <sha>] --job <id>
@@ -243,6 +245,10 @@ private def serveFlags : List String → Except String (Server.Config → Server
     let some n := v.toNat? | .error s!"--stats-pages-per-pass: '{v}' is not a number"
     let f ← serveFlags rest
     return fun c => f { c with limits.statsPagesPerPass := n }
+  | "--editor-queue-minutes" :: v :: rest => do
+    let some n := v.toNat? | .error s!"--editor-queue-minutes: '{v}' is not a number of minutes"
+    let f ← serveFlags rest
+    return fun c => f { c with limits.editorQueueMinutes := n }
   | "--orchestra-node" :: v :: rest => do
     if v.isEmpty then .error "--orchestra-node: the node's name is empty"
     let f ← serveFlags rest

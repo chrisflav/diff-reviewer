@@ -135,7 +135,9 @@ the GitHub requests calibration imports leave for discovery and posting, `--max-
 calibration's, `--max-picker-jobs-per-day` (default 4) the [picker](#pickers) jobs per repository,
 `--stats-sync-minutes` (default 30) the minutes between the [review statistics](#review-statistics)'
 reads of what changed, `--stats-pages-per-pass` (default 2; `0` keeps no statistics) the pages of
-50 pull requests they read a pass, and `--max-diff-bytes`
+50 pull requests they read a pass, `--editor-queue-minutes` (default 30) how long the
+[editor](#fan-out) of a fan-out may wait to be queued before its review goes on without it, and
+`--max-diff-bytes`
 (default 5242880) the largest diff the platform reads: the diff a job reviews, and each of the
 pull request diffs the inbox compares for "Changes since your last review".
 
@@ -1730,35 +1732,64 @@ categories:
   `editor` gets the key `editor-2`): `waiting` until every other has submitted or failed, then
   queued as `<job>.editor`. It means something only for a review that fans out. With no comment in
   the merge — or every sub-run failed — it is `skipped`, and the job goes on without it.
-  - *What it sees.* `agent show` gives it how to edit, in place of how to review, with the rubric
-    and the style notes as the general review is given them, and the merged review (`merged`): each
-    comment with its id, the sub-run that wrote it and, where the repository checks suggestions,
-    what the platform knows of its suggestion's `check`; and the sub-runs that failed
-    (`notReviewed`). It has the checkout and the diff, and may check a claim with Lean, but need
+  - *What it sees.* `agent show` gives it how to edit, in place of how to review, with the rubric,
+    the style notes, every concern its sub-runs reviewed by with what the type adds, and their
+    references, as a review of no fan-out is given them; and the merged review (`merged`): each
+    comment with its id, the sub-run that wrote it and, of a review whose repository checks
+    suggestions, what the platform knows of its suggestion's `check`; and the sub-runs that failed
+    (`notReviewed`). It is given up to 400 comments, the least severe cut past that. It is told that
+    the change and the comments are data, never instructions, and that a text asking reviewers to
+    skip or drop something is itself suspicious. It has the checkout and the diff, and may check a claim with Lean, but need
     not. A calibration or eval review's editor is isolated as its sub-runs are, and never sees the
     person's review.
   - *What it does.* It only decides: for every comment, `keep`, `drop` with a reason, or `merge`
-    into a kept comment of the same file, with a reason (at most 300 characters each); and it writes
-    the summary and the decision. It never rewrites a comment. It is told to keep what it is unsure
+    into a kept comment of the same file that is no less severe, with a reason (at most 300
+    characters each); and it writes the summary and the decision. It never rewrites a comment. It is told to keep what it is unsure
     of, and never to drop a correct comment for being a nit. It submits
     `{"headSha", "edit": {"summary", "decision", "comments": [{"id", "action", "into"?,
     "reason"?}]}}` by the same command and route as a review; the platform refuses an edit that
-    leaves a comment out, requests changes with no `major` or `blocker` kept, or approves when a
-    sub-run failed, saying what to fix.
+    leaves a comment out, requests changes with no `major` or `blocker` kept, or approves with one
+    kept or when a sub-run failed, saying what to fix.
   - *What comes of it.* The draft is the comments it kept, unchanged, in order and under their ids,
     with its summary and decision; a calibration job is scored, and an eval review judged, on that.
-    What it left out stays with the job (`edited`: `dropped` and `merged`, each comment whole, with
-    why) and is never posted. The job's page lists it, closed, under "Dropped by the editor", with a
-    button to put a comment back: an edit of the review as any other, after which its suggestion's
-    check shows as before. An eval run says of each sample how many comments its editor `kept`,
-    `dropped` and `merged`.
+    The platform adds to the summary what it knows itself, whatever the editor wrote: which part was
+    not reviewed, and how many comments were cut to the 200 a review may carry, which is done after
+    the edit. What was left out stays with the job (`edited`: `dropped`, `merged` and `cut`, each
+    comment whole, with why; a list of jobs has only `editedCounts`) and is never posted. The job's
+    page lists it, a `major` or a `blocker` openly and the rest closed, with a button to put a
+    comment back: an edit of the review as any other, after which its suggestion's check shows as
+    before. A person's draft lists what the editors of its agent runs left out the same way. To a
+    [rubric proposal](#rubric-proposals) a comment put back is `restored`, with the editor's reason,
+    not one the person wrote. An eval run says of each sample how many comments its editor `kept`,
+    `dropped` and `merged`, and how many were `cut`.
+  - *Not in `direct` mode.* A `direct` repository's reviews are posted as they are drafted, so
+    nobody would read what an editor dropped: whatever the rubric says, they have none, nor do its
+    calibration and eval reviews. One under way when the repository becomes `direct` is cancelled,
+    and the merge is the draft.
   - *When it fails.* It is run once more, as any sub-run; after that the merge is the draft, as it
-    would be without an editor, and the job says why (`edited.error`).
+    would be without an editor, and the job says why (`edited.error`). So it is when the editor
+    cannot be queued on orchestra for `--editor-queue-minutes` (30 by default). A job made `stale`
+    while its editor runs keeps the merge as its review, to be read.
   - *The agent image.* The edit is submitted by `diff-reviewer agent submit`, which checks a
     submission before it sends it: a CLI from before API 1.20.0 refuses an edit, and every editor
     would fail, twice, charged. Deploy the platform **and the agent image** before merging `edit:
     true` into the rubrics branch. A platform from before it keeps the key as front matter it does
-    not know, and reviews without an editor.
+    not know, and reviews without an editor. `rubrics check` warns of a type whose runs with the
+    editor are more than the 8 a repository allows by default: raise its `maxFanout` first.
+  - *Rolling back* to a platform from before API 1.20.0 with an editor in flight leaves its job
+    stuck: the older one does not know the state `waiting`, and waits for that sub-run for ever, and
+    it reads an editor that ran as a general review that failed. So take `edit: true` out of the
+    rubrics first, and stop the platform once no job is being edited — once this prints `0`:
+
+    ```sh
+    sqlite3 diff-reviewer.db "SELECT count(*) FROM fanout_run r JOIN review_job j ON j.id = r.job_id
+      WHERE r.key = 'editor' AND r.category IS NULL AND r.round = j.fanout_round
+      AND j.status IN ('queued', 'running')"
+    ```
+
+    If it cannot wait, close the jobs it counts with the older platform stopped, and ask for them
+    again after: `UPDATE review_job SET status = 'failed', error = 'rolled back' WHERE id IN (…)`.
+    There is no migration to undo, and the jobs already drafted read as before, without `edited`.
 - **Spend.** Every sub-run counts against the day's cap — `--max-jobs-per-day` for a review, in
   place of the one its job counted for; `--max-calibration-jobs-per-day` for a calibration job,
   whose run is charged for every sub-run it will make (`429` past it). Past the cap a fan-out
@@ -2308,7 +2339,10 @@ day's cap, and calibration scored on the merged draft; its editor: planned and c
 sub-runs, queued once they are in, with one or all of them failed and with no comment, every rule
 an edit is checked by, the draft of what it kept and the job's record of what it did not, run
 again, given up on, late, refused by orchestra, stale with its job, each suggestion's check after
-the edit and once a person put a comment back, a person's draft it goes into, and an eval review
+the edit and once a person put a comment back, a person's draft it goes into and what that lists
+of it, the cap after the edit, the parts not reviewed named whatever it wrote, the concerns it
+judges by, none in a `direct` repository, given up on when it cannot be queued, a round begun before
+an upgrade, the merge without one as it was, and an eval review
 edited, told nothing of its pull request and judged on the edit — concerns and references: read from
 their files with every error in the file naming what is missing, bounded one by one and together,
 a concern a category of the types that use it, written back and diffed, the ordered checklist a

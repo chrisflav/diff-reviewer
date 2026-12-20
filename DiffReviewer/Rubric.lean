@@ -549,17 +549,22 @@ private def concernSection (i : Nat) (c : Concern) (notes : List (String × Stri
 /-- The concerns a review of type `prType` is given, as the markdown its instructions end with: an
     ordered checklist, one section per concern, each with its rubric and what the type adds to it.
     For a review of no type, every concern a type uses, each with the types it is for and what
-    each adds. Empty when there are none. -/
-def Rubric.concernsMarkdown (r : Rubric) (prType : Option String) : String :=
+    each adds. Empty when there are none. With `editing`, for the editor of reviews that were made
+    by them, which is told to judge by them rather than to go through them. -/
+def Rubric.concernsMarkdown (r : Rubric) (prType : Option String) (editing := false) : String :=
   let cs := r.concernsFor prType
   if cs.isEmpty then "" else
   let t := prType.bind r.findType?
-  let intro := match t with
+  let intro := if editing then s!"The agents reviewed by {cs.length} concerns: categories with a \
+rubric of their own, below." else match t with
     | some t => s!"The type of this review, `{t.name}`, has {cs.length} concerns: categories with \
 a rubric of their own, below, in the order to go through them."
     | none => "A pull request type may list `concerns` beside its own `categories`: categories \
 with a rubric of their own, below. The type you pick has those its `concerns` name, in that order."
-  let how := "Go through them one at a time, in order. For each, read its rubric, work through \
+  let how := if editing then "Hold each comment against the concern it is filed under: what a \
+check there asks for is a convention of this repository, not taste, however small the point. A \
+comment that a check does not support, or speaks against, may be wrong."
+    else "Go through them one at a time, in order. For each, read its rubric, work through \
 its checks in order against the whole change, and file what you find under its name before you go \
 on to the next; skip a check that does not apply. A point that belongs to two concerns is made \
 once, under the first. When you have been through all of them, read your comments together \

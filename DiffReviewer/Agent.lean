@@ -78,7 +78,8 @@ def parseSubmission (contents : String) : Except String Json := do
   | .ok _ => throw "\"previousComments\" must be an array of {\"id\", \"addressed\", \"note\"}"
   -- The editor of a fan-out submits an edit in place of a review; the platform, which has the
   -- merged review, checks it against that.
-  if let .ok edit := j.getObjVal? "edit" then
+  let edit := ((j.getObjVal? "edit").toOption).filter (!· matches .null)
+  if let some edit := edit then
     let _ ← (Edit.Submission.ofJson edit).mapError (s!"\"edit\": " ++ ·)
     return j
   let review ← (j.getObjVal? "review" >>= Review.ofJson).mapError

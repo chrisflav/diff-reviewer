@@ -436,9 +436,10 @@ export interface Job {
   subRuns?: SubRun[];
   /**
    * What the editor of the fan-out left out of the review (API 1.20.0); null with no editor, with
-   * nothing to edit, and until it is done. In the same answers as `subRuns`.
+   * nothing to edit, and until it is done. On `GET /jobs/{id}`; a list has `editedCounts`.
    */
   edited?: Edited | null;
+  editedCounts?: EditedCounts | null;
   /** An incremental re-review: the job whose posted review it follows up (API 0.8.0). */
   previousJob?: string | null;
   /** The head that review was of, from which the diff it reviews starts. */
@@ -735,6 +736,8 @@ export interface AgentRun {
   updatedAt: string;
   /** What its agent reported of its build and checks (API 1.12.0). */
   checks?: SuggestionChecks | null;
+  /** On `GET /jobs/{id}`, of a merged run: what its editor left out (API 1.20.0). */
+  edited?: Edited | null;
 }
 
 /**
@@ -1122,7 +1125,8 @@ export interface SubRun {
 
 /** A comment the editor of a fan-out left out of the review, and why (API 1.20.0). */
 export interface EditedComment {
-  action: "drop" | "merge";
+  /** `cut` by the platform, not the editor: past the most comments a review may carry. */
+  action: "drop" | "merge" | "cut";
   reason: string;
   /** Of a merged one, the id of the kept comment it was merged into. */
   into?: string;
@@ -1131,10 +1135,20 @@ export interface EditedComment {
   comment: InlineComment;
 }
 
+/** What the editor of a fan-out did, counted (API 1.20.0). */
+export interface EditedCounts {
+  kept: number;
+  dropped: number;
+  merged: number;
+  cut: number;
+  error: string | null;
+}
+
 /** What the editor of a fan-out did (API 1.20.0). Never posted. */
 export interface Edited {
   dropped: EditedComment[];
   merged: EditedComment[];
+  cut?: EditedComment[];
   /** Why the editor failed, when the review is the merge unedited. */
   error: string | null;
 }
@@ -1722,7 +1736,7 @@ export interface EvalResult {
   leakUnknown: boolean;
   leaks: EvalLeak[];
   /** What the editor of the review's fan-out did, counted (API 1.20.0); null without one. */
-  edited?: { kept: number; dropped: number; merged: number; error: string | null } | null;
+  edited?: EditedCounts | null;
   aggregate: EvalAggregate | null;
   humanBody?: string | null;
   human?: EvalHumanResult[];

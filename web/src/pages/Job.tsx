@@ -1044,6 +1044,21 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           onRestore={actions.add}
         />
       )}
+      {job.reviewError === null &&
+        (job.agentRuns ?? []).map(
+          (r) =>
+            r.edited != null && (
+              <EditedComments
+                key={r.id}
+                run={r.id}
+                edited={r.edited}
+                comments={current.comments}
+                editable={editable}
+                atCap={atCap}
+                onRestore={actions.add}
+              />
+            ),
+        )}
 
       {(editable || edits !== null) && (
         <RawEditor review={current} base={edits?.base ?? saved} modify={modify} />

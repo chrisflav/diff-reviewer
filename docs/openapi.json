@@ -6364,7 +6364,11 @@
                 "type": "null"
               }
             ],
-            "description": "What the editor of the fan-out left out of the review (API 1.20.0); null with no editor, with nothing to edit, and until the editor has submitted or failed. Where `subRuns` is."
+            "description": "What the editor of the fan-out left out of the review (API 1.20.0); null with no editor, with nothing to edit, and until the editor has submitted or failed. In `GET /api/v1/jobs/{id}`; a list of jobs has `editedCounts`."
+          },
+          "editedCounts": {
+            "$ref": "#/components/schemas/EditedCounts",
+            "description": "`edited`, counted: in `GET /api/v1/jobs` (API 1.20.0)."
           },
           "previousJob": {
             "type": [
@@ -6732,7 +6736,7 @@
               },
               "summary": {
                 "type": "string",
-                "description": "The sub-runs' summaries, one after the other."
+                "description": "The sub-runs' summaries, one after the other. What was not reviewed the platform adds to the editor's own."
               },
               "notReviewed": {
                 "type": "array",
@@ -6768,12 +6772,13 @@
                             "noBuild",
                             "unknown"
                           ],
-                          "description": "What the platform knows of its suggestion's check; only on a comment with a suggestion, where the repository checks suggestions."
+                          "description": "What the platform knows of its suggestion's check; only on a comment with a suggestion, of a review whose repository checks suggestions, never of a calibration review."
                         }
                       }
                     }
                   ]
-                }
+                },
+                "maxItems": 400
               }
             }
           },
@@ -7004,7 +7009,7 @@
           },
           "edit": {
             "type": "boolean",
-            "description": "Whether an editor goes over the merge of a review of this type that fans out, before it is the draft (API 1.20.0): one run more, charged and counted against `maxFanout` with the sub-runs. Without `fanout` it does nothing. Written only when true; absent is false."
+            "description": "Whether an editor goes over the merge of a review of this type that fans out, before it is the draft (API 1.20.0): one run more, charged and counted against `maxFanout` with the sub-runs. Without `fanout` it does nothing. Written only when true; absent is false. A `direct` repository's reviews have no editor."
           },
           "concerns": {
             "type": "array",
@@ -7144,7 +7149,7 @@
           },
           "edit": {
             "type": "boolean",
-            "description": "Whether an editor goes over the merge of every review that fans out, before it is the draft (API 1.20.0): one run more, charged and counted against `maxFanout` with the sub-runs. Without `fanout` it does nothing. `rubric.md`'s `edit`."
+            "description": "Whether an editor goes over the merge of every review that fans out, before it is the draft (API 1.20.0): one run more, charged and counted against `maxFanout` with the sub-runs. Without `fanout` it does nothing. `rubric.md`'s `edit`. A `direct` repository's reviews have no editor."
           },
           "styleNotes": {
             "type": "string",
@@ -9242,8 +9247,10 @@
             "type": "string",
             "enum": [
               "drop",
-              "merge"
-            ]
+              "merge",
+              "cut"
+            ],
+            "description": "`cut`: by the platform, not the editor, past the comments an editor is given or a review may carry."
           },
           "reason": {
             "type": "string",
@@ -9270,6 +9277,7 @@
         "required": [
           "dropped",
           "merged",
+          "cut",
           "error"
         ],
         "description": "What the editor of a fan-out left out of the job's review (API 1.20.0). Never posted. A person puts a comment back by writing it, under its id, into the review (`PUT /api/v1/jobs/{id}/review`): its suggestion's check is then shown as before, while its file, lines and text are the same.",
@@ -9286,12 +9294,56 @@
               "$ref": "#/components/schemas/EditedComment"
             }
           },
+          "cut": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EditedComment"
+            },
+            "description": "The least severe comments past the 400 an editor is given, and past the 200 a review may carry once edited."
+          },
           "error": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Why the editor failed, when the review is the merge unedited; both lists are then empty."
+            "description": "Why the editor failed, when the review is the merge unedited; `dropped` and `merged` are then empty."
+          }
+        }
+      },
+      "EditedCounts": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "description": "What the editor of a fan-out did to the merged review, counted (API 1.20.0); null with no editor, with nothing to edit, and until it is done.",
+        "required": [
+          "kept",
+          "dropped",
+          "merged",
+          "cut",
+          "error"
+        ],
+        "properties": {
+          "kept": {
+            "type": "integer",
+            "description": "Neither dropped nor merged, those cut after the edit among them."
+          },
+          "dropped": {
+            "type": "integer"
+          },
+          "merged": {
+            "type": "integer",
+            "description": "Merged into a kept comment."
+          },
+          "cut": {
+            "type": "integer"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the editor failed, when the review is the merge unedited."
           }
         }
       },
@@ -9315,7 +9367,7 @@
               "approve",
               "request_changes"
             ],
-            "description": "`request_changes` needs a kept comment that is a `major` or a `blocker`; not `approve` when a sub-run failed."
+            "description": "`request_changes` needs a kept comment that is a `major` or a `blocker`, and `approve` none; not `approve` when a sub-run failed."
           },
           "comments": {
             "type": "array",
@@ -9340,7 +9392,7 @@
                 },
                 "into": {
                   "type": "string",
-                  "description": "For `merge`, and only for it: the id of a kept comment on the same file."
+                  "description": "For `merge`, and only for it: the id of a kept comment on the same file, no less severe."
                 },
                 "reason": {
                   "type": "string",
@@ -9752,6 +9804,17 @@
               }
             ],
             "description": "In every answer that gives the job whole (`GET /api/v1/jobs/{id}`, and the answers of the routes that change it): what the run's agent reported of its build and suggestion checks, as the run's own `checks` (API 1.12.0), without `suggestions` and `statuses`."
+          },
+          "edited": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Edited"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of a `merged` run, in `GET /api/v1/jobs/{id}`: what the editor of its fan-out left out of what went into this draft (API 1.20.0). A person puts a comment back with `fromRun` `{run}/{id}` and no `id`."
           }
         }
       },
@@ -10671,36 +10734,8 @@
             "description": "Runs of eight or more words of a person's comment's prose (code blocks and quotes left out, on both sides) in an agent comment's, not in the diff."
           },
           "edited": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "description": "What the editor of the review's fan-out did to the merged review, counted (API 1.20.0); null with no editor, with nothing to edit, and until it is done. The review judged is the edited one.",
-            "required": [
-              "kept",
-              "dropped",
-              "merged",
-              "error"
-            ],
-            "properties": {
-              "kept": {
-                "type": "integer"
-              },
-              "dropped": {
-                "type": "integer"
-              },
-              "merged": {
-                "type": "integer",
-                "description": "Merged into a kept comment."
-              },
-              "error": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "Why the editor failed, when the review judged is the merge unedited."
-              }
-            }
+            "$ref": "#/components/schemas/EditedCounts",
+            "description": "What the editor of the review's fan-out did (API 1.20.0). The review judged is the edited one."
           },
           "aggregate": {
             "oneOf": [

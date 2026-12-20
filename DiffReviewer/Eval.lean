@@ -247,7 +247,7 @@ allowed, {cap} (--max-eval-jobs-per-day)"
 
 /-- How many runs a review of `repo` costs under `doc`: the sub-runs it fans out to, or one. -/
 def fanoutWeight (repo : Repo) (doc : Option Rubric) : Nat :=
-  match doc.bind (·.fanoutPlan repo.prType) with
+  match doc.bind repo.fanoutPlan with
   | some plan => if plan.size ≤ repo.maxFanout then plan.size else 1
   | none => 1
 
@@ -1230,18 +1230,11 @@ def Result.aggregate (r : Result) : Option EvalJudge.Aggregate :=
     ((r.item.map (·.substantiveIds)).getD [])
 
 /-- What the editor of review job `job`'s fan-out did to its merged review, counted: how many of its
-    comments it `kept`, `dropped` and `merged` into others, and why it failed (`error`), when it did
-    and the review scored is the merge unedited. `null` for a review with no editor, with nothing to
-    edit, and until it is done. -/
+    comments it `kept`, `dropped` and `merged` into others, how many the platform `cut`, and why it
+    failed (`error`), when it did and the review scored is the merge unedited. `null` for a review
+    with no editor, with nothing to edit, and until it is done. -/
 def editedCounts (job : Job) : IO Json := do
-  let subs ← Fanout.current job.id
-  let some e := subs.find? (·.isEditor) | return .null
-  let some s := e.edit? | return .null
-  unless e.status == "submitted" || e.status == "failed" do return .null
-  let dropped := (s.removed .drop).length
-  let merged := (s.removed .merge).length
-  return .mkObj [("kept", s.merged.comments.length - dropped - merged), ("dropped", dropped),
-    ("merged", merged), ("error", (if e.status == "failed" then optStr e.error else Json.null))]
+  return Fanout.editedJson (← Fanout.current job.id) Edit.State.countsJson
 
 /-- The results of `run`, in the version's order. -/
 def resultsOfRun (run : Run) : IO (Array Result) := do

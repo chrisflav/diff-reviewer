@@ -55,8 +55,9 @@ are merged (`merge`):
     is named as not reviewed.
   * **the decision** is the strictest: a request for changes over a comment over an approval —
     and never an approval when a sub-run failed, since part of the change went unread.
-  * **the cap** of `maxInlineComments` is kept by dropping the least severe comments first (no
-    severity counts as the least), the last of them first, and the summary says how many.
+  * **the cap** (after the edit, when there is an editor) of `maxInlineComments` is kept by dropping
+    the least severe comments first (no severity counts as the least), the last of them first, and
+    the summary says how many.
 
 A job that fails every sub-run fails. Until it is merged the job is `running` (`queued` until a
 sub-run starts), and its sub-runs' states are shown on it (`subRuns`).
@@ -74,6 +75,12 @@ until every one of them is in or failed. Then (`settle`):
   * with none — or every sub-run failed — it is `skipped`, and the job settles without it;
   * an editor that failed past its retry leaves the merge as it was kept: the job's draft, as it
     would be without an editor, and the job says why (`edited`). Nothing of a review is lost to it.
+
+What the platform knows of the merge it adds to the editor's summary itself, and the cap is applied
+to what the editor kept, not to what it is given (`Edit.complete`). An editor that cannot be queued
+is given up on after a while (`Workers.followSubRuns`). A `direct` repository's reviews have no
+editor (`Platform.Repo.fanoutPlan`): they are posted as they are drafted, and nobody would read what
+it dropped.
 
 Each step is one transaction that checks the state it moves from, so a platform that stops
 between two of them takes up where the rows say.
@@ -228,15 +235,6 @@ structure Part where
   category : Option String
   review   : Option Review
 
-/-- How severe a comment is, for keeping the more severe of two and dropping the least severe
-    first: no severity is below `nit`. -/
-def severityRank : Option Severity → Nat
-  | none => 0
-  | some .nit => 1
-  | some .minor => 2
-  | some .major => 3
-  | some .blocker => 4
-
 /-- How strict a decision is: an approval, a comment, a request for changes. -/
 def decisionRank : Decision → Nat
   | .approve => 0
@@ -294,54 +292,47 @@ def uniqueIds (cs : List InlineComment) : List InlineComment := Id.run do
     | none => out := out.push c
   return out.toList
 
-/-- `cs` cut to `cap`: the least severe dropped first, and of those the last first. Answers what
-    was dropped, by severity. -/
-def capComments (cs : List InlineComment) (cap : Nat) :
-    List InlineComment × List (Option Severity × Nat) := Id.run do
-  if cs.length ≤ cap then return (cs, [])
-  let order := cs.zipIdx.toArray.qsort fun (a, i) (b, j) =>
-    severityRank a.severity < severityRank b.severity ||
-      (severityRank a.severity == severityRank b.severity && i > j)
-  let dropped : List (InlineComment × Nat) := (order.extract 0 (cs.length - cap)).toList
-  let gone := dropped.map (·.2)
-  let kept := (cs.zipIdx.filter fun (p : InlineComment × Nat) => !gone.contains p.2).map (·.1)
-  let bySeverity := ([none] ++ Severity.all.map some).filterMap fun (sev : Option Severity) =>
-    let n := (dropped.filter fun (p : InlineComment × Nat) => p.1.severity == sev).length
-    if n == 0 then none else some (sev, n)
-  return (kept, bySeverity)
-
 /-- How a category is named in the merged summary. -/
 private def heading : Option String → String
   | none => "General"
   | some c => c
 
-/-- The merged review of `parts` (see "Merging" above), its ids not yet all assigned: give it to
-    `Review.assignIds`. At least one part must have a review. -/
-def merge (parts : List Part) (cap : Nat := maxInlineComments) : Review :=
+/-- The reviews of `parts` put together (see "Merging" above), every comment of theirs but the
+    duplicates, their ids not yet all assigned: give it to `Review.assignIds`. What the platform
+    says of them itself is not in its summary (`partNotes`), nor is it cut to what a review may
+    carry: `Edit.complete` does both. -/
+def combine (parts : List Part) : Review :=
   let reviews := parts.filterMap (·.review)
-  let failed := parts.filter (·.review.isNone)
   let (comments, _) := dedupe (reviews.flatMap (·.comments))
-  let comments := uniqueIds comments
-  let (comments, dropped) := capComments comments cap
   let strictest := reviews.foldl (fun d r => if decisionRank r.decision > decisionRank d then
     r.decision else d) Decision.approve
-  let decision := if !failed.isEmpty && strictest == .approve then Decision.comment else strictest
+  let decision := if parts.any (·.review.isNone) && strictest == .approve then Decision.comment
+    else strictest
   let sections := parts.filterMap fun p => p.review.bind fun r =>
     let b := r.body.trimAscii.toString
     if b.isEmpty then none
     else if p.category.isNone then some b
     else some s!"**{heading p.category}.** {b}"
-  let notReviewed := failed.map fun p =>
+  { decision, body := "\n\n".intercalate sections, comments := uniqueIds comments }
+
+/-- What the platform says in the summary of the parts nobody reviewed: a line each. -/
+def partNotes (parts : List Part) : List String :=
+  (parts.filter (·.review.isNone)).map fun p =>
     s!"_Not reviewed: the {(heading p.category).toLower} review did not finish._"
-  let droppedNote := if dropped.isEmpty then [] else
-    let total := dropped.foldl (fun n (_, k) => n + k) 0
-    let parts := dropped.map fun (sev, k) => s!"{(sev.map (·.toString)).getD "no severity"}: {k}"
-    [s!"_{total} comment(s) were dropped to stay within {cap} inline comments, the least severe \
-first ({", ".intercalate parts})._"]
-  let body := "\n\n".intercalate (sections ++ notReviewed ++ droppedNote)
-  let body := if body.isEmpty && decision != .approve then
-    "Reviewed category by category; see the inline comments." else body
-  { decision, body, comments }
+
+/-- `combined`, the reviews of a fan-out put together, as the draft of one that is not edited;
+    `earlier`, the comments cut from it already. -/
+def unedited (combined : Review) (notes : List String) (cap : Nat := maxInlineComments)
+    (earlier : List InlineComment := []) : Review :=
+  let (r, _) := Edit.complete combined notes cap earlier
+  if r.body.isEmpty && r.decision != .approve then
+    { r with body := "Reviewed category by category; see the inline comments." }
+  else r
+
+/-- The merged review of `parts` (see "Merging" above), its ids not yet all assigned: give it to
+    `Review.assignIds`. At least one part must have a review. -/
+def merge (parts : List Part) (cap : Nat := maxInlineComments) : Review :=
+  unedited (combine parts) (partNotes parts) cap
 
 /-! ## The store -/
 
@@ -533,6 +524,10 @@ private def originOf (subs : List SubRun) (c : InlineComment) : Option String :=
     | some (.ok r) => r.comments.any ({ · with id := none } == { c with id := none })
     | _ => false).map (·.key)
 
+/-- The draft `s` comes to: the edit, or the merge the editor was given, when it submitted none. -/
+def draftOf (s : Edit.State) : Review :=
+  s.edited?.getD (unedited s.merged s.notes (earlier := s.cut))
+
 /-- Settle fan-out job `jobId`: once every current sub-run that reviews is final, merge their
     partial reviews into its draft — written as the agent's, the first revision of its history,
     which is what a calibration job is scored on, after `finish` (an incremental re-review's
@@ -588,16 +583,20 @@ def settle (jobId : String) (finish : Job → Review → IO Review := fun _ r =>
       if !e.isFinal && e.status != "waiting" then return .waiting
       match e.edit? with
       -- Submitted, or failed: what it made of the merge, or the merge it was given.
-      | some s => pure (s.edited?.getD s.merged)
+      | some s => pure (draftOf s)
       | none =>
-        let merged ← (merge parts).assignIds
+        let combined ← (combine parts).assignIds
+        let notes := partNotes parts
+        let merged := unedited combined notes
         if e.status == "waiting" then
           if merged.comments.isEmpty || (merged.validate matches .error _) then
             unless ← skip e do return .waiting
           else
+            let (given, cut) := splitAtCap combined.comments Edit.maxGiven
             let state : Edit.State :=
-              { merged
-              , origins := merged.comments.filterMap fun c =>
+              { merged := { combined with comments := given }, cut, notes
+              , pendingSince := some (← nowIso)
+              , origins := combined.comments.filterMap fun c =>
                   return (← c.id, ← originOf subs c)
               , notReviewed := (subs.zip parts).filterMap fun (s, p) =>
                   if p.review.isNone then some s.key else none }
@@ -620,12 +619,16 @@ def settle (jobId : String) (finish : Job → Review → IO Review := fun _ r =>
 /-- What the editor of `subs`, a job's current sub-runs, came to (`edited` of the job's answer):
     the comments it dropped and merged, or why it failed; `null` with no editor, with nothing to
     edit, and until it is done. -/
-def editedJson (subs : Array SubRun) : Json :=
+def editedJson (subs : Array SubRun)
+    (shown : Edit.State → Option String → Json := Edit.State.editedJson) : Json :=
   match subs.find? (·.isEditor) with
   | none => .null
   | some e => match e.status, e.edit? with
-    | "submitted", some s => s.editedJson none
-    | "failed", some s => s.editedJson (some (e.error.getD "the editor did not finish"))
+    | "submitted", some s => shown s none
+    | "failed", some s => shown s (some (e.error.getD "the editor did not finish"))
     | _, _ => .null
+
+/-- What the editor of job `jobId`'s current round was given and did, once it was given anything. -/
+def editOf (jobId : String) : IO (Option Edit.State) := return (← current jobId).findSome? (·.edit?)
 
 end DiffReviewer.Fanout

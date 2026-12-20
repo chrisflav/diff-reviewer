@@ -104,6 +104,17 @@ def sizeLines (dir : String) (doc : Rubric) (rs : List RunSize) : List String :=
       some s!"{dir}: {name}: {bytesText (r.rubricBytes + r.referenceBytes)} a run \
 (rubric {bytesText r.rubricBytes}{concerns}{refs}){fan}"
 
+/-- What is worth a warning of `doc`, the rubric of `dir`, though it reads: a type whose editor
+    takes a review past the runs a repository allows unless it says otherwise (`maxFanout`), which
+    then fails. -/
+def warnings (dir : String) (doc : Rubric) : List String :=
+  doc.prTypes.filterMap fun t => do
+    let p ← doc.fanoutPlan (some t.name)
+    guard (p.edit && p.size > defaultMaxFanout)
+    some s!"{dir}: {t.name}: warning: {p.reviews} runs and the editor are {p.size}, more than the \
+{defaultMaxFanout} a repository allows by default: its reviews fail unless its maxFanout is at \
+least {p.size}"
+
 /-- `diff-reviewer rubrics check <dir>`: the errors, one a line, and the exit code. -/
 def check (root : System.FilePath) : IO UInt32 := do
   unless ← root.isDir do
@@ -115,6 +126,7 @@ def check (root : System.FilePath) : IO UInt32 := do
     IO.println s!"{count} rubric director{if count == 1 then "y" else "ies"}, all of them read"
     for (dir, doc, rs) in sizes do
       for line in sizeLines dir doc rs do IO.println line
+      for line in warnings dir doc do IO.eprintln line
     return 0
   IO.eprintln s!"{errors.size} error(s) in {count} rubric director{if count == 1 then "y" else
     "ies"}"

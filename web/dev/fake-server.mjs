@@ -290,6 +290,66 @@ for (const [id, status, prNumber, r] of [
   revisions.set(id, revs);
 }
 
+// The draft is of a fan-out: three sub-runs and the editor, which dropped a major among others.
+{
+  const job = jobs.get("j-draft");
+  const sub = (key, category, comments, status = "submitted") => ({
+    key,
+    category,
+    status,
+    queueEntry: null,
+    attempts: 1,
+    error: null,
+    comments,
+    updatedAt: now(),
+  });
+  job.subRuns = [
+    sub("default", null, 3),
+    sub("correctness", "correctness", 4),
+    sub("style", "style", null, "failed"),
+    sub("editor", null, review.comments.length),
+  ];
+  const comment = (id, line, severity, category, body, more = {}) => ({
+    file: "DiffReviewer/Types.lean",
+    start_line: line,
+    end_line: line,
+    body,
+    id,
+    category,
+    severity,
+    ...more,
+  });
+  job.edited = {
+    dropped: [
+      {
+        action: "drop",
+        reason: "`Decision.ofJson` refuses an unknown string already, two lines below.",
+        subRun: "correctness",
+        comment: comment("ed000001", 10, "major", "correctness", "An unknown decision is accepted."),
+      },
+      {
+        action: "drop",
+        reason: "It names nothing the author could act on.",
+        subRun: "default",
+        comment: comment("ed000002", 44, "nit", "style", "<b>Hmm.</b>"),
+      },
+    ],
+    merged: [
+      {
+        action: "merge",
+        into: "c0ffee01",
+        reason: "The same missing case.",
+        subRun: "default",
+        comment: comment("ed000003", 9, "minor", "correctness", "`dismiss` is not handled here.", {
+          suggestion: '  | "dismiss" => .ok .dismiss',
+        }),
+      },
+    ],
+    cut: [],
+    error: null,
+  };
+}
+
 function labelsOf(prNumber) {
   const all = [
     { name: "t-algebra", color: "d4c5f9", description: "Algebra (groups, rings, fields, …)" },

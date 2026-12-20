@@ -17,6 +17,11 @@ rewrites a comment: those kept are in the draft unchanged, in order, under their
 became of each suggestion's check (`DiffReviewer.Checks`) still holds of it. Those dropped and
 merged stay with the job, each with why, where a person may read them and put one back.
 
+What the platform knows it says itself, whatever the editor wrote (`complete`): which part of the
+change nobody reviewed, and how many comments were cut. The editor is given every comment, up to
+`maxGiven`, and the draft is cut to what a review may carry only after the edit, so that a duplicate
+does not push out a comment of its own.
+
 `State` is what the platform keeps of it, on the editor's sub-run: the review it was given, who
 wrote each comment, and, once it submitted, its `Submission`. `State.check` says why a submission
 is refused, in words its agent can act on.
@@ -104,14 +109,42 @@ def Submission.ofJson (j : Json) : Except String Submission := do
     (Entry.ofJson e).mapError (s!"entry {i + 1} of 'comments': " ++ ·)
   return { summary, decision, entries }
 
+/-- The most comments an editor is given: past it the least severe are cut before it sees them. -/
+def maxGiven : Nat := 400
+
+/-- `r` as it becomes a draft: its comments cut to `cap`, the least severe first, and its summary
+    followed by `notes`, what the platform says itself, and by how many were cut — `earlier`, which
+    were cut before, among them. A line the summary has already, word for word, is not repeated.
+    Answers the comments cut now too. -/
+def complete (r : Review) (notes : List String) (cap : Nat := maxInlineComments)
+    (earlier : List InlineComment := []) : Review × List InlineComment :=
+  let (comments, dropped) := splitAtCap r.comments cap
+  let all := dropped ++ earlier
+  let cutNote := if all.isEmpty then [] else
+    let parts := (bySeverity all).map fun (sev, k) =>
+      s!"{(sev.map (·.toString)).getD "no severity"}: {k}"
+    [s!"_{all.length} comment(s) were dropped to stay within {cap} inline comments, the least \
+severe first ({", ".intercalate parts})._"]
+  let said (line : String) : Bool := (r.body.splitOn line).length > 1
+  let lines := (notes ++ cutNote).filter (!said ·)
+  let body := "\n\n".intercalate ((if r.body.isEmpty then [] else [r.body]) ++ lines)
+  ({ r with comments, body }, dropped)
+
 /-- What the platform keeps of an edit. -/
 structure State where
-  /-- The merge of the sub-runs' reviews the editor is given, every comment with its id. -/
+  /-- The merge of the sub-runs' reviews the editor is given, every comment with its id: without
+      what the platform adds to the summary (`notes`), and not cut to what a review may carry. -/
   merged      : Review
   /-- The key of the sub-run that wrote each comment, by the comment's id. -/
   origins     : List (String × String) := []
   /-- The keys of the sub-runs that failed, whose part of the change nobody reviewed. -/
   notReviewed : List String := []
+  /-- What the platform says in the summary itself: that those parts were not reviewed. -/
+  notes       : List String := []
+  /-- The comments past `maxGiven`, which the editor was not given. -/
+  cut         : List InlineComment := []
+  /-- Since when the editor has waited to be queued, this time. -/
+  pendingSince : Option String := none
   /-- What the editor submitted. -/
   submission  : Option Submission := none
   deriving Repr, BEq
@@ -119,7 +152,10 @@ structure State where
 def State.toJson (s : State) : Json :=
   .mkObj ([("merged", s.merged.toJson),
            ("origins", .mkObj (s.origins.map fun (i, k) => (i, (k : Json)))),
-           ("notReviewed", .arr (s.notReviewed.map Json.str).toArray)] ++
+           ("notReviewed", .arr (s.notReviewed.map Json.str).toArray),
+           ("notes", .arr (s.notes.map Json.str).toArray),
+           ("cut", .arr (s.cut.map InlineComment.toJson).toArray)] ++
+    (s.pendingSince.map fun t => [("pendingSince", (t : Json))]).getD [] ++
     (s.submission.map fun e => [("edit", e.toJson)]).getD [])
 
 def State.ofJsonString (raw : String) : Except String State := do
@@ -128,11 +164,14 @@ def State.ofJsonString (raw : String) : Except String State := do
   let origins := match (j.getObjVal? "origins").toOption.bind (·.getObj?.toOption) with
     | some kvs => kvs.toList.filterMap fun (i, k) => (i, ·) <$> k.getStr?.toOption
     | none => []
-  let notReviewed := ((j.getObjValAs? (Array String) "notReviewed").toOption.getD #[]).toList
+  let strings (k : String) := ((j.getObjValAs? (Array String) k).toOption.getD #[]).toList
+  let cut := (((j.getObjVal? "cut").toOption.bind (·.getArr?.toOption)).getD #[]).toList.filterMap
+    (InlineComment.ofJson · |>.toOption)
   let submission ← match j.getObjVal? "edit" with
     | .ok e => some <$> Submission.ofJson e
     | .error _ => pure none
-  return { merged, origins, notReviewed, submission }
+  return { merged, origins, notReviewed := strings "notReviewed", notes := strings "notes", cut
+         , pendingSince := (j.getObjValAs? String "pendingSince").toOption, submission }
 
 /-- The key of the sub-run that wrote comment `id`. -/
 def State.originOf (s : State) (id : String) : Option String := s.origins.lookup id
@@ -145,11 +184,23 @@ def State.comment? (s : State) (id : String) : Option InlineComment :=
     order, under its summary and decision. -/
 def State.apply (s : State) (e : Submission) : Review :=
   let kept := (e.entries.filter (·.action == .keep)).map (·.id)
-  { decision := e.decision, body := e.summary
+  { decision := e.decision, body := e.summary.trimAscii.toString
   , comments := s.merged.comments.filter fun c => c.id.any kept.contains }
 
-/-- The edited review, once the editor submitted. -/
-def State.edited? (s : State) : Option Review := s.submission.map s.apply
+/-- The draft submission `e` makes, as the platform completes it, and what that cut. -/
+def State.completed (s : State) (e : Submission) : Review × List InlineComment :=
+  complete (s.apply e) s.notes (earlier := s.cut)
+
+/-- The edited draft, once the editor submitted. -/
+def State.edited? (s : State) : Option Review := s.submission.map fun e => (s.completed e).1
+
+/-- The comments the platform cut: those the editor was not given, and those past what a review may
+    carry, of what it kept or — when it submitted nothing — of the merge. -/
+def State.allCut (s : State) : List InlineComment :=
+  let now := match s.submission with
+    | some e => (s.completed e).2
+    | none => (splitAtCap s.merged.comments maxInlineComments).2
+  now ++ s.cut
 
 /-- Whether a comment supports a request for changes: what should, or must, be fixed before the
     pull request is merged. -/
@@ -160,11 +211,16 @@ private def quoted (ids : List String) : String := ", ".intercalate (ids.map (s!
 
 /-- Why submission `e` is refused, or the review it makes: an entry for every comment of the
     merged review, once, and for no other; a reason, of at most `maxReasonChars`, for each one
-    dropped or merged; a comment merged into a kept one of its file; no request for changes that no
-    kept comment supports (`supportsChanges`), and no approval of a change part of which went
-    unreviewed; and a review that says something (`Review.validate`). -/
+    dropped or merged; a comment merged into a kept one of its file, no less severe; no request for
+    changes that no kept comment supports (`supportsChanges`), and no approval over one that does,
+    nor of a change part of which went unreviewed; and a review that says something
+    (`Review.validate`). -/
 def State.check (s : State) (e : Submission) : Except String Review := do
   let ids := s.merged.comments.filterMap (·.id)
+  -- First, so that a submission of any length costs no more than the review it is of.
+  if e.entries.length > ids.length then
+    throw s!"'comments' has {e.entries.length} entries, and the merged review {ids.length} \
+comments; give each exactly one"
   let given := e.entries.map (·.id)
   let unknown := (given.filter (!ids.contains ·)).eraseDups
   unless unknown.isEmpty do
@@ -198,15 +254,23 @@ a comment you keep"
       unless (s.comment? x.id).map (·.file) == (s.comment? into).map (·.file) do
         throw s!"{at_}: 'into' names '{into}', a comment on another file; merge it into one on \
 its own file"
+      let rank (id : String) := severityRank ((s.comment? id).bind (·.severity))
+      if rank x.id > rank into then
+        throw s!"{at_}: it is more severe than '{into}', which it is merged into; keep the more \
+severe of the two, and merge the other into it"
   let review := s.apply e
   if e.decision == .requestChanges && !review.comments.any supportsChanges then
     throw "'decision' is request_changes, but no comment you keep is a major or a blocker; \
 submit comment, or keep the comment that asks for the changes"
+  if e.decision == .approve && review.comments.any supportsChanges then
+    throw "'decision' is approve, but you keep a comment that is a major or a blocker; submit \
+comment or request_changes"
   if e.decision == .approve && !s.notReviewed.isEmpty then
     throw s!"'decision' is approve, but part of the change went unreviewed (the sub-runs \
 {", ".intercalate s.notReviewed} failed); submit comment"
-  if let .error why := review.validate then throw why
-  return review
+  let (draft, _) := s.completed e
+  if let .error why := draft.validate then throw why
+  return draft
 
 /-- The comments of the merged review the editor did not keep, in its order, each with the editor's
     entry for it. -/
@@ -217,6 +281,9 @@ def State.removed (s : State) (action : Action) : List (InlineComment × Entry) 
       let x ← e.entries.find? fun x => c.id == some x.id && x.action == action
       return (c, x)
 
+/-- Every comment the editor did not keep, with its entry for it. -/
+def State.left (s : State) : List (InlineComment × Entry) := s.removed .drop ++ s.removed .merge
+
 /-- A comment the editor did not keep, as the job's answer shows it: the `comment` whole, the
     `subRun` that wrote it, the `action`, its `reason`, and for a merged one `into`. -/
 private def removedJson (s : State) (c : InlineComment) (e : Entry) : Json :=
@@ -224,12 +291,26 @@ private def removedJson (s : State) (c : InlineComment) (e : Entry) : Json :=
            ("subRun", ((s.originOf e.id).map Json.str).getD .null), ("comment", c.toJson)] ++
     (e.into.map fun i => [("into", (i : Json))]).getD [])
 
-/-- `edited` of a job: the comments the editor `dropped` and `merged`, and why it failed
-    (`error`), when the draft is the merge unedited. -/
+/-- Why a comment was cut, as `edited` says it. -/
+private def cutReason : String :=
+  s!"Cut by the platform, not the editor: a review carries at most {maxInlineComments} inline \
+comments, and the least severe go first."
+
+/-- `edited` of a job: the comments the editor `dropped` and `merged`, those the platform `cut`, and
+    why the editor failed (`error`), when the draft is the merge unedited. -/
 def State.editedJson (s : State) (error : Option String) : Json :=
   let list (a : Action) : Json :=
     .arr ((s.removed a).map fun (c, e) => removedJson s c e).toArray
-  .mkObj [("dropped", list .drop), ("merged", list .merge),
+  let cut : Json := .arr (s.allCut.map fun c => .mkObj [("action", "cut"), ("reason", cutReason),
+    ("subRun", ((c.id.bind s.originOf).map Json.str).getD .null), ("comment", c.toJson)]).toArray
+  .mkObj [("dropped", list .drop), ("merged", list .merge), ("cut", cut),
           ("error", (error.map Json.str).getD .null)]
+
+/-- `editedJson`, counted: what a list of jobs says. -/
+def State.countsJson (s : State) (error : Option String) : Json :=
+  let dropped := (s.removed .drop).length
+  let merged := (s.removed .merge).length
+  .mkObj [("kept", s.merged.comments.length - dropped - merged), ("dropped", dropped),
+          ("merged", merged), ("cut", s.allCut.length), ("error", (error.map Json.str).getD .null)]
 
 end DiffReviewer.Edit

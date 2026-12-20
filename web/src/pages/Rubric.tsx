@@ -474,7 +474,8 @@ export function ShownRubric({ v }: { v: RubricView }) {
       <p className="mute small-text">
         Fan-out of every review: <strong>{v.fanout ? "on" : "off"}</strong>
         {v.fanout && " (one sub-run per category of the fixed type, and one by the default rubric)"}
-        {v.edit === true && "; an editor goes over the merge of each"}
+        {v.edit === true &&
+          "; an editor goes over the merge of each, but in a direct repository, which posts its reviews as they are drafted"}
         .
       </p>
       <div className="preview body">

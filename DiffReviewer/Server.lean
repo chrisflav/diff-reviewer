@@ -609,14 +609,17 @@ labelRemoved:<label>" .badRequest
   | .error (.conflict why) => return .error why .conflict
   | .error .notFound => return .error "not found" .notFound
 
-/-- A job as `GET` answers it: with the states of its sub-runs, when it is fanned out (empty when
-    it is not), what the editor dropped and merged of their reviews (`edited`,
-    `Fanout.editedJson`), the agent runs a person started on it (`agentRuns`, newest first, at most
-    `Runs.maxRunsShown`), and — for a job of before rubrics lived in git — the commit its rubric
-    version was exported as (`Rubrics.withLegacySha`). -/
-private def jobJson (job : Job) (subs : Array Fanout.SubRun) (runs : Array Job) : IO Json :=
+/-- A job as `GET` answers it: with the states of its sub-runs, when it is fanned out (empty when it
+    is not), what the editor dropped and merged of their reviews (`edited`, `Fanout.editedJson`) —
+    counted alone in a list (`listed`, `editedCounts`) — the agent runs a person started on it
+    (`agentRuns`, newest first, at most `Runs.maxRunsShown`), and — for a job of before rubrics
+    lived in git — the commit its rubric version was exported as (`Rubrics.withLegacySha`). -/
+private def jobJson (job : Job) (subs : Array Fanout.SubRun) (runs : Array Job)
+    (listed := false) : IO Json :=
+  let edited := if listed then ("editedCounts", Fanout.editedJson subs Edit.State.countsJson)
+    else ("edited", Fanout.editedJson subs)
   Rubrics.withLegacySha job (job.toJson.setObjVal! "subRuns" (.arr (subs.map (·.toJson)))
-    |>.setObjVal! "edited" (Fanout.editedJson subs)
+    |>.setObjVal! edited.1 edited.2
     |>.setObjVal! "agentRuns" (.arr ((runs.extract 0 Runs.maxRunsShown).map Runs.runJson)))
 
 /-- `job` as `GET /api/v1/jobs/{id}` answers it, with whether its run is an eval run
@@ -627,8 +630,11 @@ private def oneJobJson (job : Job) : IO Json := do
   -- What its agent's build and suggestion checks came to, and each agent run's (`Checks`).
   let checkSuggestions := (← Platform.findRepo job.owner job.name).any (·.checkSuggestions)
   let listed := runs.extract 0 Runs.maxRunsShown
-  let shown := (listed.zip (← Checks.runsJson listed checkSuggestions)).map fun (r, c) =>
-    (Runs.runJson r).setObjVal! "checks" c
+  let shown ← (listed.zip (← Checks.runsJson listed checkSuggestions)).mapM fun (r, c) => do
+    -- What the editor of a run left out of what went into this draft.
+    let edited ← if r.status? == some .merged then
+        Fanout.editedJson <$> Fanout.current r.id else pure Json.null
+    return (Runs.runJson r).setObjVal! "checks" c |>.setObjVal! "edited" edited
   let j ← if job.kind? == some .picker then
       pure (j.setObjVal! "picker" (← Discovery.pickerJson job))
     else pure j
@@ -699,6 +705,12 @@ private def updateReply : Except Platform.UpdateError Job → Reply
   | .error (.conflict why) => .error why .conflict
   | .error (.invalid why) => .error why .badRequest
 
+/-- `updateReply`, the job as `GET` answers it (`oneJobJson`): for the writes the job's page makes,
+    which shows what they answer, its checks and what its editor left out among it. -/
+private def wholeReply : Except Platform.UpdateError Job → IO Reply
+  | .ok job => return .json (← oneJobJson job)
+  | .error e => return updateReply (.error e)
+
 /-- The checks every person's write makes on the job it is about: this build understands its
     status, and it is the version the client read. -/
 private def current (job : Job) (version : Nat) : Except Platform.UpdateError JobStatus := do
@@ -766,7 +778,7 @@ left as it is")
     if let .error e := review.checkCategories allowed changed then
       return .error s!"'review': {e}" .badRequest
   let review ← review.assignIds
-  updateReply <$> Platform.updateJob id (revision := Job.revisionBy .person) fun job => do
+  wholeReply <| ← Platform.updateJob id (revision := Job.revisionBy .person) fun job => do
     editable job
     -- A person's edit ends the platform's own attempts to post, and an approval's actions.
     return { job.setReview review with statusRaw := JobStatus.draft.toString, postDirect := false
@@ -848,7 +860,7 @@ failed one is only run again (pending)" .conflict
           | .error (.invalid why) => .error why .badRequest
           | .error (.conflict why) => .error why .conflict
           | .error (.capped why) => .error why .tooManyRequests
-  updateReply <$> Platform.updateJob id fun job => do
+  wholeReply <| ← Platform.updateJob id fun job => do
     let st ← current job version
     if let some why := job.claimBlocks then throw (.conflict why)
     unless st.personCanMove to do
@@ -1676,7 +1688,8 @@ all, not '{k}'" .badRequest
     let subs ← Fanout.currentByJob jobs
     -- Each job's runs, from the list already read: newest first, as it is.
     let runsOf (j : Job) : Array Job := all.filter (·.runFor == some j.id)
-    return .json (items (← jobs.mapM fun j => jobJson j ((subs.lookup j.id).getD #[]) (runsOf j)))
+    return .json (items (← jobs.mapM fun j => jobJson j ((subs.lookup j.id).getD #[]) (runsOf j)
+      (listed := true)))
   | ["jobs"], .post => createJob st r.body
   | ["jobs", id], .get =>
     match ← Platform.findJob id with
@@ -2067,14 +2080,16 @@ private def agentJobJson (job : Job) (rubric : Rubrics.JobRubric)
           ("body", own (Workers.stripHtmlComments (job.prBody.getD ""))),
           ("status", job.statusRaw),
           ("instructions",
-            Workers.instructionsFor doc rubric.styleNotes checkSuggestions run.extra editor),
+            Workers.instructionsFor doc rubric.styleNotes checkSuggestions run.extra editor
+              (verdicts := checkSuggestions && job.isReview)),
           ("prTypes", .arr ((doc.map fun d => d.prTypes.map d.agentTypeJson).getD []).toArray),
           ("references", .arr (run.references.map (referenceJson · !run.onRequest)).toArray),
           ("rubricSha", (rubric.sha.map Json.str).getD .null),
           ("examples", .arr (examples.map (·.toJson)))]
 
 /-- What a run of `job` is given of the rubric beyond the default rubric (`RunRubric`): a sub-run,
-    its concern and the references it and the type point to; a run of a fixed type `fixed`, the
+    its concern and the references it and the type point to; the editor of a fan-out, every concern
+    its sub-runs reviewed by and their references; a run of a fixed type `fixed`, the
     type's concerns and their references; a run of no type, every concern and every reference a
     type points to. `ref` is what its agent names the job by, and `hidden` whether it names the pull
     request by `Workers.hiddenPr`. -/
@@ -2087,7 +2102,11 @@ private def runRubric (st : State) (job : Job) (doc : Option Rubric)
     let onRequest := st.services.referencesOnRequest
     let (concernsMd, prType, concerns) : String × Option String × List Concern :=
       match scope with
-      | some sc => ("", job.prType, (sc.concern.map Prod.fst).toList)
+      | some sc =>
+        -- The editor judges what every concern's sub-run wrote: it is given all their rubrics.
+        if sc.isEditor then (d.concernsMarkdown job.prType (editing := true), job.prType,
+          (d.concernsFor job.prType).map Prod.fst)
+        else ("", job.prType, (sc.concern.map Prod.fst).toList)
       | none => (d.concernsMarkdown fixed, fixed, (d.concernsFor fixed).map Prod.fst)
     let references := d.referencesFor prType concerns
     let refs := if references.isEmpty then "" else
@@ -2125,11 +2144,12 @@ private def withScope (answer : Json) (job : Job) (scope : Workers.Scope) : Json
       ("others", .arr (scope.others.map Json.str).toArray)])
 
 /-- What the editor of job `job` is given to edit (`merged` of its `agent show`): the merge of the
-    sub-runs' reviews, each comment with the `subRun` that wrote it and — where the repository
-    checks suggestions — what the platform knows of its suggestion's `check`
-    (`Checks.ofMerged`); and the sub-runs that failed. -/
+    sub-runs' reviews, each comment with the `subRun` that wrote it and — of a review whose
+    repository checks suggestions, as a calibration review's agents report no check — what the
+    platform knows of its suggestion's `check` (`Checks.ofMerged`); and the sub-runs that failed. -/
 private def mergedJson (job : Job) (state : Edit.State) (checkSuggestions : Bool) : IO Json := do
-  let checks ← if checkSuggestions then Checks.ofMerged job state.merged else pure []
+  let checks ← if checkSuggestions && job.isReview then Checks.ofMerged job state.merged
+    else pure []
   let comments := state.merged.comments.zipIdx.map fun ((c : InlineComment), i) =>
     let j := c.toJson.setObjVal! "subRun"
       (((c.id.bind state.originOf).map Json.str).getD .null)
@@ -2420,9 +2440,11 @@ private def editorSubmit (st : State) (job : Job) (sub : Fanout.SubRun) (attempt
   let some state := sub.edit?
     | return .error "the merged review cannot be read by this build" .conflict
   let edit ← match j.getObjVal? "edit" with
-    | .ok e => pure e
-    | .error _ => return .error "this run edits the merged review: submit {\"headSha\", \
+    | .ok e@(.obj _) => pure e
+    | .ok .null | .error _ =>
+      return .error "this run edits the merged review: submit {\"headSha\", \
 \"edit\"}, as its instructions describe, not a review" .badRequest
+    | .ok _ => return .error "'edit' must be an object" .badRequest
   let edit ← match Edit.Submission.ofJson edit with
     | .ok e => pure e
     | .error e => return .error s!"'edit': {e}" .badRequest
