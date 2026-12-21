@@ -674,18 +674,28 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       .finally(() => setBusy(false));
   };
 
-  const answerNote: AnswerNote = (n, body, widen) =>
-    api
-      .answerNote(job.id, Math.max(job.version, seenVersion.current), n.id, body, widen)
+  const answerNote: AnswerNote = (n, body, widen) => {
+    const version = Math.max(job.version, seenVersion.current);
+    return api
+      .answerNote(job.id, version, n.id, body, widen)
       .then(() => {
         reloadNotes();
         return null;
       })
-      .catch((e: unknown) => {
+      .catch(async (e: unknown) => {
         if (e instanceof UnauthorizedError) onUnauthorized();
         // Said at the form, which keeps the text.
-        return e instanceof Error ? e.message : String(e);
+        const why = e instanceof Error ? e.message : String(e);
+        if (!(e instanceof ApiError) || e.status !== 409) return why;
+        // The job changed elsewhere: the answer is sent against what it is now, not refused again.
+        const now = await api.job(job.id).catch(() => null);
+        if (now === null || now.version <= version) return why;
+        seenVersion.current = Math.max(seenVersion.current, now.version);
+        // With nothing else unsaved the page shows it too; edits stay on the version they are of.
+        if (editsRef.current === null && openForms.current.size <= 1) setJob(now);
+        return "The job has changed since this page read it, and your answer was not sent. Send it again.";
       });
+  };
   answerRef.current = answerNote;
   // Of the notes shown: another job's may have been marked before.
   const newReplies = (notes ?? [])
