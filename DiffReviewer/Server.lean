@@ -617,19 +617,19 @@ labelRemoved:<label>" .badRequest
     job of before rubrics
     lived in git — the commit its rubric version was exported as (`Rubrics.withLegacySha`). -/
 private def jobJson (job : Job) (subs : Array Fanout.SubRun) (runs : Array Job)
-    (unread : List (String × Nat)) (listed := false) : IO Json :=
+    (unread : Std.HashMap String Nat) (listed := false) : IO Json :=
   let edited := if listed then ("editedCounts", Fanout.editedJson subs Edit.State.countsJson)
     else ("edited", Fanout.editedJson subs)
   Rubrics.withLegacySha job (job.toJson.setObjVal! "subRuns" (.arr (subs.map (·.toJson)))
     |>.setObjVal! edited.1 edited.2
-    |>.setObjVal! "unreadReplies" ((unread.lookup job.id).getD 0)
+    |>.setObjVal! "unreadReplies" (unread.getD job.id 0)
     |>.setObjVal! "agentRuns" (.arr ((runs.extract 0 Runs.maxRunsShown).map Runs.runJson)))
 
 /-- `job` as `GET /api/v1/jobs/{id}` answers it, with whether its run is an eval run
     (`evalRun`): a review of one, or a judge. -/
 private def oneJobJson (job : Job) : IO Json := do
   let runs ← Runs.runsOf job.id
-  let j ← jobJson job (← Fanout.current job.id) runs (← Notes.unreadByJob)
+  let j ← jobJson job (← Fanout.current job.id) runs (← Notes.unreadByJob (some job.id))
   -- What its agent's build and suggestion checks came to, and each agent run's (`Checks`).
   let checkSuggestions := (← Platform.findRepo job.owner job.name).any (·.checkSuggestions)
   let listed := runs.extract 0 Runs.maxRunsShown
@@ -2353,7 +2353,12 @@ private def readerOf (sub : Option Fanout.SubRun) : Notes.Reader :=
     is accepted (`Notes.keepReplies`): what it answers does so. The editor of a fan-out sends
     none. -/
 private def noteRepliesOf (job : Job) (sub : Option Fanout.SubRun) (j : Json) :
-    IO (Except String (IO Unit)) := do
+    IO (Except String (Sqlite.M Unit)) := do
+  -- `Review.ofJson` keeps a field it does not know: inside, they would be lost, and stored with it.
+  for k in ["review", "edit"] do
+    if let .ok inner := j.getObjVal? k then
+      if (inner.getObjVal? "noteReplies").isOk then
+        return .error s!"'noteReplies' is inside '{k}': put `noteReplies` beside `{k}`"
   let replies := match j.getObjVal? "noteReplies" with
     | .error _ | .ok .null => Json.arr #[]
     | .ok v => v
@@ -2437,6 +2442,7 @@ submit with `prType` `{t}`.")
   let diff ← if notes.any (fun n => n.anchor.isSome && n.headSha != job.headSha) then
       diffText st job else pure none
   let replies ← if notes.isEmpty then pure #[] else Notes.repliesOf job
+  if job.isRun && scope.isNone then Notes.readBy job replies
   let given := Notes.agentJson notes job.headSha diff replies job.id
   let answer (j : Job) : Json :=
     let a := (answer j).setObjVal! "operatorNotes" given
@@ -2574,9 +2580,10 @@ def submittedJson (job : Job) (message : String) : List (String × Json) :=
     (`Workers.settleFanout`). `before` is run between the two; `accepted` is what the answer says
     of it. -/
 private def keepSubmission (st : State) (job : Job) (sub : Fanout.SubRun) (attempt : Nat)
-    (headSha raw accepted : String) (before : IO Unit := pure ()) : IO Reply := do
+    (headSha raw accepted : String) (before : IO Unit := pure ())
+    (within : Sqlite.M Unit := pure ()) : IO Reply := do
   let headSha := headSha.toLower
-  let submitted ← Fanout.update sub.id fun j cur => do
+  let check (j : Job) (cur : Fanout.SubRun) : Except String Fanout.SubRun := do
     -- Its latest run once it has started; a run given up on whenever it is still unsettled.
     let given := attempt < cur.attempts || cur.status == "pending"
     unless cur.status == "running" ||
@@ -2589,6 +2596,10 @@ private def keepSubmission (st : State) (job : Job) (sub : Fanout.SubRun) (attem
       throw s!"the review is of {headSha}, but job {j.id} is of {j.headSha.getD "no commit"}"
     return { cur with status := "submitted", reviewRaw := some raw
                       error := none }
+  let submitted ← Fanout.updateM sub.id fun j cur => do
+    let next := check j cur
+    if next.isOk then within
+    return next
   let done ← match submitted with
     | .ok d => pure d
     | .error why => return .error why .conflict
@@ -2679,10 +2690,9 @@ give every comment the category '{c}'" .badRequest
   let before : IO Unit := do
     if let some raw := assessments then
       let _ ← Platform.setPreviousComments job.id raw
-    keepReplies
   keepSubmission st job sub attempt headSha review.toJson.compress
     s!"Accepted sub-run {sub.key}'s review: the platform merges it with the other sub-runs' into \
-the job's review once they are all in." before
+the job's review once they are all in." before keepReplies
 
 /-- An eval judge's submission (`Eval.submitJudgement`): checked against what it was shown, its
     review's comments looked over for leaks against the diff, and kept with its eval run. -/
@@ -2754,7 +2764,8 @@ private def agentSubmit (st : State) (job : Job) (sub : Option (Fanout.SubRun ×
   -- An incremental re-review's draft names the review it follows up, for a person to read.
   let review ← Workers.followUp job (← review.assignIds)
   let headSha := headSha.toLower
-  let drafted ← Platform.updateJob job.id (revision := Job.revisionBy .agent) fun j => do
+  let drafted ← Platform.updateJob job.id (revision := Job.revisionBy .agent)
+      (within := keepReplies) fun j => do
     unless j.status? == some .running do
       throw (.conflict s!"job {j.id} is {j.statusRaw}, not running; run `diff-reviewer agent \
 show` first")
@@ -2766,7 +2777,6 @@ show` first")
   let job ← match drafted with
     | .ok j => pure j
     | .error e => return updateReply (.error e)
-  keepReplies
   let job ← Workers.afterDraft st.services job
   return .json (.mkObj (submittedJson job (submittedMessage job)))
 

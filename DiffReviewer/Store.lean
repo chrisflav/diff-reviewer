@@ -1030,6 +1030,11 @@ def noteReplyPullIndex : TableIndex String :=
   { name := "idx_note_reply_pull"
   , keys := [{ column := "owner" }, { column := "name" }, { column := "pr_number" }] }
 
+/-- The unread replies, of every job or of one: those without a `seen_at`. -/
+def noteReplyUnreadIndex : TableIndex String :=
+  { name := "idx_note_reply_unread"
+  , keys := [{ column := "seen_at" }, { column := "job_id" }] }
+
 /-- A job's reported check outcomes are found by the job. -/
 def checkOutcomeJobIndex : TableIndex String :=
   { name := "idx_check_outcome_job", keys := [{ column := "job_id" }] }
@@ -1051,7 +1056,7 @@ def target : DatabaseRecipe :=
     |>.withIndexes "picker_job" [pickerRuleIndex]
     |>.withIndexes "fanout_run" [subRunJobIndex]
     |>.withIndexes "agent_note" [notePullIndex]
-    |>.withIndexes "note_reply" [noteReplyPullIndex]
+    |>.withIndexes "note_reply" [noteReplyPullIndex, noteReplyUnreadIndex]
     |>.withIndexes "check_outcome" [checkOutcomeJobIndex]
     |>.withIndexes "pr_review" [prReviewWindowIndex]
 
@@ -1803,7 +1808,8 @@ def migration0024 : Db.Migration.Migration where
            ("created_at", { type := .text, nullable := false }),
            ("seen_at", { type := .text, nullable := true })],
         primaryKey := ["id"] },
-    .createIndex "note_reply" noteReplyPullIndex]
+    .createIndex "note_reply" noteReplyPullIndex,
+    .createIndex "note_reply" noteReplyUnreadIndex]
 
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=

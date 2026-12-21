@@ -222,7 +222,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     return () => document.removeEventListener("visibilitychange", tell);
   }, [notes, showsNotes, id]);
   // The diff draws a note's card from memory: its answer goes through what the page is now.
-  const answerRef = useRef<AnswerNote>(async () => false);
+  const answerRef = useRef<AnswerNote>(async () => null);
 
   const [edits, setEdits] = useState<Edits | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -673,19 +673,18 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       .finally(() => setBusy(false));
   };
 
-  const answerNote: AnswerNote = (n, body, widen) => {
-    setError(null);
-    return api
+  const answerNote: AnswerNote = (n, body, widen) =>
+    api
       .answerNote(job.id, Math.max(job.version, seenVersion.current), n.id, body, widen)
       .then(() => {
         reloadNotes();
-        return true;
+        return null;
       })
       .catch((e: unknown) => {
-        fail(e);
-        return false;
+        if (e instanceof UnauthorizedError) onUnauthorized();
+        // Said at the form, which keeps the text.
+        return e instanceof Error ? e.message : String(e);
       });
-  };
   answerRef.current = answerNote;
   // Of the notes shown: another job's may have been marked before.
   const newReplies = (notes ?? [])

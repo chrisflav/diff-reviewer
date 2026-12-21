@@ -1970,8 +1970,8 @@ leave it notes on where to look.
   history already.
 - **Replies to notes** (API 1.24.0). An agent may answer the notes it was given, with its review:
   `"noteReplies": [{"note": "<id>", "body": "…"}]` beside `review` in what `agent submit` sends, one
-  reply a note, at most 2000 characters; another note's id, a second reply or an empty one is a
-  `400`. It is told to reply when a note asks something, or for a check whose outcome is no comment
+  reply a note, at most 2000 characters; another note's id, a second reply, an empty one, or
+  `noteReplies` inside `review` is a `400`. They are written with the review or not at all. It is told to reply when a note asks something, or for a check whose outcome is no comment
   on the code, or could not be followed, and not to say only that it read it. A reply is for the
   operator: it stands under the note, with its run and, in a fan-out, the part it is of, and is
   never in the review, on GitHub or in what a rubric proposal reads. In a fan-out each sub-run
@@ -1980,7 +1980,9 @@ leave it notes on where to look.
 
   The operator answers in the thread (`POST /api/v1/jobs/{id}/notes/{noteId}/replies`), and the note
   goes with it to the next run its scope covers (`operatorNotes[].replies`, the newest 20). A `run`
-  note already given to a run is then for the next run started on the job (`reopened`). On a job
+  note already given to a run is then for the next run started on the job (`reopened`), unless the
+  run it was given to had yet to read it and so reads the answer (not in a fan-out, whose parts
+  read at different times); it counts among the 50 open notes again. On a job
   posted or stale no run is started, so there the answer to a `run` note is a `409` unless it
   carries `"scope": "all"`, which makes the note one for every later run of the pull request; the
   page says so and sends it. `unreadReplies` of a job counts the replies the operator was not shown

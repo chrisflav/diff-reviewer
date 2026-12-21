@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   anchorLabel,
@@ -20,6 +20,7 @@ import type {
   NoteScope,
 } from "../api";
 import { checksSummary } from "../checks";
+import { FormsContext } from "./Comments";
 
 /** The most runs listed; the job carries at most 20. */
 const RUNS_SHOWN = 5;
@@ -183,8 +184,21 @@ export function NoteForm({
   );
 }
 
-/** Send `body` under `note`; `widen` makes a note for the next run one for every run. */
-export type AnswerNote = (note: AgentNote, body: string, widen: boolean) => Promise<boolean>;
+/**
+ * Send `body` under `note`; `widen` makes a note for the next run one for every run. Answers why it
+ * was refused, or null.
+ */
+export type AnswerNote = (
+  note: AgentNote,
+  body: string,
+  widen: boolean,
+) => Promise<string | null>;
+
+/** The start of `text`, to name something by. */
+function shortened(text: string): string {
+  const line = text.trim().split("\n")[0] ?? "";
+  return line.length <= 60 ? line : `${line.slice(0, 59)}…`;
+}
 
 /** The operator's answer in a note's thread: a button until it is wanted. */
 function AnswerForm({
@@ -200,11 +214,39 @@ function AnswerForm({
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  // Closing the form takes the focused element away: the focus goes back to the button.
+  const closed = useRef(false);
+  useEffect(() => {
+    if (open || !closed.current) return;
+    closed.current = false;
+    button.current?.focus();
+  }, [open]);
+  // Text in it is unsaved, as a comment form's is.
+  const report = useContext(FormsContext);
+  const formId = useId();
+  const unsent = open && body.trim() !== "";
+  useEffect(() => {
+    report(formId, unsent);
+    return () => report(formId, false);
+  }, [report, formId, unsent]);
+  const close = () => {
+    closed.current = true;
+    setProblem(null);
+    setBody("");
+    setOpen(false);
+  };
   // No run is started on a job posted or stale: there the answer makes the note one for later runs.
   const widen = note.scope === "run" && !runScope;
   if (!open)
     return (
-      <button type="button" className="ghost small" onClick={() => setOpen(true)}>
+      <button
+        ref={button}
+        type="button"
+        className="ghost small"
+        aria-label={`Answer under the note “${shortened(note.body)}”`}
+        onClick={() => setOpen(true)}
+      >
         Answer
       </button>
     );
@@ -213,11 +255,10 @@ function AnswerForm({
     setProblem(p);
     if (p !== null) return;
     setSending(true);
-    void onAnswer(note, body, widen).then((ok) => {
+    void onAnswer(note, body, widen).then((refused) => {
       setSending(false);
-      if (!ok) return;
-      setBody("");
-      setOpen(false);
+      if (refused === null) close();
+      else setProblem(refused);
     });
   };
   return (
@@ -248,7 +289,7 @@ function AnswerForm({
         <button type="button" onClick={send} disabled={sending}>
           Send
         </button>
-        <button type="button" className="ghost" onClick={() => setOpen(false)}>
+        <button type="button" className="ghost" onClick={close} disabled={sending}>
           Cancel
         </button>
       </div>

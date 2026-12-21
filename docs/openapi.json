@@ -1229,7 +1229,7 @@
                       "array",
                       "null"
                     ],
-                    "description": "Replies to the operator's notes this run was given (`operatorNotes`), one a note, for the operator alone (API 1.24.0). Kept once the submission is accepted. The editor of a fan-out sends none.",
+                    "description": "Replies to the operator's notes this run was given (`operatorNotes`), one a note, for the operator alone (API 1.24.0). Written with the submission or not at all; `noteReplies` inside `review` or `edit` is a `400`. The editor of a fan-out sends none.",
                     "items": {
                       "type": "object",
                       "required": [
@@ -4264,7 +4264,7 @@
       ],
       "post": {
         "summary": "Answer under a note",
-        "description": "The operator's answer in the note's thread, never posted (API 1.24.0). The job must be at `version` (an answer does not change it; `409` otherwise). A `run` note already given to a run is then for the next run started on the job (`reopened`). On a job `posted` or `stale`, where no run is started, an answer to a `run` note is refused (`409`) unless `scope` is `all`, which makes the note one for every run of the pull request.",
+        "description": "The operator's answer in the note's thread, never posted (API 1.24.0). The job must be at `version` (an answer does not change it; `409` otherwise). A `run` note already given to a run is then for the next run started on the job (`reopened`). On a job `posted` or `stale`, where no run is started, an answer to a `run` note is refused (`409`) unless `scope` is `all`, which makes the note one for every run of the pull request. An answer that opens a note again counts it among the 50 open notes: `409` past them.",
         "operationId": "answerNote",
         "requestBody": {
           "required": true,

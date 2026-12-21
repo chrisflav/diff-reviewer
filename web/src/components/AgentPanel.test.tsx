@@ -111,7 +111,7 @@ describe("a note's thread", () => {
         <NoteCard
           note={n}
           jobId="j"
-          {...(answer ? { onAnswer: () => Promise.resolve(true) } : {})}
+          {...(answer ? { onAnswer: () => Promise.resolve(null) } : {})}
         />
       </MemoryRouter>,
     );
@@ -123,6 +123,7 @@ describe("a note's thread", () => {
     expect(html).toContain("&lt;b&gt;It&lt;/b&gt; holds.");
     expect(html).toContain('href="/jobs/r1"');
     expect(html.match(/>new</g)).toHaveLength(1);
+    expect(html).toContain('aria-label="Answer under the note “Does it hold?”"');
     expect(html).toContain(">Answer<");
   });
 
