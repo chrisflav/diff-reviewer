@@ -234,6 +234,12 @@ structure Services where
   /-- The package URLs of the lake manifests read for calibration jobs' narrowings
       (`manifestOf`), by `owner/name@commit`, the newest `maxManifestsKept`. -/
   manifests : IO.Ref (Array (String × List String))
+  /-- When orchestra last answered for each eval's entry it was asked after, by entry id, in epoch
+      seconds: what an entry no client knows any more is waited for from (`Limits.lostEntrySeconds`).
+      In memory: one never answered for is waited for from `startedAt`. -/
+  heard : IO.Ref (Array (String × Int))
+  /-- When this process started, in epoch seconds. -/
+  startedAt : Int := 0
 
 def Services.new (github : Option GitHub.Client := none)
     (orchestra : Option Orchestra.Client := none)
@@ -243,7 +249,8 @@ def Services.new (github : Option GitHub.Client := none)
     IO Services := do
   return { github, orchestra, proposer, evals, log, limits, rubrics, posting := ← IO.mkRef []
          , logged := ← IO.mkRef [], labelsTried := ← IO.mkRef [], pullInfos := ← IO.mkRef #[]
-         , ruleSweeps := ← IO.mkRef #[], manifests := ← IO.mkRef #[] }
+         , ruleSweeps := ← IO.mkRef #[], manifests := ← IO.mkRef #[], heard := ← IO.mkRef #[]
+         , startedAt := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val }
 
 /-- GitHub and the rubrics repository, when both are configured: what reading a rubric needs. -/
 def Services.rubricsAt (s : Services) : Option (GitHub.Client × Rubrics.Source) := do
@@ -2420,14 +2427,36 @@ it to be fixed"
     return .ok pin
   | none => return .ok pin
 
-/-- What the error of a job or a sub-run orchestra did not queue starts with. -/
-def notQueued : String := "queueing on orchestra: "
+/-- What the error of a job or a sub-run orchestra did not queue starts with: asked of the evals'
+    client (`Services.evals`), or of another. -/
+def notQueuedBy (evals : Bool) : String :=
+  if evals then "queueing on orchestra, by the evals' client: " else "queueing on orchestra: "
+
+/-- Of `error`, a pending job's or sub-run's, what orchestra said when it was not queued, and whether
+    the evals' client was asked; `none` for another error. -/
+private def notQueuedWhy (error : Option String) : Option (Bool × String) := do
+  let e ← error
+  [true, false].findSome? fun evals =>
+    let p := notQueuedBy evals
+    if e.startsWith p then some (evals, (e.drop p.length).toString) else none
 
 /-- Whether `error`, a pending job's or sub-run's, is of a request whose answer was lost, so that
     orchestra may hold its task already: it is asked again even of a client with no room, which
     answers with the task it has before it counts. -/
 private def mayBeQueued (error : Option String) : Bool :=
-  error.any fun e => e.startsWith notQueued && !e.startsWith (notQueued ++ "orchestra answered 4")
+  (notQueuedWhy error).any fun (_, why) => !why.startsWith "orchestra answered 4"
+
+/-- The client to queue `job`, or a sub-run of it, with, whose error is `error`, and whether it is
+    the evals'. Its own, but for an eval whose request to the reviews' client may have reached
+    orchestra, from before the evals had a client: that one is asked again, which answers with the
+    task it has rather than another being made under the same `external_id`. -/
+def Services.queuerFor (s : Services) (job : Job) (error : Option String) :
+    Option (Orchestra.Client × Bool) := do
+  let orch ← s.orchestraFor job
+  if !job.forEvals || s.evals.isNone then return (orch, false)
+  if mayBeQueued error && (notQueuedWhy error).any (!·.1) then
+    if let some r := s.orchestra then return (r, false)
+  return (orch, true)
 
 /-- Queue every `pending` sub-run of fan-out job `job` on orchestra, each a task of its own under
     `<base>.<key>`, with a prompt narrowed to its category. A failure is recorded on the sub-run,
@@ -2437,16 +2466,18 @@ private def mayBeQueued (error : Option String) : Bool :=
 def queueSubRuns (s : Services) (job : Job) (full : Option String := none) :
     IO (Option String) := do
   let mut full := full
-  let some orch := s.orchestraFor job | return full
+  if (s.orchestraFor job).isNone then return full
   let subs ← Fanout.current job.id
   let hidden ← Eval.isEvalJob job
   let mut narrowing : Option (List String) := none
   for scope in ← scopesOf s job subs do
     let sub := scope.sub
     unless sub.status == "pending" do continue
+    let some (orch, viaEvals) := s.queuerFor job sub.error | return full
+    let by_ := notQueuedBy viaEvals
     if let some why := full then
       unless mayBeQueued sub.error do
-        Fanout.recordError sub "pending" (notQueued ++ why)
+        Fanout.recordError sub "pending" (by_ ++ why)
         continue
     -- Read once for the sub-runs queued now, and only when one is.
     let narrow ← match narrowing with
@@ -2469,11 +2500,11 @@ def queueSubRuns (s : Services) (job : Job) (full : Option String := none) :
         -- Every sub-run asks for the same checkout: one refused, the review is.
         retire s job .failed s!"orchestra refused sub-run {scope.ref}: {why}"
         return full
-      Fanout.recordError sub "pending" (notQueued ++ why)
+      Fanout.recordError sub "pending" (by_ ++ why)
     | .error (.full why) =>
       full := some why
-      Fanout.recordError sub "pending" (notQueued ++ why)
-    | .error e => Fanout.recordError sub "pending" s!"{notQueued}{e}"
+      Fanout.recordError sub "pending" (by_ ++ why)
+    | .error e => Fanout.recordError sub "pending" s!"{by_}{e}"
     | .ok entry =>
       let r ← Fanout.update sub.id fun j cur => do
         unless cur.status == "pending" do throw "moved on"
@@ -2560,7 +2591,7 @@ def queuePending (s : Services) (evals : Option Bool := none) : IO Unit := do
     let proposal := job.kind? == some .proposal
     -- A job of the repository, not of a pull request: no head to check, no diff, no fan-out.
     let ofRepo := job.ofRepository
-    let some orch := s.orchestraFor job
+    let some (orch, viaEvals) := s.queuerFor job job.error
       | if ofRepo then
           recordError job.id .pending "no orchestra client for rubric proposals is configured \
 (DIFF_REVIEWER_ORCHESTRA_URL, DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE); the job waits"
@@ -2568,9 +2599,11 @@ def queuePending (s : Services) (evals : Option Bool := none) : IO Unit := do
           s.logOnce "queue-no-orchestra" "orchestra is not configured \
 (DIFF_REVIEWER_ORCHESTRA_URL, DIFF_REVIEWER_ORCHESTRA_TOKEN_FILE); pending jobs stay pending"
         continue
-    if let some why := full.lookup (s.queueOf job) then
+    let by_ := notQueuedBy viaEvals
+    let group := if viaEvals then "evals" else s.queueOf job
+    if let some why := full.lookup group then
       unless mayBeQueued job.error do
-        recordError job.id .pending (notQueued ++ why)
+        recordError job.id .pending (by_ ++ why)
         continue
     let mut job := job
     if !ofRepo then
@@ -2705,7 +2738,7 @@ more than {repo.slug}'s maxFanout, \
         | .error (.capped why) => recordError job.id .pending why
         | .ok (j, subs) =>
           s.log s!"fanned job {job.id} out to {subs.size} sub-runs"
-          if let some why ← queueSubRuns s j then full := (s.queueOf job, why) :: full
+          if let some why ← queueSubRuns s j then full := (group, why) :: full
         continue
     -- An eval review's task names its pull request by `hiddenPr` alone (`prompt`).
     let hidden ← Eval.isEvalJob job
@@ -2724,11 +2757,11 @@ more than {repo.slug}'s maxFanout, \
     | .error (.refused why) =>
       if Orchestra.refusesCheckout why then
         retire s job .failed s!"orchestra refused the task: {why}"
-      else recordError job.id .pending (notQueued ++ why)
+      else recordError job.id .pending (by_ ++ why)
     | .error (.full why) =>
-      full := (s.queueOf job, why) :: full
-      recordError job.id .pending (notQueued ++ why)
-    | .error e => recordError job.id .pending s!"{notQueued}{e}"
+      full := (group, why) :: full
+      recordError job.id .pending (by_ ++ why)
+    | .error e => recordError job.id .pending s!"{by_}{e}"
     | .ok entry =>
       let r ← Platform.updateJob job.id fun j => do
         unless j.status? == some .pending do throw (.conflict "moved on")
@@ -2782,18 +2815,26 @@ private def latestEntry (orch : Orchestra.Client) (id : String) :
     | .error err => return .error err
   return .ok e
 
-/-- `latestEntry` of `job`'s entry `id`, last heard of at `updatedAt`. An eval's entry that no
-    client knows any more was queued with a token since taken away: its run may still submit, and is
-    waited for until `Limits.lostEntrySeconds` have passed, then taken to have ended, as `lost`. -/
-private def evalEntry (s : Services) (orch : Orchestra.Client) (job : Job)
-    (id updatedAt : String) : IO (Except String Orchestra.Entry) := do
+/-- `latestEntry` of `job`'s entry `id`. An eval's entry that no client knows any more was queued
+    with a token since taken away: its run may still submit, and is waited for until
+    `Limits.lostEntrySeconds` have passed since orchestra last answered for it — or, not in this
+    process, since it started — then taken to have ended, as `lost`. -/
+private def evalEntry (s : Services) (orch : Orchestra.Client) (job : Job) (id : String) :
+    IO (Except String Orchestra.Entry) := do
+  let now ← nowEpoch
+  let lostAfter : Int := s.limits.lostEntrySeconds
   match ← latestEntry orch id with
   | .error why =>
-    let since := isoOfEpoch ((← nowEpoch) - s.limits.lostEntrySeconds)
-    if job.forEvals && Orchestra.unknownEntry why && updatedAt < since then
+    let last := ((← s.heard.get).find? (·.1 == id)).map (·.2) |>.getD s.startedAt
+    if job.forEvals && Orchestra.unknownEntry why && now - last ≥ lostAfter then
       return .ok { id, status := lost }
     return .error why
-  | .ok e => return .ok e
+  | .ok e =>
+    if job.forEvals then
+      -- Those not heard of for longer are lost when they are asked after next, as they would be.
+      s.heard.modify fun hs =>
+        (hs.filter fun (k, t) => k != id && now - t < lostAfter).push (id, now)
+    return .ok e
 
 /-- What a run of `job` that ended `status` may have failed of, for its error: orchestra fails a
     task whose checkout cannot be had — a commit its fetch ref no longer reaches, after a
@@ -2823,7 +2864,7 @@ def follow (s : Services) : IO Unit := do
   for job in jobs do
     let some orch := s.orchestraFor job | continue
     let some entryId := job.queueEntry | continue
-    match ← evalEntry s orch job entryId job.updatedAt with
+    match ← evalEntry s orch job entryId with
     | .error e => s.log s!"following job {job.id} (entry {entryId}): {e}"
     | .ok e =>
       let next : Option JobStatus :=
@@ -2868,7 +2909,8 @@ private def chargeRetryIn (s : Services) (job : Job) (since : String) (evalJob :
 private def giveUpOnEditor (s : Services) (job : Job) (subs : Array Fanout.SubRun) :
     IO Unit := do
   let some e := subs.find? fun e => e.isEditor && e.status == "pending" | return
-  if job.forEvals && e.error.any (·.startsWith (notQueued ++ "orchestra answered 429")) then return
+  if job.forEvals && (notQueuedWhy e.error).any (·.2.startsWith "orchestra answered 429") then
+    return
   let since := (e.edit?.bind (·.pendingSince)).getD e.updatedAt
   if since > isoOfEpoch ((← nowEpoch) - s.limits.editorQueueMinutes * 60) then return
   let r ← Fanout.update e.id fun _ cur => do
@@ -2890,7 +2932,7 @@ def followSubRuns (s : Services) : IO Unit := do
       for sub in subs do
         unless sub.status == "queued" || sub.status == "running" do continue
         let some entryId := sub.queueEntry | continue
-        match ← evalEntry s orch job entryId sub.updatedAt with
+        match ← evalEntry s orch job entryId with
         | .error e => s.log s!"following sub-run {sub.agentId} (entry {entryId}): {e}"
         | .ok e =>
           let ended := ended e

@@ -683,7 +683,8 @@ request field checked against it — one client would do.)
 client the client file's `queue_policy.priority`, 10 when it says none: a request cannot name one.
 And `max_active` counts all the tasks of a client. So a run of evals queued with the reviews' token
 goes in line with the reviews and can use up their room. With a client of their own,
-`<config>/clients/diff-reviewer-evals.json`, the reviews go first:
+`<config>/clients/diff-reviewer-evals.json`, the reviews go first. Make it a copy of the reviews'
+client file — image included — with its own token, a lower `priority` and a smaller `max_active`:
 
 ```json
 {
@@ -691,10 +692,10 @@ goes in line with the reviews and can use up their room. With a client of their 
   "backend": "claude",
   "read_only": true,
   "kleis_spec": "reviewer",
-  "execution_image": "ghcr.io/chrisflav/diff-reviewer-agent:0.11.0@sha256:…",
+  "execution_image": "ghcr.io/chrisflav/diff-reviewer-agent:0.14.0@sha256:…",
   "queue_policy": {
     "repos": ["acme/widgets"],
-    "images": ["ghcr.io/chrisflav/diff-reviewer-agent:0.11.0@sha256:…"],
+    "images": ["ghcr.io/chrisflav/diff-reviewer-agent:0.14.0@sha256:…"],
     "max_budget": 3.0,
     "priority": 5
   },
@@ -702,9 +703,8 @@ goes in line with the reviews and can use up their room. With a client of their 
 }
 ```
 
-It is the reviews' client file but for the token, the `priority` and the `max_active`: the same
-spec, image and repositories, and the same `nodes` where the platform names one
-(`DIFF_REVIEWER_ORCHESTRA_NODE`). The token, one of its own, goes in `secrets.json` and in the
+The same spec, image and repositories as the reviews', and the same `nodes` where the platform names
+one (`DIFF_REVIEWER_ORCHESTRA_NODE`). The token, one of its own, goes in `secrets.json` and in the
 platform's `DIFF_REVIEWER_ORCHESTRA_EVAL_TOKEN_FILE`.
 
 - **Keep `max_active` below the number of tasks orchestra runs at once** (`queue.parallel`). The
@@ -720,11 +720,12 @@ platform's `DIFF_REVIEWER_ORCHESTRA_EVAL_TOKEN_FILE`.
 - **An eval's editor** that waits only for room is waited for however long it takes, past
   `--editor-queue-minutes`: an eval measured without its editor would be another measurement.
 - **Turning it on** needs nothing else: evals queued before are followed and cancelled through the
-  reviews' client, which orchestra shows them to.
+  reviews' client, which orchestra shows them to, and one whose request there may have reached
+  orchestra unanswered is asked for there again, not made anew.
 - **Turning it off** with evals in flight loses sight of them, since orchestra shows a client only
-  its own tasks and the token is gone. They may still submit; one that has not after six hours is
-  `failed`, and its task has to be cancelled on orchestra by hand if it still runs. Better let them
-  finish first.
+  its own tasks and the token is gone. They may still submit; one orchestra has said nothing of for
+  six hours (counted from the platform's start, at the latest) is `failed`, and its task has to be
+  cancelled on orchestra by hand if it still runs. Better let them finish first.
 
 ### The agent image
 

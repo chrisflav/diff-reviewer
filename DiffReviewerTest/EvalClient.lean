@@ -232,6 +232,8 @@ def aClientGoes : Test := withTempDb do
   let eval ← job st 1 "calibration"
   let review ← job st 2
   Workers.queuePending before
+  -- It waited long behind the reviews, as evals may.
+  let _ ← Platform.updateJob eval fun j => return { j with updatedAt := "2020-01-01T00:00:00Z" }
   s.reviews.entries.set #[]
   let after ← s.services false
   let st ← State.new cfg after
@@ -242,17 +244,77 @@ def aClientGoes : Test := withTempDb do
     header := fun k => if k == "x-diff-reviewer-job" then some eval
       else (agentReq .get "" (pr := 1)).header k }
   let running ← status eval
+  let later ← s.services false { lostEntrySeconds := 1 }
   IO.sleep 1100
-  Workers.follow (← s.services false { lostEntrySeconds := 0 })
+  Workers.follow later
   let next ← job st 3 "calibration"
   Workers.queuePending after
   return checkEq waited "queued" "waited for"
     ++ checkStatus read 200 "its agent is still answered"
     ++ checkEq running "running" "and moves it on"
-    ++ checkEq (← status eval) "failed" "given up on in the end"
+    ++ checkEq (← status eval) "failed" "given up on, once the process has waited long enough"
     ++ check (has (← error eval) "no token of any more") "saying why"
     ++ checkEq (← status review) "queued" "a review is left as before"
     ++ check ((← queuedOn s.reviews).contains next) "the next goes through the reviews' client"
+
+/-- An eval is given up on only once orchestra has said nothing of it for long enough: counted from
+    its last answer, or from the process's start, not from the job's last change. -/
+def lostIsCountedFromTheLastAnswer : Test := withTempDb do
+  let s ← Setup.new
+  let svc : Workers.Services :=
+    { (← s.services true { lostEntrySeconds := 3 }) with startedAt := 0 }
+  let st ← State.new cfg svc
+  let heard ← job st 1 "calibration"
+  let never ← job st 2 "calibration"
+  Workers.queuePending svc
+  let entry (id : String) : IO String := do
+    return ((← Platform.findJob id).bind (·.queueEntry)).getD ""
+  -- Only the first is answered for, then neither.
+  let other ← entry never
+  s.evals.entries.modify (·.filter (·.id != other))
+  Workers.follow svc
+  let neverAfter ← status never
+  s.evals.entries.set #[]
+  IO.sleep 1100
+  Workers.follow svc
+  let soon ← status heard
+  -- Whole seconds: three after the answer at the latest.
+  IO.sleep 2100
+  Workers.follow svc
+  return checkEq neverAfter "failed" "one never answered for, past the wait since the start"
+    ++ checkEq soon "queued" "one answered for a second or two ago is still waited for"
+    ++ checkEq (← status heard) "failed" "and given up on once the wait is over"
+
+/-- An eval whose request to the reviews' client may have reached orchestra, before the evals had a
+    client, is asked for there again: it is not made a second time under the same `external_id`. -/
+def aLostAnswerStaysWhereItWas : Test := withTempDb do
+  let s ← Setup.new
+  let losing : Orchestra.Client := { s.reviews.client with
+    queue := fun r => do
+      let _ ← s.reviews.client.queue r
+      return .error (.failed "curl: (28) timed out") }
+  let before : Workers.Services := { (← s.services false) with orchestra := some losing }
+  let st ← State.new cfg before
+  let lost ← job st 1 "calibration"
+  Workers.queuePending before
+  let why ← error lost
+  let after ← s.services true
+  Workers.queuePending after
+  -- The next one's request is lost on the evals' client: asked of it again.
+  let losingEvals : Orchestra.Client := { s.evals.client with
+    queue := fun r => do
+      let _ ← s.evals.client.queue r
+      return .error (.failed "curl: (28) timed out") }
+  let next ← job st 2 "calibration"
+  Workers.queuePending { after with evals := some losingEvals }
+  let whyNext ← error next
+  Workers.queuePending after
+  return check (has why "queueing on orchestra: curl") "the first: its answer lost on the reviews'"
+    ++ checkEq (← status lost) "queued" "found there"
+    ++ checkEq (← queuedOn s.reviews) [lost] "once"
+    ++ check (has whyNext "by the evals' client") "the next: lost on the evals' client"
+    ++ checkEq (← queuedOn s.evals) [next] "found there, once"
+    ++ checkEq (← status next) "queued" "and queued"
 
 /-- What orchestra answers, told apart as the real client tells it. -/
 def answersAreToldApart : Test := do
@@ -303,6 +365,8 @@ def all : List (String × Test) :=
    ("aLostAnswerIsAskedAgain", aLostAnswerIsAskedAgain),
    ("aClientAppears", aClientAppears),
    ("aClientGoes", aClientGoes),
+   ("lostIsCountedFromTheLastAnswer", lostIsCountedFromTheLastAnswer),
+   ("aLostAnswerStaysWhereItWas", aLostAnswerStaysWhereItWas),
    ("answersAreToldApart", answersAreToldApart),
    ("theTokenIsChecked", theTokenIsChecked)]
 
