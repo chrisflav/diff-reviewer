@@ -913,6 +913,11 @@ export interface AgentReview {
   runFor: string | null;
   status: JobStatus | string;
   headSha: string | null;
+  /**
+   * Whether it is a plain approval of the whole latest version, with nothing in doubt: the server's
+   * word, never to be worked out here.
+   */
+  approves: boolean;
   /** Of an incremental re-review, the commit it reviews the changes since: no more than those. */
   incrementalSince: string | null;
   /** As the agent submitted it, of a `current` one only. */
@@ -926,6 +931,10 @@ export interface AgentReview {
   outcome: { decision: Decision | null; status: JobStatus | string } | null;
   /** Of the reviews an incremental one follows up, the strictest as a person approved it. */
   before: { jobId: string; decision: Decision | null } | null;
+  /** What other finished agent reviews of the head decided, where that differs: this is strictest. */
+  others: (Decision | null)[];
+  /** The review that finished last was rejected; this is an earlier one. */
+  newestRejected: boolean;
   /** A sub-run of its fan-out failed: a part of the change was not reviewed. */
   partial: boolean;
   /** The pull request may have a newer version than the one reviewed. */

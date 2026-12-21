@@ -5,12 +5,13 @@ import DiffReviewerTest.Workers
 import DiffReviewerTest.Inbox
 import DiffReviewerTest.Editor
 import DiffReviewerTest.Runs
+import DiffReviewerTest.NoteReplies
 
 open Lean (Json)
 open DiffReviewer
 open DiffReviewer.Server
 open DiffReviewerTest.Server
-open DiffReviewerTest.Workers (headA headB services)
+open DiffReviewerTest.Workers (headA headB services submission)
 open DiffReviewerTest.Inbox (me tracked prNode reviewNode tBefore tReview tAfter tLater)
 
 /-!
@@ -32,7 +33,7 @@ def stored (decision : String) (severities : List String := []) : String :=
     its revisions `(author, review)`. -/
 def addJob (pr : Nat) (id status : String) (head : Option String := some headA)
     (at_ := tReview) (now : Option String := none) (revisions : List (String × String) := [])
-    (startedBy runFor kind : Option String := none) (updated : Option String := none)
+    (startedBy runFor kind : Option String := none) (updated drafted : Option String := none)
     (more : Job → Job := fun j => j) : IO Unit := Store.run do
   let job : Job :=
     { id, owner := "acme", name := "widgets", prNumber := pr, headSha := head
@@ -40,7 +41,8 @@ def addJob (pr : Nat) (id status : String) (head : Option String := some headA)
     , createdAt := at_, updatedAt := updated.getD at_ }
   HasModel.save (more job).toRow
   for ((author, review), i) in revisions.zipIdx do
-    HasModel.save ({ job_id := id, version := i + 2, author, review, created_at := at_ }
+    HasModel.save ({ job_id := id, version := i + 2, author, review
+                     created_at := drafted.getD at_ }
       : Store.RevisionRow)
 
 /-- The inbox of a server the operator is known to, with pull requests 1 to `n` of head `headA`,
@@ -50,6 +52,7 @@ def inboxOf (n : Nat) : IO State := do
   let svc : Workers.Services := { svc0 with limits := { svc0.limits with githubLogin := some me } }
   let st ← State.new cfg svc
   let _ ← route st (req .put "/api/v1/repos/acme/widgets" "{\"mode\": \"staged\"}")
+  Inbox.saveSync { owner := "acme", name := "widgets", searchedAt := some (← nowIso) }
   for i in [1:n + 1] do
     if let .ok t := tracked (prNode i (timeline := [reviewNode 1 tReview me])) i then
       Inbox.save { t with involvement := ["reviewed"], dirty := false, syncedAt := some tAfter }
@@ -70,8 +73,10 @@ def line (j : Json) : String :=
     let flag (k : String) : String := if j.getObjValD k == Json.bool true then s!", {k}" else ""
     let since := if j.getObjValD "incrementalSince" matches .null then "" else
       s!", since {s j "incrementalSince"} before {s (j.getObjValD "before") "decision"}"
+    let others := String.join <| ((j.getObjValD "others").getArr?.toOption.getD #[]).toList.map
+      fun d => s!", another {(d.getStr?.toOption).getD "-"}"
     s!"{s j "state"} {s j "jobId"} {s j "decision"} / {s o "status"} {s o "decision"}{since}\
-{flag "partial"}{flag "mayBeOutdated"}"
+{others}{flag "newestRejected"}{flag "partial"}{flag "mayBeOutdated"}{flag "approves"}"
 
 /-- Every way the jobs of a pull request may stand. -/
 def theRowSaysWhatTheAgentSaid : Test := withTempDb do
@@ -121,13 +126,13 @@ def theRowSaysWhatTheAgentSaid : Test := withTempDb do
   let page := (bodyJson (← route st (req .get "/api/v1/pulls/acme/widgets/2"))).getObjValD
     "agentReview"
   let expect (n : Nat) (want what : String) := checkEq (line (reviews n)) want s!"{n}: {what}"
-  return expect 1 "current a1 approve / draft approve" "as the agent left it"
+  return expect 1 "current a1 approve / draft approve, approves" "as the agent left it"
     ++ checkEq (one.getObjValD "comments").compress "3" "its comments"
     ++ checkEq (one.getObjValD "severities").compress
       "{\"blocker\":0,\"major\":1,\"minor\":0,\"nit\":2}" "by severity"
     ++ check (!DiffReviewerTest.Runs.has one.compress "Words.") "and nothing of what it says"
     ++ expect 2 "current a2 request_changes / posted comment" "posted as another"
-    ++ expect 3 "current a3 approve / draft comment" "changed by a person"
+    ++ expect 3 "current a3 approve / draft comment, approves" "changed by a person"
     ++ expect 4 "older a4 - / - -" "an older commit's, without its verdict"
     ++ expect 5 "older a5 - / - -" "made stale by the push"
     ++ expect 6 "none" "a failed review is none"
@@ -137,7 +142,8 @@ def theRowSaysWhatTheAgentSaid : Test := withTempDb do
     ++ expect 10 "none" "a person's alone"
     ++ expect 11 "current r11 request_changes / draft -" "a run in a person's draft"
     ++ expect 12 "current r12 request_changes / approved comment" "which they approved"
-    ++ expect 13 "current b13 comment / draft comment" "the newest that finished"
+    ++ expect 13 "current b13 comment / draft comment, another approve"
+        "the strictest that finished"
     ++ expect 14 "none" "a calibration review"
     ++ expect 15 "current a15 approve / draft approve, mayBeOutdated" "of a head not read yet"
     ++ expect 16 "none" "a review that does not read"
@@ -214,6 +220,7 @@ def aVerdictIsNoMoreThanItIs : Test := withTempDb do
   let reviews ← reviewsIn st
   let expect (n : Nat) (want what : String) := checkEq (line (reviews n)) want s!"{n}: {what}"
   let whole (n : Nat) := s!"current a{n} approve / draft approve"
+  let plain (n : Nat) := whole n ++ ", approves"
   let lost ← do
     Store.run do SQLite.exec (← read) "DROP TABLE review_revision"
     route st (req .get "/api/v1/inbox")
@@ -221,8 +228,8 @@ def aVerdictIsNoMoreThanItIs : Test := withTempDb do
   return expect 1 "inProgress b1 - / - -" "a later head under way"
     ++ expect 2 "older a2 - / - -" "a later head only a person reviews"
     ++ expect 3 "inProgress b3 - / - -" "a job that learnt its head since the read"
-    ++ expect 4 (whole 4) "a job of a commit the timeline has"
-    ++ expect 5 (whole 5) "a stale job made since"
+    ++ expect 4 (whole 4 ++ ", mayBeOutdated") "a job of a commit the timeline has"
+    ++ expect 5 (whole 5 ++ ", mayBeOutdated") "a stale job made since"
     ++ expect 6 (whole 6 ++ ", mayBeOutdated") "changed on GitHub since"
     ++ expect 7 (whole 7 ++ ", mayBeOutdated") "not read"
     ++ expect 8 s!"{whole 8}, since {headB} before request_changes" "whatever it was posted as"
@@ -231,8 +238,8 @@ def aVerdictIsNoMoreThanItIs : Test := withTempDb do
     ++ expect 11 "none" "a run in a rejected review"
     ++ expect 12 "none" "a comment that is no object"
     ++ expect 13 "none" "a comment of no file" ++ expect 14 "none" "an unknown severity"
-    ++ expect 23 "none" "of no side of the diff" ++ expect 24 (whole 24) "of the base's side"
-    ++ expect 15 "current r15 request_changes / draft -" "nobody decided yet"
+    ++ expect 23 "none" "of no side of the diff" ++ expect 24 (plain 24) "of the base's side"
+    ++ expect 15 "current r15 request_changes / draft -, another approve" "nobody decided yet"
     ++ expect 16 "current a16 comment / draft comment, partial" "a part not reviewed"
     ++ expect 17 "current a17 comment / draft comment" "in an earlier round only"
     ++ (([18, 19, 20, 21, 22] : List Nat).toArray.flatMap fun n => expect n "none" "another kind")
@@ -240,6 +247,204 @@ def aVerdictIsNoMoreThanItIs : Test := withTempDb do
     ++ checkEq rows.size 32 "with every row"
     ++ check (DiffReviewerTest.Runs.has ((field lost "note").getD "") "could not be read")
         "which says so"
+
+/-- One way after another to be told of a plain approval that is none, by each line of the rule at
+    `Inbox.pick`. Every pull request has a review that approves; the first has nothing else. -/
+def aPlainApprovalNeedsAllOfIt : Test := withTempDb do
+  let st ← inboxOf 17
+  let agent (d : String) := ("agent", stored d)
+  for n in [1:18] do
+    addJob n s!"a{n}" "draft" (now := "approve") (revisions := [agent "approve"])
+  let change (n : Nat) (f : Inbox.Tracked → Inbox.Tracked) : IO Unit := do
+    if let some t ← Inbox.find "acme" "widgets" n then Inbox.save (f t)
+  let knows (n : Nat) : IO Unit := change n fun t =>
+    { t with events := t.events.push { kind := "commit", time := tBefore, commit := some headB } }
+  -- 1. Another review of the head: older, with a blocker; a run whose draft was posted first; made
+  -- before and finished after; one that does not read; of a job gone stale, or failed since.
+  addJob 2 "b2" "draft" (at_ := tBefore) (now := "request_changes")
+    (revisions := [("agent", stored "request_changes" ["blocker"])])
+  addJob 3 "p3" "posted" (at_ := tBefore) (now := "comment") (startedBy := "person")
+  addJob 3 "r3" "stale" (at_ := tBefore) (runFor := "p3") (revisions := [agent "request_changes"])
+  addJob 4 "b4" "posted" (at_ := tBefore) (drafted := tLater) (now := "comment")
+    (revisions := [agent "comment"])
+  addJob 5 "b5" "draft" (at_ := tBefore) (now := "approve") (revisions := [("agent", "{no")])
+  addJob 6 "b6" "stale" (at_ := tBefore) (revisions := [agent "request_changes"])
+  addJob 7 "b7" "failed" (at_ := tBefore) (revisions := [agent "comment"])
+  -- What the operator rejected: finished last, itself or as a run in their review; and before.
+  addJob 8 "b8" "rejected" (at_ := tBefore) (drafted := tLater)
+    (revisions := [agent "request_changes"])
+  addJob 9 "p9" "rejected" (at_ := tBefore) (startedBy := "person")
+  addJob 9 "r9" "merged" (at_ := tAfter) (runFor := "p9") (revisions := [agent "approve"])
+  addJob 10 "b10" "rejected" (at_ := tBefore) (revisions := [agent "request_changes"])
+  -- 2. A job of another commit: stale, and written since the read; made since, of a commit pushed
+  -- back; finished, having learnt its head since. An agent run of an old draft says nothing.
+  addJob 11 "b11" "stale" (some headB) tBefore (updated := some tLater)
+  knows 12
+  addJob 12 "b12" "pending" (some headB) tLater
+  addJob 13 "b13" "draft" (some headB) tBefore (updated := some tLater) (now := "comment")
+    (revisions := [agent "comment"])
+  knows 14
+  addJob 14 "p14" "draft" (some headB) tBefore (startedBy := "person")
+  addJob 14 "r14" "running" (some headB) tLater (runFor := "p14")
+  addJob 15 "p15" "draft" (some headB) tBefore (startedBy := "person")
+  addJob 15 "r15" "failed" (some headB) tLater (runFor := "p15")
+  -- 3. No search looks for it any more. The other lines of 3, and 4, are in
+  -- `aVerdictIsNoMoreThanItIs`; the sync's are below.
+  change 16 ({ · with involvement := [] })
+  change 17 ({ · with syncedAt := none })
+  let reviews ← reviewsIn st
+  let sync (f : Inbox.SyncState → Inbox.SyncState) : IO Json := do
+    Inbox.saveSync (f { owner := "acme", name := "widgets", searchedAt := some (← nowIso) })
+    return (← reviewsIn st) 1
+  let refused ← sync ({ · with error := some "GitHub's rate limit", resetAt := some tLater })
+  let stopped ← sync ({ · with searchedAt := some tLater })
+  let never ← sync ({ · with searchedAt := none })
+  let again ← sync id
+  let expect (n : Nat) (want what : String) := checkEq (line (reviews n)) want s!"{n}: {what}"
+  let whole (n : Nat) := s!"current a{n} approve / draft approve"
+  let old := ", mayBeOutdated"
+  return expect 1 (whole 1 ++ ", approves") "nothing in doubt"
+    ++ expect 2 "current b2 request_changes / draft request_changes, another approve" "a blocker"
+    ++ expect 3 "current r3 request_changes / posted comment, another approve" "a stale run"
+    ++ expect 4 "current b4 comment / posted comment, another approve" "finished later"
+    ++ expect 5 (whole 5 ++ ", another -") "one that does not read"
+    ++ expect 6 "current b6 request_changes / stale -, another approve" "a stale job's"
+    ++ expect 7 "current b7 comment / failed -, another approve" "a failed job's"
+    ++ expect 8 (whole 8 ++ ", newestRejected") "the last one rejected"
+    ++ expect 9 (whole 9 ++ ", newestRejected") "the last one a run in a rejected review"
+    ++ expect 10 (whole 10 ++ ", approves") "an earlier one rejected"
+    ++ expect 11 (whole 11 ++ old) "a stale job written since"
+    ++ expect 12 (whole 12 ++ old) "a commit pushed back"
+    ++ expect 13 (whole 13 ++ old) "a finished job that learnt its head since"
+    ++ expect 14 (whole 14 ++ ", approves") "a run of an old draft"
+    ++ expect 15 "older a15 - / - -" "a run of a commit not known, newer"
+    ++ expect 16 (whole 16 ++ old) "no search looks for it"
+    ++ expect 17 (whole 17 ++ old) "never read"
+    ++ checkEq (line refused) (whole 1 ++ old) "the sync is refused"
+    ++ checkEq (line stopped) (whole 1 ++ old) "the sync has stopped"
+    ++ checkEq (line never) (whole 1 ++ old) "the sync has not begun"
+    ++ checkEq (line again) (whole 1 ++ ", approves") "the sync works"
+
+/-- A pull request and its jobs at random, few values of each field, so that they often meet. -/
+structure Case where
+  pull     : Inbox.Tracked
+  followed : Bool
+  jobs     : Array Job
+  drafts   : List (String × Inbox.Draft)
+  parts    : List String
+
+/-- The later of two instants. -/
+def later (a b : String) : String := if a < b then b else a
+
+/-- The rule at `Inbox.pick`, said again on its own: whether `c`'s row is a plain approval. -/
+def Case.shouldApprove (c : Case) : Bool := Id.run do
+  let t := c.pull
+  let read := t.syncedAt.getD ""
+  -- What became of the review `j`'s went into.
+  let final (j : Job) : String := match j.runFor with
+    | none => j.statusRaw
+    | some id => ((c.jobs.find? (·.id == id)).map (·.statusRaw)).getD "gone"
+  let mut lastKept := ""
+  let mut lastRefused := ""
+  let mut sound := false
+  for j in c.jobs do
+    if j.kindRaw.any (· != "review") then continue
+    -- 2, of every review job.
+    if j.headSha.isSome && j.headSha != t.headSha && (read ≤ j.createdAt || read ≤ j.updatedAt) then
+      let copied := j.runFor.isSome && t.events.toList.any (·.commit == j.headSha)
+      unless copied do return false
+    -- 1 and 4, of the finished agent reviews of the head.
+    if j.startedBy == some "person" && j.runFor.isNone then continue
+    if j.headSha != t.headSha || ["pending", "queued", "running"].contains j.statusRaw then continue
+    let some d := c.drafts.lookup j.id | continue
+    if j.statusRaw == "rejected" || final j == "rejected" then
+      lastRefused := later lastRefused d.time
+      continue
+    lastKept := later lastKept d.time
+    unless d.verdict.any (·.decision == .approve) do return false
+    let stands := ["draft", "approved", "posted", "merged"].contains j.statusRaw ||
+      (j.statusRaw == "stale" && j.runFor.isSome)
+    if stands && !["stale", "failed"].contains (final j) && j.incrementalSince.isNone &&
+        !c.parts.contains j.id then sound := true
+  -- 3.
+  let good := c.followed && !t.dirty && t.error.isNone && !t.involvement.isEmpty
+  return sound && lastRefused < lastKept && good
+
+/-- Of many pull requests at random, a row approves exactly when the rule said on its own does: no
+    plain approval in doubt, and none withheld without one. -/
+def noApprovalInDoubt : Test := do
+  let gen ← IO.mkRef (mkStdGen 20261221)
+  let below (n : Nat) : IO Nat := gen.modifyGet fun g => randNat g 0 (n - 1)
+  let pick {α : Type} [Inhabited α] (xs : Array α) : IO α := return xs[← below xs.size]!
+  let once (n : Nat) : IO Bool := return (← below n) == 0
+  let times := #[tBefore, tReview, tAfter, tLater]
+  let mut approving := 0
+  let mut doubted := 0
+  let mut wrong : Array String := #[]
+  for i in [0:20000] do
+    let mut jobs : Array Job := #[]
+    let mut drafts := []
+    let mut parts := []
+    for k in [0:(← below 4) + 1] do
+      let made ← pick times
+      let updated ← pick times
+      let runFor ← if k > 0 && (← once 3) then some <$> pick (jobs.map (·.id)) else pure none
+      let status ← pick #["draft", "draft", "approved", "posted", "posted", "merged", "merged",
+        "stale", "rejected", "failed", "pending", "queued", "running"]
+      let head ← pick #[some headA, some headA, some headA, some headA, some headA, some headB,
+        none]
+      let job : Job :=
+        { id := s!"j{k}", owner := "acme", name := "widgets", prNumber := 7, headSha := head
+        , statusRaw := status, createdAt := made, updatedAt := later made updated, runFor
+        , startedBy := if ← once 5 then some "person" else none
+        , kindRaw := if ← once 12 then some "calibration" else none
+        , incrementalSince := if ← once 8 then some headB else none }
+      jobs := jobs.push job
+      unless ← once 6 do
+        let decision ← pick #[some Decision.approve, some .approve, some .approve, some .approve,
+          some .approve, some .comment, some .requestChanges, none]
+        let draft : Inbox.Draft :=
+          { version := 2, time := ← pick times, verdict := decision.map ({ decision := · }) }
+        drafts := (job.id, draft) :: drafts
+      if ← once 10 then parts := job.id :: parts
+    let events : Array Inbox.Event := if ← once 2 then #[{ kind := "commit", time := tBefore
+                                                           commit := some headB }] else #[]
+    let pull : Inbox.Tracked :=
+      { owner := "acme", name := "widgets", number := 7, title := "", author := "alice"
+      , headSha := some headA, syncedAt := some tAfter, events, dirty := ← once 12
+      , error := if ← once 12 then some "502" else none
+      , involvement := if ← once 12 then [] else ["reviewed"] }
+    -- The page's order is newest first; the rule must not depend on it.
+    let c : Case := { pull, followed := !(← once 12), jobs, drafts, parts }
+    let shown := Inbox.pick c.pull c.followed c.jobs (c.drafts.lookup ·) (c.parts.contains ·)
+    let approves := match shown with
+      | some (.current s) => s.approves
+      | _ => false
+    if approves then approving := approving + 1
+    if let some (.current s) := shown then
+      if s.verdict.decision == .approve && !approves then doubted := doubted + 1
+    if approves != c.shouldApprove && wrong.size < 3 then
+      wrong := wrong.push s!"case {i}: approves {approves}, but should {c.shouldApprove}: \
+{c.jobs.toList.map fun j => (j.id, j.statusRaw, j.headSha == some headA, j.runFor, j.createdAt,
+  j.updatedAt, (c.drafts.lookup j.id).map (·.time))}"
+  return wrong ++ check (approving > 500) s!"only {approving} approve: the test says little"
+    ++ check (doubted > 500) s!"only {doubted} are in doubt: the test says little"
+
+/-- The agent's review of a `direct` repository, posted by the platform as a comment whatever it
+    decided: the verdict is the agent's, the outcome what GitHub holds. -/
+def aDirectRepositoryPosts : Test := withTempDb do
+  let (svc, st, _, gh) ← DiffReviewerTest.Runs.setUp "{\"mode\": \"direct\"}"
+  let (id, _) ← DiffReviewerTest.NoteReplies.agentsJob svc st
+  let done ← route st (DiffReviewerTest.Runs.asRun id .post "/review" (submission headA
+    (DiffReviewerTest.Runs.review "request_changes" "No."
+      [DiffReviewerTest.Runs.comment 4 "Hm."])))
+  let .ok t := tracked (prNode 7) | return #["the pull request did not read"]
+  let pull := { t with
+    dirty := false, involvement := ["reviewed"], syncedAt := some "2999-01-01T00:00:00Z" }
+  let jobs ← Platform.jobsOfPull "acme" "widgets" 7
+  let review := (← Inbox.agentReviews #[{ pull, jobs, followed := true }])[0]?.getD .null
+  return checkStatus done 200 "the review" ++ checkEq (← gh.posted.get).size 1 "posted"
+    ++ checkEq (line review) s!"current {id} request_changes / posted comment" "as a comment"
 
 /-- As many verdicts as the inbox may have are asked for in statements SQLite takes. -/
 def manyVerdictsAreRead : Test := withTempDb do
@@ -250,9 +455,10 @@ review, created_at) WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM
 SELECT 'j' || i, 2, 'agent', '{stored "approve"}', '{tReview}' FROM k"
   let .ok t := tracked (prNode 7) | return #["the pull request did not read"]
   let pulls := (List.range n).toArray.map fun i =>
-    (t, #[({ id := s!"j{i + 1}", owner := "acme", name := "widgets", prNumber := 7
-             headSha := some headA, statusRaw := "draft", createdAt := tBefore
-             updatedAt := tBefore } : Job)])
+    { pull := t, followed := true
+      jobs := #[{ id := s!"j{i + 1}", owner := "acme", name := "widgets", prNumber := 7
+                  headSha := some headA, statusRaw := "draft", createdAt := tBefore
+                  updatedAt := tBefore }] : Inbox.Asked }
   let reviews ← Inbox.agentReviews pulls
   return checkEq (reviews.filter fun j => (j.getObjValAs? String "decision").toOption ==
     some "approve").size n "every one"
@@ -262,10 +468,11 @@ SELECT 'j' || i, 2, 'agent', '{stored "approve"}', '{tReview}' FROM k"
 def aFanoutsVerdictIsTheEditors : Test := withTempDb do
   let s ← DiffReviewerTest.Editor.setup
   let .ok t := tracked (prNode 7 (head := jobHead)) | return #["the pull request did not read"]
-  let t := { t with dirty := false, syncedAt := some "2999-01-01T00:00:00Z" }
+  let t := { t with
+    dirty := false, involvement := ["reviewed"], syncedAt := some "2999-01-01T00:00:00Z" }
   let review : IO Json := do
     let jobs ← Platform.jobsOfPull "acme" "widgets" 7
-    return (← Inbox.agentReviews #[(t, jobs)])[0]?.getD .null
+    return (← Inbox.agentReviews #[{ pull := t, jobs, followed := true }])[0]?.getD .null
   let _ ← s.review "default" [] "approve"
   let _ ← s.review "correctness"
     [DiffReviewerTest.Fanout.commentJson 4 5 "The bound." "correctness" "major"] "request_changes"
@@ -289,6 +496,9 @@ def aFanoutsVerdictIsTheEditors : Test := withTempDb do
 def all : List (String × Test) :=
   [("theRowSaysWhatTheAgentSaid", theRowSaysWhatTheAgentSaid),
    ("aVerdictIsNoMoreThanItIs", aVerdictIsNoMoreThanItIs),
+   ("aPlainApprovalNeedsAllOfIt", aPlainApprovalNeedsAllOfIt),
+   ("noApprovalInDoubt", noApprovalInDoubt),
+   ("aDirectRepositoryPosts", aDirectRepositoryPosts),
    ("manyVerdictsAreRead", manyVerdictsAreRead),
    ("aFanoutsVerdictIsTheEditors", aFanoutsVerdictIsTheEditors)]
 

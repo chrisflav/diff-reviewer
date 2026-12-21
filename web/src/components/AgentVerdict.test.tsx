@@ -6,6 +6,7 @@ import { AgentVerdict } from "./AgentVerdict";
 
 const review: AgentReview = {
   state: "current",
+  approves: false,
   jobId: "r1",
   runFor: null,
   status: "draft",
@@ -16,6 +17,8 @@ const review: AgentReview = {
   incrementalSince: null,
   outcome: null,
   before: null,
+  others: [],
+  newestRejected: false,
   partial: false,
   mayBeOutdated: false,
 };

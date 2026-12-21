@@ -10193,7 +10193,7 @@
       },
       "InboxAgentReview": {
         "type": "object",
-        "description": "What an agent made of a pull request in the inbox (API 1.26.0): the newest finished review of its head, else one of its head under way, else one of an older commit. The head is the one the inbox read last, or that of a review job of a newer one. A review a person started is none of an agent's, an agent run of it is; a failed, rejected or stale review of the head is none, nor is an agent run in a rejected review, or a review that does not read.",
+        "description": "What an agent made of a pull request in the inbox (API 1.26.0): the strictest finished review of its head, else one of its head under way, else one of an older commit. The head is the one the inbox read last, or that of a review job of a newer one. A review a person started is none of an agent's, an agent run of it is. What the operator rejected is none, nor is a review that does not read; one of a stale or failed job counts only beside one that stands, an agent run that ended `stale` because its draft was posted among these.",
         "required": [
           "state",
           "jobId",
@@ -10207,7 +10207,10 @@
           "incrementalSince",
           "before",
           "partial",
-          "mayBeOutdated"
+          "mayBeOutdated",
+          "approves",
+          "others",
+          "newestRejected"
         ],
         "properties": {
           "state": {
@@ -10339,7 +10342,31 @@
           },
           "mayBeOutdated": {
             "type": "boolean",
-            "description": "The pull request may have a newer version than the one reviewed: a review job is of a head the inbox has not read, its last read failed, or GitHub has changed it since."
+            "description": "The pull request may have a newer version than the one reviewed: a review job of another commit was made or written since the inbox read it, that read failed, GitHub has changed it since, or the repository's sync has stopped."
+          },
+          "approves": {
+            "type": "boolean",
+            "description": "A plain approval of the whole latest version, with nothing in doubt: `current`, `decision` `approve`, no `others`, and none of `newestRejected`, `mayBeOutdated`, `incrementalSince` and `partial`."
+          },
+          "others": {
+            "type": "array",
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "comment",
+                "approve",
+                "request_changes",
+                null
+              ]
+            },
+            "description": "What other finished agent reviews of the head decided, where that differs, each once, the strictest first; null for one that does not read."
+          },
+          "newestRejected": {
+            "type": "boolean",
+            "description": "The operator rejected the agent review of the head that finished last: this is an earlier one."
           }
         }
       },

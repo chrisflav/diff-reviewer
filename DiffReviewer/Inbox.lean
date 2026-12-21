@@ -36,8 +36,9 @@ mentioned — with their lifecycle as GitHub tells it, and says of each whose mo
     resolved (`previousComments`), and says of each whether the code it reviews addresses it,
     which its job keeps (`Job.previousCommentsRaw`).
 
-  * **What the agent made of it** (`agentReviews`). The newest finished review by an agent of the
-    pull request's head, with the verdict as the agent submitted it and what became of it since;
+  * **What the agent made of it** (`agentReviews`). The strictest finished review by an agent of the
+    pull request's head, with the verdict as the agent submitted it and what became of it since,
+    and never a plain approval in doubt (`pick`);
     else that one is under way; else that an agent reviewed an older commit, without its verdict.
 
 Logins are kept in lower case, as GitHub compares them.
@@ -953,6 +954,14 @@ def SyncState.toJson (s : SyncState) : Json :=
           ("teamsAt", optJson Json.str s.teamsAt), ("error", optJson Json.str s.error),
           ("resetAt", optJson Json.str s.resetAt), ("retryAt", optJson Json.str s.retryAt)]
 
+/-- Seconds after its last search in which a repository's sync counts as working, at the least. -/
+def followedSeconds : Nat := 1800
+
+/-- Whether the repository's sync works, so that a pull request moved on GitHub is known to have:
+    nothing it did last failed or was refused, and it searched since `since`. -/
+def SyncState.follows (s : SyncState) (since : String) : Bool :=
+  s.error.isNone && s.searchedAt.any (since ≤ ·)
+
 def findSync (owner name : String) : IO SyncState := do
   let rows ← Store.run <| HasModel.fetch <| query% do
     let s ← from Store.InboxSyncRow
@@ -994,12 +1003,44 @@ private def jobJson (j : Job) : Json :=
 
 /-! ### The agent's review of the head -/
 
+/-- What SQLite reads out of a stored review, so that no review is sent or parsed here. -/
+structure Verdict where
+  decision   : Decision
+  severities : List String := []
+  comments   : Nat := 0
+
+/-- An agent's last draft of a job: the version of the job it made, when, and what it says; nothing
+    when it does not read. -/
+structure Draft where
+  version : Nat
+  time    : String
+  verdict : Option Verdict := none
+
+/-- What an agent made of the head: the review shown, and all that keeps it from standing for the
+    whole of the latest version (`pick`). -/
+structure Shown where
+  job            : Job
+  verdict        : Verdict
+  /-- What other finished agent reviews of the head decided, where that is something else, the
+      strictest first; none for one that does not read. -/
+  others         : List (Option Decision) := []
+  /-- Whether the operator rejected the review that finished last. -/
+  newestRejected : Bool := false
+  /-- Whether a sub-run of its fan-out failed. -/
+  partial_       : Bool := false
+  /-- Whether the pull request may have a head the review is not of. -/
+  mayBeOutdated  : Bool := false
+
+/-- Whether it is a plain approval: see the list at `pick`. -/
+def Shown.approves (s : Shown) : Bool :=
+  s.verdict.decision == .approve && s.others.isEmpty && !s.newestRejected && !s.mayBeOutdated &&
+    s.job.incrementalSince.isNone && !s.partial_
+
 /-- Which agent review of a pull request its row tells of. -/
 inductive Pick where
-  /-- One of the head: the job, and the version of it the agent's draft is. `unsure` when the head
-      may have moved on since the inbox read it. -/
-  | current (job : Job) (version : Nat) (unsure : Bool)
-  /-- One of the head is under way. -/
+  /-- One of the head. -/
+  | current (shown : Shown)
+  /-- One of the head is under way, and none finished. -/
   | inProgress (job : Job)
   /-- One of an older commit, and none of the head. -/
   | older (job : Job)
@@ -1008,11 +1049,9 @@ inductive Pick where
     is. -/
 def byAgent (j : Job) : Bool := j.isReview && (j.isRun || !j.byPerson)
 
-/-- The statuses of a job whose review is finished and stands: `merged` for an agent run in a
-    person's draft. A stale, failed or rejected one's does not. -/
-def standing : List JobStatus := [.draft, .approved, .posted, .merged]
-
 private def hasStatus (j : Job) (ss : List JobStatus) : Bool := j.status?.any (ss.contains ·)
+
+private def underWay (j : Job) : Bool := hasStatus j [.pending, .queued, .running]
 
 /-- The job `j`'s review went into: for an agent run the one it ran for, when `jobs` has it. -/
 private def finalOf (jobs : Array Job) (j : Job) : Option Job :=
@@ -1020,41 +1059,95 @@ private def finalOf (jobs : Array Job) (j : Job) : Option Job :=
   | some id => jobs.find? fun (p : Job) => p.id == id
   | none => some j
 
-/-- Whether job `j` is of a head `t` may have moved on to since the inbox read it: another than the
-    one read, not in the timeline read with it, and of a job made since — or, one under way, written
-    since, as a job may learn its head only when it is queued. A stale job's head is one the pull
-    request has left. -/
-def ofLaterHead (t : Tracked) (j : Job) : Bool :=
-  let under := hasStatus j [.pending, .queued, .running]
-  j.isReview && j.status? != some .stale && j.headSha.isSome && j.headSha != t.headSha &&
-    t.syncedAt.all (fun at_ => at_ ≤ j.createdAt || (under && at_ ≤ j.updatedAt)) &&
-    !t.events.any (·.commit == j.headSha)
+/-- Whether the inbox read `t` with `j`'s commit in its timeline. -/
+private def inTimeline (t : Tracked) (j : Job) : Bool := t.events.any (·.commit == j.headSha)
+
+/-- Whether `j` is a review job of another commit than the head read of `t`. -/
+private def ofOther (t : Tracked) (j : Job) : Bool :=
+  j.isReview && j.headSha.isSome && j.headSha != t.headSha
+
+/-- The head to tell of: the one the inbox read of `t`, or that of the newest review job of a commit
+    it does not know, made since — or under way and written since, as a job may learn its head only
+    when it is queued. A stale job's is one the pull request has left. A guess of what is most
+    likely the latest, never one to approve by: `mayHaveMoved` holds whenever it is not `t`'s. -/
+def headOf (t : Tracked) (jobs : Array Job) : Option String :=
+  let later := jobs.find? fun j => ofOther t j && j.status? != some .stale && !inTimeline t j &&
+    t.syncedAt.all fun at_ => at_ ≤ j.createdAt || (underWay j && at_ ≤ j.updatedAt)
+  (later.bind (·.headSha)) <|> t.headSha
+
+/-- Whether one of `jobs` says the pull request may have another head than the inbox read of `t`:
+    a review job of another commit, made or written since, whatever its status. A commit in the
+    timeline may be the head again, by a force-push back; only an agent run says nothing by it,
+    whose commit is its draft's, however old. -/
+def mayHaveMoved (t : Tracked) (jobs : Array Job) : Bool :=
+  jobs.any fun j => ofOther t j && !(j.isRun && inTimeline t j) &&
+    t.syncedAt.all fun at_ => at_ ≤ j.createdAt || at_ ≤ j.updatedAt
+
+/-- How much a decision stands in the way of merging; one that does not read more than a comment. -/
+private def weight : Option Decision → Nat
+  | some .approve => 0
+  | some .comment => 1
+  | none => 2
+  | some .requestChanges => 3
 
 /-- The agent review the row of `t` tells of, among `jobs`, the pull request's with its agent runs,
-    newest first; `drafted` is the version of the agent's last draft of a job, for one that has
-    any. The head is the one the inbox read, or that of a job of a later one (`ofLaterHead`): then,
-    and when the read failed or GitHub has changed the pull request since, what is said of it is
-    `unsure`. A review of the head that stands comes before one under way, and that before an older
-    commit's, which may be stale: pushing makes it so. What a person rejected, or an agent run put
-    into a review they rejected, is none. -/
-def pick (t : Tracked) (jobs : Array Job) (drafted : String → Option Nat) : Option Pick :=
-  let later := jobs.find? (ofLaterHead t)
-  let head := (later.bind (·.headSha)) <|> t.headSha
-  let unsure := later.isSome || t.dirty || t.error.isSome
+    newest first. `drafts` is the agent's last draft of a job, `parts` whether a sub-run of its
+    fan-out failed, and `followed` whether the repository's sync works (`SyncState.follows`).
+
+    A finished review of the head comes before one under way, and that before an older commit's.
+    To tell of the head at all takes one that stands: a draft, approved, posted or merged into a
+    person's review — or an agent run that ended `stale` because that review was posted first —
+    and in no review that is stale or failed. Of several, the strictest is shown.
+
+    Doubt never reads as an approval. A plain one (`Shown.approves`) needs all of this:
+
+    1. Every finished agent review of the head approves, whatever became of its job and in whatever
+       order they were made or finished; one that does not read does not approve. What the operator
+       rejected, or an agent run put into a review they rejected, does not count — but it may not
+       be the one that finished last.
+    2. The platform knows of no other head the pull request may have (`mayHaveMoved`).
+    3. The inbox has read it, and that is good: nothing has changed on GitHub since that it knows of, the read did
+       not fail, the repository's sync works, and its searches look for the pull request.
+    4. The review shown is of the whole change: no incremental re-review, and no part of its
+       fan-out failed. -/
+def pick (t : Tracked) (followed : Bool) (jobs : Array Job) (drafts : String → Option Draft)
+    (parts : String → Bool) : Option Pick :=
+  let head := headOf t jobs
   let ofHead (j : Job) : Bool := head.isSome && j.headSha == head
-  let agents := jobs.filter byAgent
-  let finished (ss : List JobStatus) (p : Job → Bool) : Option (Job × Nat) :=
-    agents.findSome? fun j =>
-      if hasStatus j ss && p j && !(finalOf jobs j).any (hasStatus · [.rejected]) then
-        (drafted j.id).map (j, ·) else none
-  let stands (j : Job) : Bool := !(finalOf jobs j).any (hasStatus · [.stale, .failed])
-  let current := (finished standing fun j => ofHead j && stands j).map fun (j, v) =>
-    Pick.current j v unsure
+  let agents := jobs.toList.filter byAgent
+  let rejected (j : Job) : Bool := hasStatus j [.rejected] || (finalOf jobs j).any
+    (hasStatus · [.rejected])
+  let finished := (agents.filter (!underWay ·)).filterMap fun j => (drafts j.id).map (j, ·)
+  let (gone, kept) := (finished.filter (ofHead ·.1)).partition (rejected ·.1)
+  let standing : List JobStatus := [.draft, .approved, .posted, .merged]
+  let stands (j : Job) : Bool :=
+    (hasStatus j standing || (j.isRun && hasStatus j [.stale])) &&
+      !(finalOf jobs j).any (hasStatus · [.stale, .failed])
+  -- The strictest first; of equals one that stands, of the whole change, and the last to finish.
+  let rank : Job × Draft × Verdict → List Nat := fun (j, _, v) =>
+    [weight (some v.decision), (stands j).toNat, (j.incrementalSince.isNone && !parts j.id).toNat]
+  let best := (kept.filterMap fun (j, d) => d.verdict.map (j, d, ·)).foldl (init := none)
+    fun (best : Option (Job × Draft × Verdict)) x => match best with
+      | none => some x
+      | some b => if rank b < rank x || (rank b == rank x && b.2.1.time < x.2.1.time)
+        then some x else best
+  let current : Option Pick := do
+    guard (kept.any (stands ·.1))
+    let (job, _, verdict) ← best
+    let decisions := (kept.map fun (_, d) => d.verdict.map (·.decision)).eraseDups
+    let others := (decisions.filter (· != some verdict.decision)).mergeSort
+      (weight · ≥ weight ·)
+    return .current
+      { job, verdict, others, partial_ := parts job.id
+      , newestRejected := gone.any fun (_, r) => kept.all fun (_, d) => d.time ≤ r.time
+      , mayBeOutdated := mayHaveMoved t jobs || t.syncedAt.isNone || t.dirty ||
+          t.error.isSome || !followed ||
+          (t.state == "open" && t.involvement.isEmpty) }
   -- A job not queued yet may not have read its head.
-  let live := (agents.find? fun j => hasStatus j [.pending, .queued, .running] &&
-    (ofHead j || j.headSha.isNone)).map Pick.inProgress
-  let older := (finished (.stale :: standing) fun j => head.isSome && j.headSha.isSome &&
-    !ofHead j).map fun (j, _) => Pick.older j
+  let live := (agents.find? fun j => underWay j && (ofHead j || j.headSha.isNone)).map
+    Pick.inProgress
+  let older := (finished.find? fun (j, _) => head.isSome && j.headSha.isSome && !ofHead j &&
+    !rejected j && !hasStatus j [.failed]).map fun (j, _) => Pick.older j
   current <|> live <|> older
 
 /-- The reviews incremental re-review `j` follows up, the last one first, among `jobs`. -/
@@ -1068,12 +1161,6 @@ where
       match j.previousJob.bind fun id => jobs.find? fun (p : Job) => p.id == id with
       | some p => p :: go n p
       | none => []
-
-/-- What SQLite reads out of a stored review, so that no review is sent or parsed here. -/
-private structure Verdict where
-  decision   : Decision
-  severities : List String
-  comments   : Nat
 
 /-- What a job's review says now. -/
 private structure Now where
@@ -1095,13 +1182,16 @@ private partial def inChunks {α β : Type} (xs : List α) (f : List α → Sqli
   if xs.isEmpty then return []
   return (← f (xs.take 500)) ++ (← inChunks (xs.drop 500) f)
 
-/-- The version of the agent's last draft of each of jobs `ids` that has one. -/
-private def draftVersions (ids : List String) : Sqlite.M (List (String × Nat)) :=
+/-- The agent's last draft of each of jobs `ids` that has one, not looked into. -/
+private def draftsOf (ids : List String) : Sqlite.M (List (String × Draft)) :=
   inChunks ids fun ids => do
-    let rows ← Sqlite.query s!"SELECT job_id, MAX(version) AS version FROM review_revision \
-WHERE author = '{Author.agent.toString}' AND job_id IN {sqlList ids} GROUP BY job_id"
+    -- SQLite takes `created_at` from the row of the greatest version.
+    let rows ← Sqlite.query s!"SELECT job_id, MAX(version) AS version, created_at FROM \
+review_revision WHERE author = '{Author.agent.toString}' AND job_id IN {sqlList ids} \
+GROUP BY job_id"
     return rows.toList.filterMap fun r => do
-      return (← r.text? "job_id", ← (← r.text? "version").toNat?)
+      return (← r.text? "job_id",
+        { version := ← (← r.text? "version").toNat?, time := ← r.text? "created_at" })
 
 /-- The severity of comment `c`, a row of `json_each`, in SQL: `-` without one, and `?` for one
     `InlineComment.ofJson` would not read. A value that is no object is not looked into: SQLite
@@ -1112,6 +1202,7 @@ private def severitySql : String :=
   s!"CASE WHEN c.type <> 'object' THEN '?' \
 WHEN {field "file"} IS NOT 'text' OR {field "start_line"} IS NOT 'integer' \
 OR {field "end_line"} IS NOT 'integer' OR coalesce({field "body"}, 'text') <> 'text' \
+OR json_extract(c.value, '$.start_line') < 0 OR json_extract(c.value, '$.end_line') < 0 \
 OR coalesce({field "id"}, 'null') NOT IN ('null', 'text') \
 OR coalesce({field "category"}, 'null') NOT IN ('null', 'text') \
 OR coalesce(json_extract(c.value, '$.side'), 'RIGHT') NOT IN ('RIGHT', 'LEFT') THEN '?' \
@@ -1166,16 +1257,8 @@ NOT (key = 'editor' AND category IS NULL)"
   return (fanned.filter fun j => failed.any fun (id, n) => id == j.id && j.fanoutRound == some n)
     |>.map (·.id)
 
-/-- How much a decision stands in the way of merging; one that does not read more than a comment. -/
-private def weight : Option Decision → Nat
-  | some .approve => 0
-  | some .comment => 1
-  | none => 2
-  | some .requestChanges => 3
-
-/-- The row's `agentReview`; none of a review that does not read. -/
-private def Pick.toJson (jobs : Array Job) (verdicts : Std.HashMap String Verdict)
-    (now : Std.HashMap String Now) (parts : List String) (p : Pick) : Option Json := do
+/-- The row's `agentReview`. -/
+private def Pick.toJson (jobs : Array Job) (now : Std.HashMap String Now) (p : Pick) : Json :=
   let decision (d : Option Decision) : Json := optJson Decision.toJson d
   let of (state : String) (j : Job) (rest : List (String × Json)) : Json :=
     .mkObj <| [("state", Json.str state), ("jobId", Json.str j.id),
@@ -1183,16 +1266,16 @@ private def Pick.toJson (jobs : Array Job) (verdicts : Std.HashMap String Verdic
       ("headSha", optJson Json.str j.headSha),
       ("incrementalSince", optJson Json.str j.incrementalSince)] ++ rest
   let none_ : List (String × Json) :=
-    [("decision", .null), ("comments", .null), ("severities", .null), ("outcome", .null),
-     ("before", .null), ("partial", false), ("mayBeOutdated", false)]
+    [("approves", false), ("decision", .null), ("comments", .null), ("severities", .null),
+     ("outcome", .null), ("before", .null), ("others", .arr #[]), ("newestRejected", false),
+     ("partial", false), ("mayBeOutdated", false)]
   match p with
-  | .inProgress j => return of "inProgress" j none_
-  | .older j => return of "older" j none_
-  | .current j _ unsure =>
-    let v ← verdicts.get? j.id
-    let severities := Severity.all.map fun s =>
-      (s.toString, Json.num (v.severities.count s.toString : Nat))
-    let outcome : Json := match finalOf jobs j with
+  | .inProgress j => of "inProgress" j none_
+  | .older j => of "older" j none_
+  | .current s =>
+    let severities := Severity.all.map fun x =>
+      (x.toString, Json.num (s.verdict.severities.count x.toString : Nat))
+    let outcome : Json := match finalOf jobs s.job with
       | none => .null
       | some f =>
         let n := now.getD f.id {}
@@ -1202,34 +1285,46 @@ private def Pick.toJson (jobs : Array Job) (verdicts : Std.HashMap String Verdic
         let d := if hasStatus f [.posted] then n.posted <|> n.own else n.own
         .mkObj [("status", f.statusRaw), ("decision", if decided then decision d else .null)]
     -- What was approved for each earlier review, whatever it was posted as: the strictest.
-    let before := (followed jobs j).foldl (init := (none : Option (Job × Option Decision)))
+    let before := (followed jobs s.job).foldl (init := (none : Option (Job × Option Decision)))
       fun best p =>
         let d := (now.getD p.id {}).own
         if best.any fun (_, b) => weight d ≤ weight b then best else some (p, d)
-    return of "current" j
-      [("decision", v.decision.toJson), ("comments", v.comments),
-       ("severities", .mkObj severities), ("outcome", outcome),
+    of "current" s.job
+      [("approves", s.approves), ("decision", s.verdict.decision.toJson),
+       ("comments", s.verdict.comments), ("severities", .mkObj severities), ("outcome", outcome),
        ("before", optJson (fun ((p, d) : Job × Option Decision) =>
           .mkObj [("jobId", p.id), ("decision", decision d)]) before),
-       ("partial", parts.contains j.id), ("mayBeOutdated", unsure)]
+       ("others", .arr (s.others.map decision).toArray), ("newestRejected", s.newestRejected),
+       ("partial", s.partial_), ("mayBeOutdated", s.mayBeOutdated)]
 
-/-- The agent's review (`pick`) of each of `pulls`, a pull request and its review jobs with their
-    agent runs, newest first; null for one without. A few small queries, whatever their number. -/
-def agentReviews (pulls : Array (Tracked × Array Job)) : IO (Array Json) := Store.run do
-  let done := pulls.toList.flatMap fun (_, jobs) =>
-    (jobs.filter fun j => byAgent j && hasStatus j (.stale :: standing)).toList.map (·.id)
-  let versions := Std.HashMap.ofList (← draftVersions done)
-  let picks := pulls.map fun (t, jobs) => pick t jobs (versions.get? ·)
-  let current := (pulls.zip picks).toList.filterMap
-    fun (((_, jobs), p) : (Tracked × Array Job) × Option Pick) => match p with
-      | some (.current j v _) => some (jobs, j, v)
-      | _ => none
-  let verdicts := Std.HashMap.ofList (← verdictsOf (current.map fun (_, j, v) => (j.id, v)))
-  let now ← decisionsNow <| current.flatMap fun (jobs, j, _) =>
-    j.runFor.getD j.id :: (followed jobs j).map (·.id)
-  let parts ← partialOf (current.map fun (_, j, _) => j)
-  return (pulls.zip picks).map fun ((_, jobs), p) =>
-    (p.bind (Pick.toJson jobs verdicts now parts)).getD .null
+/-- A pull request to tell the agent's review of: its review jobs with their agent runs, newest
+    first, and whether its repository's sync works (`SyncState.follows`). -/
+structure Asked where
+  pull     : Tracked
+  jobs     : Array Job
+  followed : Bool
+
+/-- The agent's review (`pick`) of each of `pulls`; null for one without. A few small queries,
+    whatever their number. -/
+def agentReviews (pulls : Array Asked) : IO (Array Json) := Store.run do
+  let finished (a : Asked) : List Job :=
+    (a.jobs.filter fun j => byAgent j && !underWay j).toList
+  let drafts ← draftsOf ((pulls.toList.flatMap finished).map (·.id))
+  let drafted := Std.HashMap.ofList drafts
+  -- What they say is asked only of those of the head.
+  let ofHead := pulls.toList.flatMap fun a =>
+    let head := headOf a.pull a.jobs
+    (finished a).filter fun j => j.headSha.isSome && j.headSha == head && drafted.contains j.id
+  let verdicts := Std.HashMap.ofList (← verdictsOf (ofHead.filterMap fun j =>
+    (drafted.get? j.id).map fun d => (j.id, d.version)))
+  let parts ← partialOf ofHead
+  let picks := pulls.map fun a => pick a.pull a.followed a.jobs
+    (fun id => (drafted.get? id).map fun d => { d with verdict := verdicts.get? id }) parts.contains
+  let now ← decisionsNow <| (pulls.zip picks).toList.flatMap
+    fun ((a, p) : Asked × Option Pick) => match p with
+      | some (.current s) => s.job.runFor.getD s.job.id :: (followed a.jobs s.job).map (·.id)
+      | _ => []
+  return (pulls.zip picks).map fun (a, p) => optJson (Pick.toJson a.jobs now) p
 
 /-- A pull request as a row of the inbox: what it is, whose move, why, and how many of the
     operator's threads are open. `jobs` are its review jobs, newest first, and `agent` its agent's

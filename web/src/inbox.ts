@@ -134,8 +134,8 @@ const sinceText: Record<Decision, string> = {
 /**
  * The agent's review of a pull request in words, and the class that colours it. The verdict is the
  * agent's own, with what limits it — the changes since an earlier review only, a part not reviewed,
- * a version that may be out of date — and what became of the review. Only an approval of all of the
- * latest version is coloured as one.
+ * another run that says otherwise, a version that may be out of date — and what became of the
+ * review. Only what the server calls a plain approval is coloured as one.
  */
 export function agentVerdict(r: AgentReview): {
   text: string;
@@ -148,24 +148,32 @@ export function agentVerdict(r: AgentReview): {
       return { text: "agent reviewed an older version", tone: "older" };
     case "current": {
       const d = r.decision;
-      const out: string[] = [];
-      if (d === null) out.push("agent: reviewed");
-      else if (r.incrementalSince === null) out.push(`agent: ${decisionText[d]}`);
-      else out.push(`agent: ${sinceText[d]} since ${r.incrementalSince.slice(0, 7)}`);
+      let first = "agent: reviewed";
+      if (d !== null)
+        first =
+          r.incrementalSince === null
+            ? `agent: ${decisionText[d]}`
+            : `agent: ${sinceText[d]} since ${r.incrementalSince.slice(0, 7)}`;
+      if (r.newestRejected) first += " (an earlier run; the newest was rejected)";
+      const out = [first];
       if (r.before !== null && r.before.decision !== null)
         out.push(`before: ${decisionText[r.before.decision]}`);
+      for (const o of r.others)
+        out.push(`another run: ${o === null ? "not readable" : decisionText[o]}`);
       if (r.partial) out.push("a part not reviewed");
       if (r.mayBeOutdated) out.push("of a version that may be out of date");
-      if (r.outcome !== null) {
-        const now = r.outcome.decision;
-        const what = r.outcome.status === "posted" ? "posted" : "draft";
+      const what = r.outcome === null ? undefined : outcomeText[r.outcome.status];
+      if (what !== undefined) {
+        const now = r.outcome?.decision ?? null;
         out.push(now === null || now === d ? what : `${what}: ${decisionText[now]}`);
       }
       const tone = r.mayBeOutdated
         ? "older"
-        : d === null || (d === "approve" && !approvesAll(r))
-          ? "comment"
-          : d;
+        : r.approves
+          ? "approve"
+          : d === "request_changes"
+            ? d
+            : "comment";
       return { text: out.join(", "), tone };
     }
     default:
@@ -173,16 +181,11 @@ export function agentVerdict(r: AgentReview): {
   }
 }
 
-/** Whether `r` approves all of the latest version, for all the inbox knows. */
-function approvesAll(r: AgentReview): boolean {
-  return (
-    r.state === "current" &&
-    r.decision === "approve" &&
-    r.incrementalSince === null &&
-    !r.partial &&
-    !r.mayBeOutdated
-  );
-}
+const outcomeText: Partial<Record<string, string>> = {
+  posted: "posted",
+  draft: "draft",
+  approved: "draft",
+};
 
 /** How much the agent commented, and what of it is to be fixed: "3 comments: 1 blocker". */
 export function agentComments(r: AgentReview): string {
@@ -211,9 +214,16 @@ export function underAgentFilter(i: InboxItem, f: string): boolean {
   const known = r !== null && r.state === "current" && !r.mayBeOutdated;
   switch (f) {
     case "approve":
-      return r !== null && approvesAll(r);
+      return r !== null && r.approves;
     case "approveSince":
-      return known && r.decision === "approve" && r.incrementalSince !== null;
+      return (
+        known &&
+        r.decision === "approve" &&
+        r.incrementalSince !== null &&
+        !r.partial &&
+        !r.newestRejected &&
+        r.others.length === 0
+      );
     case "request_changes":
     case "comment":
       return known && r.decision === f;

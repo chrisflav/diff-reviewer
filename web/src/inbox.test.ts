@@ -46,6 +46,7 @@ const item = (number: number, over: Partial<InboxItem> = {}): InboxItem => ({
 
 const agent = (over: Partial<AgentReview> = {}): AgentReview => ({
   state: "current",
+  approves: false,
   jobId: "j",
   runFor: null,
   status: "draft",
@@ -56,6 +57,8 @@ const agent = (over: Partial<AgentReview> = {}): AgentReview => ({
   incrementalSince: null,
   outcome: null,
   before: null,
+  others: [],
+  newestRejected: false,
   partial: false,
   mayBeOutdated: false,
   ...over,
@@ -95,7 +98,16 @@ describe("the agent's review", () => {
     expect(agentVerdict(agent({ decision: "comment", partial: true }))?.text).toBe(
       "agent: comment, a part not reviewed",
     );
-    expect(agentVerdict(agent())?.tone).toBe("approve");
+    expect(text({ decision: "request_changes", others: ["approve", null] })).toBe(
+      "agent: request changes, another run: approve, another run: not readable",
+    );
+    expect(agentVerdict(agent({ newestRejected: true }))).toEqual({
+      text: "agent: approve (an earlier run; the newest was rejected)",
+      tone: "comment",
+    });
+    // The colour is the server's word alone, not worked out from the rest.
+    expect(agentVerdict(agent())?.tone).toBe("comment");
+    expect(agentVerdict(agent({ approves: true }))?.tone).toBe("approve");
   });
 
   it("gives no verdict of an older version or a review under way", () => {
@@ -115,7 +127,7 @@ describe("the agent's review", () => {
 
   it("narrows the inbox", () => {
     const items = [
-      item(1, { agentReview: agent() }),
+      item(1, { agentReview: agent({ approves: true }) }),
       item(2, { agentReview: agent({ state: "older", decision: null }) }),
       item(3, { agentReview: agent({ state: "inProgress", decision: null }) }),
       item(4, { agentReview: null }),
@@ -124,6 +136,7 @@ describe("the agent's review", () => {
       item(6, { agentReview: agent({ mayBeOutdated: true }) }),
       item(7, { agentReview: agent({ incrementalSince: "aaaa" }) }),
       item(8, { agentReview: agent({ partial: true }) }),
+      item(9, { agentReview: agent({ incrementalSince: "aaaa", others: [null] }) }),
     ];
     const under = (f: string) => items.filter((i) => underAgentFilter(i, f)).map((i) => i.number);
     expect(under("approve")).toEqual([1]);
@@ -131,7 +144,7 @@ describe("the agent's review", () => {
     expect(under("inProgress")).toEqual([3]);
     expect(under("approveSince")).toEqual([7]);
     expect(under("none")).toEqual([2, 4, 5, 6]);
-    expect(under("")).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(under("")).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
   });
 });
 
