@@ -7,8 +7,8 @@ posted to the pull request under your name.
 It is built in milestones. The first six are here:
 
 - **A review format** (`DiffReviewer/Types.lean`): a decision (comment, approve, request changes),
-  a summary, and at most 200 inline comments on file line ranges with optional suggestions. Each
-  comment has a stable `id`, and may have a `category` and a `severity` (see
+  a summary, and at most 200 inline comments on file line ranges, of the new version or
+  [the old](#comments-on-removed-lines), with optional suggestions. Each comment has a stable `id`, and may have a `category` and a `severity` (see
   [Rubrics](#rubrics)). Fields the platform does not know, on a review or a comment, are kept as
   they are.
 - **The platform server** (`diff-reviewer serve`): a REST API over a SQLite database, holding the
@@ -33,8 +33,8 @@ It is built in milestones. The first six are here:
 - **The agent API** (`/api/agent/v1/repos/{owner}/{name}/pulls/{pr}…`) and **the agent CLI**
   (`diff-reviewer agent show|diff|submit … --job <id>`, `agent diff … --since <sha>` for an
   [incremental re-review](#incremental-re-review)): what the reviewing agent reads and how
-  it submits. A submission is checked as GitHub would check it — its comments must be on the
-  diff's new side — and becomes a `draft`; in a `direct` repository it is posted at once, always
+  it submits. A submission is checked as GitHub would check it — its comments must be on
+  lines the diff shows on their side — and becomes a `draft`; in a `direct` repository it is posted at once, always
   as a comment.
 - **Posting** (`POST /api/v1/jobs/{id}/post`): an approved review is posted to the pull request
   under the operator's GitHub account, pinned to the job's head commit, as its decision. Only this
@@ -1214,16 +1214,18 @@ reviewed, without being shown that review, and the two are compared.
    (`GET …/calibration/samples`): the commit, the merge base of the pull request's base and that
    commit (the base its diff had there), the reviewer, the strongest state of the reviews
    (`CHANGES_REQUESTED`, then `APPROVED`, then `COMMENTED`), their bodies, and their inline
-   comments on the new side of that commit. One sample is one job of a run. A sample's `scope`
+   comments on the diff at that commit, each with its side. One sample is one job of a run. A sample's `scope`
    says what it is scored for:
    - `full` — everything;
-   - `partial` — comments were dropped (on the old side, or not anchored to the commit; see
-     below), so its comments are not the whole review: its decision only;
+   - `partial` — comments were dropped (not anchored to the commit, or on the old side by
+     an import before API 1.25.0; see below), so its comments are not the whole review: its decision only;
    - `decision` — an approval or a request for changes that says nothing else: its decision only.
 
    What is not kept is counted, on the sample (`dropped`) and on the import (`stats`). Every
    review is counted once, by the import that first looks at it:
-   - `droppedLeft` — comments on the old side of the diff;
+   - `droppedLeft` — comments on the old side of the diff, by an import before API 1.25.0. Since
+     then they are kept, with their `side`. Samples imported before keep what they have: a review is
+     looked at once;
    - `droppedOutdated` — comments not anchored to a line of the review's own commit: written
      against another commit (`original_commit_id`), or on the whole file rather than a line.
      "Outdated" means exactly this here, and not what GitHub shows: a comment GitHub now marks
@@ -1353,7 +1355,7 @@ an example or a proposal, and for a run, the list of runs or the summary (`GET �
 ### What the numbers mean
 
 The agent's and the person's inline comments are paired one to one, greedily, closest first: two
-comments can pair when they are on the same file and their line ranges overlap or are at most 3
+comments can pair when they are on the same file and side of the diff and their line ranges overlap or are at most 3
 lines apart.
 
 - **precision** — paired agent comments over all agent comments: how much of what the agent says
@@ -1990,6 +1992,47 @@ leave it notes on where to look.
   (`POST /api/v1/jobs/{id}/notes/seen`). Any CLI passes `noteReplies` on, so no new agent image is
   needed; a server before 1.24.0 ignores the field.
 
+## Comments on removed lines
+
+A comment has a `side` (API 1.25.0), as on GitHub. `"LEFT"` puts it on lines of the file before the
+change, by their numbers there: for a point about what was removed, such as a lemma deleted without
+a deprecation. Without the field, or with `"RIGHT"`, the lines are the head's, as every comment's
+were before; reviews stored without it are read and written back unchanged.
+
+- **On the page**, a removed line's number is picked as any other's, with the mouse or the keyboard,
+  alone or as a range; the comment stands under the line, and says that it is on the old version. A
+  file the pull request deletes takes comments too. A line both versions have is commented on as the
+  new one, though a `LEFT` comment on it is taken and shown.
+- **One side a comment.** GitHub also takes a range that starts on a removed line and ends on a new
+  one (`start_side`); the platform does not. A shift-click from one side to the other starts a new
+  selection.
+- **Where it may be.** Its lines must be shown on the old side of the diff, in one hunk. `file` is
+  the name GitHub lists the file under: its new name when it was renamed, the one it had when it was
+  deleted. In an [incremental re-review](#incremental-re-review), whose diff since has the last
+  reviewed head on its old side, the lines are still numbered as in the whole diff, and are matched
+  to the changes since by their text.
+- **When it is posted**, GitHub numbers the old side from the base the pull request has then. If
+  that is no longer the job's, the platform reads the diff from it, and refuses to post a review
+  whose `LEFT` comments would be on other lines, as after a retargeting to another branch; a base
+  branch that only moved on changes nothing. It refuses too when either diff cannot be read.
+- **No suggestion**: GitHub applies one to the new side alone, so a `LEFT` comment with one is
+  refused.
+- **Agents** are told of `LEFT`, and to use it only for a point about what was removed. Every
+  published agent image will do: the CLI has sent a review's comments on as they were written since
+  0.1.0, and the platform checks the side. An older CLI only finds a suggestion on a `LEFT` comment
+  when the platform refuses it, not before it asks.
+- **Compared by side.** A comment at line 10 of one side is not at the place of one at line 10 of the
+  other: a fan-out's merge keeps both, calibration does not pair them, and a rubric proposal reads a
+  moved side as an edit.
+- **Rolling back** to a platform from before API 1.25.0 keeps the field but not its meaning: a
+  `LEFT` comment not yet posted would be checked and posted on the new side. Post or delete such
+  comments first. Calibration samples and drafts with `LEFT` comments are scored as if those were on
+  the new side: the scores an older platform makes of them are wrong, and are not to be compared.
+- **kleis** needs no change: the `diff-reviewer-poster` grant allows `review_pr` on a reviewed
+  repository without reading the review's body.
+- **Not yet:** the [inbox](#the-inbox) shows a thread's line without its side, which its GraphQL
+  query does not ask for, and kleis allows that query word for word.
+
 ## More of a file than its diff
 
 On a job's page, the diff can be expanded as on GitHub: the row between two hunks has a button for
@@ -2013,7 +2056,8 @@ them goes. Above a hunk, lines go in without moving it on the screen.
   first expanded, with the credentials of the job's diff. It answers only a file the job's diff has
   on its new side, at the job's head, up to 1 MiB: any other path is a `404` that never reaches
   GitHub. A file kept is dropped as a diff is — when no live job is at its commit, or after 30
-  days — and the newest 200 are kept at most. When a file cannot be had, the page says why and
+  days — and the newest 200, of 50 MB together, are kept at most. A file too large, not UTF-8 text
+  or gone from GitHub is not asked for again for ten minutes. When a file cannot be had, the page says why and
   links to it on GitHub.
 - **Upgrading** needs nothing of kleis: the file is read with the request the platform already
   makes for the inbox and for lake manifests, `GET /repos/{o}/{n}/contents/{path}?ref={sha}` of a
@@ -2489,6 +2533,9 @@ fetch's and each check's outcome reported for the job `agent show` showed, kept 
 job and its runs as `checks`, its lines as text, a report that is not one refused, a failed fetch
 classed by its probe; and a run's head repository learnt from GitHub when it is queued or shown,
 the job it is a run of with it —
+comments on removed lines: a comment without a side read and written as before, the lines checked
+on their side, renamed and deleted files, a suggestion refused, posted with its side, an incremental
+review's matched by text, told apart by side in a merge and a score, and kept by an import —
 more of a file than its diff: only a path the job's diff has on its new side, asked of GitHub once,
 its size, a file that is not text, one GitHub no longer has and the rate limit each with its status,
 and the kept files bounded and dropped with their job —

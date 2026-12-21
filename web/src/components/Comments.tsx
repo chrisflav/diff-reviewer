@@ -21,6 +21,7 @@ import {
   commentExcerpt,
   commentProblem,
   KEY,
+  onOldSide,
   rangeLabel,
   suggestionLines,
   suggestionWarningFor,
@@ -394,6 +395,8 @@ export function CommentForm({
   suggestionSeed?: (file: string, start: number, end: number) => string | null;
 }) {
   const id = useId();
+  // On removed lines: the numbers are the old version's, and there is nothing to suggest.
+  const old = onOldSide(initial);
   const [file, setFile] = useState(initial.file);
   const [start, setStart] = useState(String(initial.start_line));
   const [end, setEnd] = useState(String(initial.end_line));
@@ -434,7 +437,8 @@ export function CommentForm({
       end_line: Number(end),
       body,
     };
-    if (suggesting) c.suggestion = suggestion;
+    if (old) c.side = "LEFT";
+    if (suggesting && !old) c.suggestion = suggestion;
     // Free text the person typed is trimmed; a rubric's category, or one left as it was, is taken
     // as it is spelled.
     const cat = picked || category === (initial.category ?? "") ? category : category.trim();
@@ -487,7 +491,7 @@ export function CommentForm({
           </label>
         )}
         <label>
-          From line
+          {old ? "From old line" : "From line"}
           <input
             className="data"
             inputMode="numeric"
@@ -575,20 +579,27 @@ export function CommentForm({
         value={body}
         onChange={(e) => setBody(e.target.value)}
       />
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={suggesting}
-          onChange={(e) => {
-            const on = e.target.checked;
-            setSuggesting(on);
-            if (on && suggestion === "" && suggestionSeed !== undefined)
-              setSuggestion(suggestionSeed(file, Number(start), Number(end)) ?? "");
-          }}
-        />
-        Suggest a change (replaces the commented lines)
-      </label>
-      {suggesting && (
+      {old ? (
+        <p className="mute small-text">
+          On the old version of the file, the lines before the change: no suggestion can be made for
+          them.
+        </p>
+      ) : (
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={suggesting}
+            onChange={(e) => {
+              const on = e.target.checked;
+              setSuggesting(on);
+              if (on && suggestion === "" && suggestionSeed !== undefined)
+                setSuggestion(suggestionSeed(file, Number(start), Number(end)) ?? "");
+            }}
+          />
+          Suggest a change (replaces the commented lines)
+        </label>
+      )}
+      {suggesting && !old && (
         <textarea
           className="data"
           aria-label="Suggested change"

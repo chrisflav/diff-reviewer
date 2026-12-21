@@ -9,10 +9,19 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { displayPath, lineCount, numberDigits, type DiffFile, type DiffLine } from "../diff";
+import type { Side } from "../api";
+import {
+  displayPath,
+  lineCount,
+  lineKey,
+  numberDigits,
+  placeOfLine,
+  type DiffFile,
+  type DiffLine,
+} from "../diff";
 import { contextLine, headerOf, partsOf, type Run } from "../expand";
 import { cachedHighlight, highlightFile, languageOf, type Token } from "../highlight";
-import { commentsIn, KEY, type LocalComment, type Placement } from "../review";
+import { commentsIn, KEY, lineHunks, type LocalComment, type Placement } from "../review";
 import type { Selection } from "../selection";
 import { CommentCard, CommentForm, type CommentActions } from "./Comments";
 import {
@@ -74,6 +83,13 @@ export function foldedPerFile(
   return out;
 }
 
+/** A comment to show: its file, the line it ends on (its `lineKey`), and its key. */
+export interface Reveal {
+  file: string;
+  line?: number;
+  key?: number;
+}
+
 export function DiffView({
   files,
   placement,
@@ -95,7 +111,7 @@ export function DiffView({
   /** Line numbers pick lines for a new comment: false past the review's cap of comments. */
   canAdd: boolean;
   selection: Selection | null;
-  onSelect: (file: string, line: number, extend: boolean) => void;
+  onSelect: (file: string, side: Side, line: number, extend: boolean) => void;
   onRangeChange: (start: number, end: number) => void;
   actions: CommentActions;
   suggestionSeed: (file: string, start: number, end: number) => string | null;
@@ -103,8 +119,8 @@ export function DiffView({
    * A file to unfold, to show a comment on it, and the comment's key, to unfold it too; a new
    * object each time it is asked for.
    */
-  reveal?: { file: string; key?: number } | null;
-  /** What to draw under a line of the new side besides its comments (notes to the agent), by file. */
+  reveal?: Reveal | null;
+  /** What to draw under a line besides its comments (notes to the agent), by file and `lineKey`. */
   notes?: ReadonlyMap<string, ReadonlyMap<number, ReactNode>>;
   /** Drawn under the comment form of a selection: another use of the lines picked. */
   composeNote?: (selection: Selection) => ReactNode;
@@ -164,7 +180,10 @@ export function DiffView({
 
   useEffect(() => {
     if (reveal === null) return;
-    const f = files.find((x) => x.newPath === reveal.file);
+    // Two entries have the path of a file whose type changed: the one that shows the line.
+    const named = files.filter((x) => displayPath(x) === reveal.file);
+    const { line } = reveal;
+    const f = named.find((x) => line !== undefined && lineHunks(x).has(line)) ?? named[0];
     if (f !== undefined) setOpen((m) => new Map(m).set(fileId(f), true));
     if (reveal.key !== undefined) fold(reveal.key, false);
   }, [reveal, files, fold]);
@@ -206,16 +225,21 @@ export function DiffView({
       </div>
       {canAdd && (
         <p className="mute small-text">
-          Pick a line number on the new side to comment on it; shift-click another
-          of the same hunk to cover a range. With the keyboard: Tab to a file's line numbers, the
-          arrow keys move between them, Enter picks one.
+          Pick a line's number to comment on it (a removed line has its old one); shift-click
+          another of the same hunk, both removed or neither, to cover a range. With the keyboard:
+          Tab to a file's line numbers, the arrow keys move between them, Enter picks one.
           {source !== undefined &&
             " Lines shown by expanding a file take no comments: GitHub refuses them off the diff's hunks."}
         </p>
       )}
       {files.map((f) => {
         const path = displayPath(f);
-        const sel = selection !== null && selection.file === f.newPath ? selection : null;
+        const sel =
+          selection !== null &&
+          selection.file === path &&
+          lineHunks(f).has(lineKey(selection.side, selection.end))
+            ? selection
+            : null;
         return (
           <FileView
             key={fileId(f)}
@@ -224,8 +248,8 @@ export function DiffView({
             open={isOpen(f)}
             onToggle={toggle}
             wrap={wrap}
-            byLine={f.newPath === null ? undefined : placement.anchored.get(path)}
-            covered={f.newPath === null ? undefined : placement.covered.get(path)}
+            byLine={placement.anchored.get(path)}
+            covered={placement.covered.get(path)}
             split={placement.split}
             commentCount={commentsIn(placement, f)}
             editable={editable}
@@ -235,9 +259,9 @@ export function DiffView({
             onRangeChange={onRangeChange}
             actions={actions}
             suggestionSeed={suggestionSeed}
-            folded={f.newPath === null ? noneFolded : (perFile.get(path) ?? noneFolded)}
+            folded={perFile.get(path) ?? noneFolded}
             onFold={fold}
-            notes={f.newPath === null ? undefined : notes?.get(path)}
+            notes={notes?.get(path)}
             composeNote={sel === null ? undefined : composeNote}
             source={source}
           />
@@ -273,7 +297,7 @@ interface FileProps {
   editable: boolean;
   canAdd: boolean;
   selection: Selection | null;
-  onSelect: (file: string, line: number, extend: boolean) => void;
+  onSelect: (file: string, side: Side, line: number, extend: boolean) => void;
   onRangeChange: (start: number, end: number) => void;
   actions: CommentActions;
   suggestionSeed: (file: string, start: number, end: number) => string | null;
@@ -364,11 +388,26 @@ function FileTable({
   expansion,
 }: FileProps & { expansion: Expansion | null }) {
   const path = displayPath(file);
-  const commentable = canAdd && file.newPath !== null;
-  const first = file.hunks.flatMap((h) => h.lines).find((l) => l.newLine !== null)?.newLine ?? null;
-  // One line number per file is a tab stop (a roving tab index); the arrows move it.
+  const commentable = canAdd;
+  const keyOf = (l: DiffLine) => {
+    const p = placeOfLine(l);
+    return lineKey(p.side, p.line);
+  };
+  const firstLine = file.hunks[0]?.lines[0];
+  const first = firstLine === undefined ? null : keyOf(firstLine);
+  const picked =
+    selection === null
+      ? null
+      : {
+          end: lineKey(selection.side, selection.end),
+          has: (l: DiffLine) => {
+            const n = selection.side === "LEFT" ? l.oldLine : l.newLine;
+            return n !== null && n >= selection.start && n <= selection.end;
+          },
+        };
+  // One line number per file is a tab stop (a roving tab index); the arrows move it. By `lineKey`.
   const [focusLine, setFocusLine] = useState<number | null>(null);
-  const tabLine = focusLine ?? selection?.end ?? first;
+  const tabLine = focusLine ?? picked?.end ?? first;
   const own = useRef<HTMLTableSectionElement>(null);
   const body = expansion?.body ?? own;
   // Highlighted once the file is open (this table is drawn only then), its lines plain until then.
@@ -455,43 +494,47 @@ function FileTable({
     pushGap(hi);
     h.lines.forEach((l, li) => {
       const n = l.newLine;
-      const selected =
-        selection !== null && n !== null && n >= selection.start && n <= selection.end;
+      const place = placeOfLine(l);
+      const key = keyOf(l);
+      // A line both versions have may carry comments on either; a removed one, on the old.
+      const keys = l.kind === "context" ? [key, lineKey("LEFT", l.oldLine ?? 0)] : [key];
       rows.push(
         <Row
           key={`l${hi}.${li}`}
           line={l}
           tokens={
-            (n !== null ? whole?.new[n - 1] : whole?.old[(l.oldLine ?? 0) - 1]) ??
-            tokens?.[hi]?.[li] ??
-            null
+            // Read whole, a line without tokens has nothing to colour: the hunk's guess is wrong.
+            (whole === null
+              ? tokens?.[hi]?.[li]
+              : n !== null
+                ? whole.new[n - 1]
+                : whole.old[(l.oldLine ?? 0) - 1]) ?? null
           }
           path={path}
           commentable={commentable}
-          tabbable={n !== null && n === tabLine}
-          covered={n !== null && covered?.has(n) === true}
-          selected={selected}
+          tabbable={tabLine !== null && keys.includes(tabLine)}
+          covered={keys.some((k) => covered?.has(k) === true)}
+          selected={picked?.has(l) === true}
           onPick={(e) => {
-            if (n === null) return;
-            setFocusLine(n);
-            onSelect(file.newPath ?? path, n, e.shiftKey);
+            setFocusLine(key);
+            onSelect(path, place.side, place.line, e.shiftKey);
           }}
         />,
       );
-      if (n === null) return;
-      const here = byLine?.get(n);
-      const composing = selection !== null && selection.end === n;
-      const noted = notes?.get(n);
-      if (noted !== undefined)
+      const here = keys.flatMap((k) => byLine?.get(k) ?? []);
+      for (const k of keys) {
+        const noted = notes?.get(k);
+        if (noted !== undefined)
+          rows.push(
+            <tr key={`n${k}`} className="anchor notes">
+              <td colSpan={2} className="gutter" />
+              <td className="thread">{noted}</td>
+            </tr>,
+          );
+      }
+      if (here.length > 0)
         rows.push(
-          <tr key={`n${n}`} className="anchor notes">
-            <td colSpan={2} className="gutter" />
-            <td className="thread">{noted}</td>
-          </tr>,
-        );
-      if (here !== undefined)
-        rows.push(
-          <tr key={`c${n}`} className="anchor">
+          <tr key={`c${key}`} className="anchor">
             <td colSpan={2} className="gutter" />
             <td className="thread">
               {here.map((c) => (
@@ -510,7 +553,7 @@ function FileTable({
             </td>
           </tr>,
         );
-      if (composing)
+      if (selection !== null && picked !== null && keys.includes(picked.end))
         // Keyed by itself, so it keeps what was typed while a shift-click moves it.
         rows.push(
           <tr key="composer" className="anchor composer">
@@ -523,16 +566,17 @@ function FileTable({
                     start_line: selection.start,
                     end_line: selection.end,
                     body: "",
+                    ...(selection.side === "LEFT" ? { side: "LEFT" as const } : {}),
                   }}
                   showFile={false}
                   submitLabel="Add comment"
                   onSubmit={(c) => {
                     actions.add(c);
-                    refocus(n);
+                    refocus(key);
                   }}
                   onCancel={() => {
                     actions.cancelSelection();
-                    refocus(n);
+                    refocus(key);
                   }}
                   onRangeChange={onRangeChange}
                   suggestionSeed={suggestionSeed}
@@ -571,7 +615,6 @@ function digits(f: DiffFile, total: number): number {
 }
 
 const sign = { context: " ", add: "+", del: "-" } as const;
-const kindLabel = { context: "", add: "added", del: "removed" } as const;
 
 /**
  * The tokens of each line of each hunk of `file`, once its language's grammar is loaded and it is
@@ -628,31 +671,32 @@ function Row({
   onPick: (e: MouseEvent) => void;
 }) {
   const n = line.newLine;
+  const place = placeOfLine(line);
+  // The number a comment is made by: the new one, or a removed line's old one.
+  const pick = (
+    <button
+      type="button"
+      className="lnum"
+      data-line={lineKey(place.side, place.line)}
+      tabIndex={tabbable ? 0 : -1}
+      aria-pressed={selected}
+      aria-label={
+        line.kind === "del"
+          ? `Comment on removed line ${place.line} of the old version of ${path}`
+          : `Comment on line ${place.line} of ${path}${line.kind === "add" ? " (added)" : ""}`
+      }
+      onClick={onPick}
+    >
+      {place.line}
+    </button>
+  );
   const cls = ["ln", line.kind, covered ? "covered" : "", selected ? "selected" : ""]
     .filter((c) => c !== "")
     .join(" ");
   return (
     <tr className={cls}>
-      <td className="num data">{line.oldLine ?? ""}</td>
-      <td className="num data">
-        {n === null ? (
-          ""
-        ) : commentable ? (
-          <button
-            type="button"
-            className="lnum"
-            data-line={n}
-            tabIndex={tabbable ? 0 : -1}
-            aria-pressed={selected}
-            aria-label={`Comment on line ${n} of ${path}${kindLabel[line.kind] === "" ? "" : ` (${kindLabel[line.kind]})`}`}
-            onClick={onPick}
-          >
-            {n}
-          </button>
-        ) : (
-          n
-        )}
-      </td>
+      <td className="num data">{commentable && n === null ? pick : (line.oldLine ?? "")}</td>
+      <td className="num data">{n === null ? "" : commentable ? pick : n}</td>
       <td className="text data">
         <span className="sign">{sign[line.kind]}</span>
         {tokens === null ? line.text : <Highlighted tokens={tokens} />}

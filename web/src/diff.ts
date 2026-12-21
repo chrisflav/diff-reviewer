@@ -7,6 +7,8 @@
  * a header.
  */
 
+import type { Side } from "./api";
+
 export type LineKind = "context" | "add" | "del";
 
 export interface DiffLine {
@@ -56,6 +58,24 @@ export function displayPath(f: DiffFile): string {
  */
 export function numberDigits(max: number): number {
   return Math.min(7, Math.max(3, String(max).length));
+}
+
+/**
+ * A line of one side of a file, as one number: the head's lines as they are, the base's below zero.
+ * What a file's lines are looked up by where either side may be meant.
+ */
+export function lineKey(side: Side | undefined, line: number): number {
+  return side === "LEFT" ? -line : line;
+}
+
+/**
+ * Where a comment on line `l` of a diff goes: the head's line, or for a removed line, which the
+ * head has not, the base's.
+ */
+export function placeOfLine(l: DiffLine): { side: Side; line: number } {
+  return l.newLine !== null
+    ? { side: "RIGHT", line: l.newLine }
+    : { side: "LEFT", line: l.oldLine ?? 0 };
 }
 
 /** Lines of a file's hunks; what "large" is measured in. */

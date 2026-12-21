@@ -26,6 +26,7 @@ import {
   type Repo,
   type Review,
   type RubricView,
+  type Side,
 } from "../api";
 import {
   accept,
@@ -60,10 +61,10 @@ import {
   type CategoryRules,
   type CommentActions,
 } from "../components/Comments";
-import { DiffView } from "../components/DiffView";
+import { DiffView, type Reveal } from "../components/DiffView";
 import type { FileSource } from "../components/Expand";
 import { History } from "../components/History";
-import { parseDiff, type DiffFile } from "../diff";
+import { lineKey, parseDiff, type DiffFile } from "../diff";
 import { blobUrl } from "../pull";
 import { proposalsPath } from "../proposals";
 import {
@@ -376,7 +377,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
 
   // No agent run is started on a job done with.
   const takesRuns = job?.status !== "posted" && job?.status !== "stale";
-  // Notes anchored on the new side, drawn under the line they end on.
+  // Notes anchored in the diff, on either side, drawn with their threads under the line they end on.
   const noteNodes = useMemo(() => {
     const out = new Map<string, Map<number, ReactNode>>();
     for (const [file, byLine] of notesByLine(notes ?? [])) {
@@ -461,9 +462,9 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
 
   // A comment picked in the list: its file and the comment are unfolded, and focus goes to it once
   // it is drawn.
-  const [reveal, setReveal] = useState<{ file: string; key?: number } | null>(null);
+  const [reveal, setReveal] = useState<Reveal | null>(null);
   const showComment = useCallback((c: LocalComment) => {
-    setReveal({ file: c.file, key: c[KEY] });
+    setReveal({ file: c.file, line: lineKey(c.side, c.end_line), key: c[KEY] });
     let tries = 0;
     const go = () => {
       const el = document.getElementById(`comment-${c[KEY]}`);
@@ -703,7 +704,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     <details className="note-compose">
       <summary className="small-text">Or a note to the agent about these lines</summary>
       <NoteForm
-        anchor={{ file: s.file, side: "RIGHT", startLine: s.start, endLine: s.end }}
+        anchor={{ file: s.file, side: s.side, startLine: s.start, endLine: s.end }}
         busy={busy}
         runScope={takesRuns}
         onSubmit={(n) =>
@@ -1642,14 +1643,14 @@ function DiffSection({
   selection: Selection | null;
   setSelection: (f: (s: Selection | null) => Selection | null) => void;
   actions: CommentActions;
-  reveal: { file: string; key?: number } | null;
+  reveal: Reveal | null;
   notes: ReadonlyMap<string, ReadonlyMap<number, ReactNode>>;
   source: FileSource | undefined;
   composeNote: ((s: Selection) => ReactNode) | undefined;
 }) {
   const onSelect = useCallback(
-    (file: string, line: number, extend: boolean) =>
-      setSelection((s) => pickLine(files ?? [], s, file, line, extend)),
+    (file: string, side: Side, line: number, extend: boolean) =>
+      setSelection((s) => pickLine(files ?? [], s, file, side, line, extend)),
     [files, setSelection],
   );
 
@@ -1658,7 +1659,7 @@ function DiffSection({
   const onRangeChange = useCallback(
     (start: number, end: number) =>
       setSelection((s) =>
-        s !== null && inOneHunk(files ?? [], s.file, start, end)
+        s !== null && inOneHunk(files ?? [], s.file, s.side, start, end)
           ? { ...s, start, end, anchor: start }
           : s,
       ),

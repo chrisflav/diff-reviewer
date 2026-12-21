@@ -195,9 +195,10 @@ describe("notes for the agent", () => {
     ];
     const byLine = notesByLine(notes);
     expect(byLine.get("A.lean")?.get(3)?.map((n) => n.id)).toEqual(["a", "b"]);
-    expect([...(byLine.get("A.lean")?.keys() ?? [])]).toEqual([3]);
+    // The removed line 5 apart from the head's.
+    expect([...(byLine.get("A.lean")?.keys() ?? [])]).toEqual([3, -5]);
     expect(anchorLabel(notes[0]!)).toBe("A.lean, lines 2–3");
-    expect(anchorLabel(notes[3]!)).toBe("A.lean, line 5 (old side)");
+    expect(anchorLabel(notes[3]!)).toBe("A.lean, line 5 of the old version");
     expect(anchorLabel(notes[5]!)).toBeNull();
     expect(openNoteCount(notes)).toBe(5);
     expect(openNoteCount([note({ scope: "run", runJob: "r" })])).toBe(0);

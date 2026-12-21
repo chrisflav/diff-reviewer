@@ -713,7 +713,10 @@ most the platform reads (--max-diff-bytes)"
     | .ok none => return .ok { result with tooLarge := some tooLarge }
     | .error why => return .error s!"the diff at {head} could not be read: {why}"
   let fileAt (commit path : String) : IO (Except String (Option String)) := do
-    return (← gh.fileAt owner name path commit).mapError (·.message)
+    match ← gh.fileAt owner name path commit with
+    -- Thrown, as `interdiff` reads it: it will be no text when read again, either.
+    | .error (.notText why) => throw (IO.userError why)
+    | r => return r.mapError (·.message)
   match ← interdiff fileAt since head d0 d1 with
   | .error why => return .ok { result with tooLarge := some why }
   | .ok (diff, notes) =>

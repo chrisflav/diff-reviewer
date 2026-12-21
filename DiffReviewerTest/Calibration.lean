@@ -72,7 +72,7 @@ def comment (id review : Nat) (side : String) (line : Nat) (start : Option Nat :
   , startSide := start.map fun _ => side, originalLine := some line, originalStartLine := start
   , originalCommitId := commit, inReplyTo := reply }
 
-/-- #11 at `headA`: alice asks for changes, keeping two comments and dropping three, then
+/-- #11 at `headA`: alice asks for changes, keeping three comments and dropping two, then
     comments once more on the same commit — one sample, `partial`; mallory, who is not trusted,
     comments; alice's pending review and her reply-only review are not samples. #12 at `headB`:
     alice approves with a word, bob approves with none — a sample for its decision only. #13 at
@@ -386,7 +386,7 @@ def theImportGroupsTrustedReviews : Test := withTempDb do
     ++ checkEq (num first ["stats", "imported"]) (some 4) "samples made"
     ++ checkEq (num first ["stats", "merged"]) (some 1) "a review merged into its group's sample"
     ++ checkEq (num first ["stats", "empty"]) (some 1) "a comment that says nothing"
-    ++ checkEq (num first ["stats", "droppedLeft"]) (some 1) "a comment on the old side"
+    ++ checkEq (num first ["stats", "droppedLeft"]) (some 0) "a comment on the old side is not dropped"
     ++ checkEq (num first ["stats", "droppedOutdated"]) (some 1) "one placed on another commit"
     ++ checkEq (num first ["stats", "droppedReplies"]) (some 2) "replies"
     ++ checkEq all.length 4 "samples"
@@ -398,10 +398,14 @@ def theImportGroupsTrustedReviews : Test := withTempDb do
     ++ checkEq (str s11 ["body"]) (some "Please fix the names.\n\nOne more.") "the bodies"
     ++ checkEq (str s11 ["commitId"]) (some headA) "the commit reviewed"
     ++ checkEq (str s11 ["baseSha"]) (some mergeBase) "the base it had there"
-    ++ checkEq (lines s11 "line") [some 5, some 12, some 15]
+    ++ checkEq (lines s11 "line") [some 5, some 2, some 12, some 15]
       "the comments kept, by their line on the review's commit"
-    ++ checkEq (lines s11 "start_line") [some 3, some 12, some 15] "and where they start"
-    ++ checkEq (num s11 ["dropped", "left"]) (some 1) "the sample says what it dropped"
+    ++ checkEq (lines s11 "start_line") [some 3, some 2, some 12, some 15] "and where they start"
+    ++ checkEq (((s11.getObjVal? "comments").toOption.bind (·.getArr?.toOption)).map fun cs =>
+        cs.toList.map fun c => str c ["side"]) (some [none, some "LEFT", none, none])
+      "the one on the old side says so"
+    ++ checkEq (num s11 ["dropped", "left"]) (some 0) "none dropped for it"
+    ++ checkEq (num s11 ["dropped", "outdated"]) (some 1) "the sample says what it dropped"
     ++ checkEq (str s11 ["scope"]) (some "partial") "and that it is not the whole review"
     ++ checkEq (str s12a ["scope"]) (some "full") "an approval with a word and no comment"
     ++ checkEq (str s12b ["scope"]) (some "decision") "an approval that says nothing"
@@ -415,7 +419,7 @@ def theImportGroupsTrustedReviews : Test := withTempDb do
     ++ checkStatus deleted 204 "deleting a sample"
     ++ checkStatus deletedAgain 404 "deleting it twice"
     ++ checkEq (nats s11' "reviewIds") [101, 105, 106] "a later review joins its group"
-    ++ checkEq (lines s11' "line") [some 5, some 12, some 15, some 18] "with its comment"
+    ++ checkEq (lines s11' "line") [some 5, some 2, some 12, some 15, some 18] "with its comment"
     ++ checkEq (num third ["stats", "merged"]) (some 1) "counted as merged"
     ++ checkEq (num third ["stats", "known"]) (some 6) "every review seen before, known"
     ++ checkEq (num third ["stats", "deleted"]) (some 1) "and the deleted group's, counted apart"

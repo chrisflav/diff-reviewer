@@ -321,10 +321,13 @@ inductive Error where
   /-- GitHub refused for its rate limit (a `429`, or a `403` that says so): nothing was done, and
       asking again before the limit resets is refused too. -/
   | rateLimited (why : String)
+  /-- GitHub answered with bytes that are not UTF-8: a file in another encoding, or a diff of
+      one. -/
+  | notText (why : String)
   deriving Repr, BEq
 
 def Error.message : Error → String
-  | .definite why | .indefinite why | .rateLimited why => why
+  | .definite why | .indefinite why | .rateLimited why | .notText why => why
   | .tooLarge limit =>
     s!"the diff is larger than {limit} bytes, the most the platform reads (--max-diff-bytes)"
 
@@ -349,8 +352,10 @@ def suggestionBlock (s : String) : String := Id.run do
   if s.isEmpty then return s!"{fence}suggestion\n{fence}"
   return s!"{fence}suggestion\n{s}\n{fence}"
 
-/-- The body of `POST /repos/{owner}/{repo}/pulls/{number}/reviews`. Every comment is on the
-    right-hand (new) side, at `line` with `start_line` for a range. Without an `event` GitHub keeps
+/-- The body of `POST /repos/{owner}/{repo}/pulls/{number}/reviews`. Every comment is on its
+    side of the diff, at `line` with `start_line` for a range, whose `start_side` is the same: GitHub
+    takes a range from one side to the other too, which a review here never has. `path` is the
+    file's name after the change, or a deleted file's. Without an `event` GitHub keeps
     the review pending — a draft only its author sees; with one it is submitted as that event, which
     need not be the review's own decision. A comment's suggestion is a `suggestion` code block
     after its body, or the whole comment when the body is empty. `commitId` pins the review to the
@@ -363,9 +368,10 @@ def reviewRequestBody (r : Review) (commitId : Option String) (event : Option De
         let block := suggestionBlock s
         if c.body.trimAscii.isEmpty then block else c.body ++ "\n\n" ++ block
     let fields : List (String × Json) :=
-      [("path", c.file), ("line", c.range.endLine), ("side", "RIGHT"), ("body", body)]
+      [("path", c.file), ("line", c.range.endLine), ("side", c.side.toString),
+       ("body", body)]
     let fields := if c.range.startLine < c.range.endLine then
-        fields ++ [("start_line", (c.range.startLine : Json)), ("start_side", "RIGHT")]
+        fields ++ [("start_line", (c.range.startLine : Json)), ("start_side", c.side.toString)]
       else fields
     .mkObj fields
   let fields : List (String × Json) := [("body", r.body), ("comments", .arr comments.toArray)]
@@ -778,6 +784,7 @@ def Client.curl (token : String) (api : String) (maxDiffBytes : Nat := defaultMa
     -- 63: curl's "maximum file size exceeded".
     | .error (.noAnswer _ 63) => return .error (.tooLarge maxDiffBytes)
     | .error (.noAnswer why _) => return .error (.indefinite why)
+    | .error (.notText why) => return .error (.notText why)
     | .ok r =>
       if let some l := RateLimit.ofResponse? r then
         if RateLimit.ofSearch r then lastSearchRateLimit.set (some l)

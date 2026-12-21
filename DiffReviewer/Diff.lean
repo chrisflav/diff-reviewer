@@ -4,15 +4,16 @@ import DiffReviewer.Types
 # Which lines a review may comment on
 
 GitHub takes an inline comment only on a line the pull request's diff shows: on the right-hand
-side, a line of a hunk of the file's new version (an added line or a context line). A comment
+side, a line of a hunk of the file's new version (an added line or a context line); on the left-hand
+side, one of its old version (a removed line or a context line). A comment
 anywhere else makes GitHub refuse the whole review (`422`). So a review is checked against the diff
 before it is accepted from the agent and again before it is posted, and the error says which
 comment and which hunks there are, which is what the agent needs to fix it.
 
-Only what this needs is parsed: each file's new path (`+++ b/…`, unquoted when git quoted it) and
-its hunks (`@@ -a,b +c,d @@`), giving the right-hand lines `c .. c+d-1`. A hunk's lines are counted
-off its header, so that inside a hunk a removed line reading `-- x` or an added one reading `++ x`
-is content, never a file header.
+For the right-hand side only what this needs is parsed: each file's new path (`+++ b/…`, unquoted
+when git quoted it) and its hunks (`@@ -a,b +c,d @@`), giving the right-hand lines `c .. c+d-1`. A
+hunk's lines are counted off its header, so that inside a hunk a removed line reading `-- x` or an
+added one reading `++ x` is content, never a file header.
 
 A note for the agent is anchored to lines of either side, and keeps their text: `sideHunks` reads
 each hunk's lines on one side, and `linesAt` the text of lines that one hunk shows.
@@ -92,23 +93,13 @@ private def showHunks : List (Nat × Nat) → String
   | [] => "none"
   | hs => ", ".intercalate (hs.map fun (a, b) => s!"{a}-{b}")
 
-/-- Why `r` has a comment GitHub would refuse against `diff`, if it has one: on a file the diff
-    does not touch, or on lines no single hunk of it shows on the right-hand side. -/
-def check (r : Review) (diff : String) : Except String Unit := do
-  let files := rightHunks diff
-  for (c, i) in r.comments.zipIdx do
-    let at_ := s!"comment {i + 1} ({c.file}:{c.range.startLine}-{c.range.endLine})"
-    let some (_, hunks) := files.find? (·.1 == c.file)
-      | throw s!"{at_}: the diff does not change {c.file}"
-    unless hunks.any (fun (a, b) => a ≤ c.range.startLine && c.range.endLine ≤ b) do
-      throw s!"{at_}: the lines are not all in one hunk of the diff's new side; its hunks there \
-are lines {showHunks hunks}"
-
 /-- One hunk of a file on one side of a diff: the number of its first line on that side, and the
     text of each of its lines there. -/
 structure SideHunk where
   start : Nat
   lines : Array String
+  /-- Of each of `lines`, whether the diff changes it: removed on the old side, added on the new. -/
+  changed : Array Bool := #[]
   deriving Repr, Inhabited
 
 /-- A path of a `---` or `+++` header, without git's `a/` or `b/`. -/
@@ -135,7 +126,9 @@ def sideHunks (diff : String) (left : Bool) : List (String × List SideHunk) := 
         if let some (p, hs) := files.back? then
           if let some h := hs.back? then
             let text := (line.drop 1).toString
-            files := files.pop.push (p, hs.pop.push { h with lines := h.lines.push text })
+            let h := { h with lines := h.lines.push text
+                              changed := h.changed.push (isOld != isNew) }
+            files := files.pop.push (p, hs.pop.push h)
       continue
     if line.startsWith "--- " then
       oldPath := some (headerPath (line.drop 4).toString)
@@ -161,13 +154,79 @@ def sideHunks (diff : String) (left : Bool) : List (String × List SideHunk) := 
 def linesAt (diff file : String) (left : Bool) (start stop : Nat) :
     Except String (List String) := do
   let side := if left then "old" else "new"
-  let some (_, hunks) := (sideHunks diff left).find? (·.1 == file)
-    | throw s!"the diff does not change {file}"
+  -- More than one entry when the file's type changed: one deletes it, the other adds it.
+  let entries := (sideHunks diff left).filter (·.1 == file)
+  if entries.isEmpty then throw s!"the diff does not change {file}"
+  let hunks := entries.flatMap (·.2)
   let within (h : SideHunk) : Bool := h.start ≤ start && stop < h.start + h.lines.size
   match hunks.find? within with
   | some h => return (h.lines.extract (start - h.start) (stop + 1 - h.start)).toList
   | none =>
     throw s!"lines {start}-{stop} of {file} are not all in one hunk of the diff's {side} side; its \
 hunks there are lines {showHunks (hunks.map fun h => (h.start, h.start + h.lines.size - 1))}"
+
+/-- How an error names comment `c`, the `i`th from 0. -/
+private def nameOf (c : InlineComment) (i : Nat) : String :=
+  s!"comment {i + 1} ({c.file}:{c.range.startLine}-{c.range.endLine}\
+{if c.side == .left then " of the old side" else ""})"
+
+/-- Why `r` has a comment GitHub would refuse against `diff`, if it has one: on a file the diff
+    does not touch, or on lines no single hunk of it shows on the comment's side. -/
+def check (r : Review) (diff : String) : Except String Unit := do
+  let right := rightHunks diff
+  let left := if r.comments.any (·.side == .left) then
+      (sideHunks diff true).map fun (p, hs) =>
+        (p, hs.map fun h => (h.start, h.start + h.lines.size - 1))
+    else []
+  for (c, i) in r.comments.zipIdx do
+    let (files, side) := if c.side == .left then (left, "old") else (right, "new")
+    let some (_, hunks) := files.find? (·.1 == c.file)
+      | throw s!"{nameOf c i}: the diff does not change {c.file}\
+{if c.side == .right && (sideHunks diff true).any (·.1 == c.file) then
+  ", but deletes it: a comment on it has 'side' LEFT and the lines it had" else ""}"
+    unless hunks.any (fun (a, b) => a ≤ c.range.startLine && c.range.endLine ≤ b) do
+      throw s!"{nameOf c i}: the lines are not all in one hunk of the diff's {side} side; its \
+hunks there are lines {showHunks hunks}"
+
+/-- Whether `part` is a run of consecutive elements of `whole`. -/
+private def isRunOf {α : Type} [BEq α] (part whole : List α) : Bool :=
+  part.isPrefixOf whole || match whole with
+    | [] => false
+    | _ :: rest => isRunOf part rest
+
+/-- Why `r` has a comment off the changes `since`, a part of the pull request's diff `full`, if it
+    has one. The new side of both is the head's, so a comment there is `check`ed against `since`.
+    The old side is not: `full`'s is the base's, whose line numbers a comment names, and `since`'s
+    the head reviewed before. So a comment there is on the changes when a hunk of theirs shows the
+    same lines, by their text, and removes those that `full` removes, one of them at least: a line
+    that reads the same and is still there is another. -/
+def checkSince (r : Review) (full since : String) : Except String Unit := do
+  check { r with comments := r.comments.filter (·.side == .right) } since
+  if r.comments.all (·.side == .right) then return
+  let whole := sideHunks full true
+  let sides := sideHunks since true
+  for (c, i) in r.comments.zipIdx do
+    if c.side == .right then continue
+    let (a, b) := (c.range.startLine, c.range.endLine)
+    let _ ← (linesAt full c.file true a b).mapError (s!"{nameOf c i}: " ++ ·)
+    let marked (h : SideHunk) := h.lines.zip h.changed
+    let lines := whole.findSome? fun (p, hs) => if p != c.file then none else
+      (hs.find? fun h => h.start ≤ a && b < h.start + h.lines.size).map fun h =>
+        ((marked h).extract (a - h.start) (b + 1 - h.start)).toList
+    let found := lines.any fun ls => ls.any (·.2) && sides.any fun (p, hs) =>
+      p == c.file && hs.any fun h => isRunOf ls (marked h).toList
+    unless found do
+      throw s!"{nameOf c i}: the changes do not remove these lines"
+
+/-- Why a comment of `r` on the old side is not on the same lines in `now` as in `was`, two diffs of
+    one head from different bases, if one is not: GitHub numbers the old side by the base the pull
+    request has when a review is posted. -/
+def checkBase (r : Review) (was now : String) : Except String Unit := do
+  for (c, i) in r.comments.zipIdx do
+    if c.side == .right then continue
+    let at_ (diff : String) := (linesAt diff c.file true c.range.startLine c.range.endLine).toOption
+    let there := at_ now
+    unless there.isSome && there == at_ was do
+      throw s!"{nameOf c i} is not on the lines it was written on"
 
 end DiffReviewer.Diff

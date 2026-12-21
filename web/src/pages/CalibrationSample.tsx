@@ -112,7 +112,7 @@ export function CalibrationSamplePage({ onUnauthorized }: { onUnauthorized: () =
                   <article className="comment side-human">
                     <header>
                       <span className="data">
-                        {c.path}:{lines(c.start_line, c.line)}
+                        {c.path}:{lines(c.start_line, c.line, c.side)}
                       </span>
                     </header>
                     <p className="body">{c.body}</p>

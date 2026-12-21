@@ -1142,17 +1142,23 @@ def cacheDiff (owner name base head diff : String) : IO Unit := do
 /-- The most files kept at once (`cacheFile`), of every job together: the newest. -/
 def maxFilesKept : Nat := 200
 
+/-- The most bytes of files kept at once: 50 MB. -/
+def maxFileBytesKept : Nat := 50 * 1024 * 1024
+
 /-- The text kept of file `path` of `owner/name` at commit `sha`. -/
 def cachedFile (owner name sha path : String) : IO (Option String) :=
   cachedDiff owner name (fileKey path) sha
 
 /-- Keep `text`, file `path` of `owner/name` at commit `sha`, beside the diffs, and only the newest
-    `keep` files with it. -/
-def cacheFile (owner name sha path text : String) (keep := maxFilesKept) : IO Unit := do
+    `keep` files with it, of at most `keepBytes` together. -/
+def cacheFile (owner name sha path text : String) (keep := maxFilesKept)
+    (keepBytes := maxFileBytesKept) : IO Unit := do
   cacheDiff owner name (fileKey path) sha text
   Store.run do
-    SQLite.exec (← read) s!"DELETE FROM pull_diff WHERE rowid IN (SELECT rowid FROM pull_diff \
-WHERE base_sha LIKE '{fileKey ""}%' ORDER BY fetched_at DESC, rowid DESC LIMIT -1 OFFSET {keep})"
+    SQLite.exec (← read) s!"DELETE FROM pull_diff WHERE rowid IN (SELECT id FROM (SELECT \
+rowid AS id, ROW_NUMBER() OVER newest AS place, SUM(LENGTH(CAST(diff AS BLOB))) OVER newest AS \
+bytes FROM pull_diff WHERE base_sha LIKE '{fileKey ""}%' WINDOW newest AS (ORDER BY fetched_at \
+DESC, rowid DESC)) WHERE place > {keep} OR bytes > {keepBytes})"
 
 /-- The most recent revisions of a job's review kept, beside its first draft and what was posted. -/
 def maxRevisions : Nat := 100

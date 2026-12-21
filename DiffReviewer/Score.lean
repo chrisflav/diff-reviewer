@@ -30,7 +30,7 @@ Counts are kept beside every ratio, and aggregates (`Aggregate`) add counts up b
 that a review with one comment weighs as one comment, not as a whole review.
 
 **Scope.** A sample whose comments are not the whole of what the person said — some were dropped,
-being on the old side or not on a line of the commit (`partial`) — or that is an approval or a
+not being on a line of the commit, or being on the old side when that was not kept (`partial`) — or that is an approval or a
 request for changes saying nothing else (`decision`) is scored for its decision only: its comments
 are still paired, to be read, but it has no precision or recall of its own and adds nothing to an
 aggregate's; its decision counts.
@@ -39,13 +39,14 @@ aggregate's; its decision counts.
 namespace DiffReviewer.Score
 
 /-- The version of the matcher below. Bumped whenever a change could pair comments differently:
-    a score is only comparable with scores of its own version. -/
+    a score is only comparable with scores of its own version. Not for comments on the old side,
+    which are only paired with each other: no score made before there were any would differ. -/
 def matcherVersion : Nat := 1
 
 /-- How many lines apart two ranges may be and still be paired. -/
 def matchWindow : Nat := 3
 
-/-- One of the person's inline comments, on the new side of the diff at the review's commit. -/
+/-- One of the person's inline comments, on the diff at the review's commit. -/
 structure HumanComment where
   /-- GitHub's id of the comment. -/
   id        : Nat
@@ -53,17 +54,19 @@ structure HumanComment where
   startLine : Nat
   line      : Nat
   body      : String
+  /-- Which version of the file the lines are of. -/
+  side      : Side := .right
   deriving Repr, BEq
 
 def HumanComment.toJson (c : HumanComment) : Json :=
-  .mkObj [("id", c.id), ("path", c.path), ("start_line", c.startLine), ("line", c.line),
-          ("body", c.body)]
+  .mkObj ([("id", (c.id : Json)), ("path", (c.path : Json)), ("start_line", (c.startLine : Json)),
+           ("line", (c.line : Json)), ("body", (c.body : Json))] ++ c.side.field)
 
 def HumanComment.ofJson (j : Json) : Except String HumanComment := do
   let line ← j.getObjValAs? Nat "line"
   return { id := ← j.getObjValAs? Nat "id", path := ← j.getObjValAs? String "path"
          , startLine := (j.getObjValAs? Nat "start_line").toOption.getD line, line
-         , body := (j.getObjValAs? String "body").toOption.getD "" }
+         , body := (j.getObjValAs? String "body").toOption.getD "", side := ← Side.ofField j }
 
 /-- The lines between two ranges: 0 when they overlap. -/
 def gap (a1 b1 a2 b2 : Nat) : Nat :=
@@ -86,7 +89,7 @@ def matchComments (agent : List InlineComment) (human : List HumanComment) : Lis
   let mut cands : Array (Nat × Nat × Nat × Nat) := #[]
   for (a, i) in agent.zipIdx do
     for (h, j) in human.zipIdx do
-      if a.file != h.path then continue
+      if a.file != h.path || a.side != h.side then continue
       let g := gap a.range.startLine a.range.endLine h.startLine h.line
       if g ≤ matchWindow then
         cands := cands.push (g, offset a.range.startLine a.range.endLine h.startLine h.line, i, j)
@@ -197,10 +200,10 @@ def Pair.key (a : InlineComment) (h : HumanComment) : String :=
   s!"{a.id.getD "?"}:{h.id}"
 
 private def agentJson (c : InlineComment) : Json :=
-  .mkObj [("id", (c.id.map Json.str).getD .null), ("file", c.file),
-          ("start_line", c.range.startLine), ("end_line", c.range.endLine), ("body", c.body),
-          ("category", (c.category.map Json.str).getD .null),
-          ("severity", (c.severity.map (Json.str ·.toString)).getD .null)]
+  .mkObj ([("id", (c.id.map Json.str).getD .null), ("file", (c.file : Json)),
+           ("start_line", (c.range.startLine : Json)), ("end_line", (c.range.endLine : Json)),
+           ("body", (c.body : Json)), ("category", (c.category.map Json.str).getD .null),
+           ("severity", (c.severity.map (Json.str ·.toString)).getD .null)] ++ c.side.field)
 
 def Score.toJson (s : Score) : Json :=
   let counts := commentsCount s.scope

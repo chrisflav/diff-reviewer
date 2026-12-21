@@ -250,10 +250,10 @@ structure SampleRow where
   base_sha : String
   title : String
   pr_body : String
-  /-- The review's inline comments on the new side of the diff, as a JSON array. -/
+  /-- The review's inline comments on the diff, as a JSON array. -/
   comments : String
-  /-- The review's comments that were not kept: on the old side, not on a line of the review's
-      commit, or replies in a thread. -/
+  /-- The review's comments that were not kept: on the old side (none since those are kept), not on
+      a line of the review's commit, or replies in a thread. -/
   dropped_left : Int
   dropped_outdated : Int
   dropped_replies : Int

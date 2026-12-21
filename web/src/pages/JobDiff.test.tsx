@@ -1,0 +1,335 @@
+// @vitest-environment jsdom
+import { act } from "react-dom/test-utils";
+import { createRoot, type Root } from "react-dom/client";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { JobPage } from "./Job";
+
+const head = "a".repeat(40);
+const lines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
+const after = [...lines.slice(0, 19), "new 20", "new 21", ...lines.slice(20)];
+const diff = `diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -17,7 +17,8 @@
+ line 17
+ line 18
+ line 19
+-line 20
++new 20
++new 21
+ line 21
+ line 22
+ line 23
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-gone
+diff --git a/run b/run
+deleted file mode 100644
+--- a/run
++++ /dev/null
+@@ -1,2 +0,0 @@
+-one
+-two
+diff --git a/run b/run
+new file mode 120000
+--- /dev/null
++++ b/run
+@@ -0,0 +1 @@
++target
+`;
+/** On a deleted file, and on each side of a file whose type changed: two entries of one path. */
+const comments = [
+  { file: "gone.txt", start_line: 1, end_line: 1, side: "LEFT", body: "on gone" },
+  { file: "run", start_line: 1, end_line: 1, body: "on the new run" },
+  { file: "run", start_line: 2, end_line: 2, side: "LEFT", body: "on the old run" },
+];
+
+let root: Root;
+let host: HTMLElement;
+let fileHead: string;
+let saved: unknown;
+let noted: unknown;
+let withComments = false;
+let notes: unknown[] = [];
+let answered: unknown;
+
+const job = {
+  id: "j",
+  owner: "o",
+  name: "n",
+  prNumber: 1,
+  headSha: head,
+  status: "draft",
+  review: { decision: "comment", body: "", comments: [] },
+  reviewError: null,
+  version: 1,
+  createdAt: "2026-01-01T00:00:00Z",
+  updatedAt: "2026-01-01T00:00:00Z",
+  attempts: 0,
+  queueEntry: null,
+  baseSha: null,
+  title: null,
+  prBody: null,
+  error: null,
+  prType: null,
+  postStartedAt: null,
+  postedUrl: null,
+  postNote: null,
+  postedReview: null,
+  rubricSha: null,
+  rubricVersion: null,
+};
+
+/** The server, as far as the page asks it; what else it asks for is not there. */
+function answer(url: string, init?: RequestInit): Response {
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+  const path = url.split("?")[0];
+  if (path === "/api/v1/jobs/j")
+    return json(200, withComments ? { ...job, review: { ...job.review, comments } } : job);
+  if (path === "/api/v1/jobs/j/diff") return json(200, { headSha: head, diff });
+  if (path === "/api/v1/jobs/j/file")
+    return json(200, { headSha: fileHead, path: "a.txt", text: `${after.join("\n")}\n` });
+  if (path === "/api/v1/jobs/j/notes") {
+    if (init?.method === "POST") noted = JSON.parse(String(init.body));
+    return json(200, { items: notes });
+  }
+  if (path === "/api/v1/jobs/j/notes/seen") return json(200, { seen: 1 });
+  if (path === "/api/v1/jobs/j/notes/old/replies") {
+    answered = JSON.parse(String(init?.body));
+    return json(200, notes[0]);
+  }
+  if (path === "/api/v1/jobs/j/review") {
+    saved = JSON.parse(String(init?.body));
+    return json(200, { ...job, version: 2, review: (saved as { review: unknown }).review });
+  }
+  return json(404, { error: "not found" });
+}
+
+const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+const find = <T extends HTMLElement>(selector: string): T => {
+  const el = host.querySelector<T>(selector);
+  if (el === null) throw new Error(`nothing is ${selector}`);
+  return el;
+};
+const number = (key: number) => find<HTMLButtonElement>(`button.lnum[data-line="${key}"]`);
+const click = (el: HTMLElement, shiftKey = false) =>
+  act(async () => void el.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey })));
+const selected = () =>
+  [...host.querySelectorAll("tr.selected")].map((r) =>
+    [r.children[0], r.children[1]].map((c) => c?.textContent).join("/"),
+  );
+
+/** Type `value` into a field, as React hears it. */
+const type = (el: HTMLInputElement | HTMLTextAreaElement, value: string) =>
+  act(async () => {
+    const proto = el instanceof HTMLInputElement ? HTMLInputElement : HTMLTextAreaElement;
+    Object.getOwnPropertyDescriptor(proto.prototype, "value")?.set?.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+const press = (text: string) => {
+  const b = [...host.querySelectorAll("button")].find((x) => x.textContent === text);
+  if (b === undefined) throw new Error(`no button says ${text}`);
+  return click(b);
+};
+
+async function open() {
+  root = createRoot(host);
+  const router = createMemoryRouter(
+    [{ path: "/jobs/:id", element: <JobPage onUnauthorized={() => {}} /> }],
+    { initialEntries: ["/jobs/j"] },
+  );
+  act(() => root.render(<RouterProvider router={router} />));
+  await settle();
+}
+
+beforeEach(async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  window.scrollBy = vi.fn() as unknown as typeof window.scrollBy;
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => answer(url, init));
+  fileHead = head;
+  saved = undefined;
+  noted = undefined;
+  withComments = false;
+  notes = [];
+  answered = undefined;
+  Element.prototype.scrollIntoView = () => {};
+  host = document.body.appendChild(document.createElement("div"));
+  await open();
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+describe("the job page's diff", () => {
+  it("expands by the file at the diff's commit", async () => {
+    await click(find('button[aria-label="Show lines 1–16 of a.txt"]'));
+    await settle();
+    expect(host.querySelectorAll("tr.expanded")).toHaveLength(16);
+  });
+
+  it("shows nothing of the file at another commit, and says so", async () => {
+    fileHead = "b".repeat(40);
+    await click(find('button[aria-label="Show lines 1–16 of a.txt"]'));
+    await settle();
+    expect(host.querySelectorAll("tr.expanded")).toHaveLength(0);
+    expect(find("[role=alert]").textContent).toContain("moved to another commit");
+    expect(find<HTMLAnchorElement>("[role=alert] a").href).toBe(
+      `https://github.com/o/n/blob/${head}/a.txt`,
+    );
+  });
+
+  it("selects the line picked, and a range from it, on its own side", async () => {
+    await click(number(20));
+    expect(selected()).toEqual(["/20"]);
+    await click(number(23), true);
+    expect(selected()).toEqual(["/20", "/21", "21/22", "22/23"]);
+    // A removed line is of the other side: the selection starts anew on it.
+    await click(number(-20), true);
+    expect(selected()).toEqual(["20/"]);
+  });
+
+  it("saves a comment on a removed line with its side and its old number", async () => {
+    await click(number(-20));
+    await type(find(".comment-form textarea"), "Used elsewhere.");
+    await press("Add comment");
+    await press("Save review");
+    await settle();
+    expect(saved).toMatchObject({
+      review: {
+        comments: [
+          { file: "a.txt", start_line: 20, end_line: 20, side: "LEFT", body: "Used elsewhere." },
+        ],
+      },
+    });
+  });
+
+  it("follows a range typed into the form, on the selection's side", async () => {
+    await click(number(-20));
+    const from = find<HTMLInputElement>(".comment-form .range-fields input");
+    await type(from, "18");
+    expect(selected()).toEqual(["18/18", "19/19", "20/"]);
+    // Old line 10 is not shown: the selection stays.
+    await type(from, "10");
+    expect(selected()).toEqual(["18/18", "19/19", "20/"]);
+    // Line 24 is shown, but of the new side alone.
+    await type(from, "18");
+    await type(host.querySelectorAll<HTMLInputElement>(".comment-form .range-fields input")[1]!, "24");
+    expect(selected()).toEqual(["18/18", "19/19", "20/"]);
+  });
+
+  it("drops a suggestion begun when the pick moves to a removed line", async () => {
+    await click(number(20));
+    await type(find(".comment-form textarea"), "Why?");
+    await click(find('.comment-form input[type="checkbox"]'));
+    expect(host.querySelector('textarea[aria-label="Suggested change"]')).not.toBeNull();
+    await click(number(-20), true);
+    expect(host.querySelector('textarea[aria-label="Suggested change"]')).toBeNull();
+    await press("Add comment");
+    await press("Save review");
+    await settle();
+    const [c] = (saved as { review: { comments: Record<string, unknown>[] } }).review.comments;
+    expect(c).toMatchObject({ side: "LEFT", start_line: 20, body: "Why?" });
+    expect(c).not.toHaveProperty("suggestion");
+  });
+
+  it("anchors a note to the agent on the side picked", async () => {
+    await click(number(-20));
+    await type(find(".note-compose textarea"), "Look here.");
+    await press("Leave the note");
+    await settle();
+    expect(noted).toMatchObject({
+      anchor: { file: "a.txt", side: "LEFT", startLine: 20, endLine: 20 },
+    });
+  });
+
+  it("jumps to a comment on a deleted file, and on the right entry of a changed type", async () => {
+    act(() => root.unmount());
+    withComments = true;
+    await open();
+    const entries = () => [...host.querySelectorAll<HTMLDetailsElement>("details.file")];
+    // Each entry counts the comments it shows.
+    const counts = entries().map(
+      (e) => [...e.querySelectorAll("summary .tag")].filter((t) => t.textContent === "1 comment").length,
+    );
+    expect(counts).toEqual([0, 1, 1, 1]);
+    const jump = async (text: string) => {
+      await press("Collapse all");
+      const row = [...host.querySelectorAll("ol.overview li")].find(
+        (li) => li.querySelector(".excerpt")?.textContent === text,
+      );
+      await click(row?.querySelector("button.where") as HTMLElement);
+      await settle();
+      const at = entries().findIndex((e) => e.open);
+      expect(entries().filter((e) => e.open)).toHaveLength(1);
+      expect(entries()[at]?.textContent).toContain(text);
+      return at;
+    };
+    expect(await jump("on gone")).toBe(1);
+    expect(await jump("on the old run")).toBe(2);
+    expect(await jump("on the new run")).toBe(3);
+  });
+
+  it("keeps a tab stop in the entry a selection is not in", async () => {
+    await click(find('button.lnum[aria-label="Comment on line 1 of run (added)"]'));
+    const old = host.querySelectorAll("details.file")[2];
+    expect(old?.querySelectorAll('button.lnum[tabindex="0"]')).toHaveLength(1);
+  });
+
+  it("shows a note on a removed line under it, with its replies, and takes an answer", async () => {
+    act(() => root.unmount());
+    const note = (id: string, side: string, body: string, replies: unknown[]) => ({
+      id,
+      owner: "o",
+      name: "n",
+      prNumber: 1,
+      jobId: "j",
+      headSha: head,
+      scope: "all",
+      body,
+      anchor: { file: "a.txt", side, startLine: 20, endLine: 20, code: "line 20", outdated: false },
+      runJob: null,
+      createdAt: "2026-01-01T00:00:00Z",
+      deletedAt: null,
+      reopened: false,
+      replies,
+    });
+    const reply = {
+      id: "r",
+      author: "agent",
+      body: "It was not used.",
+      runJob: "run1",
+      part: null,
+      createdAt: "2026-01-02T00:00:00Z",
+      unread: true,
+    };
+    notes = [
+      note("old", "LEFT", "Why was it removed?", [reply]),
+      note("new", "RIGHT", "Is this one right?", []),
+    ];
+    await open();
+    const under = (key: number) => number(key).closest("tr")?.nextElementSibling;
+    // Line 20 of each side has its own note, though the numbers are the same.
+    expect(under(-20)?.className).toBe("anchor notes");
+    expect(under(-20)?.textContent).toContain("Why was it removed?");
+    expect(under(-20)?.textContent).toContain("It was not used.");
+    expect(under(-20)?.textContent).not.toContain("Is this one right?");
+    expect(under(20)?.textContent).toContain("Is this one right?");
+    // The list names the side.
+    expect(find(".agent-notes").textContent).toContain("a.txt, line 20 of the old version");
+    await click(under(-20)?.querySelector('button[aria-label^="Answer"]') as HTMLElement);
+    await type(under(-20)?.querySelector("textarea") as HTMLTextAreaElement, "It was, in b.txt.");
+    const send = [...(under(-20)?.querySelectorAll("button") ?? [])].find(
+      (b) => b.textContent === "Send",
+    );
+    await click(send as HTMLElement);
+    await settle();
+    expect(answered).toMatchObject({ body: "It was, in b.txt." });
+  });
+});

@@ -86,8 +86,67 @@ describe("DiffView", () => {
     expect(html.match(/tabindex="0"/g)).toHaveLength(1);
   });
 
+  describe("on removed lines", () => {
+    const old = (line: number, extra: Partial<InlineComment> = {}): InlineComment => ({
+      file: "a.ts",
+      start_line: line,
+      end_line: line,
+      side: "LEFT",
+      body: "on the old line",
+      ...extra,
+    });
+
+    it("offers their old numbers as buttons that say so", () => {
+      const html = render(diff, [], true);
+      expect(html).toContain('aria-label="Comment on removed line 2 of the old version of a.ts"');
+      expect(html).toContain('data-line="-2"');
+    });
+
+    it("puts a comment under the removed line, not under the new one of that number", () => {
+      const html = render(diff, [old(2)], false);
+      expect(html.indexOf("on the old line")).toBeGreaterThan(html.indexOf("&lt;b&gt;old"));
+      expect(html.indexOf("on the old line")).toBeLessThan(html.indexOf("onerror"));
+      expect(html).toContain("line 2 of the old version");
+    });
+
+    it("shows a comment on the old side of a line both versions have", () => {
+      expect(render(diff, [old(1)], false)).toContain("on the old line");
+    });
+
+    it("shows and takes comments on a deleted file, by the name it had", () => {
+      const gone = `diff --git a/a.ts b/a.ts
+deleted file mode 100644
+--- a/a.ts
++++ /dev/null
+@@ -1,2 +0,0 @@
+-one
+-two
+`;
+      const html = render(gone, [old(2)], true);
+      expect(html).toContain("on the old line");
+      expect(html).toContain("1 comment");
+      expect(html.match(/class="lnum"/g)).toHaveLength(2);
+      expect(html.match(/tabindex="0"/g)).toHaveLength(1);
+    });
+
+    it("opens a form without a suggestion", () => {
+      const html = render(diff, [], true, {
+        file: "a.ts",
+        side: "LEFT",
+        start: 2,
+        end: 2,
+        anchor: 2,
+      });
+      expect(html).toContain("From old line");
+      expect(html).not.toContain("Suggest a change");
+      expect(html).toContain("On the old version of the file");
+      expect(html.match(/class="ln del selected"/g)).toHaveLength(1);
+      expect(html).not.toContain('class="ln add selected"');
+    });
+  });
+
   it("opens the comment form under the last picked line", () => {
-    const html = render(diff, [], true, { file: "a.ts", start: 1, end: 2, anchor: 1 });
+    const html = render(diff, [], true, { file: "a.ts", side: "RIGHT", start: 1, end: 2, anchor: 1 });
     expect(html).toContain("Add comment");
     expect(html.indexOf("Add comment")).toBeGreaterThan(html.indexOf("onerror"));
   });
@@ -155,7 +214,7 @@ ${Array.from({ length: n }, (_, i) => `+line ${i}`).join("\n")}
     expect(html).toMatch(
       /<tr class="anchor"><td colSpan="2" class="gutter"><\/td><td class="thread">/i,
     );
-    const form = render(diff, [], true, { file: "a.ts", start: 1, end: 2, anchor: 1 });
+    const form = render(diff, [], true, { file: "a.ts", side: "RIGHT", start: 1, end: 2, anchor: 1 });
     expect(form).toMatch(/<tr class="anchor composer"><td colSpan="2" class="gutter"><\/td>/i);
   });
 

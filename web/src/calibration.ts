@@ -10,6 +10,7 @@ import type {
   CalibrationScore,
   CalibrationUnscorable,
   HumanComment,
+  Side,
 } from "./api";
 
 /**
@@ -71,9 +72,10 @@ function percentOf(v: number, num: number, den: number): string {
   return p.toFixed(1).replace(/\.0$/, "");
 }
 
-/** A line range, `12` or `12–14`. */
-export function lines(start: number, end: number): string {
-  return start === end ? `${start}` : `${start}–${end}`;
+/** A line range, `12` or `12–14`, and whether it is of the file before the change. */
+export function lines(start: number, end: number, side?: Side): string {
+  const range = start === end ? `${start}` : `${start}–${end}`;
+  return side === "LEFT" ? `${range} (old version)` : range;
 }
 
 /** One row of a score's comments, in the file it is on. */
