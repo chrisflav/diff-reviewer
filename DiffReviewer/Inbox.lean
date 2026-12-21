@@ -36,6 +36,10 @@ mentioned — with their lifecycle as GitHub tells it, and says of each whose mo
     resolved (`previousComments`), and says of each whether the code it reviews addresses it,
     which its job keeps (`Job.previousCommentsRaw`).
 
+  * **What the agent made of it** (`agentReviews`). The newest finished review by an agent of the
+    pull request's head, with the verdict as the agent submitted it and what became of it since;
+    else that one is under way; else that an agent reviewed an older commit, without its verdict.
+
 Logins are kept in lower case, as GitHub compares them.
 -/
 
@@ -988,10 +992,144 @@ private def jobJson (j : Job) : Json :=
           ("startedBy", optJson Json.str j.startedBy), ("runFor", optJson Json.str j.runFor),
           ("ruleId", optJson Json.str j.ruleId)]
 
+/-! ### The agent's review of the head -/
+
+/-- Which agent review of a pull request its row tells of. -/
+inductive Pick where
+  /-- One of the head: the job, and the version of it the agent's draft is. -/
+  | current (job : Job) (version : Nat)
+  /-- One of the head is under way. -/
+  | inProgress (job : Job)
+  /-- One of an older commit, and none of the head. -/
+  | older (job : Job)
+
+/-- Whether job `j`'s review is an agent's: a review a person started is not, an agent run of it
+    is. -/
+def byAgent (j : Job) : Bool := j.isReview && (j.isRun || !j.byPerson)
+
+/-- The statuses of a job whose review is finished and stands: `merged` for an agent run in a
+    person's draft. A stale, failed or rejected one's does not. -/
+def standing : List JobStatus := [.draft, .approved, .posted, .merged]
+
+private def hasStatus (j : Job) (ss : List JobStatus) : Bool := j.status?.any (ss.contains ·)
+
+/-- The agent review the row of `t` tells of, among `jobs`, the pull request's with its agent runs,
+    newest first; `drafted` is the version of the agent's last draft of a job, for one that has
+    any. A review of the head that stands comes before one under way, and that before an older
+    commit's, which may be stale: pushing makes it so. A job of another commit made after `t` was
+    last read may be of a head the inbox does not know of yet: it is not called older. -/
+def pick (t : Tracked) (jobs : Array Job) (drafted : String → Option Nat) : Option Pick :=
+  let jobs := jobs.filter byAgent
+  let ofHead (j : Job) : Bool := t.headSha.isSome && j.headSha == t.headSha
+  let finished (ss : List JobStatus) (p : Job → Bool) : Option (Job × Nat) :=
+    jobs.findSome? fun j => if hasStatus j ss && p j then (drafted j.id).map (j, ·) else none
+  let current := (finished standing ofHead).map fun (j, v) => Pick.current j v
+  -- A job not queued yet may not have read its head.
+  let live := (jobs.find? fun j => hasStatus j [.pending, .queued, .running] &&
+    (ofHead j || j.headSha.isNone)).map Pick.inProgress
+  let older := (finished (.stale :: standing) fun j => t.headSha.isSome && j.headSha.isSome &&
+    !ofHead j && t.syncedAt.any (j.createdAt ≤ ·)).map fun (j, _) => Pick.older j
+  current <|> live <|> older
+
+/-- What SQLite reads out of a stored review, so that no review is sent or parsed here. -/
+private structure Verdict where
+  decision   : Option String
+  severities : List String
+  comments   : Nat
+
+/-- `ids` as the list of an SQL `IN`. -/
+private def sqlList (ids : List String) : String :=
+  "(" ++ ", ".intercalate (ids.map fun s => s!"'{s.replace "'" "''"}'") ++ ")"
+
+/-- The version of the agent's last draft of each of jobs `ids` that has one. -/
+private def draftVersions (ids : List String) : Sqlite.M (List (String × Nat)) := do
+  if ids.isEmpty then return []
+  let rows ← Sqlite.query s!"SELECT job_id, MAX(version) AS version FROM review_revision \
+WHERE author = '{Author.agent.toString}' AND job_id IN {sqlList ids} GROUP BY job_id"
+  return rows.toList.filterMap fun r => do
+    return (← r.text? "job_id", ← (← r.text? "version").toNat?)
+
+/-- What each of `drafts`, a job and a version of it, says. -/
+private def verdictsOf (drafts : List (String × Nat)) : Sqlite.M (List (String × Verdict)) := do
+  if drafts.isEmpty then return []
+  let which := " OR ".intercalate <| drafts.map fun (id, v) =>
+    s!"(job_id IN {sqlList [id]} AND version = {v})"
+  let rows ← Sqlite.query s!"SELECT job_id, json_extract(review, '$.decision') AS decision, \
+json_array_length(review, '$.comments') AS comments, (SELECT \
+group_concat(json_extract(c.value, '$.severity')) FROM json_each(r.review, '$.comments') AS c) \
+AS severities FROM review_revision AS r WHERE json_valid(review) AND ({which})"
+  return rows.toList.filterMap fun r => do
+    return (← r.text? "job_id",
+      { decision := r.text? "decision", comments := ((r.text? "comments").bind (·.toNat?)).getD 0
+      , severities := ((r.text? "severities").getD "").splitOn "," })
+
+/-- The decision each of jobs `ids` has now: what GitHub holds of a posted one, else its
+    review's. -/
+private def decisionsNow (ids : List String) : Sqlite.M (List (String × String)) := do
+  if ids.isEmpty then return []
+  let read (sql : String) : Sqlite.M (List (String × String)) := do
+    return (← Sqlite.query sql).toList.filterMap fun r => do
+      return (← r.text? "id", ← r.text? "decision")
+  let posted ← read s!"SELECT job_id AS id, json_extract(review, '$.decision') AS decision \
+FROM review_revision WHERE json_valid(review) AND author = '{Author.github.toString}' AND \
+job_id IN {sqlList ids} ORDER BY version DESC"
+  let own ← read s!"SELECT id, json_extract(review, '$.decision') AS decision FROM review_job \
+WHERE json_valid(review) AND id IN {sqlList ids}"
+  return posted ++ own
+
+private def Pick.toJson (jobs : Array Job) (verdicts : List (String × Verdict))
+    (now : List (String × String)) (p : Pick) : Json :=
+  let of (state : String) (j : Job) (rest : List (String × Json)) : Json :=
+    .mkObj <| [("state", Json.str state), ("jobId", Json.str j.id),
+      ("runFor", optJson Json.str j.runFor), ("status", Json.str j.statusRaw),
+      ("headSha", optJson Json.str j.headSha)] ++ rest
+  let none_ : List (String × Json) :=
+    [("decision", .null), ("comments", .null), ("severities", .null), ("outcome", .null)]
+  match p with
+  | .inProgress j => of "inProgress" j none_
+  | .older j => of "older" j none_
+  | .current j _ =>
+    let known (d : String) : Json := match Decision.ofJson d with
+      | .ok d => d.toJson
+      | .error _ => .null
+    let v := verdicts.lookup j.id
+    let severities := Severity.all.map fun s =>
+      (s.toString, Json.num ((v.map (·.severities.count s.toString)).getD 0 : Nat))
+    -- The review it went into: a person's draft says nothing before they approve it.
+    let final : Option Job := match j.runFor with
+      | some id => jobs.find? fun (p : Job) => p.id == id
+      | none => some j
+    let outcome : Json := match final with
+      | none => .null
+      | some f =>
+        if f.byPerson && !hasStatus f [.approved, .posted] then .null else
+          match now.lookup f.id with
+          | some d => .mkObj [("decision", known d), ("status", f.statusRaw)]
+          | none => .null
+    of "current" j
+      [("decision", (v.bind (·.decision)).elim .null known),
+       ("comments", (v.map fun v => (v.comments : Json)).getD .null),
+       ("severities", .mkObj severities), ("outcome", outcome)]
+
+/-- The agent's review (`pick`) of each of `pulls`, a pull request and its review jobs with their
+    agent runs, newest first; null for one without. Three small queries, whatever their number. -/
+def agentReviews (pulls : Array (Tracked × Array Job)) : IO (Array Json) := Store.run do
+  let done := pulls.toList.flatMap fun (_, jobs) =>
+    (jobs.filter fun j => byAgent j && hasStatus j (.stale :: standing)).toList.map (·.id)
+  let versions := Std.HashMap.ofList (← draftVersions done)
+  let picks := pulls.map fun (t, jobs) => pick t jobs (versions.get? ·)
+  let current := picks.toList.filterMap fun
+    | some (.current j v) => some (j, v)
+    | _ => none
+  let verdicts ← verdictsOf (current.map fun (j, v) => (j.id, v))
+  let now ← decisionsNow (current.map fun (j, _) => j.runFor.getD j.id)
+  return (pulls.zip picks).map fun ((_, jobs), p) => optJson (Pick.toJson jobs verdicts now) p
+
 /-- A pull request as a row of the inbox: what it is, whose move, why, and how many of the
-    operator's threads are open. `jobs` are its review jobs, newest first. -/
+    operator's threads are open. `jobs` are its review jobs, newest first, and `agent` its agent's
+    review (`agentReviews`). -/
 def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs : Array Job)
-    (t : Tracked) : Json :=
+    (agent : Json) (t : Tracked) : Json :=
   let st := status me teams triggers t
   let last : Json := match st.lastReview with
     | some e => .mkObj [("at", e.time), ("state", optJson Json.str e.state),
@@ -1008,7 +1146,7 @@ def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs 
           ("requested", optJson Requested.toJson st.requested), ("assigned", st.assigned),
           ("lastReview", last), ("threads", (keptCounts me t).toJson),
           ("involvement", .arr (t.involvement.map Json.str).toArray),
-          ("latestJob", optJson jobJson jobs[0]?),
+          ("latestJob", optJson jobJson jobs[0]?), ("agentReview", agent),
           ("syncedAt", optJson Json.str t.syncedAt), ("dirty", t.dirty),
           ("error", optJson Json.str t.error)]
 
@@ -1016,7 +1154,7 @@ def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs 
     marked, each review the platform posted linked to its job — its review threads with what
     became of each the operator started and what the agent last said of it, and its jobs. -/
 def pullJson (me : String) (teams : List String) (triggers : List Trigger) (jobs : Array Job)
-    (t : Tracked) : Json :=
+    (agent : Json) (t : Tracked) : Json :=
   let me := me.toLower
   let events := t.events.map fun e =>
     let j := e.toJson.setObjVal! "mine" (e.actor == me && e.kind == "review")
@@ -1036,7 +1174,7 @@ def pullJson (me : String) (teams : List String) (triggers : List Trigger) (jobs
     th.toJson.setObjVal! "mine" (first.any (·.author == me))
       |>.setObjVal! "status" st |>.setObjVal! "repliedBy" who
       |>.setObjVal! "assessment" assessment
-  (rowJson me teams triggers jobs t).setObjVal! "events" (.arr events)
+  (rowJson me teams triggers jobs agent t).setObjVal! "events" (.arr events)
     |>.setObjVal! "threads" (.arr threads) |>.setObjVal! "truncated" t.truncated
     |>.setObjVal! "jobs" (.arr (jobs.map jobJson))
 

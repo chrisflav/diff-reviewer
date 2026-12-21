@@ -8,7 +8,8 @@ def main : IO UInt32 := do
     DiffReviewerTest.Validity.all ++ DiffReviewerTest.Fanout.all ++
     DiffReviewerTest.Editor.all ++
     DiffReviewerTest.Incremental.all ++ DiffReviewerTest.GitRubrics.all ++
-    DiffReviewerTest.Oidc.all ++ DiffReviewerTest.Inbox.all ++ DiffReviewerTest.Interdiff.all ++
+    DiffReviewerTest.Oidc.all ++ DiffReviewerTest.Inbox.all ++
+    DiffReviewerTest.AgentVerdict.all ++ DiffReviewerTest.Interdiff.all ++
     DiffReviewerTest.Runs.all ++ DiffReviewerTest.NoteReplies.all ++
     DiffReviewerTest.PostActions.all ++
     DiffReviewerTest.Concerns.all ++ DiffReviewerTest.Eval.all ++ DiffReviewerTest.Build.all ++

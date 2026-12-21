@@ -897,9 +897,28 @@ export interface InboxItem {
   threads: ThreadCounts;
   involvement: string[];
   latestJob: InboxJob | null;
+  /** The agent's review of the head, or of an older commit (API 1.26.0); null without one. */
+  agentReview?: AgentReview | null;
   syncedAt: string | null;
   dirty: boolean;
   error: string | null;
+}
+
+/** What a pull request's row says of the agent's review (API 1.26.0). */
+export interface AgentReview {
+  /** Of the head and finished, of the head and under way, or of an older commit only. */
+  state: "current" | "inProgress" | "older" | string;
+  jobId: string;
+  /** For an agent run, the job it ran for. */
+  runFor: string | null;
+  status: JobStatus | string;
+  headSha: string | null;
+  /** As the agent submitted it, of a `current` one only; null when it cannot be read. */
+  decision: Decision | null;
+  comments: number | null;
+  severities: Partial<Record<Severity, number>> | null;
+  /** What the review it went into says now, or was posted as; null while a person has yet to say. */
+  outcome: { decision: Decision | null; status: JobStatus | string } | null;
 }
 
 export interface LastReview {

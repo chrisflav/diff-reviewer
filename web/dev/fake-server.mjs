@@ -973,6 +973,7 @@ function inboxPull(number, over) {
     threads: { open: 0, replied: 0, outdated: 0, resolved: 0 },
     involvement: ["reviewed"],
     latestJob: null,
+    agentReview: null,
     syncedAt: hoursAgo(0.1),
     dirty: false,
     error: null,
@@ -980,6 +981,19 @@ function inboxPull(number, over) {
   };
 }
 const myReview = { at: hoursAgo(48), state: "CHANGES_REQUESTED", commit: fakeBase, url: null };
+// The agent's review of each (API 1.26.0): 43 has none.
+const agentReview = (over) => ({
+  state: "current",
+  jobId: "j-draft",
+  runFor: null,
+  status: "draft",
+  headSha: fakeHead,
+  decision: null,
+  comments: null,
+  severities: null,
+  outcome: null,
+  ...over,
+});
 const inboxItems = [
   inboxPull(41, {
     title: "Read the timeline through GraphQL",
@@ -997,6 +1011,47 @@ const inboxItems = [
     ],
     lastReview: myReview,
     threads: { open: 1, replied: 1, outdated: 0, resolved: 1 },
+    agentReview: agentReview({
+      jobId: "j-posted",
+      status: "posted",
+      decision: "request_changes",
+      comments: 4,
+      severities: { nit: 1, minor: 0, major: 2, blocker: 1 },
+      outcome: { decision: "comment", status: "posted" },
+    }),
+  }),
+  inboxPull(44, {
+    title: "Cache the diff of a merge commit",
+    state: "waitingForMe",
+    since: hoursAgo(4),
+    lastReview: myReview,
+    agentReview: agentReview({
+      decision: "approve",
+      comments: 1,
+      severities: { nit: 1, minor: 0, major: 0, blocker: 0 },
+      outcome: { decision: "approve", status: "draft" },
+    }),
+  }),
+  inboxPull(45, {
+    title: "Say which rule found a review",
+    state: "waitingForMe",
+    since: hoursAgo(3),
+    lastReview: myReview,
+    agentReview: agentReview({ state: "older", status: "stale", headSha: fakeBase }),
+  }),
+  inboxPull(46, {
+    title: "Read the labels again on a push",
+    state: "waitingForMe",
+    since: hoursAgo(2),
+    ci: "PENDING",
+    lastReview: myReview,
+    agentReview: agentReview({ state: "inProgress", status: "running" }),
+  }),
+  inboxPull(47, {
+    title: "Tidy the README",
+    state: "waitingForMe",
+    since: hoursAgo(1),
+    lastReview: myReview,
   }),
   inboxPull(42, {
     title: "Count open threads",

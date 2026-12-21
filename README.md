@@ -2288,6 +2288,16 @@ to them or asking for their review, on every registered repository, and whose mo
   printed for the job, whatever became of the threads since, drops any other, and keeps them on
   the job (`previousComments`), and the pull request's page shows the latest beside
   each thread. A [fan-out](#fan-out)'s general sub-run reports them; a category's is shown none.
+- **What the agent made of it** (`agentReview` of each pull request, API 1.26.0). The newest
+  finished review by an agent of the pull request's head (`current`), an agent run on a person's
+  review included: its decision and its comments by severity as the agent submitted them (a
+  fan-out's as merged and edited), and as `outcome` what the review says now or was posted as, so
+  that the page can say *agent: request changes, posted: comment*. A person's draft has no
+  `outcome` until it is approved. Without one, that a review of the head is under way
+  (`inProgress`), else that an agent reviewed an older commit (`older`), without its verdict; a
+  failed, rejected or stale review of the head is none. The page shows it as a badge that links to
+  the job, and narrows the inbox by it. SQLite reads the decisions and counts out of the stored
+  reviews.
 - **The pages.** The inbox is the front-end's landing page, with a tab for each state; a pull
   request's page (`/pulls/{owner}/{name}/{number}`) has its lifecycle, the operator's reviews and
   the platform's set apart and linked to their jobs, their threads with what became of each, what

@@ -7,6 +7,7 @@ import {
   type PullChanges,
   type TimelineEvent,
 } from "../api";
+import { AgentVerdict } from "../components/AgentVerdict";
 import { DiffView } from "../components/DiffView";
 import { LabelChips } from "../components/PullRef";
 import {
@@ -197,6 +198,14 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
             </>
           )}
         </dd>
+        {pull.agentReview != null && (
+          <>
+            <dt>Agent</dt>
+            <dd>
+              <AgentVerdict review={pull.agentReview} />
+            </dd>
+          </>
+        )}
         <dt>Labels</dt>
         <dd>
           {pull.labels.length === 0 ? <span className="mute">none</span> : null}

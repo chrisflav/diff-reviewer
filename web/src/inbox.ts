@@ -7,7 +7,9 @@
  */
 
 import type {
+  AgentReview,
   CommentAssessment,
+  Decision,
   InboxItem,
   ReviewThread,
   ThreadStatus,
@@ -114,6 +116,75 @@ export function ciOf(ci: string | null): {
       return { text: "running", tone: "wait" };
     default:
       return { text: "—", tone: "none" };
+  }
+}
+
+const decisionText: Record<Decision, string> = {
+  approve: "approve",
+  request_changes: "request changes",
+  comment: "comment",
+};
+
+/**
+ * The agent's review of a pull request in words, and the class that colours it. The verdict is the
+ * agent's own; what the review came to beside it, when that is something else.
+ */
+export function agentVerdict(r: AgentReview): {
+  text: string;
+  tone: "approve" | "request_changes" | "comment" | "wait" | "older";
+} | null {
+  switch (r.state) {
+    case "inProgress":
+      return { text: "agent review in progress", tone: "wait" };
+    case "older":
+      return { text: "agent reviewed an older version", tone: "older" };
+    case "current": {
+      const verdict = r.decision === null ? "reviewed" : decisionText[r.decision];
+      const now = r.outcome?.decision ?? null;
+      const outcome =
+        r.outcome === null || now === null || now === r.decision
+          ? ""
+          : `, ${r.outcome.status === "posted" ? "posted" : "draft"}: ${decisionText[now]}`;
+      return { text: `agent: ${verdict}${outcome}`, tone: r.decision ?? "comment" };
+    }
+    default:
+      return null;
+  }
+}
+
+/** How much the agent commented, and what of it is to be fixed: "3 comments: 1 blocker". */
+export function agentComments(r: AgentReview): string {
+  if (r.comments === null) return "";
+  const by = (["blocker", "major"] as const)
+    .filter((s) => (r.severities?.[s] ?? 0) > 0)
+    .map((s) => `${r.severities?.[s]} ${s}`);
+  const n = `${r.comments} comment${r.comments === 1 ? "" : "s"}`;
+  return by.length === 0 ? n : `${n}: ${by.join(", ")}`;
+}
+
+/** What the inbox may be narrowed to by the agent's review. */
+export const agentFilters = [
+  { id: "approve", label: "approves" },
+  { id: "request_changes", label: "requests changes" },
+  { id: "comment", label: "comments" },
+  { id: "inProgress", label: "in progress" },
+  { id: "none", label: "none of the latest version" },
+] as const;
+
+/** Whether `i` is under filter `f` of `agentFilters`; anything is under one not known. */
+export function underAgentFilter(i: InboxItem, f: string): boolean {
+  const r = i.agentReview ?? null;
+  switch (f) {
+    case "approve":
+    case "request_changes":
+    case "comment":
+      return r?.state === "current" && r.decision === f;
+    case "inProgress":
+      return r?.state === "inProgress";
+    case "none":
+      return r?.state !== "current" && r?.state !== "inProgress";
+    default:
+      return true;
   }
 }
 

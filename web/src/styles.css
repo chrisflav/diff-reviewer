@@ -2006,6 +2006,44 @@ table.inbox td {
   vertical-align: top;
 }
 
+/* What the agent made of the latest version: in words, the colour only beside them. */
+.tag.verdict {
+  display: inline-block;
+  border-radius: 10px;
+  border-color: currentColor;
+  text-decoration: none;
+}
+
+.tag.verdict:hover {
+  text-decoration: underline;
+}
+
+.verdict-line {
+  margin-top: 4px;
+}
+
+.tag.v-approve {
+  color: var(--accent);
+}
+
+.tag.v-request_changes {
+  color: var(--danger);
+}
+
+.tag.v-comment {
+  color: var(--info);
+}
+
+.tag.v-wait {
+  color: var(--warn);
+  border-style: dashed;
+}
+
+.tag.v-older {
+  color: var(--mute);
+  border-style: dashed;
+}
+
 table.inbox tr.draft-pr td {
   color: var(--mute);
 }
