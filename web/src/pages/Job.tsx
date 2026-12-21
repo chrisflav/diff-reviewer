@@ -34,9 +34,16 @@ import {
   liveRun,
   notesByLine,
   proposalCount,
+  unreadReplies,
   withoutSummary,
 } from "../agentRuns";
-import { NoteCard, NoteForm, NotesPanel, RunPanel } from "../components/AgentPanel";
+import {
+  NoteCard,
+  NoteForm,
+  NotesPanel,
+  RunPanel,
+  type AnswerNote,
+} from "../components/AgentPanel";
 import { ChecksFacts } from "../components/Checks";
 import { EditedComments, SubRunsFact } from "../components/Edited";
 import { HeldOutNote } from "../components/EvalLabels";
@@ -196,6 +203,27 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     reload: reloadNotes,
   } = useLoad(fetchNotes, onUnauthorized);
 
+  // The agents' replies to them that were unread: marked for this visit, and told to the server as
+  // seen once the page shows them in a tab that is looked at.
+  const [fresh, setFresh] = useState<ReadonlySet<string>>(() => new Set());
+  const showsNotes = job !== null && isReviewJob(job) && typeof job.runFor !== "string";
+  useEffect(() => {
+    const ids = unreadReplies(notes ?? []);
+    if (!showsNotes || ids.length === 0) return;
+    setFresh((f) => new Set([...f, ...ids]));
+    const tell = () => {
+      if (document.visibilityState !== "visible") return;
+      document.removeEventListener("visibilitychange", tell);
+      // Not told, they are news on the next visit too.
+      api.notesSeen(id, ids).catch(() => {});
+    };
+    document.addEventListener("visibilitychange", tell);
+    tell();
+    return () => document.removeEventListener("visibilitychange", tell);
+  }, [notes, showsNotes, id]);
+  // The diff draws a note's card from memory: its answer goes through what the page is now.
+  const answerRef = useRef<AnswerNote>(async () => false);
+
   const [edits, setEdits] = useState<Edits | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
   // A 409: the job is not what this page last saw. Shown until the person picks a way on.
@@ -346,6 +374,8 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     return () => window.clearInterval(t);
   }, [running, id, setJob, reloadNotes]);
 
+  // No agent run is started on a job done with.
+  const takesRuns = job?.status !== "posted" && job?.status !== "stale";
   // Notes anchored on the new side, drawn under the line they end on.
   const noteNodes = useMemo(() => {
     const out = new Map<string, Map<number, ReactNode>>();
@@ -354,12 +384,22 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       for (const [line, ns] of byLine)
         m.set(
           line,
-          ns.map((n) => <NoteCard key={n.id} note={n} showAnchor={false} />),
+          ns.map((n) => (
+            <NoteCard
+              key={n.id}
+              note={n}
+              showAnchor={false}
+              fresh={fresh}
+              jobId={id}
+              runScope={takesRuns}
+              onAnswer={showsNotes ? (...a) => answerRef.current(...a) : undefined}
+            />
+          )),
         );
       out.set(file, m);
     }
     return out;
-  }, [notes]);
+  }, [notes, fresh, id, takesRuns, showsNotes]);
 
   // The rubric the review was written to, for the categories its comments may carry.
   const owner = job?.owner;
@@ -633,6 +673,25 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       .finally(() => setBusy(false));
   };
 
+  const answerNote: AnswerNote = (n, body, widen) => {
+    setError(null);
+    return api
+      .answerNote(job.id, Math.max(job.version, seenVersion.current), n.id, body, widen)
+      .then(() => {
+        reloadNotes();
+        return true;
+      })
+      .catch((e: unknown) => {
+        fail(e);
+        return false;
+      });
+  };
+  answerRef.current = answerNote;
+  // Of the notes shown: another job's may have been marked before.
+  const newReplies = (notes ?? [])
+    .flatMap((n) => n.replies ?? [])
+    .filter((r) => fresh.has(r.id)).length;
+
   const deleteNote = (n: { id: string }) => {
     setError(null);
     api
@@ -647,7 +706,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       <NoteForm
         anchor={{ file: s.file, side: "RIGHT", startLine: s.start, endLine: s.end }}
         busy={busy}
-        runScope={runScope}
+        runScope={takesRuns}
         onSubmit={(n) =>
           createNote(n).then((ok) => {
             if (ok) setSelection(null);
@@ -664,7 +723,6 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   const postActionsOf = reviewJob && !agentRun ? (repo?.postActions ?? []) : [];
   const notesOpen = reviewJob && !agentRun;
   const endedRuns = endedRunIds(job.agentRuns ?? []);
-  const runScope = job.status !== "posted" && job.status !== "stale";
 
   const moves = jobMoves(job);
   const postable = reviewJob && canPost(job.status);
@@ -788,6 +846,13 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
         <dd className="data">{job.updatedAt}</dd>
       </dl>
 
+      {newReplies > 0 && (
+        <p className="notice small-text" role="status">
+          <a href="#notes-h">
+            {newReplies === 1 ? "One new reply" : `${newReplies} new replies`} to your notes
+          </a>
+        </p>
+      )}
       {!reviewJob && <CalibrationNotice job={job} />}
       {job.heldOut === true && <HeldOutNote one />}
       {agentRun && (
@@ -1104,7 +1169,10 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           onDelete={deleteNote}
           endedRuns={endedRuns}
           head={job.headSha}
-          runScope={runScope}
+          runScope={takesRuns}
+          onAnswer={answerNote}
+          fresh={fresh}
+          jobId={job.id}
         />
       )}
 

@@ -1968,6 +1968,25 @@ leave it notes on where to look.
   characters, a pull request holds at most 50 open notes, an anchor at most 200 lines. Notes are
   never posted; deleting one keeps it, marked, in the job's history, and a note a run was given is
   history already.
+- **Replies to notes** (API 1.24.0). An agent may answer the notes it was given, with its review:
+  `"noteReplies": [{"note": "<id>", "body": "…"}]` beside `review` in what `agent submit` sends, one
+  reply a note, at most 2000 characters; another note's id, a second reply or an empty one is a
+  `400`. It is told to reply when a note asks something, or for a check whose outcome is no comment
+  on the code, or could not be followed, and not to say only that it read it. A reply is for the
+  operator: it stands under the note, with its run and, in a fan-out, the part it is of, and is
+  never in the review, on GitHub or in what a rubric proposal reads. In a fan-out each sub-run
+  replies to what its category covers and the general one to the rest; the editor is shown the
+  replies and sends none (`400`).
+
+  The operator answers in the thread (`POST /api/v1/jobs/{id}/notes/{noteId}/replies`), and the note
+  goes with it to the next run its scope covers (`operatorNotes[].replies`, the newest 20). A `run`
+  note already given to a run is then for the next run started on the job (`reopened`). On a job
+  posted or stale no run is started, so there the answer to a `run` note is a `409` unless it
+  carries `"scope": "all"`, which makes the note one for every later run of the pull request; the
+  page says so and sends it. `unreadReplies` of a job counts the replies the operator was not shown
+  yet, which the page and the jobs list mark; the page reports those it showed
+  (`POST /api/v1/jobs/{id}/notes/seen`). Any CLI passes `noteReplies` on, so no new agent image is
+  needed; a server before 1.24.0 ignores the field.
 
 ## More of a file than its diff
 
@@ -2451,7 +2470,9 @@ reviews by a person: opened as a draft with nothing queued, opened again rather 
 posted with no agent; an agent run beside a person's draft, one at a time, merged by the rules
 above and approval refused while the agent's comments are not taken; notes checked against the
 diff, given to the agent with each scope, carried to a later head, outdated anchors, and the
-migration from `0013` — post-review actions: the list checked, picked at approval and copied onto
+migration from `0013`; replies to them checked, news until shown, answered and given to the next
+run with the thread, on a posted job only for every run, by each part of a fan-out but not its
+editor, never in the review or on GitHub — post-review actions: the list checked, picked at approval and copied onto
 the job, run after the post in order and once, an agent's review commenting with its marker, a
 refusal recorded in the proxy's words and retried, a lost answer found on GitHub rather than sent
 again, an unknown outcome left alone while its claim is recent and looked for since just before

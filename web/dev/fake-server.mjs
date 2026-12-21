@@ -450,6 +450,99 @@ for (const [id, status, prNumber, r] of [
   };
 }
 
+// The operator's notes on the draft, one with a conversation, and its replies, unread at first.
+const reply = (id, author, body, more = {}) => ({
+  id,
+  author,
+  body,
+  runJob: null,
+  part: null,
+  createdAt: "2026-12-21T09:40:00Z",
+  unread: false,
+  ...more,
+});
+const noteOf = (id, body, more = {}) => ({
+  id,
+  owner: "chrisflav",
+  name: "diff-reviewer",
+  prNumber: 12,
+  jobId: "j-draft",
+  headSha: "0123456789abcdef0123456789abcdef01234567",
+  scope: "run",
+  body,
+  anchor: null,
+  runJob: null,
+  createdAt: "2026-12-21T09:00:00Z",
+  deletedAt: null,
+  reopened: false,
+  replies: [],
+  ...more,
+});
+const notes = [
+  noteOf("n1", "Does `ofJson` still refuse an unknown decision?", {
+    runJob: "r-notes",
+    anchor: {
+      file: "DiffReviewer/Types.lean",
+      side: "RIGHT",
+      startLine: 9,
+      endLine: 9,
+      code: '  | "dismiss" => .dismiss',
+      outdated: false,
+    },
+    replies: [
+      reply("000000aa", "agent", "It does: the last arm throws on every other string, and no caller catches it.", {
+        runJob: "r-notes",
+        part: "correctness",
+        unread: true,
+      }),
+    ],
+  }),
+  noteOf("n2", "Check that every use of the old name is gone.", {
+    scope: "all",
+    replies: [
+      reply("000001aa", "agent", "I searched the checkout: two uses are left, in `Main.lean`. I made a comment of the first.", {
+        runJob: "r-notes",
+        part: "general",
+      }),
+      reply("000002aa", "operator", "And in the tests?", { createdAt: "2026-12-21T10:05:00Z" }),
+      reply("000003aa", "agent", "None: the tests name the new one only. <b>This is not bold.</b>", {
+        runJob: "r-notes-2",
+        part: "general",
+        createdAt: "2026-12-21T10:30:00Z",
+        unread: true,
+      }),
+    ],
+  }),
+];
+const countReplies = () => {
+  jobs.get("j-draft").unreadReplies = notes.flatMap((n) => n.replies).filter((r) => r.unread).length;
+};
+countReplies();
+
+function notesRoute(req, res, job, noteId, noteAction, body) {
+  const items = notes.filter((n) => n.jobId === job.id);
+  if (noteId === undefined && req.method === "GET") return send(res, 200, { items });
+  const note = items.find((n) => n.id === noteId);
+  if (req.method === "DELETE") {
+    note.deletedAt = now();
+    return send(res, 200, note);
+  }
+  if (noteId === "seen") {
+    for (const r of items.flatMap((n) => n.replies)) if (body.replies.includes(r.id)) r.unread = false;
+    countReplies();
+    return send(res, 200, { seen: body.replies.length });
+  }
+  if (noteAction === "replies") {
+    note.replies.push(reply(randomBytes(4).toString("hex"), "operator", body.body, { createdAt: now() }));
+    if (body.scope === "all") note.scope = "all";
+    else note.reopened = note.scope === "run" && note.runJob !== null;
+    return send(res, 201, note);
+  }
+  const made = noteOf(randomBytes(4).toString("hex"), body.body, { scope: body.scope, createdAt: now() });
+  notes.push(made);
+  return send(res, 201, made);
+}
+
 function labelsOf(prNumber) {
   const all = [
     { name: "t-algebra", color: "d4c5f9", description: "Algebra (groups, rings, fields, …)" },
@@ -2456,6 +2549,7 @@ createServer(async (req, res) => {
         return send(res, 404, { error: `the diff of job ${job.id} does not name ${path}` });
       return send(res, 200, { headSha: job.headSha, path, text });
     }
+    if (action === "notes") return notesRoute(req, res, job, parts[5], parts[6], body);
     if (action === "revisions") return send(res, 200, page(revisions.get(job.id) ?? [], url));
     if (body.version !== job.version)
       return send(res, 409, { error: `job ${job.id} is at version ${job.version}` });

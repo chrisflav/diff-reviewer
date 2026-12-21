@@ -5,6 +5,7 @@ import type {
   Decision,
   InlineComment,
   Job,
+  NoteReply,
   Review,
 } from "./api";
 
@@ -131,13 +132,28 @@ export function noteFate(n: AgentNote): string {
   if (n.deletedAt !== null) return `deleted ${n.deletedAt}`;
   if (n.scope === "all") return "for every agent run of the pull request";
   if (n.scope !== "run") return `scope ${n.scope}`;
-  return n.runJob === null ? "for the next agent run you start" : `given to run ${n.runJob}`;
+  if (n.runJob === null) return "for the next agent run you start";
+  return n.reopened === true
+    ? "answered: for the next agent run you start"
+    : `given to run ${n.runJob}`;
 }
 
-/** Whether a `run` note may still be deleted: not given to a run, or to one that ended without a
+/** The ids of the replies in `notes` the operator has not been shown. */
+export function unreadReplies(notes: AgentNote[]): string[] {
+  return notes.flatMap((n) => (n.replies ?? []).filter((r) => r.unread).map((r) => r.id));
+}
+
+/** Who a reply is of, as its thread names them: the agent with its part, or the operator. */
+export function replyAuthor(r: NoteReply): string {
+  if (r.author !== "agent") return "you";
+  if (r.part === null) return "the agent";
+  return r.part === "general" ? "the agent, general review" : `the agent on ${r.part}`;
+}
+
+/** Whether a `run` note may still be deleted: not given to a run, answered since, or to one that ended without a
  * review (`endedRuns`), whose notes wait for the next. */
 export function noteFree(n: AgentNote, endedRuns: string[]): boolean {
-  return n.runJob === null || endedRuns.includes(n.runJob);
+  return n.runJob === null || n.reopened === true || endedRuns.includes(n.runJob);
 }
 
 /** The runs of `runs` that ended without a review: their `run` notes go to the next. */

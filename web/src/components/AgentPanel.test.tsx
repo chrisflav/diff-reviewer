@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import type { AgentNote, Job } from "../api";
+import { noteFree, unreadReplies } from "../agentRuns";
+import type { AgentNote, Job, NoteReply } from "../api";
 import { NoteCard, NoteForm, RunPanel } from "./AgentPanel";
 
 const job: Job = {
@@ -71,6 +72,70 @@ describe("RunPanel", () => {
 
   it("says why it cannot run", () => {
     expect(panel(job, true)).toContain("Not now: save or discard your edits first.");
+  });
+});
+
+describe("a note's thread", () => {
+  const reply = (more: Partial<NoteReply>): NoteReply => ({
+    id: "1",
+    author: "agent",
+    body: "It holds.",
+    runJob: "r1",
+    part: null,
+    createdAt: "2026-01-02T00:00:00Z",
+    unread: false,
+    ...more,
+  });
+  const note: AgentNote = {
+    id: "n",
+    owner: "o",
+    name: "n",
+    prNumber: 1,
+    jobId: "j",
+    headSha: "aaaa",
+    scope: "run",
+    body: "Does it hold?",
+    anchor: null,
+    runJob: "r1",
+    createdAt: "",
+    deletedAt: null,
+    replies: [
+      reply({ body: "<b>It</b> holds.", part: "naming", unread: true }),
+      reply({ id: "2", author: "operator", body: "Sure?", runJob: null }),
+      reply({ id: "3", part: "general" }),
+    ],
+  };
+  const card = (n: AgentNote, answer = true) =>
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <NoteCard
+          note={n}
+          jobId="j"
+          {...(answer ? { onAnswer: () => Promise.resolve(true) } : {})}
+        />
+      </MemoryRouter>,
+    );
+
+  it("shows each reply with who it is of, as text, and marks the new one", () => {
+    const html = card(note);
+    expect(html).toContain("the agent on naming");
+    expect(html).toContain("the agent, general review");
+    expect(html).toContain("&lt;b&gt;It&lt;/b&gt; holds.");
+    expect(html).toContain('href="/jobs/r1"');
+    expect(html.match(/>new</g)).toHaveLength(1);
+    expect(html).toContain(">Answer<");
+  });
+
+  it("takes no answer where none may be given", () => {
+    expect(card(note, false)).not.toContain(">Answer<");
+    expect(card({ ...note, deletedAt: "x" })).not.toContain(">Answer<");
+    expect(card({ ...note, replies: [] })).not.toContain(">Answer<");
+  });
+
+  it("says an answered note is for the next run", () => {
+    expect(card({ ...note, reopened: true })).toContain("answered: for the next agent run");
+    expect(noteFree({ ...note, reopened: true }, [])).toBe(true);
+    expect(unreadReplies([note])).toEqual(["1"]);
   });
 });
 

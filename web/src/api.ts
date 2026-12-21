@@ -459,6 +459,8 @@ export interface Job {
   runFor?: string | null;
   /** `person` for a review a person started without the agent: never made stale by a push. */
   startedBy?: string | null;
+  /** Replies of agents to the operator's notes, news on this job, not shown yet (API 1.24.0). */
+  unreadReplies?: number;
   /** The agent runs a person started on the job, newest first, at most 20 (API 1.7.0). */
   agentRuns?: AgentRun[];
   /** The post-review actions its approval picked, in the order they run (API 1.8.0). */
@@ -796,6 +798,24 @@ export interface AgentNote {
   runJob: string | null;
   createdAt: string;
   deletedAt: string | null;
+  /** Of a `run` note given to a run: answered since, and for the next run again (API 1.24.0). */
+  reopened?: boolean;
+  /** What was said under it, oldest first (API 1.24.0). Never posted. */
+  replies?: NoteReply[];
+}
+
+/** An agent's reply to a note, or the operator's answer in its thread (API 1.24.0). */
+export interface NoteReply {
+  id: string;
+  author: "agent" | "operator" | string;
+  /** An agent's is untrusted, as its comments are: shown as text. */
+  body: string;
+  /** An agent's run, and in a fan-out the part it reviewed: a category, or `general`. */
+  runJob: string | null;
+  part: string | null;
+  createdAt: string;
+  /** An agent's the operator has not been shown. */
+  unread: boolean;
 }
 
 export interface NoteInput {
@@ -2027,6 +2047,16 @@ export const api = {
       version,
       ...note,
     }),
+  /** Answer under a note; `widen` makes one for the next run one for every run (API 1.24.0). */
+  answerNote: (id: string, version: number, noteId: string, body: string, widen: boolean) =>
+    request<AgentNote>("POST", `/api/v1/jobs/${seg(id)}/notes/${seg(noteId)}/replies`, {
+      version,
+      body,
+      ...(widen ? { scope: "all" } : {}),
+    }),
+  /** The operator was shown these replies: they are no news any more (API 1.24.0). */
+  notesSeen: (id: string, replies: string[]) =>
+    request<{ seen: number }>("POST", `/api/v1/jobs/${seg(id)}/notes/seen`, { replies }),
   deleteNote: (id: string, noteId: string) =>
     request<AgentNote>(
       "DELETE",
