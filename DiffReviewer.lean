@@ -30,6 +30,8 @@ import DiffReviewer.PostActions
 import DiffReviewer.Runs
 import DiffReviewer.Calibration
 import DiffReviewer.EvalFilter
+import DiffReviewer.EvalLabel
+import DiffReviewer.EvalInterval
 import DiffReviewer.EvalJudge
 import DiffReviewer.Eval
 import DiffReviewer.Proposal

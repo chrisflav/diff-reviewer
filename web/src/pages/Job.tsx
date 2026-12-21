@@ -39,6 +39,7 @@ import {
 import { NoteCard, NoteForm, NotesPanel, RunPanel } from "../components/AgentPanel";
 import { ChecksFacts } from "../components/Checks";
 import { EditedComments, SubRunsFact } from "../components/Edited";
+import { HeldOutNote } from "../components/EvalLabels";
 import { ActionResults, ApprovePanel } from "../components/PostActionsPanel";
 import { CommentList } from "../components/CommentList";
 import { PickerView } from "../components/Picker";
@@ -764,6 +765,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       </dl>
 
       {!reviewJob && <CalibrationNotice job={job} />}
+      {job.heldOut === true && <HeldOutNote one />}
       {agentRun && (
         <p className="notice">
           An agent run of{" "}

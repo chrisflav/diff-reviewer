@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Std.Data.HashSet
 import DiffReviewer.Score
 import DiffReviewer.EvalFilter
+import DiffReviewer.EvalLabel
 
 open Lean (Json)
 
@@ -23,6 +24,12 @@ divide last, as calibration's do. It is given overall, by the category and by th
 judge gave the person's comments, and per sample. An agent comment beyond what the person said
 costs nothing in recall: it is counted apart, as `valid`, `doubtful` or `wrong` — how much of the
 noise in a review a person would have to read past.
+
+**Labels** (`DiffReviewer.EvalLabel`) say which of the person's comments count. The judge gives a
+verdict for every one; `Judgement.counted` is what the arithmetic is done on: the comments that
+count, a repeat with the one it repeats. The others are tallied apart (`Aggregate.excluded`), and an
+agent comment that only made such a point is left out of the share of the agent's comments that
+caught something, above the line and below it (`agentExcluded`).
 
 **Comparison** of two runs is by the person's comments, which are the same in both when both are
 of one frozen version: a comment whose verdict differs has *flipped*, up (towards `caught`) or
@@ -283,29 +290,52 @@ structure Aggregate where
   /-- The agent comments, all told, and those that caught something of the person's. -/
   agentComments : Nat := 0
   agentMatched  : Nat := 0
+  /-- The person's comments that do not count, by their labels: what became of them. -/
+  excluded      : Tally := {}
+  /-- The agent comments that caught one of those and none that counts. -/
+  agentExcluded : Nat := 0
   deriving Repr, Inhabited
 
 private def bump (ts : List (String × Tally)) (k : String) (t : Tally) : List (String × Tally) :=
   if ts.any (·.1 == k) then ts.map fun (k', t') => if k' == k then (k', t'.add t) else (k', t')
   else ts ++ [(k, t)]
 
+/-- `j` with the verdicts of the comments that count under `labels`: each repeat's is put together
+    with that of the comment it repeats, under its id, category and severity — the better of the
+    two, caught by the agent comments of both. -/
+def Judgement.counted (j : Judgement) (labels : List EvalLabel.Label) : Judgement :=
+  let together (v : HumanVerdict) : HumanVerdict :=
+    let group := j.human.filter fun w => EvalLabel.countsAs labels w.id == some v.id
+    let better (b : Verdict) (w : HumanVerdict) : Verdict :=
+      if w.verdict.credit > b.credit then w.verdict else b
+    { v with verdict := group.foldl better v.verdict
+             agentIds := (v.agentIds ++ group.flatMap (·.agentIds)).eraseDups }
+  let own := j.human.filter fun v => EvalLabel.countsAs labels v.id == some v.id
+  { j with human := own.map together }
+
 /-- The aggregate of one judgement, of a review with `agentComments` inline comments, the person's
-    comments `substantive` the pre-filter's substantive ones. -/
-def Judgement.aggregate (j : Judgement) (agentComments : Nat) (substantive : List Nat := []) :
-    Aggregate := Id.run do
+    comments `substantive` the pre-filter's substantive ones, counted by `labels`. A comment and its
+    repeats are substantive when one of them is. -/
+def Judgement.aggregate (j : Judgement) (agentComments : Nat) (substantive : List Nat := [])
+    (labels : List EvalLabel.Label := []) : Aggregate := Id.run do
+  let counted := j.counted labels
   let mut a : Aggregate := { samples := 1, agentComments }
-  for v in j.human do
+  let substantive := substantive.filterMap (EvalLabel.countsAs labels)
+  for v in counted.human do
     let t := Tally.ofVerdict v.verdict
     let sub := if substantive.contains v.id then a.substantive.add t else a.substantive
     a := { a with overall := a.overall.add t, substantive := sub
                   byCategory := bump a.byCategory v.category t
                   bySeverity := bump a.bySeverity v.severity.toString t }
-  let matched := (j.human.flatMap (·.agentIds)).eraseDups.length
+  let matched := (counted.human.flatMap (·.agentIds)).eraseDups
+  let left := j.human.filter fun v => (EvalLabel.countsAs labels v.id).isNone
+  let excluded := left.foldl (fun t v => t.add (.ofVerdict v.verdict)) {}
+  let agentExcluded := ((left.flatMap (·.agentIds)).eraseDups.filter (!matched.contains ·)).length
   let extras := j.extra.foldl (init := ({} : Extras)) fun e v => match v.verdict with
     | .valid => { e with valid := e.valid + 1 }
     | .doubtful => { e with doubtful := e.doubtful + 1 }
     | .wrong => { e with wrong := e.wrong + 1 }
-  return { a with extras, agentMatched := matched }
+  return { a with extras, agentMatched := matched.length, excluded, agentExcluded }
 
 def Aggregate.add (a b : Aggregate) : Aggregate :=
   { samples := a.samples + b.samples, overall := a.overall.add b.overall
@@ -313,7 +343,8 @@ def Aggregate.add (a b : Aggregate) : Aggregate :=
   , byCategory := b.byCategory.foldl (fun ts (k, t) => bump ts k t) a.byCategory
   , bySeverity := b.bySeverity.foldl (fun ts (k, t) => bump ts k t) a.bySeverity
   , extras := a.extras.add b.extras, agentComments := a.agentComments + b.agentComments
-  , agentMatched := a.agentMatched + b.agentMatched }
+  , agentMatched := a.agentMatched + b.agentMatched
+  , excluded := a.excluded.add b.excluded, agentExcluded := a.agentExcluded + b.agentExcluded }
 
 private def talliesJson (key : String) (ts : List (String × Tally)) (order : List String) :
     Json :=
@@ -325,12 +356,15 @@ private def talliesJson (key : String) (ts : List (String × Tally)) (order : Li
 def Aggregate.toJson (a : Aggregate) : Json :=
   .mkObj [("samples", a.samples), ("overall", a.overall.toJson),
           ("substantive", a.substantive.toJson),
-          ("matchedShare", Score.ratio a.agentMatched a.agentComments),
+          ("matchedShare", Score.ratio a.agentMatched (a.agentComments - a.agentExcluded)),
           ("byCategory", talliesJson "category" a.byCategory []),
           ("bySeverity", talliesJson "severity" a.bySeverity
             ((Severity.all.map (·.toString)).reverse)),
           ("extras", a.extras.toJson), ("agentComments", a.agentComments),
-          ("agentMatched", a.agentMatched)]
+          ("agentMatched", a.agentMatched),
+          ("excluded", .mkObj [("count", a.excluded.comments), ("caught", a.excluded.caught),
+            ("partial", a.excluded.partly), ("missed", a.excluded.missed),
+            ("agentComments", a.agentExcluded)])]
 
 /-! ## Comparing two runs -/
 

@@ -5,19 +5,27 @@ import {
   ApiError,
   UnauthorizedError,
   type EvalAggregate,
+  type EvalCompare,
   type EvalEstimate,
+  type EvalFlip,
+  type EvalInterval,
   type EvalItem,
+  type EvalRecallInterval,
   type EvalResult,
   type EvalRun,
+  type EvalSplit,
   type EvalTally,
 } from "../api";
 import { AggregateFigures } from "../components/CalibrationParts";
+import { HeldOut, LabelEditor, LabelTag, SplitButton } from "../components/EvalLabels";
 import {
   candidateFacts,
   costLine,
   deltaText,
+  differenceText,
   flipsBySample,
   flipText,
+  intervalText,
   recallDelta,
   recallOf,
   shareText,
@@ -77,6 +85,12 @@ function Recall({ t }: { t: EvalTally }) {
       {r.few && <span className="few">few</span>}
     </span>
   );
+}
+
+/** A recall's 95% interval, beside it. */
+function Interval({ i }: { i: EvalInterval | undefined }) {
+  const text = intervalText(i);
+  return text === "" ? null : <span className="mute small-text"> {text}</span>;
 }
 
 export function EvalPage({ onUnauthorized }: { onUnauthorized: () => void }) {
@@ -230,10 +244,10 @@ function SetItems({ owner, name, nonce, onChanged, onUnauthorized }: SectionProp
   const fetch = useCallback(() => api.evalItems(owner, name), [owner, name, nonce]);
   const { data, error } = useLoad(fetch, onUnauthorized);
   const [msg, setMsg] = useState<string | null>(null);
-  const decide = (i: EvalItem, status: "accepted" | "rejected") => {
+  const update = (i: EvalItem, body: Parameters<typeof api.updateEvalItem>[3]) => {
     setMsg(null);
     api
-      .decideEvalItem(owner, name, i.id, status)
+      .updateEvalItem(owner, name, i.id, body)
       .then(onChanged)
       .catch((err: unknown) => setMsg(refusal(err, onUnauthorized)));
   };
@@ -257,6 +271,7 @@ function SetItems({ owner, name, nonce, onChanged, onUnauthorized }: SectionProp
               <tr>
                 <th scope="col">Sample</th>
                 <th scope="col">Status</th>
+                <th scope="col">Split</th>
                 <th scope="col">Why</th>
                 <th scope="col">Facets</th>
                 <th scope="col">Decide</th>
@@ -276,6 +291,13 @@ function SetItems({ owner, name, nonce, onChanged, onUnauthorized }: SectionProp
                     {i.sample?.deleted === true && (
                       <span className="tag flag-deleted">deleted</span>
                     )}
+                    <ItemLabels
+                      owner={owner}
+                      name={name}
+                      item={i}
+                      onSave={(labels, version) => update(i, { labels, version })}
+                      onUnauthorized={onUnauthorized}
+                    />
                   </td>
                   <td>
                     <span className="tag">{i.status}</span>{" "}
@@ -284,20 +306,40 @@ function SetItems({ owner, name, nonce, onChanged, onUnauthorized }: SectionProp
                       {i.potential !== null && `, potential ${i.potential}`}
                     </span>
                   </td>
+                  <td>
+                    {i.status === "accepted" ? (
+                      <select
+                        aria-label={`Split of #${i.sample?.prNumber ?? "?"}`}
+                        value={i.split ?? "dev"}
+                        onChange={(e) =>
+                          update(i, { split: e.target.value as EvalSplit, version: i.version })
+                        }
+                      >
+                        <option value="dev">dev</option>
+                        <option value="test">test</option>
+                      </select>
+                    ) : (
+                      <span className="mute small-text">chosen when accepted</span>
+                    )}
+                  </td>
                   <td className="body small-text">{i.rationale}</td>
                   <td className="small-text">{candidateFacts(i.assessment)}</td>
                   <td>
                     <div className="actions">
                       {i.status !== "accepted" && (
-                        <button type="button" onClick={() => decide(i, "accepted")}>
-                          Accept
-                        </button>
+                        <SplitButton
+                          action="Accept"
+                          what={`#${i.sample?.prNumber ?? "?"}`}
+                          onPick={(split) =>
+                            update(i, { status: "accepted", split, version: i.version })
+                          }
+                        />
                       )}
                       {i.status !== "rejected" && (
                         <button
                           type="button"
                           className="ghost"
-                          onClick={() => decide(i, "rejected")}
+                          onClick={() => update(i, { status: "rejected", version: i.version })}
                         >
                           Reject
                         </button>
@@ -314,6 +356,18 @@ function SetItems({ owner, name, nonce, onChanged, onUnauthorized }: SectionProp
   );
 }
 
+/** An item's labels, closed until opened, when its comments are read. */
+function ItemLabels(props: Parameters<typeof LabelEditor>[0]) {
+  const [open, setOpen] = useState(false);
+  const n = (props.item.labels ?? []).filter((l) => l.label !== "valid").length;
+  return (
+    <details open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary className="small-text">Comments ({n === 0 ? "none" : n} labelled)</summary>
+      {open && <LabelEditor {...props} />}
+    </details>
+  );
+}
+
 function Candidates({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
   const [all, setAll] = useState(false);
   const fetch = useCallback(
@@ -322,10 +376,10 @@ function Candidates({ owner, name, nonce, onChanged, onUnauthorized }: SectionPr
   );
   const { data, error } = useLoad(fetch, onUnauthorized);
   const [msg, setMsg] = useState<string | null>(null);
-  const add = (sampleId: string) => {
+  const add = (sampleId: string, split: EvalSplit) => {
     setMsg(null);
     api
-      .addEvalItem(owner, name, sampleId, "")
+      .addEvalItem(owner, name, sampleId, "", split)
       .then(onChanged)
       .catch((err: unknown) => setMsg(refusal(err, onUnauthorized)));
   };
@@ -376,9 +430,13 @@ function Candidates({ owner, name, nonce, onChanged, onUnauthorized }: SectionPr
                     )}
                   </td>
                   <td>
-                    <button type="button" className="ghost" onClick={() => add(c.sampleId)}>
-                      Add
-                    </button>
+                    <div className="actions">
+                      <SplitButton
+                        action="Add"
+                        what={`#${c.prNumber}`}
+                        onPick={(split) => add(c.sampleId, split)}
+                      />
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -452,6 +510,7 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
   const [version, setVersion] = useState<string>("");
   const [sha, setSha] = useState("");
   const [label, setLabel] = useState("");
+  const [split, setSplit] = useState<EvalSplit | "">("");
   const [estimate, setEstimate] = useState<EvalEstimate | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -463,7 +522,7 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
     if (v === null) return;
     setMsg(null);
     api
-      .evalEstimate(owner, name, v, shaOrNull)
+      .evalEstimate(owner, name, v, shaOrNull, split === "" ? null : split)
       .then(setEstimate)
       .catch((err: unknown) => setMsg(refusal(err, onUnauthorized)));
   };
@@ -473,7 +532,12 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
     setBusy(true);
     setMsg(null);
     api
-      .createEvalRun(owner, name, { version: v, rubricSha: shaOrNull, label })
+      .createEvalRun(owner, name, {
+        version: v,
+        rubricSha: shaOrNull,
+        label,
+        ...(split === "" ? {} : { split }),
+      })
       .then(() => {
         setEstimate(null);
         onChanged();
@@ -505,6 +569,20 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
                   {x.version} ({x.samples} samples)
                 </option>
               ))}
+            </select>
+          </label>
+          <label>
+            Samples{" "}
+            <select
+              value={split}
+              onChange={(e) => {
+                setSplit(e.target.value as EvalSplit | "");
+                setEstimate(null);
+              }}
+            >
+              <option value="">all</option>
+              <option value="dev">dev split</option>
+              <option value="test">test split</option>
             </select>
           </label>
           <label>
@@ -618,10 +696,14 @@ function RunRow({
         {r.label}
         <div className="mute small-text data">{r.createdAt}</div>
       </td>
-      <td className="data">{r.setVersion}</td>
+      <td className="data">
+        {r.setVersion}
+        {r.split != null && <span className="tag">{r.split}</span>}
+      </td>
       <td className="data">{r.rubricSha === null ? "none" : r.rubricSha.slice(0, 10)}</td>
       <td>
         <Recall t={r.aggregate.overall} />
+        <Interval i={r.recallInterval?.overall} />
       </td>
       <td className="small-text">
         {extras.valid} of {extras.total}
@@ -665,14 +747,22 @@ function TallyTable({
   );
 }
 
-function AggregateView({ a }: { a: EvalAggregate }) {
+function AggregateView({
+  a,
+  intervals,
+}: {
+  a: EvalAggregate;
+  intervals: EvalRecallInterval | undefined;
+}) {
   const e = a.extras;
+  const x = a.excluded;
   return (
     <>
       <dl className="facts">
         <dt>Recall of substantive comments</dt>
         <dd>
-          <Recall t={a.substantive} />{" "}
+          <Recall t={a.substantive} />
+          <Interval i={intervals?.substantive} />{" "}
           <span className="mute small-text">
             the comments the pre-filter reads as substantive, fixed when the version was frozen
           </span>
@@ -680,9 +770,19 @@ function AggregateView({ a }: { a: EvalAggregate }) {
         <dt>Recall of all comments</dt>
         <dd>
           <Recall t={a.overall} />
+          <Interval i={intervals?.overall} />
         </dd>
+        {x !== undefined && x.count > 0 && (
+          <>
+            <dt>Comments that do not count</dt>
+            <dd>
+              {x.count} disputed, wrong or out of scope: {x.caught} caught, {x.partial} partly,{" "}
+              {x.missed} missed; {x.agentComments} of the agent's comments made such a point alone
+            </dd>
+          </>
+        )}
         <dt>Agent comments that caught something</dt>
-        <dd>{shareText(a.agentMatched, a.agentComments)}</dd>
+        <dd>{shareText(a.agentMatched, a.agentComments - (x?.agentComments ?? 0))}</dd>
         <dt>Other agent comments valid</dt>
         <dd>{shareText(e.valid, e.total)}</dd>
         <dt>Samples judged</dt>
@@ -726,6 +826,8 @@ export function EvalRunPage({ onUnauthorized }: { onUnauthorized: () => void }) 
             <dd className="data">{run.setVersion}</dd>
             <dt>Rubric</dt>
             <dd className="data">{run.rubricSha ?? "none"}</dd>
+            <dt>Samples</dt>
+            <dd>{run.split == null ? run.progress.samples : `the ${run.split} split`}</dd>
             <dt>Started</dt>
             <dd className="data">{run.createdAt}</dd>
             <dt>Progress</dt>
@@ -756,7 +858,7 @@ export function EvalRunPage({ onUnauthorized }: { onUnauthorized: () => void }) 
             Count the samples the leak check flagged
           </label>
           <h2>By what the comments say</h2>
-          <AggregateView a={run.aggregate} />
+          <AggregateView a={run.aggregate} intervals={run.recallInterval} />
           <h2>By where the comments are</h2>
           <p className="mute small-text">
             Calibration's scores of the same reviews, by place only, kept beside the judge's.
@@ -767,11 +869,26 @@ export function EvalRunPage({ onUnauthorized }: { onUnauthorized: () => void }) 
             <p className="mute">None yet.</p>
           )}
           <h2>Per sample</h2>
-          {(run.results ?? []).map((r) => (
-            <ResultView key={r.sampleId} r={r} />
-          ))}
+          <Results results={run.results ?? []} />
         </>
       )}
+    </>
+  );
+}
+
+/** The share of the agent's comments that caught something, of those not left out by a label. */
+function caughtText(a: EvalAggregate): string {
+  return shareText(a.agentMatched, a.agentComments - (a.excluded?.agentComments ?? 0));
+}
+
+/** Each sample's result, those of the test split apart, behind a note. */
+export function Results({ results }: { results: EvalResult[] }) {
+  const held = results.filter((r) => r.split === "test");
+  const view = (r: EvalResult) => <ResultView key={r.sampleId} r={r} />;
+  return (
+    <>
+      {results.filter((r) => r.split !== "test").map(view)}
+      {held.length > 0 && <HeldOut>{held.map(view)}</HeldOut>}
     </>
   );
 }
@@ -817,6 +934,7 @@ function ResultView({ r }: { r: EvalResult }) {
             </span>
             {c.category !== null && <span className="tag cat">{c.category}</span>}
             {c.severity !== null && <span className="tag">{c.severity}</span>}
+            <LabelTag label={c.label} of={c.of} reason={c.labelReason} />
             <div className="body small-text">{c.body}</div>
             {c.note !== null && (
               <div className="mute small-text">
@@ -835,7 +953,7 @@ function ResultView({ r }: { r: EvalResult }) {
             {c.extra !== null ? (
               <span className={verdictClass(c.extra)}>{c.extra}</span>
             ) : (
-              <span className="agree small-text">caught the person's</span>
+              <span className="agree small-text">made a point of the person's</span>
             )}{" "}
             <span className="data small-text">{c.file}</span>
             <div className="body small-text">{c.body}</div>
@@ -850,6 +968,68 @@ function ResultView({ r }: { r: EvalResult }) {
         </p>
       )}
     </details>
+  );
+}
+
+/** How many flips went up and how many down, in words. */
+function FlipCount({ flips }: { flips: EvalFlip[] }) {
+  const up = flips.filter((f) => f.direction === "up").length;
+  return (
+    <p className="small-text">
+      <span className="agree">{up} better</span> in B,{" "}
+      <span className="disagree">{flips.length - up} worse</span>, of the person's comments both
+      runs judged.
+    </p>
+  );
+}
+
+/**
+ * The comments whose verdict differs between the runs, by sample; those of samples held out, and how
+ * many they are, apart behind a note.
+ */
+export function Flips({ c }: { c: EvalCompare }) {
+  const heldOut = (sid: string) => c.samples.find((x) => x.sampleId === sid)?.split === "test";
+  const all = flipsBySample(c);
+  const open = all.filter(([sid]) => !heldOut(sid));
+  const held = all.filter(([sid]) => heldOut(sid));
+  const flip = ([sid, fs]: [string, EvalFlip[]]) => {
+    const s = c.samples.find((x) => x.sampleId === sid);
+    return (
+      <div key={sid}>
+        <h3>
+          #{s?.prNumber} {s?.title}{" "}
+          <span className="small-text">
+            {deltaText(recallDelta(s?.recallA ?? null, s?.recallB ?? null))} points
+          </span>
+        </h3>
+        <ul>
+          {fs.map((f) => (
+            <li key={f.commentId}>
+              comment <span className="data">{f.commentId}</span>:{" "}
+              <span className={f.direction === "up" ? "agree" : "disagree"}>
+                {flipText(f)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  };
+  return (
+    <>
+      <h2>Flips</h2>
+      <FlipCount flips={open.flatMap(([, fs]) => fs)} />
+      {held.length > 0 && (
+        <p className="mute small-text">Samples held out are not counted here, but below.</p>
+      )}
+      {open.map(flip)}
+      {held.length > 0 && (
+        <HeldOut>
+          <FlipCount flips={held.flatMap(([, fs]) => fs)} />
+          {held.map(flip)}
+        </HeldOut>
+      )}
+    </>
   );
 }
 
@@ -907,6 +1087,8 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
             <p className="notice warn-notice small-text">
               The runs are of different versions of the set: only the samples both have are
               compared, in the aggregates as comment by comment.
+              {c.labelsVersion !== undefined &&
+                ` Both are scored by the labels of version ${c.labelsVersion}, the newer one, over the comments both versions have, so their own pages may say otherwise.`}
             </p>
           )}
           <div className="table-scroll">
@@ -932,9 +1114,11 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
                   <th scope="row">Recall of substantive comments</th>
                   <td>
                     <Recall t={c.a.aggregate.substantive} />
+                    <Interval i={c.a.recallInterval?.substantive} />
                   </td>
                   <td>
-                    <Recall t={c.b.aggregate.substantive} />{" "}
+                    <Recall t={c.b.aggregate.substantive} />
+                    <Interval i={c.b.recallInterval?.substantive} />{" "}
                     <span className="small-text">
                       {deltaText(
                         recallDelta(
@@ -942,7 +1126,7 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
                           c.b.aggregate.substantive.recall,
                         ),
                       )}{" "}
-                      points
+                      points {differenceText(c.difference?.substantive)}
                     </span>
                   </td>
                 </tr>
@@ -950,21 +1134,23 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
                   <th scope="row">Recall of all comments</th>
                   <td>
                     <Recall t={c.a.aggregate.overall} />
+                    <Interval i={c.a.recallInterval?.overall} />
                   </td>
                   <td>
-                    <Recall t={c.b.aggregate.overall} />{" "}
+                    <Recall t={c.b.aggregate.overall} />
+                    <Interval i={c.b.recallInterval?.overall} />{" "}
                     <span className="small-text">
                       {deltaText(
                         recallDelta(c.a.aggregate.overall.recall, c.b.aggregate.overall.recall),
                       )}{" "}
-                      points
+                      points {differenceText(c.difference?.overall)}
                     </span>
                   </td>
                 </tr>
                 <tr>
                   <th scope="row">Agent comments that caught something</th>
-                  <td>{shareText(c.a.aggregate.agentMatched, c.a.aggregate.agentComments)}</td>
-                  <td>{shareText(c.b.aggregate.agentMatched, c.b.aggregate.agentComments)}</td>
+                  <td>{caughtText(c.a.aggregate)}</td>
+                  <td>{caughtText(c.b.aggregate)}</td>
                 </tr>
                 <tr>
                   <th scope="row">Other agent comments valid</th>
@@ -974,35 +1160,7 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
               </tbody>
             </table>
           </div>
-          <h2>Flips</h2>
-          <p className="small-text">
-            <span className="agree">{c.up} better</span> in B,{" "}
-            <span className="disagree">{c.down} worse</span>, of the person's comments both runs
-            judged.
-          </p>
-          {flipsBySample(c).map(([sid, fs]) => {
-            const s = c.samples.find((x) => x.sampleId === sid);
-            return (
-              <div key={sid}>
-                <h3>
-                  #{s?.prNumber} {s?.title}{" "}
-                  <span className="small-text">
-                    {deltaText(recallDelta(s?.recallA ?? null, s?.recallB ?? null))} points
-                  </span>
-                </h3>
-                <ul>
-                  {fs.map((f) => (
-                    <li key={f.commentId}>
-                      comment <span className="data">{f.commentId}</span>:{" "}
-                      <span className={f.direction === "up" ? "agree" : "disagree"}>
-                        {flipText(f)}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            );
-          })}
+          <Flips c={c} />
           {(c.onlyA.length > 0 || c.onlyB.length > 0) && (
             <p className="mute small-text">
               Only in A: {c.onlyA.length}; only in B: {c.onlyB.length}.

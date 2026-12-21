@@ -4,11 +4,16 @@ import {
   candidateFacts,
   costLine,
   deltaText,
+  differenceText,
   flipsBySample,
+  intervalText,
+  labelProblem,
   recallDelta,
   recallOf,
+  sameLabels,
   shareText,
   verdictClass,
+  withLabel,
 } from "./eval";
 
 describe("recallOf", () => {
@@ -121,5 +126,72 @@ describe("comparisons", () => {
     expect(deltaText(recallDelta(0.5, 0.47))).toBe("−3");
     expect(deltaText(recallDelta(0.5, 0.5))).toBe("0");
     expect(deltaText(recallDelta(null, 0.5))).toBe("—");
+  });
+});
+
+describe("labels", () => {
+  const wrong = { id: 1, label: "wrong", reason: "Not of this one." } as const;
+
+  it("keeps one label a comment, and none for a valid one", () => {
+    expect(withLabel([wrong], { ...wrong, reason: "No." })).toEqual([{ ...wrong, reason: "No." }]);
+    expect(withLabel([wrong], { id: 1, label: "valid", reason: "" })).toEqual([]);
+  });
+
+  it("says what the server would refuse", () => {
+    expect(labelProblem([wrong])).toBeNull();
+    expect(labelProblem([{ ...wrong, reason: " " }])).toContain("Say why");
+    expect(labelProblem([wrong, { id: 2, label: "repeat", of: 1, reason: "x" }])).toContain(
+      "does not count",
+    );
+    expect(labelProblem([{ id: 2, label: "repeat", of: 3, reason: "x" }])).toBeNull();
+  });
+});
+
+describe("intervals", () => {
+  const i = { low: 0.4123, high: 0.63, pulls: 30, approximate: false };
+
+  it("shows an interval, how far to trust it, and why there is none", () => {
+    expect(intervalText(i)).toBe("95%: 41.2% to 63%");
+    expect(intervalText({ ...i, pulls: 8, approximate: true })).toBe(
+      "95%: 41.2% to 63%, approximate (8 pull requests)",
+    );
+    expect(intervalText({ low: null, high: null, pulls: 3, approximate: false })).toBe(
+      "no interval below 5 pull requests (3)",
+    );
+    expect(intervalText({ low: null, high: null, pulls: 0, approximate: false })).toBe("");
+    expect(intervalText(undefined)).toBe("");
+  });
+
+  it("does not round a bound to 0 that is not", () => {
+    expect(intervalText({ ...i, low: 0.0004 })).toBe("95%: 0.04% to 63%");
+    expect(intervalText({ ...i, low: 0 })).toBe("95%: 0% to 63%");
+    expect(differenceText({ ...i, value: 0.1, low: 0.0004, high: 0.2 })).toBe("95%: +0.04 to +20");
+    expect(differenceText({ ...i, value: 0.1, low: -0.0004, high: 0.2 })).toBe(
+      "95%: −0.04 to +20, no clear difference",
+    );
+  });
+
+  it("calls a difference clear only without 0 and over ten pull requests", () => {
+    const d = { value: 0.1, low: 0.02, high: 0.2, approximate: true };
+    expect(differenceText({ ...d, pulls: 10 })).toBe(
+      "95%: +2 to +20, approximate (10 pull requests)",
+    );
+    expect(differenceText({ ...d, pulls: 9 })).toContain("no clear difference");
+    expect(differenceText({ ...d, low: 0, pulls: 30 })).toContain("no clear difference");
+    expect(differenceText({ ...d, low: null, high: null, pulls: 2 })).toBe(
+      "no interval below 5 pull requests (2)",
+    );
+    expect(differenceText(null)).toBe("");
+  });
+});
+
+describe("sameLabels", () => {
+  it("compares what labels say, not their order nor an explicit valid", () => {
+    const a = { id: 1, label: "wrong", reason: "x" } as const;
+    const b = { id: 2, label: "repeat", of: 3, reason: "y" } as const;
+    expect(sameLabels([a, b], [b, a])).toBe(true);
+    expect(sameLabels([a], [a, { id: 9, label: "valid", reason: "" }])).toBe(true);
+    expect(sameLabels([a], [{ ...a, reason: "z" }])).toBe(false);
+    expect(sameLabels([b], [{ ...b, of: 4 }])).toBe(false);
   });
 });

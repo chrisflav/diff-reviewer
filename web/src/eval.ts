@@ -5,11 +5,15 @@
  */
 
 import type {
+  CommentLabel,
   EvalAssessment,
   EvalCompare,
+  EvalDifference,
   EvalEstimate,
   EvalExtraVerdict,
   EvalFlip,
+  EvalInterval,
+  EvalLabel,
   EvalTally,
   EvalVerdict,
 } from "./api";
@@ -108,4 +112,89 @@ export function deltaText(d: number | null): string {
   if (d === null) return "—";
   if (d === 0) return "0";
   return d > 0 ? `+${d}` : `−${-d}`;
+}
+
+/** The labels, the default first. */
+export const commentLabels: CommentLabel[] = [
+  "valid",
+  "disputed",
+  "wrong",
+  "outOfScope",
+  "repeat",
+];
+
+/** The longest reason the server takes. */
+export const MAX_REASON = 300;
+
+/** A label in words. */
+export function labelText(label: string, of: number | null): string {
+  if (label === "outOfScope") return "out of scope";
+  return label === "repeat" && of !== null ? `repeat of ${of}` : label;
+}
+
+/** `labels` with `l` in place of the comment's own; a valid comment needs no label. */
+export function withLabel(labels: EvalLabel[], l: EvalLabel): EvalLabel[] {
+  const rest = labels.filter((x) => x.id !== l.id);
+  return l.label === "valid" ? rest : [...rest, l];
+}
+
+/** Why the server would refuse `labels`, or null; it checks them again. */
+export function labelProblem(labels: EvalLabel[]): string | null {
+  for (const l of labels) {
+    if (l.label !== "valid" && l.reason.trim() === "")
+      return `Say why comment ${l.id} is ${labelText(l.label, null)}.`;
+    const target = labels.find((x) => x.id === l.of);
+    if (l.label === "repeat" && target !== undefined && target.label !== "valid")
+      return `Comment ${l.id} repeats comment ${l.of}, which does not count itself.`;
+  }
+  return null;
+}
+
+/** The fewest pull requests an interval is given for, and a difference is called clear for. */
+const MIN_PULLS = 5;
+const CLEAR_PULLS = 10;
+
+/** `x` at one decimal, or at two when it would read as 0 there and is not. */
+function rounded(x: number): number {
+  const one = Math.round(x * 10) / 10;
+  return one === 0 ? Math.round(x * 100) / 100 : one;
+}
+
+/** How far to trust an interval, after it. */
+function trust(i: EvalInterval): string {
+  return i.approximate ? `, approximate (${i.pulls} pull requests)` : "";
+}
+
+function noInterval(i: EvalInterval): string {
+  return i.pulls === 0 ? "" : `no interval below ${MIN_PULLS} pull requests (${i.pulls})`;
+}
+
+/** An interval as the pages show it, or nothing: `95%: 41% to 63%`. */
+export function intervalText(i: EvalInterval | null | undefined): string {
+  if (i == null) return "";
+  if (i.low === null || i.high === null) return noInterval(i);
+  return `95%: ${rounded(i.low * 100)}% to ${rounded(i.high * 100)}%${trust(i)}`;
+}
+
+/**
+ * A difference's interval in points, with whether it tells the runs apart: only when it leaves out
+ * 0, as the server gave it rather than as it is rounded here, and over enough pull requests.
+ */
+export function differenceText(d: EvalDifference | undefined): string {
+  if (d == null) return "";
+  if (d.low === null || d.high === null) return noInterval(d);
+  const points = (x: number) => deltaText(rounded(x * 100));
+  const clear = (d.low > 0 || d.high < 0) && d.pulls >= CLEAR_PULLS;
+  return `95%: ${points(d.low)} to ${points(d.high)}${trust(d)}${clear ? "" : ", no clear difference"}`;
+}
+
+/** Whether two sets of labels say the same, in whatever order. */
+export function sameLabels(a: EvalLabel[], b: EvalLabel[]): boolean {
+  const key = (ls: EvalLabel[]) =>
+    ls
+      .filter((l) => l.label !== "valid")
+      .map((l) => JSON.stringify([l.id, l.label, l.of ?? null, l.reason.trim()]))
+      .sort()
+      .join();
+  return key(a) === key(b);
 }
