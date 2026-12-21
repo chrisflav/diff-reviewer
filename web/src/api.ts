@@ -118,15 +118,24 @@ export interface RepoSettings {
   [field: string]: unknown;
 }
 
+/** A side of a diff, as GitHub names them: `RIGHT` the head's lines, `LEFT` the base's. */
+export type Side = "RIGHT" | "LEFT";
+
 /**
  * Fields this build does not know (a newer one's `category`, `severity`, …) are kept on every
  * round trip through the page, hence the index signatures: an edit changes what it edits and
  * passes the rest through.
  */
 export interface InlineComment {
+  /** The file's name after the change; a deleted file's, before it. */
   file: string;
   start_line: number;
   end_line: number;
+  /**
+   * Which version of the file the lines are of (API 1.23.0): `LEFT` the one before the change, for
+   * a comment on removed lines; absent, or `RIGHT`, the head's.
+   */
+  side?: Side;
   body: string;
   suggestion?: string;
   /** Stable within the review; the server assigns one on write when absent. Keep it on edits. */
@@ -1183,13 +1192,15 @@ export interface Edited {
  */
 export type JobKind = "review" | "calibration" | "proposal" | "judge" | "curation" | "picker";
 
-/** A trusted reviewer's inline comment, on the new side of the diff at the review's commit. */
+/** A trusted reviewer's inline comment, on the diff at the review's commit. */
 export interface HumanComment {
   /** GitHub's id of the comment. */
   id: number;
   path: string;
   start_line: number;
   line: number;
+  /** As of an `InlineComment` (API 1.23.0). */
+  side?: Side;
   body: string;
 }
 
@@ -1296,6 +1307,8 @@ export interface AgentComment {
   file: string;
   start_line: number;
   end_line: number;
+  /** As of an `InlineComment` (API 1.23.0). */
+  side?: Side;
   body: string;
   category: string | null;
   severity: Severity | null;

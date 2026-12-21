@@ -14,7 +14,9 @@ import {
   parseReview,
   placeComments,
   rebase,
+  rangeLabel,
   resolve,
+  samePlace,
   sameReview,
   suggestionLines,
   suggestionWarningFor,
@@ -685,5 +687,72 @@ describe("suggestionLines", () => {
   it("marks nothing in lines that are the same, or have nothing in common", () => {
     const lines = suggestionLines("same\nabc", "same\nxyz", 1);
     expect(lines.every((l) => l.changed === undefined)).toBe(true);
+  });
+});
+
+describe("comments on removed lines", () => {
+  const at = (side: "LEFT" | undefined, line: number, more: Partial<InlineComment> = {}) => {
+    const c: InlineComment = { file: "a.ts", start_line: line, end_line: line, body: "b", ...more };
+    if (side !== undefined) c.side = side;
+    return c;
+  };
+  const review = (...comments: InlineComment[]): Review => ({ decision: "comment", body: "", comments });
+
+  it("are placed by the old numbers, apart from the head's of the same number", () => {
+    const local = toLocal(
+      review(at("LEFT", 2), at(undefined, 2), at("LEFT", 21), at("LEFT", 22), {
+        ...at("LEFT", 1),
+        end_line: 20,
+      }),
+    );
+    const p = placeComments(diff, local.comments);
+    const byLine = p.anchored.get("a.ts");
+    expect(byLine?.get(-2)?.map((c) => c[KEY])).toEqual([0]);
+    expect(byLine?.get(2)?.map((c) => c[KEY])).toEqual([1]);
+    expect(byLine?.get(-21)?.map((c) => c[KEY])).toEqual([2]);
+    // Old line 22 is not shown, though the head's is; a range over two hunks is split.
+    expect(p.outside.map((c) => c[KEY])).toEqual([3]);
+    expect([...p.split]).toEqual([4]);
+    expect(p.covered.get("a.ts")?.has(-20)).toBe(true);
+    expect(p.covered.get("a.ts")?.has(20)).toBe(false);
+  });
+
+  it("are placed on a deleted file", () => {
+    const local = toLocal(review(at("LEFT", 1, { file: "gone.ts" }), at(undefined, 1, { file: "gone.ts" })));
+    const p = placeComments(diff, local.comments);
+    expect(p.anchored.get("gone.ts")?.get(-1)).toHaveLength(1);
+    // The head has no such file.
+    expect(p.outside).toHaveLength(1);
+  });
+
+  it("are read and written with their side, and the head's without one", () => {
+    const text = JSON.stringify(review(at("LEFT", 2), { ...at(undefined, 2), side: "RIGHT" }));
+    const r = parseReview(text);
+    if (typeof r === "string") throw new Error(r);
+    expect(r.comments[0]?.side).toBe("LEFT");
+    expect(r.comments[1]).not.toHaveProperty("side");
+    expect(parseReview(text.replace("LEFT", "left"))).toMatch(/"side" must be/);
+    expect(commentProblem(at("LEFT", 2, { suggestion: "x" }))).toMatch(/cannot suggest/);
+    expect(commentProblem(at("LEFT", 2))).toBeNull();
+  });
+
+  it("are another place, and say so", () => {
+    expect(samePlace(at("LEFT", 2), at(undefined, 2))).toBe(false);
+    expect(samePlace(at(undefined, 2), { ...at(undefined, 2), side: "RIGHT" })).toBe(true);
+    expect(rangeLabel(at("LEFT", 2))).toBe("line 2 of the old version");
+    expect(rangeLabel(at(undefined, 2))).toBe("line 2");
+  });
+
+  it("keep their side through an edit, and move with it in a merge", () => {
+    const base = toLocal(review(at("LEFT", 2, { id: "x" })));
+    const old = base.comments[0]!;
+    expect(mergeComment(old, at("LEFT", 3)).side).toBe("LEFT");
+    // One side moved it to the head's line, the other changed its words: both hold.
+    const mine = { ...base, comments: [{ ...old, body: "reworded" }] };
+    const theirs = review(at(undefined, 3, { id: "x" }));
+    const r = rebase(base, mine, theirs);
+    expect(r.conflicts).toEqual([]);
+    expect(r.review.comments[0]).toMatchObject({ start_line: 3, body: "reworded" });
+    expect(r.review.comments[0]).not.toHaveProperty("side");
   });
 });

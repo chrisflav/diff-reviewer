@@ -198,7 +198,7 @@ function AgentSide({ c }: { c: AgentComment }) {
       <header>
         <span className="author">agent</span>{" "}
         <span className="data">
-          {c.file}:{lines(c.start_line, c.end_line)}
+          {c.file}:{lines(c.start_line, c.end_line, c.side)}
         </span>
         <span className="labels">
           <SeverityBadge severity={c.severity} />
@@ -216,7 +216,7 @@ function HumanSide({ c, reviewer }: { c: HumanComment; reviewer: string | null }
       <header>
         <span className="author">{reviewer ?? "person"}</span>{" "}
         <span className="data">
-          {c.path}:{lines(c.start_line, c.line)}
+          {c.path}:{lines(c.start_line, c.line, c.side)}
         </span>
       </header>
       <p className="body">{c.body}</p>

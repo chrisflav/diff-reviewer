@@ -1079,7 +1079,7 @@ private def anchorOf (st : State) (job : Job) (a : Json) : IO (Except Reply Note
   let some file := (a.getObjValAs? String "file").toOption | bad "it must name a 'file'"
   if file.isEmpty || file.length > Notes.maxPathChars then
     return ← bad s!"'file' must be 1 to {Notes.maxPathChars} characters"
-  let some side := (a.getObjValAs? String "side").toOption.bind Notes.Side.ofString?
+  let some side := (a.getObjValAs? String "side").toOption.bind Side.ofString?
     | bad "'side' must be RIGHT or LEFT"
   let (some start, some stop) :=
       ((a.getObjValAs? Nat "startLine").toOption, (a.getObjValAs? Nat "endLine").toOption)
@@ -2153,8 +2153,9 @@ and which still stand."
   s!"\n\n# This review follows up an earlier one\n\nThe pull request was reviewed at `{since}`, \
 and that review was posted: `incremental` holds it as GitHub does, with its comments, and the \
 commits since. Review the changes since — `incremental.diffCommand` prints their diff, and every \
-inline comment must be on a line of it — and do not repeat a point the earlier review made, \
-resolved or not. Say in the summary which of its points the new commits resolve, and which still \
+inline comment must be on a line of it (a comment with `side` `LEFT` on a line it removes, by the \
+line's number in the whole diff, which the command prints without `--since`) — and do not repeat a \
+point the earlier review made, resolved or not. Say in the summary which of its points the new commits resolve, and which still \
 stand."
 
 /-- The operator's earlier inline comments an agent reviewing `job` reports on

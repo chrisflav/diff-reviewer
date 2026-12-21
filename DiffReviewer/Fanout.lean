@@ -254,10 +254,10 @@ def nearIdentical (a b : String) : Bool :=
   let all := wa.length + wb.length - common
   all == 0 || 5 * common ≥ 4 * all
 
-/-- Whether `a` and `b` are one comment: on the same file, overlapping lines, near-identical
-    bodies. -/
+/-- Whether `a` and `b` are one comment: on the same file and side, overlapping lines,
+    near-identical bodies. -/
 def duplicate (a b : InlineComment) : Bool :=
-  a.file == b.file && a.range.startLine ≤ b.range.endLine &&
+  a.file == b.file && a.side == b.side && a.range.startLine ≤ b.range.endLine &&
     b.range.startLine ≤ a.range.endLine && nearIdentical a.body b.body
 
 /-- `cs` with every duplicate merged into the first of its kind, which takes the more severe of

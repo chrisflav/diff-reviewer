@@ -7,7 +7,7 @@ A review is a decision, a summary and inline comments on line ranges of the file
 changes, each with an optional suggestion. It is what the agent submits, what a person edits and
 what is posted to GitHub, and it is stored as the JSON `Review.toJson` writes.
 
-Three things make a stored review a record that later milestones can learn from rather than a
+Four things make a stored review a record that later milestones can learn from rather than a
 snapshot:
 
   * **Every comment has an `id`**, short and random, unique within its review. The platform
@@ -15,6 +15,8 @@ snapshot:
     (`Review.assignIds`) — and keeps the one a comment has, so that a comment can be followed
     from the agent's draft through each edit to what was posted. A review stored before ids
     existed gets them on its next write, never on a read: reading changes nothing.
+  * **A comment is on one side of the diff** (`side`): the head's lines, which is what a comment
+    without the field means, or, `LEFT`, the base's, for a point about what the change removes.
   * **A comment may say what it is about**: a `category` (one of the repository's rubric
     categories, when its rubric names any) and a `severity` (`nit`, `minor`, `major`, `blocker`).
   * **Fields this build does not know survive.** A review or comment read with fields a newer
@@ -59,9 +61,43 @@ structure LineRange where
   endLine : Nat
   deriving Repr, BEq
 
+/-- Which version of the file a range of lines is of, as GitHub names the sides of a diff. -/
+inductive Side where
+  /-- The head's lines: added and context lines. -/
+  | right
+  /-- The base's lines: removed and context lines. -/
+  | left
+  deriving Repr, BEq, DecidableEq
+
+def Side.toString : Side → String
+  | .right => "RIGHT"
+  | .left  => "LEFT"
+
+def Side.ofString? : String → Option Side
+  | "RIGHT" => some .right
+  | "LEFT"  => some .left
+  | _       => none
+
+/-- The field `side` as a record carries it: only for the old side, so that a record written before
+    there was one, all of whose lines are the head's, is written back as it was. -/
+def Side.field : Side → List (String × Lean.Json)
+  | .right => []
+  | .left  => [("side", Side.left.toString)]
+
+/-- The side JSON `j` names in its `side`: the head's when it names none. -/
+def Side.ofField (j : Lean.Json) : Except String Side :=
+  match j.getObjVal? "side" with
+  | .error _ | .ok .null => .ok .right
+  | .ok v => match v.getStr?.toOption.bind Side.ofString? with
+    | some s => .ok s
+    | none => .error s!"'side' must be RIGHT or LEFT, not {v.compress}"
+
 structure InlineComment where
+  /-- The file, by its name after the change; a file the change deletes, by the one it had. -/
   file : String
   range : LineRange
+  /-- Which version of the file `range` is of. A comment is on one side alone. -/
+  side : Side := .right
   body : String
   suggestion : Option String
   /-- Stable within the review; assigned when the review is written, if absent. -/
@@ -120,7 +156,7 @@ private def optStrField (j : Lean.Json) (k : String) : Except String (Option Str
   | .ok _ => .error s!"'{k}' must be a string"
 
 private def commentFields : List String :=
-  ["file", "start_line", "end_line", "body", "suggestion", "id", "category", "severity"]
+  ["file", "start_line", "end_line", "side", "body", "suggestion", "id", "category", "severity"]
 
 def InlineComment.toJson (c : InlineComment) : Lean.Json :=
   let opt (k : String) : Option String → List (String × Lean.Json)
@@ -132,7 +168,7 @@ def InlineComment.toJson (c : InlineComment) : Lean.Json :=
     ("start_line", c.range.startLine),
     ("end_line",   c.range.endLine),
     ("body",       c.body)]
-  .mkObj (c.extra ++ known ++
+  .mkObj (c.extra ++ known ++ c.side.field ++
     opt "suggestion" c.suggestion ++ opt "id" c.id ++ opt "category" c.category ++
     opt "severity" (c.severity.map (·.toString)))
 
@@ -140,6 +176,7 @@ def InlineComment.ofJson (j : Lean.Json) : Except String InlineComment := do
   let file      ← (← j.getObjVal? "file").getStr?
   let startLine ← (← j.getObjVal? "start_line").getNat?
   let endLine   ← (← j.getObjVal? "end_line").getNat?
+  let side      ← Side.ofField j
   -- A comment with a suggestion may say nothing more: its body may be left out.
   let body      ← match j.getObjVal? "body" with
     | .ok b => b.getStr?
@@ -153,7 +190,8 @@ def InlineComment.ofJson (j : Lean.Json) : Except String InlineComment := do
     | some s => match Severity.ofString? s with
       | some v => pure (some v)
       | none => throw s!"unknown severity '{s}': it is one of nit, minor, major, blocker"
-  return { file, range := { startLine, endLine }, body, suggestion, id, category, severity
+  return { file, range := { startLine, endLine }, side, body, suggestion, id, category
+         , severity
          , extra := unknownFields j commentFields }
 
 def Review.toJson (r : Review) : Lean.Json :=
@@ -241,7 +279,8 @@ def capComments (cs : List InlineComment) (cap : Nat) :
 /-- Why `r` could not be posted as a GitHub review, or `ok`: a comment or a request for changes
     says something, in its summary or in an inline comment (GitHub refuses either with neither),
     and every comment names a file and a line range starting at 1 with its end at or after its
-    start, and says something; and there are at most `maxInlineComments` comments. A comment's
+    start, and says something, and on the old side of the diff suggests nothing, since GitHub
+    applies a suggestion to the head's lines alone; and there are at most `maxInlineComments` comments. A comment's
     `id`, when it has one, is `validCommentId` and unique within the review, and its `category`
     says something.
     Checked when a review is written — submitted, edited — and again before it is posted, so a
@@ -262,6 +301,9 @@ GitHub requires one or the other unless the review approves"
     if c.range.endLine < c.range.startLine then
       throw s!"{at_}: end_line {c.range.endLine} is before start_line {c.range.startLine}"
     if c.body.trimAscii.isEmpty && c.suggestion.isNone then throw s!"{at_} says nothing"
+    if c.side == .left && c.suggestion.isSome then
+      throw s!"{at_}: a comment on the old side of the diff ('side' LEFT) carries no 'suggestion'; \
+GitHub applies one to the new side's lines alone"
     if let some id := c.id then
       unless validCommentId id do
         throw s!"{at_}: 'id' must be 1 to {maxCommentIdLength} letters, digits, '-' or '_'"

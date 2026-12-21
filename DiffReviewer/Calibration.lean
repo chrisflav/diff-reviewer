@@ -21,9 +21,10 @@ repository trusts (`Repo.trustedReviewers`) wrote on its past pull requests:
     merged — is a **sample**: the commit, the base the pull request had there (the merge base of
     its base and that commit, which is what GitHub's diff of the pull request showed), the
     reviewer, the strongest state of the reviews (`CHANGES_REQUESTED`, then `APPROVED`, then
-    `COMMENTED`), their bodies, and their comments on the new side of the diff at that commit.
-  * **What is dropped.** A comment on the old side, one not anchored to a line of the review's own
-    commit, and a reply in a thread are dropped — the agent writes none of those — and counted;
+    `COMMENTED`), their bodies, and their comments on the diff at that commit, each with its side.
+  * **What is dropped.** A comment not anchored to a line of the review's own commit and a reply in
+    a thread are dropped — the agent writes none of those — and counted; so were comments on the
+    old side (`droppedLeft`) by the imports of builds whose agent wrote none there;
     a sample that lost comments so is `partial`, and scored for its decision only. A comment GitHub
     calls outdated *now* is kept: it is placed by its `original_line` on the commit it was written
     against, which is the sample's, and dropping it would drop exactly the comments the author
@@ -593,32 +594,32 @@ private def markSeen (repo : Repo) (ids : List Nat) (outcome : String)
 structure Part where
   review   : GitHub.PostedReview
   kept     : Array HumanComment
-  left     : Nat
   outdated : Nat
   replies  : Nat
 
 /-- The comments of review `r` among `comments`, kept or dropped. -/
 def partOf (r : GitHub.PostedReview) (comments : Array GitHub.ReviewComment) : Part := Id.run do
   let mut kept : Array HumanComment := #[]
-  let mut left := 0
   let mut outdated := 0
   let mut replies := 0
   for c in comments do
     unless c.reviewId == some r.id do continue
     if c.inReplyTo.isSome then replies := replies + 1
-    else if c.side == some "LEFT" || c.startSide == some "LEFT" then left := left + 1
-    else match c.side, c.originalLine with
-      | some "RIGHT", some line =>
+    else match c.side.bind Side.ofString?, c.originalLine with
+      | some side, some line =>
         -- Not anchored to the review's own commit: written against another.
         if !c.originalCommitId.isEmpty && c.originalCommitId != r.commitId then
           outdated := outdated + 1
         else
-          let start := c.originalStartLine.getD line
+          -- A range from one side to the other starts at a line of the other version: what is
+          -- kept of it is the line it ends on, where GitHub shows it.
+          let across := c.startSide.any (· != side.toString)
+          let start := if across then line else c.originalStartLine.getD line
           kept := kept.push { id := c.id, path := c.path, startLine := min start line, line
-                            , body := c.body }
+                            , body := c.body, side }
       -- On the whole file, or on no line at all.
       | _, _ => outdated := outdated + 1
-  return { review := r, kept, left, outdated, replies }
+  return { review := r, kept, outdated, replies }
 
 /-- The scope of a sample of `parts`: `decision` when they say nothing but their state,
     `partial` when comments that were findings were dropped, `full` otherwise. -/
@@ -661,7 +662,8 @@ private def storeGroup (repo : Repo) (p : PullRef) (base : String) (parts : List
     let body := "\n\n".intercalate bodies
     let state := (parts.map (·.review.state)).foldl
       (fun a b => if stateRank b > stateRank a then b else a) old.state
-    let left := old.droppedLeft + (parts.map (·.left)).sum
+    -- Dropped by an import from before comments on the old side were kept; none are now.
+    let left := old.droppedLeft
     let outdated := old.droppedOutdated + (parts.map (·.outdated)).sum
     let submittedAt := (parts.filterMap (·.review.submittedAt)).foldl
       (fun a b => if a.all (· < b) then some b else a) old.submittedAt
@@ -727,8 +729,7 @@ def importPull (gh : GitHub.Client) (repo : Repo) (p : PullRef) :
   let mut groups : Array ((String × String) × Array Part) := #[]
   for r in fresh do
     let part := partOf r comments
-    stats := addStats stats [("droppedLeft", part.left), ("droppedOutdated", part.outdated),
-                             ("droppedReplies", part.replies)]
+    stats := addStats stats [("droppedOutdated", part.outdated), ("droppedReplies", part.replies)]
     -- A comment that says nothing is nothing to compare; an approval or a request for changes
     -- that says nothing is still a decision.
     if part.kept.isEmpty && r.body.trimAscii.isEmpty &&

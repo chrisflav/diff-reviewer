@@ -76,23 +76,6 @@ def maxCodeChars : Nat := 32000
 /-- The longest file path an anchor names. -/
 def maxPathChars : Nat := 1000
 
-/-- Which side of the diff an anchor's lines are on, as GitHub names them. -/
-inductive Side where
-  /-- The head's lines: added and context lines. -/
-  | right
-  /-- The base's lines: removed and context lines. -/
-  | left
-  deriving Repr, BEq
-
-def Side.toString : Side → String
-  | .right => "RIGHT"
-  | .left  => "LEFT"
-
-def Side.ofString? : String → Option Side
-  | "RIGHT" => some .right
-  | "LEFT"  => some .left
-  | _       => none
-
 /-- Where in the diff a note is: lines `startLine`..`endLine` of `file` on `side`, and their text
     when the note was written. -/
 structure Anchor where

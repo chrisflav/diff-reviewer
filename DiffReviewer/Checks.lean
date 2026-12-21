@@ -278,9 +278,9 @@ def verdictOf (gate : Gate) (file : String) (start stop : Nat) (text : String)
         else if body != draftedBody then { status := .edited }
         else { status := .notChecked }
 
-/-- Whether comment `c` holds the suggestion `drafted` drafted: its file, lines and text. -/
+/-- Whether comment `c` holds the suggestion `drafted` drafted: its file, side, lines and text. -/
 def sameSuggestion (c drafted : InlineComment) : Bool :=
-  c.file == drafted.file && c.range == drafted.range &&
+  c.file == drafted.file && c.side == drafted.side && c.range == drafted.range &&
     (c.suggestion.map normaliseSuggestion) == (drafted.suggestion.map normaliseSuggestion)
 
 /-- What a run that drafted suggestions holds of them, read once per answer: its first draft by

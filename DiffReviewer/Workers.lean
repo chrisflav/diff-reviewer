@@ -994,6 +994,12 @@ finding only what you have confirmed; what you could not confirm, ask as a quest
 - `decision` is `comment`, `approve` or `request_changes`.
 - A comment's lines are line numbers of the file at the head commit (the right-hand side of the
   diff), and must lie in a hunk of the diff.
+- A point about code the change removes, and only that, may go on the removed lines instead: with
+  `\"side\": \"LEFT\"` the comment's lines are those of the file before the change (the left-hand side
+  of the diff), all in one hunk; `file` is still the file's new name, or for a deleted file the one
+  it had. Use it when what matters is what is gone, as for a lemma deleted without a deprecation,
+  and never for a point about what is there now: that goes on the new lines. A `LEFT` comment
+  carries no `suggestion`, and a range is on one side.
 - Every finding is an inline comment, on the lines it is about. The summary (`body`) states no
   finding of its own: only remarks about the pull request as a whole (that it should be split,
   that a different approach would change most of it, its title or description) and which inline
@@ -1074,7 +1080,8 @@ stay, and write the summary and the decision. A person then reads the review bef
 `merged` holds:
 
 - `comments`: each with its `id`, `file`, `start_line` and `end_line` (lines of the file at the head
-  commit), `body`, `suggestion` (which replaces those lines), `severity`, `category`, and `subRun`,
+  commit, or with `side` `LEFT` of the file before the change, for a point about what was removed),
+  `body`, `suggestion` (which replaces those lines), `severity`, `category`, and `subRun`,
   the agent that wrote it;
 - `summary`: what the agents wrote of the change as a whole, one after the other, and `decision`,
   the strictest of theirs;
@@ -1312,12 +1319,17 @@ def diffOf (s : Services) (job : Job) : IO (Except DiffError (String × String))
     keeps its comments to the new lines. -/
 def checkDiffs (s : Services) (job : Job) (r : Review) (strict := false) :
     IO (Except String Unit) := do
-  if let .ok (_, d) ← diffOf s job then
+  let full := (← diffOf s job).toOption.map (·.2)
+  if let some d := full then
     if let .error e := Diff.check r d then return .error e
   if let some since := job.incrementalSince then
     match ← rangeDiffOf s job with
     | .ok d =>
-      if let .error e := Diff.check r d then
+      -- Without the whole diff, the old side's lines cannot be found in the changes.
+      let (r, full) := match full with
+        | some f => (r, f)
+        | none => ({ r with comments := r.comments.filter (·.side == .right) }, "")
+      if let .error e := Diff.checkSince r full d then
         return .error s!"{e} — this review follows up the one of {since}, and comments only on \
 the changes since it (`diff-reviewer agent diff … --since {since}`)"
     | .error e =>

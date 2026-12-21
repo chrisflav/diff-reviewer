@@ -12,7 +12,7 @@ import {
   type Severity,
   type SuggestionWarning,
 } from "./api";
-import { displayPath, type DiffFile } from "./diff";
+import { displayPath, lineKey, type DiffFile } from "./diff";
 import { blankAscii, charLength } from "./text";
 
 /**
@@ -73,7 +73,7 @@ export function mergeComment(
   const fields = classified
     ? (["suggestion", "category", "severity"] as const)
     : (["suggestion"] as const);
-  for (const f of fields) {
+  for (const f of ["side", ...fields] as const) {
     if (edited[f] === undefined) delete out[f];
     else (out as Record<string, unknown>)[f] = edited[f];
   }
@@ -136,8 +136,21 @@ function pair(
 }
 
 const byId = (k: InlineComment, o: InlineComment) => hasId(k) && hasId(o) && same(k.id, o.id);
-const samePlace = (k: InlineComment, o: InlineComment) =>
-  k.file === o.file && k.start_line === o.start_line && k.end_line === o.end_line;
+
+/** Whether a comment is on the lines of the file before the change. */
+export function onOldSide(c: { side?: unknown }): boolean {
+  return c.side === "LEFT";
+}
+
+/** Whether two comments are at one place: the same file, lines and side of the diff. */
+export function samePlace(k: InlineComment, o: InlineComment): boolean {
+  return (
+    k.file === o.file &&
+    k.start_line === o.start_line &&
+    k.end_line === o.end_line &&
+    onOldSide(k) === onOldSide(o)
+  );
+}
 
 /**
  * Key `other`'s comments by the comments of `known` they are: by id where both carry one;
@@ -301,7 +314,7 @@ function alignTheirs(
 }
 
 /** Where a comment is: its lines, and the suggestion, which is written for exactly those. */
-const placeFields = ["file", "start_line", "end_line", "suggestion"];
+const placeFields = ["file", "start_line", "end_line", "side", "suggestion"];
 
 function placeOf(c: InlineComment): unknown[] {
   return placeFields.map((f) => c[f]);
@@ -333,7 +346,10 @@ export function mergeComment3(
 
 /** Whether two comments' ranges overlap or lie within a few lines of each other. */
 function near(a: InlineComment, b: InlineComment): boolean {
-  return Math.max(a.start_line, b.start_line) - Math.min(a.end_line, b.end_line) <= 3;
+  return (
+    onOldSide(a) === onOldSide(b) &&
+    Math.max(a.start_line, b.start_line) - Math.min(a.end_line, b.end_line) <= 3
+  );
 }
 
 /**
@@ -471,6 +487,8 @@ export function commentProblem(c: InlineComment): string | null {
   if (!Number.isInteger(c.end_line) || c.end_line < c.start_line)
     return "The last line is before the first.";
   if (c.body.trim() === "" && c.suggestion === undefined) return "The comment says nothing.";
+  if (onOldSide(c) && c.suggestion !== undefined)
+    return "A comment on the old version cannot suggest a change: GitHub applies one to the new version only.";
   if (
     c.category !== undefined &&
     (blankAscii(c.category) || charLength(c.category) > MAX_CATEGORY_LENGTH)
@@ -527,6 +545,8 @@ export function parseReview(text: string, validate = true): Review | string {
     if (typeof c.start_line !== "number" || typeof c.end_line !== "number")
       return `${at}: "start_line" and "end_line" must be numbers.`;
     if (typeof c.body !== "string") return `${at}: "body" must be a string.`;
+    if (c.side !== undefined && c.side !== null && c.side !== "LEFT" && c.side !== "RIGHT")
+      return `${at}: "side" must be "LEFT" or "RIGHT".`;
     if (c.suggestion !== undefined && c.suggestion !== null && typeof c.suggestion !== "string")
       return `${at}: "suggestion" must be a string.`;
     if (c.category !== undefined && c.category !== null && typeof c.category !== "string")
@@ -546,6 +566,8 @@ export function parseReview(text: string, validate = true): Review | string {
     };
     // `null` is how some writers say "none"; the server reads it so too.
     if (typeof c.suggestion !== "string") delete out.suggestion;
+    // The head's side is what a comment without one is on, and is written so.
+    if (c.side !== "LEFT") delete out.side;
     if (typeof c.category !== "string") delete out.category;
     if (typeof c.severity !== "string") delete out.severity;
     comments.push(out);
@@ -558,23 +580,29 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** For each new-side line a file's diff shows, the index of the hunk that shows it. */
-export function newLineHunks(f: DiffFile): Map<number, number> {
+/**
+ * For each line a file's diff shows, by its `lineKey` on each side that has it, the index of the
+ * hunk that shows it.
+ */
+export function lineHunks(f: DiffFile): Map<number, number> {
   const m = new Map<number, number>();
   f.hunks.forEach((h, hi) => {
-    for (const l of h.lines) if (l.newLine !== null) m.set(l.newLine, hi);
+    for (const l of h.lines) {
+      if (l.newLine !== null) m.set(l.newLine, hi);
+      if (l.oldLine !== null) m.set(lineKey("LEFT", l.oldLine), hi);
+    }
   });
   return m;
 }
 
 export interface Placement {
-  /** Per file path, per new-side line: the comments that end on it, in review order. */
+  /** Per file path, per line (its `lineKey`): the comments that end on it, in review order. */
   anchored: Map<string, Map<number, LocalComment[]>>;
   /** Comments whose last line the diff does not show, or whose file it does not touch. */
   outside: LocalComment[];
   /** Keys of anchored comments whose first line is not in the hunk of the last: GitHub refuses those. */
   split: Set<number>;
-  /** Per file path, the new-side lines some comment covers. */
+  /** Per file path, the lines some comment covers, by `lineKey`. */
   covered: Map<string, Set<number>>;
 }
 
@@ -584,25 +612,32 @@ export interface Placement {
  */
 export function placeComments(files: DiffFile[], comments: LocalComment[]): Placement {
   const hunksOf = new Map<string, Map<number, number>>();
-  for (const f of files) if (f.newPath !== null) hunksOf.set(f.newPath, newLineHunks(f));
+  for (const f of files) {
+    const path = displayPath(f);
+    // A path may be both of a file deleted and of one added in its place.
+    hunksOf.set(path, new Map([...(hunksOf.get(path) ?? []), ...lineHunks(f)]));
+  }
   const p: Placement = { anchored: new Map(), outside: [], split: new Set(), covered: new Map() };
   for (const c of comments) {
     const lines = hunksOf.get(c.file);
-    const endHunk = lines?.get(c.end_line);
+    const end = lineKey(c.side, c.end_line);
+    const start = lineKey(c.side, c.start_line);
+    const endHunk = lines?.get(end);
     if (lines === undefined || endHunk === undefined) {
       p.outside.push(c);
       continue;
     }
-    if (lines.get(c.start_line) !== endHunk) p.split.add(c[KEY]);
+    if (lines.get(start) !== endHunk) p.split.add(c[KEY]);
     let byLine = p.anchored.get(c.file);
     if (byLine === undefined) p.anchored.set(c.file, (byLine = new Map()));
-    const at = byLine.get(c.end_line);
-    if (at === undefined) byLine.set(c.end_line, [c]);
+    const at = byLine.get(end);
+    if (at === undefined) byLine.set(end, [c]);
     else at.push(c);
     let cov = p.covered.get(c.file);
     if (cov === undefined) p.covered.set(c.file, (cov = new Set()));
     // Over the lines shown, not the range: an agent's range can be absurdly long.
-    for (const n of lines.keys()) if (n >= c.start_line && n <= c.end_line) cov.add(n);
+    const [from, to] = [Math.min(start, end), Math.max(start, end)];
+    for (const n of lines.keys()) if (n >= from && n <= to) cov.add(n);
   }
   return p;
 }
@@ -610,14 +645,16 @@ export function placeComments(files: DiffFile[], comments: LocalComment[]): Plac
 /** How many comments a file carries, for its header. */
 export function commentsIn(p: Placement, f: DiffFile): number {
   const byLine = p.anchored.get(displayPath(f));
-  if (byLine === undefined || f.newPath === null) return 0;
+  if (byLine === undefined) return 0;
   let n = 0;
   for (const cs of byLine.values()) n += cs.length;
   return n;
 }
 
-export function rangeLabel(c: { start_line: number; end_line: number }): string {
-  return c.start_line === c.end_line ? `line ${c.end_line}` : `lines ${c.start_line}–${c.end_line}`;
+export function rangeLabel(c: { start_line: number; end_line: number; side?: unknown }): string {
+  const lines =
+    c.start_line === c.end_line ? `line ${c.end_line}` : `lines ${c.start_line}–${c.end_line}`;
+  return onOldSide(c) ? `${lines} of the old version` : lines;
 }
 
 /** How long a folded comment's first words may be, in characters. */

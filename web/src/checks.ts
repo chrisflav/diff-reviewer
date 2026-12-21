@@ -6,6 +6,7 @@ import type {
   SuggestionStatus,
   SuggestionVerdict,
 } from "./api";
+import { samePlace } from "./review";
 
 /**
  * What a review's agent reported of the pull request's build and of its suggestion checks (API
@@ -132,9 +133,7 @@ export function verdictFor(
   const was = stored?.comments.find((s) => s.id === c.id);
   const same =
     was !== undefined &&
-    was.file === c.file &&
-    was.start_line === c.start_line &&
-    was.end_line === c.end_line &&
+    samePlace(was, c) &&
     was.suggestion !== undefined &&
     normaliseSuggestion(was.suggestion) === normaliseSuggestion(c.suggestion);
   return same ? v : { ...v, status: "edited", exitCode: null, at: null, withHelper: false };

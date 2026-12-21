@@ -8,6 +8,7 @@ import type {
   NoteReply,
   Review,
 } from "./api";
+import { lineKey } from "./diff";
 
 /**
  * Agent runs a person starts on a review, the agent's proposals in its draft, and notes for the
@@ -166,20 +167,21 @@ export function anchorLabel(n: AgentNote): string | null {
   const a = n.anchor;
   if (a === null) return null;
   const lines = a.startLine === a.endLine ? `line ${a.startLine}` : `lines ${a.startLine}–${a.endLine}`;
-  return `${a.file}, ${lines}${a.side === "LEFT" ? " (old side)" : ""}`;
+  return `${a.file}, ${lines}${a.side === "LEFT" ? " of the old version" : ""}`;
 }
 
 /**
- * The open notes anchored on the new side, by file and by the line they end on: where the diff
- * draws them. An outdated one is not drawn there, since its lines changed; it is listed instead.
+ * The open notes anchored in the diff, by file and by the line they end on (its `lineKey`): where
+ * the diff draws them. An outdated one is not drawn there, since its lines changed; it is listed instead.
  */
 export function notesByLine(notes: AgentNote[]): Map<string, Map<number, AgentNote[]>> {
   const out = new Map<string, Map<number, AgentNote[]>>();
   for (const n of notes) {
     const a = n.anchor;
-    if (n.deletedAt !== null || a === null || a.side !== "RIGHT" || a.outdated === true) continue;
+    if (n.deletedAt !== null || a === null || a.outdated === true) continue;
     const byLine = out.get(a.file) ?? new Map<number, AgentNote[]>();
-    byLine.set(a.endLine, [...(byLine.get(a.endLine) ?? []), n]);
+    const at = lineKey(a.side, a.endLine);
+    byLine.set(at, [...(byLine.get(at) ?? []), n]);
     out.set(a.file, byLine);
   }
   return out;

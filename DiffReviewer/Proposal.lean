@@ -514,20 +514,24 @@ private def bodyFields (k : String) (s : String) : List (String × Json) :=
   let (t, cut) := truncate s
   [(k, (t : Json))] ++ (if cut then [(s!"{k}Truncated", (true : Json))] else [])
 
+/-- The `side` of comment `j`, when it is on the old side. -/
+private def sideOf (j : Json) : List (String × Json) :=
+  ((Side.ofField j).toOption.getD .right).field
+
 private def humanJson (pr : Nat) (h : Json) : Option Json := do
   let file ← (h.getObjValAs? String "path").toOption
   let line ← (h.getObjValAs? Nat "line").toOption
   let start := (h.getObjValAs? Nat "start_line").toOption.getD line
   let body ← (h.getObjValAs? String "body").toOption
   return .mkObj ([("prNumber", (pr : Json)), ("file", file), ("start_line", start),
-                  ("end_line", line)] ++
+                  ("end_line", line)] ++ sideOf h ++
     bodyFields "body" body)
 
 private def agentCommentJson (pr : Nat) (a : Json) : Option Json := do
   let file ← (a.getObjValAs? String "file").toOption
   return .mkObj ([("prNumber", (pr : Json)), ("file", file),
                   ("start_line", (a.getObjVal? "start_line").toOption.getD .null),
-                  ("end_line", (a.getObjVal? "end_line").toOption.getD .null)] ++
+                  ("end_line", (a.getObjVal? "end_line").toOption.getD .null)] ++ sideOf a ++
                  bodyFields "body" ((a.getObjValAs? String "body").toOption.getD "") ++
                  [("category", (a.getObjVal? "category").toOption.getD .null),
                   ("severity", (a.getObjVal? "severity").toOption.getD .null)])
@@ -568,7 +572,7 @@ def misses (repo : Repo) : IO (Array Json × Array Json × List String) := do
 
 private def commentJson (c : InlineComment) : Json :=
   .mkObj ([("file", (c.file : Json)), ("start_line", c.range.startLine),
-           ("end_line", c.range.endLine)] ++ bodyFields "body" c.body ++
+           ("end_line", c.range.endLine)] ++ c.side.field ++ bodyFields "body" c.body ++
           (match c.suggestion with
            | some sg => bodyFields "suggestion" sg
            | none => [("suggestion", Json.null)]) ++
@@ -620,7 +624,7 @@ def personEdits (owner name : String) : IO (Array Json × List Nat) := do
       return (item "restored" (some c) (some a)).setObjVal! "reason" reason
     let changed (c a : InlineComment) : Bool :=
       a.body != c.body || a.suggestion != c.suggestion || a.category != c.category ||
-        a.severity != c.severity || a.file != c.file || a.range != c.range
+        a.severity != c.severity || a.file != c.file || a.range != c.range || a.side != c.side
     if let some draft := revs.find? (·.author == Author.agent.toString) then
       let .ok d := Review.ofJsonString draft.reviewRaw | continue
       for c in d.comments do

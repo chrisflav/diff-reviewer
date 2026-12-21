@@ -164,7 +164,7 @@ describe("expanding a file", () => {
   });
 
   it("takes no comment on the lines it adds, and says why", async () => {
-    draw(good().source, { file: "a.txt", start: 29, end: 30, anchor: 29 });
+    draw(good().source, { file: "a.txt", side: "RIGHT", start: 29, end: 30, anchor: 29 });
     const picks = () => host.querySelectorAll("table.lines button.lnum").length;
     const n = picks();
     await press("Expand all lines of a.txt");
@@ -185,7 +185,7 @@ describe("expanding a file", () => {
   });
 
   it("leaves the comments and the open form under their lines", async () => {
-    draw(good().source, { file: "a.txt", start: 70, end: 70, anchor: 70 });
+    draw(good().source, { file: "a.txt", side: "RIGHT", start: 70, end: 70, anchor: 70 });
     const under = (row: Element | null | undefined) =>
       row?.previousElementSibling?.children[1]?.textContent;
     const form = host.querySelector("tr.composer textarea");
@@ -239,5 +239,21 @@ describe("expanding a file", () => {
     expect(host.querySelector("button.step, .file-lines")).toBeNull();
     draw(good().source);
     expect(host.querySelectorAll(".file-lines")).toHaveLength(1);
+  });
+
+  it("gives a pick the side of its line, with the mouse and the keyboard", async () => {
+    draw(good().source);
+    const removed = host.querySelector<HTMLButtonElement>('button.lnum[data-line="-30"]');
+    await act(async () => removed?.click());
+    expect(onSelect).toHaveBeenLastCalledWith("a.txt", "LEFT", 30, false);
+    // The arrow keys go through removed and new lines in the order they are shown.
+    act(() => {
+      removed?.focus();
+      removed?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    const next = document.activeElement as HTMLButtonElement;
+    expect(next.dataset.line).toBe("30");
+    await act(async () => next.click());
+    expect(onSelect).toHaveBeenLastCalledWith("a.txt", "RIGHT", 30, false);
   });
 });

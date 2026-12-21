@@ -246,6 +246,16 @@ const review = {
       category: "<b>correctness</b>",
     },
     {
+      file: "DiffReviewer/Types.lean",
+      start_line: 44,
+      end_line: 44,
+      side: "LEFT",
+      body: "Why is this line without its comma gone? Nothing else said it was the last.",
+      id: "c0ffee07",
+      category: "correctness",
+      severity: "minor",
+    },
+    {
       file: "DiffReviewer/Platform.lean",
       start_line: 120,
       end_line: 121,

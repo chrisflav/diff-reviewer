@@ -7,7 +7,7 @@
  */
 
 import type { InlineComment, Revision, Review } from "./api";
-import { parseReview, same } from "./review";
+import { parseReview, same, samePlace } from "./review";
 
 /** The review a revision holds, or why it cannot be shown. Read as stored, not checked. */
 export function readRevision(r: Revision): Review | string {
@@ -45,11 +45,10 @@ const hasId = (c: InlineComment) => typeof c.id === "string" && c.id !== "";
 /** The fields in which two comments differ; the place (file and lines) counts as one. */
 export function commentFields(a: InlineComment, b: InlineComment): string[] {
   const out: string[] = [];
-  if (a.file !== b.file || a.start_line !== b.start_line || a.end_line !== b.end_line)
-    out.push("place");
+  if (!samePlace(a, b)) out.push("place");
   const names = new Set([...Object.keys(a), ...Object.keys(b)]);
   for (const k of names) {
-    if (k === "file" || k === "start_line" || k === "end_line") continue;
+    if (k === "file" || k === "start_line" || k === "end_line" || k === "side") continue;
     // An id given on the next write is not a change the comment's writer made.
     if (k === "id" && (a.id === undefined || a.id === null)) continue;
     if (!same(a[k], b[k])) out.push(k);
@@ -99,10 +98,7 @@ export function pairComments(
     });
   const withoutId = (x: InlineComment) => ({ ...x, id: undefined });
   guess((x, y) => same(withoutId(x), withoutId(y)), false);
-  guess(
-    (x, y) => x.file === y.file && x.start_line === y.start_line && x.end_line === y.end_line,
-    true,
-  );
+  guess(samePlace, true);
   a.forEach((_, i) => {
     const j = of.get(i);
     if (j !== undefined) pairs.push([i, j]);

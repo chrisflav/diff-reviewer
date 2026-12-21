@@ -349,8 +349,10 @@ def suggestionBlock (s : String) : String := Id.run do
   if s.isEmpty then return s!"{fence}suggestion\n{fence}"
   return s!"{fence}suggestion\n{s}\n{fence}"
 
-/-- The body of `POST /repos/{owner}/{repo}/pulls/{number}/reviews`. Every comment is on the
-    right-hand (new) side, at `line` with `start_line` for a range. Without an `event` GitHub keeps
+/-- The body of `POST /repos/{owner}/{repo}/pulls/{number}/reviews`. Every comment is on its
+    side of the diff, at `line` with `start_line` for a range, whose `start_side` is the same: GitHub
+    takes a range from one side to the other too, which a review here never has. `path` is the
+    file's name after the change, or a deleted file's. Without an `event` GitHub keeps
     the review pending — a draft only its author sees; with one it is submitted as that event, which
     need not be the review's own decision. A comment's suggestion is a `suggestion` code block
     after its body, or the whole comment when the body is empty. `commitId` pins the review to the
@@ -363,9 +365,10 @@ def reviewRequestBody (r : Review) (commitId : Option String) (event : Option De
         let block := suggestionBlock s
         if c.body.trimAscii.isEmpty then block else c.body ++ "\n\n" ++ block
     let fields : List (String × Json) :=
-      [("path", c.file), ("line", c.range.endLine), ("side", "RIGHT"), ("body", body)]
+      [("path", c.file), ("line", c.range.endLine), ("side", c.side.toString),
+       ("body", body)]
     let fields := if c.range.startLine < c.range.endLine then
-        fields ++ [("start_line", (c.range.startLine : Json)), ("start_side", "RIGHT")]
+        fields ++ [("start_line", (c.range.startLine : Json)), ("start_side", c.side.toString)]
       else fields
     .mkObj fields
   let fields : List (String × Json) := [("body", r.body), ("comments", .arr comments.toArray)]
