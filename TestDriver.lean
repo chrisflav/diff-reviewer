@@ -2,7 +2,7 @@ import DiffReviewerTest
 
 def main : IO UInt32 := do
   let ok ← DiffReviewerTest.run (DiffReviewerTest.Platform.all ++ DiffReviewerTest.Server.all ++
-    DiffReviewerTest.Workers.all ++ DiffReviewerTest.Side.all ++
+    DiffReviewerTest.Workers.all ++ DiffReviewerTest.Side.all ++ DiffReviewerTest.EvalClient.all ++
     DiffReviewerTest.Safety.all ++ DiffReviewerTest.Rubrics.all ++
     DiffReviewerTest.Calibration.all ++ DiffReviewerTest.Style.all ++
     DiffReviewerTest.Validity.all ++ DiffReviewerTest.Fanout.all ++

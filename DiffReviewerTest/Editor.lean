@@ -856,6 +856,30 @@ def anEditorNotQueuedIsGivenUp : Test := do
     ++ check (((strOf (late.getObjValD "edited") "error").map fun e =>
       has e "could not be queued" && has e "orchestra answered 400: no").getD false) "and why"
 
+/-- An eval's editor that waits only for room on orchestra is waited for as long as it takes: the
+    eval measures what the editor makes of the review. A review's is given up on as before. -/
+def anEvalsEditorWaitsForRoom : Test := do
+  let run (kind : Option String) : IO (Option String × Option String) := withTempDb do
+    let s ← setup (limits := { editorQueueMinutes := 0 })
+    let busy : Orchestra.Client := { s.orch.client with
+      queue := fun r => do
+        if r.externalId.endsWith ".editor" then return .error (.full "orchestra answered 429: no")
+        s.orch.client.queue r }
+    let svc : Workers.Services := { s.svc with orchestra := some busy }
+    let s := { s with svc, st := ← State.new cfg svc }
+    s.reviewAll
+    Workers.queueRetries s.svc
+    if let some k := kind then
+      let _ ← Platform.updateJob s.id fun j => return { j with kindRaw := some k }
+    Workers.followSubRuns s.svc
+    let e := (← Fanout.current s.id).find? (·.isEditor)
+    return (e.map (·.status), e.bind (·.error))
+  let (eval, why) ← run (some "calibration")
+  let (review, _) ← run none
+  return checkEq eval (some "pending") "an eval's editor waits"
+    ++ checkEq why (some "queueing on orchestra: orchestra answered 429: no") "saying why"
+    ++ checkEq review (some "failed") "a review's is given up on"
+
 /-- An editor of a round begun before an upgrade goes on: one still waiting, whatever the rubric
     says since, and one given its merge as an earlier build kept it. -/
 def anEditorOutlivesAnUpgrade : Test := withTempDb do
@@ -941,6 +965,7 @@ def all : List (String × Test) :=
    ("theEditorKnowsTheConcerns", theEditorKnowsTheConcerns),
    ("aDirectReviewIsNotEdited", aDirectReviewIsNotEdited),
    ("anEditorNotQueuedIsGivenUp", anEditorNotQueuedIsGivenUp),
+   ("anEvalsEditorWaitsForRoom", anEvalsEditorWaitsForRoom),
    ("anEditorOutlivesAnUpgrade", anEditorOutlivesAnUpgrade),
    ("aRestoredCommentIsNoPersonsOwn", aRestoredCommentIsNoPersonsOwn),
    ("theCheckWarnsOfTheEditor", theCheckWarnsOfTheEditor),

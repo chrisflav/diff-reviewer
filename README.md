@@ -168,6 +168,7 @@ ignored.
 | `DIFF_REVIEWER_AGENT_REFERENCES` | How `agent show` gives an agent the rubric's [references](#concerns-and-references): `inline` (the default), each with its text; `on-request`, listed by name, description and size, each read with `diff-reviewer agent reference`. Set `on-request` only once the agent image in use has that command and kleis's `reviewer` spec allows its route (see [Behind kleis](#behind-kleis)); an older image cannot read them. |
 | `DIFF_REVIEWER_RUBRICS_MAPPING` | An export's mapping of old rubric versions to commits, loaded on start-up (see [Moving the rubrics out of the database](#moving-the-rubrics-out-of-the-database)). |
 | `DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE` | The platform's second API client token on orchestra, which rubric proposals are queued with (see [On orchestra](#on-orchestra)). Unset, proposal jobs stay `pending`, with why in their `error`. |
+| `DIFF_REVIEWER_ORCHESTRA_EVAL_TOKEN_FILE` | The platform's third API client token on orchestra, optional: with it, [calibration](#calibration) and [evaluation](#evaluation) run at that client's priority and within its `max_active`, so that they hold up no review (see [On orchestra](#on-orchestra)). Unset, they are queued with the reviews' token. |
 | `DIFF_REVIEWER_ORCHESTRA_NODE` | The cluster node every review task is queued on (`--orchestra-node` wins), sent as the queue request's `node`: the client file's `queue_policy.nodes` must list it. Unset, no node is named. Rubric proposals never name one. |
 | `DIFF_REVIEWER_ORCHESTRA_URL`, `DIFF_REVIEWER_ORCHESTRA_TOKEN_FILE` | Orchestra, and the platform's API client token on it. Without both, jobs stay `pending` (and the log says so once). Orchestra is always reached directly, never through `HTTPS_PROXY` (its host is curl's `noproxy`): the proxy is kleis, there for GitHub, and the orchestra token is not one kleis should see. Add the host to `NO_PROXY` too, for anything else in the environment. |
 | `DIFF_REVIEWER_OIDC_ISSUER` | Turns on single sign-on with OpenID Connect: the provider's issuer, exactly as it names itself (`https://id.example`). Unset, there is none, and every other `DIFF_REVIEWER_OIDC_*` must be unset too. See [Signing in with OpenID Connect](#signing-in-with-openid-connect). |
@@ -185,7 +186,8 @@ ignored.
 The three secrets must differ, and each token must be at least 32 characters
 (`openssl rand -hex 32`): `serve` refuses to start otherwise. So must the orchestra token for
 proposals: at least 32 characters, and none of the password, the API token, the agent token or
-the orchestra token for reviews. And so must the OpenID Connect client secret: none of the others.
+the orchestra token for reviews; and the one for evals, none of all these. And so must the OpenID
+Connect client secret: none of the others.
 
 The agent CLI reads `~/.config/diff-reviewer/agent.json`, `{"url": "https://reviews.example",
 "token": "kleis"}`, and `DIFF_REVIEWER_URL` and `DIFF_REVIEWER_TOKEN` override either field.
@@ -676,6 +678,53 @@ proposal's entry through the same client. An eval curator and a discovery rule's
 the client a `max_active` that leaves room for them beside proposals. (If orchestra one day lets
 a client's `queue_policy` list the specs a request may name — a `kleis_specs` list beside `repos`, and a `kleis_spec`
 request field checked against it — one client would do.)
+
+**Evals may have a third client.** Orchestra runs what waits by priority, and gives every task of a
+client the client file's `queue_policy.priority`, 10 when it says none: a request cannot name one.
+And `max_active` counts all the tasks of a client. So a run of evals queued with the reviews' token
+goes in line with the reviews and can use up their room. With a client of their own,
+`<config>/clients/diff-reviewer-evals.json`, the reviews go first:
+
+```json
+{
+  "token": "{{diff_reviewer_eval_token}}",
+  "backend": "claude",
+  "read_only": true,
+  "kleis_spec": "reviewer",
+  "execution_image": "ghcr.io/chrisflav/diff-reviewer-agent:0.11.0@sha256:…",
+  "queue_policy": {
+    "repos": ["acme/widgets"],
+    "images": ["ghcr.io/chrisflav/diff-reviewer-agent:0.11.0@sha256:…"],
+    "max_budget": 3.0,
+    "priority": 5
+  },
+  "max_active": 4
+}
+```
+
+It is the reviews' client file but for the token, the `priority` and the `max_active`: the same
+spec, image and repositories, and the same `nodes` where the platform names one
+(`DIFF_REVIEWER_ORCHESTRA_NODE`). The token, one of its own, goes in `secrets.json` and in the
+platform's `DIFF_REVIEWER_ORCHESTRA_EVAL_TOKEN_FILE`.
+
+- **Keep `max_active` below the number of tasks orchestra runs at once** (`queue.parallel`). The
+  priority only orders what waits: orchestra does not stop a running task, so evals in every slot
+  hold up a review for as long as the shortest of them runs. With 8 slots, 4 leave half of them to
+  the reviews. A run of evals then takes longer, and its queueing is spread over it.
+- **What goes through it:** every request about a `calibration` or `judge` job — its runs, the
+  sub-runs and the editor of its fan-out, their retries, following and cancelling them. Reviews stay
+  with the first client; proposals, curators and pickers with the second.
+- **A client with no room** (`429`) holds back its own jobs alone: they stay `pending`, with that in
+  their `error`. In a pass it is asked no more once it has said so. Reviews are queued before evals
+  in every pass, also without this client.
+- **An eval's editor** that waits only for room is waited for however long it takes, past
+  `--editor-queue-minutes`: an eval measured without its editor would be another measurement.
+- **Turning it on** needs nothing else: evals queued before are followed and cancelled through the
+  reviews' client, which orchestra shows them to.
+- **Turning it off** with evals in flight loses sight of them, since orchestra shows a client only
+  its own tasks and the token is gone. They may still submit; one that has not after six hours is
+  `failed`, and its task has to be cancelled on orchestra by hand if it still runs. Better let them
+  finish first.
 
 ### The agent image
 
@@ -1527,7 +1576,9 @@ judges waiting. A review's first fan-out uses what was
 reserved for it, once (a retry reserves one charge more, and its fan-out is charged the rest); a
 reservation is never refunded, so a review that fails, a judge never made and a run abandoned keep
 their charges until they leave the 24-hour window. Eval runs' reviews are calibration jobs, but count in
-none of calibration's choices of samples or its summary.
+none of calibration's choices of samples or its summary. A run gives way to the operator's reviews:
+its jobs are queued after them, and with a [client of its own](#on-orchestra) on orchestra at a lower
+priority too.
 
 ### Judges
 
@@ -2464,7 +2515,9 @@ the proxy and the secret only in `Authorization`, the configurations `serve` ref
 and whole sign-ins against a fake provider on loopback: the session they end in, and a replayed,
 forged, refused, late, cross-issuer or unauthorized callback each ending at the same redirect — a review's whole life over the API, the workers —
 discovery, its cap and cancellations, queueing with the checkout each task asks for (and a
-checkout orchestra refuses, in its own words, failing the job) and the narrowing each kind of job
+checkout orchestra refuses, in its own words, failing the job), evals through a client of their own,
+queued after the reviews, a client with no room holding back its own jobs alone, entries followed
+and cancelled after that client appears and given up on after it goes, and the narrowing each kind of job
 is queued with (a calibration review's by its lake manifest, read once a commit, and Lean's
 releases alone when it cannot be read), following, posting once whatever GitHub answers,
 direct mode, settling claims on their own and posting a direct review again at most three times —

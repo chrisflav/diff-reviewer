@@ -3,6 +3,7 @@ import DiffReviewerTest.Platform
 import DiffReviewerTest.Server
 import DiffReviewerTest.Workers
 import DiffReviewerTest.Side
+import DiffReviewerTest.EvalClient
 import DiffReviewerTest.FakeGit
 import DiffReviewerTest.Safety
 import DiffReviewerTest.Rubrics

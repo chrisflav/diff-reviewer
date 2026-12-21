@@ -150,6 +150,9 @@ structure Config where
       but checked with the others, so that no two credentials are one. -/
   orchestraToken : Option String := none
   proposerToken : Option String := none
+  /-- The platform's token on orchestra for evals (`DIFF_REVIEWER_ORCHESTRA_EVAL_TOKEN_FILE`): a
+      third client, with a lower priority; without it they are queued as the reviews are. -/
+  evalToken : Option String := none
   /-- The cluster node reviews are queued on (`--orchestra-node`, `DIFF_REVIEWER_ORCHESTRA_NODE`):
       sent as each review task's `node`; none sends nothing. Never a rubric proposal's. -/
   orchestraNode : Option String := none
@@ -181,7 +184,7 @@ otherwise nobody can sign in"
   if let some p := cfg.password then
     if p.length < 12 then throw "the password is shorter than 12 characters"
   if let some o := cfg.oidc then o.check
-  -- Every token stands for one credential only: the platform's own, its two on orchestra — which
+  -- Every token stands for one credential only: the platform's own, its three on orchestra — which
   -- refuses a token two clients share, and a token of one side that reached the other must not
   -- open it — and its client secret at the OpenID provider.
   let tokens : List (String × String × Nat) :=
@@ -189,6 +192,7 @@ otherwise nobody can sign in"
      ("the proposals' agent token", cfg.proposerAgentToken, 32),
      ("the orchestra token", cfg.orchestraToken, 32),
      ("the orchestra proposer token", cfg.proposerToken, 32),
+     ("the orchestra eval token", cfg.evalToken, 32),
      ("the OIDC client secret", cfg.oidc.map (·.clientSecret), 16)].filterMap
       fun (w, t, n) => t.map (w, ·, n)
   for ((what, tok, n), i) in tokens.zipIdx do
