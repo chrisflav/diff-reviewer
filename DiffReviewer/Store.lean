@@ -684,6 +684,35 @@ structure NoteRow where
   run_job : Option String
   created_at : String
   deleted_at : Option String
+  /-- Whether the operator answered in the thread of a `run` note after a run was given it (`0024`):
+      it is then for the next run again. None is not. -/
+  reopened : Option Bool
+  deriving Repr
+
+/-- What was said under a note for the agent (`0024`, `DiffReviewer.Notes`): by an agent run that
+    was given it, or by the operator, answering. Never posted. -/
+@[model (dbName := "note_reply") (primaryKey := ["id"]) reviewdb]
+structure NoteReplyRow where
+  /-- Begins with its number among the pull request's replies, so that those of one second keep
+      their order. -/
+  id : String
+  note_id : String
+  /-- The note's pull request. -/
+  owner : String
+  name : String
+  pr_number : Int
+  /-- `agent` or `operator`. -/
+  author : String
+  body : String
+  /-- The job whose page it is news on: the one it was answered on, or that the run is of. -/
+  job_id : String
+  /-- An agent's: its run, and in a fan-out the part of the review it covers (a category's name, or
+      `general`). -/
+  run_job : Option String
+  part : Option String
+  created_at : String
+  /-- An agent's: when the operator was shown it; none while it is unread. -/
+  seen_at : Option String
   deriving Repr
 
 /-- What the eval set's deterministic pre-filter found of one calibration sample (`0016`):
@@ -996,6 +1025,16 @@ def notePullIndex : TableIndex String :=
   { name := "idx_agent_note_pull"
   , keys := [{ column := "owner" }, { column := "name" }, { column := "pr_number" }] }
 
+/-- The replies to a pull request's notes are found by the pull request. -/
+def noteReplyPullIndex : TableIndex String :=
+  { name := "idx_note_reply_pull"
+  , keys := [{ column := "owner" }, { column := "name" }, { column := "pr_number" }] }
+
+/-- The unread replies, of every job or of one: those without a `seen_at`. -/
+def noteReplyUnreadIndex : TableIndex String :=
+  { name := "idx_note_reply_unread"
+  , keys := [{ column := "seen_at" }, { column := "job_id" }] }
+
 /-- A job's reported check outcomes are found by the job. -/
 def checkOutcomeJobIndex : TableIndex String :=
   { name := "idx_check_outcome_job", keys := [{ column := "job_id" }] }
@@ -1017,6 +1056,7 @@ def target : DatabaseRecipe :=
     |>.withIndexes "picker_job" [pickerRuleIndex]
     |>.withIndexes "fanout_run" [subRunJobIndex]
     |>.withIndexes "agent_note" [notePullIndex]
+    |>.withIndexes "note_reply" [noteReplyPullIndex, noteReplyUnreadIndex]
     |>.withIndexes "check_outcome" [checkOutcomeJobIndex]
     |>.withIndexes "pr_review" [prReviewWindowIndex]
 
@@ -1747,13 +1787,37 @@ def migration0023 : Db.Migration.Migration where
             .addColumn "eval_item" "version" { type := .int, nullable := true },
             .addColumn "eval_run" "split" { type := .text, nullable := true }]
 
+/-- `0024_note_replies`: what agents and the operator say under a note for the agent, and whether an
+    answer made a `run` note one for the next run again. -/
+def migration0024 : Db.Migration.Migration where
+  name := "0024_note_replies"
+  steps := [
+    .addColumn "agent_note" "reopened" { type := .bool, nullable := true },
+    .createTable "note_reply"
+      { columns := .ofList
+          [("id", { type := .text, nullable := false }),
+           ("note_id", { type := .text, nullable := false }),
+           ("owner", { type := .text, nullable := false }),
+           ("name", { type := .text, nullable := false }),
+           ("pr_number", { type := .int, nullable := false }),
+           ("author", { type := .text, nullable := false }),
+           ("body", { type := .text, nullable := false }),
+           ("job_id", { type := .text, nullable := false }),
+           ("run_job", { type := .text, nullable := true }),
+           ("part", { type := .text, nullable := true }),
+           ("created_at", { type := .text, nullable := false }),
+           ("seen_at", { type := .text, nullable := true })],
+        primaryKey := ["id"] },
+    .createIndex "note_reply" noteReplyPullIndex,
+    .createIndex "note_reply" noteReplyUnreadIndex]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
    migration0018, migration0019, migration0020, migration0021, migration0022,
-   migration0023]
+   migration0023, migration0024]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

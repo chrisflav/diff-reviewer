@@ -158,6 +158,11 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
                     {j.kind !== "proposal" && j.kind !== "curation" && j.kind !== "picker" && (
                       <GitHubMark job={j} />
                     )}
+                    {(j.unreadReplies ?? 0) > 0 && (
+                      <span className="tag note-new" title="Unread replies to your notes">
+                        {j.unreadReplies === 1 ? "1 reply" : `${j.unreadReplies} replies`}
+                      </span>
+                    )}
                     <LabelChips labels={j.labels} />
                     {j.ruleId != null && (
                       <span className="tag rule-tag" title="The discovery rule that found it">

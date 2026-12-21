@@ -612,21 +612,24 @@ labelRemoved:<label>" .badRequest
 /-- A job as `GET` answers it: with the states of its sub-runs, when it is fanned out (empty when it
     is not), what the editor dropped and merged of their reviews (`edited`, `Fanout.editedJson`) —
     counted alone in a list (`listed`, `editedCounts`) — the agent runs a person started on it
-    (`agentRuns`, newest first, at most `Runs.maxRunsShown`), and — for a job of before rubrics
+    (`agentRuns`, newest first, at most `Runs.maxRunsShown`), how many replies to the operator's
+    notes are news on it (`unreadReplies`, of `Notes.unreadByJob`), and — for a
+    job of before rubrics
     lived in git — the commit its rubric version was exported as (`Rubrics.withLegacySha`). -/
 private def jobJson (job : Job) (subs : Array Fanout.SubRun) (runs : Array Job)
-    (listed := false) : IO Json :=
+    (unread : Std.HashMap String Nat) (listed := false) : IO Json :=
   let edited := if listed then ("editedCounts", Fanout.editedJson subs Edit.State.countsJson)
     else ("edited", Fanout.editedJson subs)
   Rubrics.withLegacySha job (job.toJson.setObjVal! "subRuns" (.arr (subs.map (·.toJson)))
     |>.setObjVal! edited.1 edited.2
+    |>.setObjVal! "unreadReplies" (unread.getD job.id 0)
     |>.setObjVal! "agentRuns" (.arr ((runs.extract 0 Runs.maxRunsShown).map Runs.runJson)))
 
 /-- `job` as `GET /api/v1/jobs/{id}` answers it, with whether its run is an eval run
     (`evalRun`): a review of one, or a judge. -/
 private def oneJobJson (job : Job) : IO Json := do
   let runs ← Runs.runsOf job.id
-  let j ← jobJson job (← Fanout.current job.id) runs
+  let j ← jobJson job (← Fanout.current job.id) runs (← Notes.unreadByJob (some job.id))
   -- What its agent's build and suggestion checks came to, and each agent run's (`Checks`).
   let checkSuggestions := (← Platform.findRepo job.owner job.name).any (·.checkSuggestions)
   let listed := runs.extract 0 Runs.maxRunsShown
@@ -1065,7 +1068,8 @@ private def notesReply (st : State) (id : String) : IO Reply := do
   -- The diff only when a note of another head needs it.
   let diff ← if notes.any (fun n => n.anchor.isSome && n.headSha != job.headSha) then
       diffText st job else pure none
-  return .json (.mkObj [("items", .arr (notes.map (·.toJson job.headSha diff)))])
+  let replies ← Notes.repliesOf job
+  return .json (.mkObj [("items", .arr (notes.map (·.toJson job.headSha diff replies)))])
 
 /-- The anchor a note's body asks for, checked against `job`'s diff: the lines must be within one
     hunk on their side, and are kept with their text. -/
@@ -1127,6 +1131,40 @@ private def createNote (st : State) (id body : String) : IO Reply := do
       | .error reply => return reply
     | .ok _ => return .error "'anchor' must be an object or null" .badRequest
   return noteReply (← Notes.create id version { draft with anchor }) job
+
+/-- `POST /api/v1/jobs/{id}/notes/{noteId}/replies`: the operator's answer under a note
+    (`Notes.answer`). The body is `{"version", "body", "scope"?}`: `scope` `all` makes a note for
+    the next run one for every run of the pull request. Answers the note with its thread. -/
+private def answerNote (id noteId body : String) : IO Reply := do
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let version ← match versionOf j with
+    | .ok v => pure v
+    | .error e => return .error e .badRequest
+  let some text := (j.getObjValAs? String "body").toOption
+    | return .error "the body must carry the answer's text as 'body'" .badRequest
+  let widen ← match j.getObjVal? "scope" with
+    | .error _ | .ok .null => pure false
+    | .ok (.str "all") => pure true
+    | .ok _ =>
+      return .error "'scope' may only be all, to make the note one for every run" .badRequest
+  let some job ← Platform.findJob id | return .error "not found" .notFound
+  match ← Notes.answer id noteId version text widen with
+  | .ok n =>
+    return .json (n.toJson job.headSha none (← Notes.repliesOf job)) .created
+  | .error e => return noteReply (.error e) job
+
+/-- `POST /api/v1/jobs/{id}/notes/seen`: the operator was shown the replies `{"replies": [ids]}` on
+    the job's page (`Notes.seen`). -/
+private def notesSeen (id body : String) : IO Reply := do
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let some ids := (j.getObjValAs? (Array String) "replies").toOption
+    | return .error "'replies' must be an array of the ids of the replies shown" .badRequest
+  let some job ← Platform.findJob id | return .error "not found" .notFound
+  return .json (.mkObj [("seen", ← Notes.seen job ids.toList)])
 
 /-- `DELETE /api/v1/jobs/{id}/notes/{noteId}` (`Notes.delete`). -/
 private def deleteNote (id noteId : String) : IO Reply := do
@@ -1714,7 +1752,9 @@ def apiRoutes : Array (String × Array String) :=
     ("jobs/{id}/runs",           #["post"]),
     ("jobs/{id}/actions",        #["post"]),
     ("jobs/{id}/notes",          #["get", "post"]),
+    ("jobs/{id}/notes/seen",     #["post"]),
     ("jobs/{id}/notes/{noteId}", #["delete"]),
+    ("jobs/{id}/notes/{noteId}/replies", #["post"]),
     ("repos/{owner}/{name}/rubrics",         #["get"]),
     ("repos/{owner}/{name}/rubrics/history", #["get"]),
     ("repos/{owner}/{name}/rubrics/commits/{sha}", #["get"]),
@@ -1787,8 +1827,9 @@ all, not '{k}'" .badRequest
     let subs ← Fanout.currentByJob jobs
     -- Each job's runs, from the list already read: newest first, as it is.
     let runsOf (j : Job) : Array Job := all.filter (·.runFor == some j.id)
+    let unread ← Notes.unreadByJob
     return .json (items (← jobs.mapM fun j => jobJson j ((subs.lookup j.id).getD #[]) (runsOf j)
-      (listed := true)))
+      unread (listed := true)))
   | ["jobs"], .post => createJob st r.body
   | ["jobs", id], .get =>
     match ← Platform.findJob id with
@@ -1798,7 +1839,9 @@ all, not '{k}'" .badRequest
   | ["jobs", id, "actions"], .post => runActions st id r.body
   | ["jobs", id, "notes"], .get => notesReply st id
   | ["jobs", id, "notes"], .post => createNote st id r.body
+  | ["jobs", id, "notes", "seen"], .post => notesSeen id r.body
   | ["jobs", id, "notes", noteId], .delete => deleteNote id noteId
+  | ["jobs", id, "notes", noteId, "replies"], .post => answerNote id noteId r.body
   | ["jobs", id, "review"], .put => putReview st id r.body
   | ["jobs", id, "status"], .post => setStatus st id r.body
   | ["jobs", id, "post"], .post => postJob st id r.body
@@ -2297,6 +2340,37 @@ private def withHeadRepo (st : State) (job : Job) : IO Job := do
     st.services.log s!"reading the head repository of job {job.id}: {e.message}"
     return job
 
+/-- Who reads the notes, and replies: the one run of a review, or sub-run `sub` of its fan-out. -/
+private def readerOf (sub : Option Fanout.SubRun) : Notes.Reader :=
+  match sub with
+  | none => .whole
+  | some s => if s.isEditor then .editor else match s.category with
+    | some c => .category c
+    | none => .general
+
+/-- The replies to the operator's notes in submission `j` of `job`, or of sub-run `sub` of it,
+    checked against the notes it was given (`Notes.repliesOfJson`), and kept once the submission
+    is accepted (`Notes.keepReplies`): what it answers does so. The editor of a fan-out sends
+    none. -/
+private def noteRepliesOf (job : Job) (sub : Option Fanout.SubRun) (j : Json) :
+    IO (Except String (Sqlite.M Unit)) := do
+  -- `Review.ofJson` keeps a field it does not know: inside, they would be lost, and stored with it.
+  for k in ["review", "edit"] do
+    if let .ok inner := j.getObjVal? k then
+      if (inner.getObjVal? "noteReplies").isOk then
+        return .error s!"'noteReplies' is inside '{k}': put `noteReplies` beside `{k}`"
+  let replies := match j.getObjVal? "noteReplies" with
+    | .error _ | .ok .null => Json.arr #[]
+    | .ok v => v
+  if replies matches .arr #[] then return .ok (pure ())
+  let reader := readerOf sub
+  if reader matches .editor then
+    return .error "'noteReplies': the editor does not reply to the operator's notes, the agents \
+whose reviews it edits do; leave it out"
+  let notes ← Store.run (Notes.ofPullIn job.owner job.name job.prNumber)
+  let given := (notes.filter (·.givenTo job)).toList.map (·.id)
+  return (Notes.repliesOfJson replies given).map (Notes.keepReplies job reader.part)
+
 /-- The first read of a queued job is the run starting: it moves to `running`; so does a sub-run,
     and its job with it. The examples of the repository's review style leave out every sample of
     the job's pull request (`Style.examplesFor`). A sub-run is shown the rubric its job fanned out
@@ -2367,12 +2441,14 @@ submit with `prType` `{t}`.")
   let notes ← Notes.forRun job
   let diff ← if notes.any (fun n => n.anchor.isSome && n.headSha != job.headSha) then
       diffText st job else pure none
-  let given := Notes.agentJson notes job.headSha diff
+  let replies ← if notes.isEmpty then pure #[] else Notes.repliesOf job
+  if job.isRun && scope.isNone then Notes.readBy job replies
+  let given := Notes.agentJson notes job.headSha diff replies job.id
   let answer (j : Job) : Json :=
     let a := (answer j).setObjVal! "operatorNotes" given
     if notes.isEmpty then a else
     let instructions := (a.getObjValAs? String "instructions").toOption.getD ""
-    a.setObjVal! "instructions" (instructions ++ Notes.instructions)
+    a.setObjVal! "instructions" (instructions ++ Notes.instructions (readerOf (scope.map (·.sub))))
   -- Built once a reply, and weighed for the log.
   let respond (j : Job) : IO Reply := do
     let a := answer j
@@ -2504,9 +2580,10 @@ def submittedJson (job : Job) (message : String) : List (String × Json) :=
     (`Workers.settleFanout`). `before` is run between the two; `accepted` is what the answer says
     of it. -/
 private def keepSubmission (st : State) (job : Job) (sub : Fanout.SubRun) (attempt : Nat)
-    (headSha raw accepted : String) (before : IO Unit := pure ()) : IO Reply := do
+    (headSha raw accepted : String) (before : IO Unit := pure ())
+    (within : Sqlite.M Unit := pure ()) : IO Reply := do
   let headSha := headSha.toLower
-  let submitted ← Fanout.update sub.id fun j cur => do
+  let check (j : Job) (cur : Fanout.SubRun) : Except String Fanout.SubRun := do
     -- Its latest run once it has started; a run given up on whenever it is still unsettled.
     let given := attempt < cur.attempts || cur.status == "pending"
     unless cur.status == "running" ||
@@ -2519,6 +2596,10 @@ private def keepSubmission (st : State) (job : Job) (sub : Fanout.SubRun) (attem
       throw s!"the review is of {headSha}, but job {j.id} is of {j.headSha.getD "no commit"}"
     return { cur with status := "submitted", reviewRaw := some raw
                       error := none }
+  let submitted ← Fanout.updateM sub.id fun j cur => do
+    let next := check j cur
+    if next.isOk then within
+    return next
   let done ← match submitted with
     | .ok d => pure d
     | .error why => return .error why .conflict
@@ -2553,6 +2634,7 @@ private def editorSubmit (st : State) (job : Job) (sub : Fanout.SubRun) (attempt
     | .ok e => pure e
     | .error e => return .error s!"'edit': {e}" .badRequest
   if let .error e := state.check edit then return .error s!"'edit': {e}" .badRequest
+  if let .error e ← noteRepliesOf job sub j then return .error e .badRequest
   keepSubmission st job sub attempt headSha
     { state with submission := some edit }.toJson.compress
     "Accepted the edit: the platform makes the comments it keeps the job's review."
@@ -2600,6 +2682,9 @@ give every comment the category '{c}'" .badRequest
   let assessments ← match ← assessmentsOf st job sub.category j with
     | .ok a => pure a
     | .error e => return .error e .badRequest
+  let keepReplies ← match ← noteRepliesOf job sub j with
+    | .ok k => pure k
+    | .error e => return .error e .badRequest
   let review ← review.assignIds
   -- What the general sub-run said of the earlier comments is the job's: the merge carries reviews.
   let before : IO Unit := do
@@ -2607,7 +2692,7 @@ give every comment the category '{c}'" .badRequest
       let _ ← Platform.setPreviousComments job.id raw
   keepSubmission st job sub attempt headSha review.toJson.compress
     s!"Accepted sub-run {sub.key}'s review: the platform merges it with the other sub-runs' into \
-the job's review once they are all in." before
+the job's review once they are all in." before keepReplies
 
 /-- An eval judge's submission (`Eval.submitJudgement`): checked against what it was shown, its
     review's comments looked over for leaks against the diff, and kept with its eval run. -/
@@ -2673,10 +2758,14 @@ private def agentSubmit (st : State) (job : Job) (sub : Option (Fanout.SubRun ×
   let assessments ← match ← assessmentsOf st job none j with
     | .ok a => pure a
     | .error e => return .error e .badRequest
+  let keepReplies ← match ← noteRepliesOf job none j with
+    | .ok k => pure k
+    | .error e => return .error e .badRequest
   -- An incremental re-review's draft names the review it follows up, for a person to read.
   let review ← Workers.followUp job (← review.assignIds)
   let headSha := headSha.toLower
-  let drafted ← Platform.updateJob job.id (revision := Job.revisionBy .agent) fun j => do
+  let drafted ← Platform.updateJob job.id (revision := Job.revisionBy .agent)
+      (within := keepReplies) fun j => do
     unless j.status? == some .running do
       throw (.conflict s!"job {j.id} is {j.statusRaw}, not running; run `diff-reviewer agent \
 show` first")

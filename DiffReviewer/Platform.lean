@@ -1186,10 +1186,10 @@ private def pruneRevisions (id : String) : Sqlite.M Unit := do
 
     A write of the review passes `revision`, which given the job as written answers who wrote the
     review and what it says; the revision is appended in the same transaction, at the job's new
-    version. -/
+    version. `within` is what else is written in it, once `f` agreed: all of it is, or nothing. -/
 def updateJob (id : String) (f : Job → Except UpdateError Job)
-    (revision : Job → Option (Author × String) := fun _ => none) :
-    IO (Except UpdateError Job) := do
+    (revision : Job → Option (Author × String) := fun _ => none)
+    (within : Sqlite.M Unit := pure ()) : IO (Except UpdateError Job) := do
   let now ← nowIso
   Store.transact do
     let some job ← fetchJob id | return .error .notFound
@@ -1202,6 +1202,7 @@ def updateJob (id : String) (f : Job → Except UpdateError Job)
         HasModel.save ({ job_id := id, version := next.version, author := author.toString
                        , review, created_at := now } : Store.RevisionRow)
         pruneRevisions id
+      within
       return .ok next
 
 /-- Change jobs `first` and `second` together, as `updateJob` changes one, in one transaction: `f`

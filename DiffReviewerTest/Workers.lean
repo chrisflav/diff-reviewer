@@ -655,6 +655,9 @@ def theAgentCliChecksItsInput : Test := do
       "the environment overrides"
     ++ check (missing matches .error _) "no URL"
     ++ check (Agent.parseSubmission (submission headA) matches .ok _) "a good submission"
+    ++ check (Agent.parseSubmission (submission headA
+        "{\"decision\": \"comment\", \"body\": \"x\", \"comments\": [], \"noteReplies\": []}")
+      matches .error _) "replies to notes inside the review"
     ++ check (Agent.parseSubmission "{\"review\": {}}" matches .error _) "no head"
     ++ check (Agent.parseSubmission (submission headA
       "{\"decision\": \"comment\", \"body\": \"\", \"comments\": [{\"file\": \"\", \"start_line\": 1, \"end_line\": 1, \"body\": \"x\"}]}")

@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   anchorLabel,
@@ -7,11 +7,20 @@ import {
   noteFate,
   noteFree,
   noteProblem,
+  replyAuthor,
   runBlocker,
   runStateLabel,
 } from "../agentRuns";
-import type { AgentNote, Job, NoteAnchorInput, NoteInput, NoteScope } from "../api";
+import type {
+  AgentNote,
+  Job,
+  NoteAnchorInput,
+  NoteInput,
+  NoteReply,
+  NoteScope,
+} from "../api";
 import { checksSummary } from "../checks";
+import { FormsContext } from "./Comments";
 
 /** The most runs listed; the job carries at most 20. */
 const RUNS_SHOWN = 5;
@@ -175,13 +184,170 @@ export function NoteForm({
   );
 }
 
-/** One note to the agent, as text; never posted. */
+/**
+ * Send `body` under `note`; `widen` makes a note for the next run one for every run. Answers why it
+ * was refused, or null.
+ */
+export type AnswerNote = (
+  note: AgentNote,
+  body: string,
+  widen: boolean,
+) => Promise<string | null>;
+
+/** The start of `text`, to name something by. */
+function shortened(text: string): string {
+  const line = text.trim().split("\n")[0] ?? "";
+  return line.length <= 60 ? line : `${line.slice(0, 59)}…`;
+}
+
+/** The operator's answer in a note's thread: a button until it is wanted. */
+function AnswerForm({
+  note,
+  onAnswer,
+  runScope,
+}: {
+  note: AgentNote;
+  onAnswer: AnswerNote;
+  runScope: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [body, setBody] = useState("");
+  const [sending, setSending] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  // Closing the form takes the focused element away: the focus goes back to the button.
+  const closed = useRef(false);
+  useEffect(() => {
+    if (open || !closed.current) return;
+    closed.current = false;
+    button.current?.focus();
+  }, [open]);
+  // Text in it is unsaved, as a comment form's is.
+  const report = useContext(FormsContext);
+  const formId = useId();
+  const unsent = open && body.trim() !== "";
+  useEffect(() => {
+    report(formId, unsent);
+    return () => report(formId, false);
+  }, [report, formId, unsent]);
+  const close = () => {
+    closed.current = true;
+    setProblem(null);
+    setBody("");
+    setOpen(false);
+  };
+  // No run is started on a job posted or stale: there the answer makes the note one for later runs.
+  const widen = note.scope === "run" && !runScope;
+  if (!open)
+    return (
+      <button
+        ref={button}
+        type="button"
+        className="ghost small"
+        aria-label={`Answer under the note “${shortened(note.body)}”`}
+        onClick={() => setOpen(true)}
+      >
+        Answer
+      </button>
+    );
+  const send = () => {
+    const p = noteProblem(body);
+    setProblem(p);
+    if (p !== null) return;
+    setSending(true);
+    void onAnswer(note, body, widen).then((refused) => {
+      setSending(false);
+      if (refused === null) close();
+      else setProblem(refused);
+    });
+  };
+  return (
+    <div className="note-form">
+      <label>
+        Your answer
+        <textarea
+          rows={2}
+          autoFocus
+          maxLength={MAX_NOTE_CHARS}
+          value={body}
+          onChange={(e) => setBody(e.target.value)}
+        />
+      </label>
+      <p className="mute small-text">
+        {widen
+          ? "No agent run is started on this job any more: your answer makes the note one for every later run of the pull request."
+          : note.scope === "run"
+            ? "The note goes, with this thread, to the next agent run you start."
+            : "The note goes, with this thread, to every agent run of the pull request."}
+      </p>
+      {problem !== null && (
+        <p className="error small-text" role="alert">
+          {problem}
+        </p>
+      )}
+      <div className="actions">
+        <button type="button" onClick={send} disabled={sending}>
+          Send
+        </button>
+        <button type="button" className="ghost" onClick={close} disabled={sending}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** What was said under a note, oldest first. An agent wrote its replies: shown as text. */
+function NoteThread({
+  replies,
+  fresh,
+  jobId,
+}: {
+  replies: NoteReply[];
+  fresh: ReadonlySet<string>;
+  jobId: string | undefined;
+}) {
+  if (replies.length === 0) return null;
+  return (
+    <ol className="note-thread" aria-label="Replies">
+      {replies.map((r) => (
+        <li key={r.id} className={r.author === "agent" ? "from-agent" : undefined}>
+          <p className="small-text">
+            <strong>{replyAuthor(r)}</strong>{" "}
+            <span className="mute">
+              {r.runJob !== null && r.runJob !== jobId && (
+                <>
+                  run{" "}
+                  <Link className="data" to={`/jobs/${encodeURIComponent(r.runJob)}`}>
+                    {r.runJob}
+                  </Link>
+                  ,{" "}
+                </>
+              )}
+              {r.createdAt}
+            </span>
+            {(r.unread || fresh.has(r.id)) && <span className="tag note-new">new</span>}
+          </p>
+          <p className="body">{r.body}</p>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+const nothingFresh: ReadonlySet<string> = new Set();
+
+/** One note to the agent, with its thread, as text; never posted. */
 export function NoteCard({
   note,
   onDelete,
   showAnchor = true,
   endedRuns = [],
   ownHead = true,
+  onAnswer,
+  fresh = nothingFresh,
+  jobId,
+  runScope = true,
 }: {
   note: AgentNote;
   onDelete?: ((n: AgentNote) => void) | undefined;
@@ -190,6 +356,14 @@ export function NoteCard({
   endedRuns?: string[];
   /** Whether the note was written at the head the page shows. */
   ownHead?: boolean;
+  /** Answer under it; without it, the thread is only shown. */
+  onAnswer?: AnswerNote | undefined;
+  /** The replies that were unread when the page first showed them: marked for the visit. */
+  fresh?: ReadonlySet<string>;
+  /** The job the page is of, whose own run a reply does not name. */
+  jobId?: string;
+  /** Whether a run may still be started on the job. */
+  runScope?: boolean;
 }) {
   const where = anchorLabel(note);
   const gone = note.deletedAt !== null;
@@ -229,6 +403,10 @@ export function NoteCard({
       {showAnchor && note.anchor !== null && note.anchor.code !== "" && (
         <pre className="data note-code">{note.anchor.code}</pre>
       )}
+      <NoteThread replies={note.replies ?? []} fresh={fresh} jobId={jobId} />
+      {!gone && onAnswer !== undefined && (note.replies ?? []).length > 0 && (
+        <AnswerForm note={note} onAnswer={onAnswer} runScope={runScope} />
+      )}
     </article>
   );
 }
@@ -247,6 +425,9 @@ export function NotesPanel({
   endedRuns = [],
   head = null,
   runScope = true,
+  onAnswer,
+  fresh,
+  jobId,
 }: {
   notes: AgentNote[] | null;
   error: string | null;
@@ -258,12 +439,15 @@ export function NotesPanel({
   /** The head the page shows. */
   head?: string | null;
   runScope?: boolean;
+  onAnswer?: AnswerNote;
+  fresh?: ReadonlySet<string>;
+  jobId?: string;
 }) {
   return (
     <section className="agent-notes" aria-labelledby="notes-h">
       <h2 id="notes-h">Notes to the agent</h2>
       <p className="mute small-text">
-        Where to look, for the agent: never posted. A note about particular lines is left from the
+        Where to look, for the agent, which may reply under a note: never posted. A note about particular lines is left from the
         diff: pick the lines, as for a comment.
       </p>
       {error !== null && <p className="error">The notes could not be loaded: {error}</p>}
@@ -275,6 +459,10 @@ export function NotesPanel({
           onDelete={canWrite ? onDelete : undefined}
           endedRuns={endedRuns}
           ownHead={n.headSha === head}
+          onAnswer={onAnswer}
+          fresh={fresh ?? nothingFresh}
+          {...(jobId === undefined ? {} : { jobId })}
+          runScope={runScope}
         />
       ))}
       {canWrite && (
