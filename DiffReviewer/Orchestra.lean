@@ -19,6 +19,9 @@ token carries no `task_issue` fact. It is queued through a client of its own
 file's `kleis_spec` is every task's — and a proposal's spec (`rubric-proposer`) allows routes a
 review's (`reviewer`) must not.
 
+Evals may have a third (`DIFF_REVIEWER_ORCHESTRA_EVAL_TOKEN_FILE`): a request cannot name its
+priority either, and `max_active` counts all of a client's tasks.
+
 As with `GitHub.Client`, a record of functions, so that the workers can be run against a fake.
 -/
 
@@ -107,8 +110,10 @@ inductive QueueError where
       at all, any on `merger` or `triage` (`refusesCheckout`) — or a field the client's policy
       does not allow. Asked again unchanged, it is refused again. -/
   | refused (why : String)
-  /-- Anything else — orchestra unreachable, its daemon down (`409`), the client at its
-      `max_active` (`429`) — which may pass. -/
+  /-- The client has as many tasks pending or running as its file's `max_active` allows (`429`):
+      any other task of it is refused too, until one of them ends. -/
+  | full (why : String)
+  /-- Anything else — orchestra unreachable, its daemon down (`409`) — which may pass. -/
   | failed (why : String)
   deriving Repr, BEq
 
@@ -129,7 +134,7 @@ def refusesCheckout (why : String) : Bool :=
 
 instance : ToString QueueError where
   toString
-    | .refused why | .failed why => why
+    | .refused why | .full why | .failed why => why
 
 structure Client where
   /-- Queue a task; an `Entry` answers it, or the one an `externalId` seen before made. -/
@@ -138,9 +143,34 @@ structure Client where
   /-- Stop the run of entry `id`, or withdraw it if it has not started. -/
   cancel : (id : String) → IO (Except String Unit)
 
+/-- Whether `why`, the error of `entry` or `cancel`, is that orchestra has no such entry — or none
+    of this client's: another client's entry is answered as if there were none. -/
+def unknownEntry (why : String) : Bool := why.startsWith "orchestra answered 404"
+
+/-- `c`, which asks `other` after an entry it does not know: the platform's clients on one orchestra
+    each see their own entries alone, and one of them may have queued it. It queues as `c`. -/
+def Client.orElse (c other : Client) : Client where
+  queue := c.queue
+  entry id := do
+    match ← c.entry id with
+    | .error why => if unknownEntry why then other.entry id else return .error why
+    | .ok e => return .ok e
+  cancel id := do
+    match ← c.cancel id with
+    | .error why => if unknownEntry why then other.cancel id else return .error why
+    | .ok () => return .ok ()
+
 private def errorOf (r : Http.Response) : String :=
   let msg := ((Json.parse r.body).toOption.bind (·.getObjValAs? String "error" |>.toOption))
   s!"orchestra answered {r.status}{(msg.map (": " ++ ·)).getD ""}"
+
+/-- What answer `r` refuses a request with, if it does: the request itself (`400`), which would be
+    refused again, and a client with no room (`429`) are told apart. -/
+def refusalOf (r : Http.Response) : Option QueueError :=
+  if r.status == 400 then some (.refused (errorOf r))
+  else if r.status == 429 then some (.full (errorOf r))
+  else if 200 ≤ r.status && r.status < 300 then none
+  else some (.failed (errorOf r))
 
 /-- The client that talks to orchestra at `url` with `token`, through curl. Orchestra is reached
     directly, never through `HTTPS_PROXY`: the proxy is kleis, there for GitHub, and the orchestra
@@ -148,7 +178,6 @@ private def errorOf (r : Http.Response) : String :=
     pinned to that node, unless the request names one itself. -/
 def Client.curl (url token : String) (node : Option String := none) : Client :=
   let url := (url.dropEndWhile (· == '/')).toString
-  -- A refusal of the request itself (`400`) is told apart: asking again would be refused again.
   let send (method path : String) (body : Option Json) :
       IO (Except QueueError Http.Response) := do
     let headers := [("Authorization", s!"Bearer {token}"), ("Accept", "application/json")] ++
@@ -157,9 +186,9 @@ def Client.curl (url token : String) (node : Option String := none) : Client :=
                       , noproxy := some (Http.hostOf url) } with
     | .error e => return .error (.failed e.message)
     | .ok r =>
-      if r.status == 400 then return .error (.refused (errorOf r))
-      unless 200 ≤ r.status && r.status < 300 do return .error (.failed (errorOf r))
-      return .ok r
+      return match refusalOf r with
+        | some e => .error e
+        | none => .ok r
   let call (method path : String) (body : Option Json) : IO (Except QueueError Entry) := do
     return (← send method path body).bind fun r =>
       (Json.parse r.body).bind Entry.ofJson |>.mapError

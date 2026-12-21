@@ -99,9 +99,16 @@ structure FakeOrchestra where
   queued    : IO.Ref (Array Orchestra.QueueRequest)
   entries   : IO.Ref (Array Orchestra.Entry)
   cancelled : IO.Ref (Array String)
+  /-- The client's `max_active`, if it has one here. -/
+  room      : IO.Ref (Option Nat)
+  /-- How many times a task was asked for, queued or not. -/
+  asked     : IO.Ref Nat
+  /-- What its entries' ids start with: another client's are others. -/
+  ids       : String := "e"
 
-def FakeOrchestra.new : IO FakeOrchestra := do
-  return { queued := ← IO.mkRef #[], entries := ← IO.mkRef #[], cancelled := ← IO.mkRef #[] }
+def FakeOrchestra.new (ids := "e") : IO FakeOrchestra := do
+  return { queued := ← IO.mkRef #[], entries := ← IO.mkRef #[], cancelled := ← IO.mkRef #[]
+         , room := ← IO.mkRef none, asked := ← IO.mkRef 0, ids }
 
 /-- Set entry `id`'s status and successor. -/
 def FakeOrchestra.set (f : FakeOrchestra) (id status : String)
@@ -110,14 +117,19 @@ def FakeOrchestra.set (f : FakeOrchestra) (id status : String)
     let es := es.filter (·.id != id)
     es.push { id, status, continuedBy }
 
-/-- Like orchestra: an `external_id` seen before answers the entry it made. -/
+/-- Like orchestra: an `external_id` seen before answers the entry it made, before the client's
+    tasks pending or running are counted; an entry the client did not queue is not there. -/
 def FakeOrchestra.client (f : FakeOrchestra) : Orchestra.Client where
   queue req := do
+    f.asked.modify (· + 1)
     let qs ← f.queued.get
     if let some i := qs.findIdx? (·.externalId == req.externalId) then
-      return .ok { id := s!"e{i}", status := "pending" }
+      return .ok { id := s!"{f.ids}{i}", status := "pending" }
+    let active := ((← f.entries.get).filter (!Orchestra.terminal ·.status)).size
+    if (← f.room.get).any (· ≤ active) then
+      return .error (.full s!"orchestra answered 429: already {active} task(s)")
     f.queued.set (qs.push req)
-    let e : Orchestra.Entry := { id := s!"e{qs.size}", status := "pending" }
+    let e : Orchestra.Entry := { id := s!"{f.ids}{qs.size}", status := "pending" }
     f.entries.modify (·.push e)
     return .ok e
   entry id := do
@@ -125,6 +137,7 @@ def FakeOrchestra.client (f : FakeOrchestra) : Orchestra.Client where
     | some e => return .ok e
     | none => return .error "orchestra answered 404"
   cancel id := do
+    unless (← f.entries.get).any (·.id == id) do return .error "orchestra answered 404"
     f.cancelled.modify (·.push id)
     f.set id "cancelled"
     return .ok ()

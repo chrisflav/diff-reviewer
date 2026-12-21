@@ -311,7 +311,8 @@ every request"
   let orchestraUrl ← IO.getEnv "DIFF_REVIEWER_ORCHESTRA_URL"
   let orchestraToken ← tokenFromEnv "DIFF_REVIEWER_ORCHESTRA_TOKEN_FILE"
   let proposerToken ← tokenFromEnv "DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE"
-  let cfg := { cfg with orchestraToken, proposerToken }
+  let evalToken ← tokenFromEnv "DIFF_REVIEWER_ORCHESTRA_EVAL_TOKEN_FILE"
+  let cfg := { cfg with orchestraToken, proposerToken, evalToken }
   if let .error e := cfg.check then
     IO.eprintln s!"error: {e}"
     IO.Process.exit 1
@@ -321,10 +322,13 @@ every request"
     return Orchestra.Client.curl (← orchestraUrl) (← tok?) node
   let orchestra := client orchestraToken node
   let proposer := client proposerToken none
+  -- Evals review as reviews do, on the node that has room for a build.
+  let evals := client evalToken node
   if let some n := node then
     if orchestra.isSome then log s!"reviews are queued on orchestra's node {n}"
   if orchestra.isSome && proposer.isNone then
     log "no DIFF_REVIEWER_ORCHESTRA_PROPOSER_TOKEN_FILE: rubric proposals stay pending"
+  if evals.isSome then log "evals are queued on orchestra by a client of their own"
   let rubrics ← match ← Rubrics.Source.ofEnv with
     | .ok r => pure r
     | .error e =>
@@ -336,7 +340,7 @@ proposals"
   | some src =>
     if github.isNone then
       log s!"no DIFF_REVIEWER_GITHUB_TOKEN_FILE: the rubrics repository, {src.slug}, is not read"
-  let services ← Workers.Services.new github orchestra log cfg.limits proposer rubrics
+  let services ← Workers.Services.new github orchestra log cfg.limits proposer rubrics evals
   let referencesOnRequest ← match (← IO.getEnv "DIFF_REVIEWER_AGENT_REFERENCES").map
       (·.trimAscii.toString) with
     | none | some "" | some "inline" => pure false

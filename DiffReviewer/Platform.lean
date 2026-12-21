@@ -543,6 +543,12 @@ def Job.isReview (j : Job) : Bool := j.kind? == some .review
 def Job.ofRepository (j : Job) : Bool :=
   j.kind? == some .proposal || j.kind? == some .curation || j.kind? == some .picker
 
+/-- Whether the job is calibration's or evaluation's own — a review of a past commit, a judge —
+    which nobody waits for as they do for a review: queued after the reviews, and through a client
+    of its own when there is one (`Workers.Services.evals`). -/
+def Job.forEvals (j : Job) : Bool :=
+  j.kind? == some .calibration || j.kind? == some .judge
+
 /-- Whether the job is an agent run of another review job, whose draft its review goes into. -/
 def Job.isRun (j : Job) : Bool := j.runFor.isSome
 
