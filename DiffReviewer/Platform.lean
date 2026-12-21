@@ -1103,9 +1103,12 @@ def jobsSince (owner name since : String) : IO Nat :=
 /-- The statuses in which a job still has a use for its diff. -/
 def liveStatuses : List JobStatus := [.pending, .queued, .running, .draft, .approved]
 
+/-- What a file at a commit is kept under, in place of a diff's base: never a commit's sha. -/
+def fileKey (path : String) : String := s!"file:{path}"
+
 /-- Drop the kept diffs no live job is of — its own, or an incremental review's of the changes
-    since its previous review — and every one fetched before `before`. Answers how many
-    were dropped. -/
+    since its previous review — the kept files (`cachedFile`) of heads no live job is at, and
+    every one fetched before `before`. Answers how many were dropped. -/
 def pruneDiffs (before : String) : IO Nat := do
   -- `before` is an instant this process formatted, and the statuses are constants: nothing in the
   -- statement comes from a request.
@@ -1115,7 +1118,8 @@ def pruneDiffs (before : String) : IO Nat := do
     -- An incremental review's diff is from the head its previous review was of.
     SQLite.exec db s!"DELETE FROM pull_diff WHERE fetched_at < '{before}' OR NOT EXISTS \
 (SELECT 1 FROM review_job j WHERE j.owner = pull_diff.owner AND j.name = pull_diff.name AND \
-(j.base_sha = pull_diff.base_sha OR j.incremental_since = pull_diff.base_sha) AND \
+(j.base_sha = pull_diff.base_sha OR j.incremental_since = pull_diff.base_sha OR \
+pull_diff.base_sha LIKE '{fileKey ""}%') AND \
 j.head_sha = pull_diff.head_sha AND j.status IN ({live}))"
     return (← db.changes).toInt.toNat
 
@@ -1134,6 +1138,21 @@ def cacheDiff (owner name base head diff : String) : IO Unit := do
   let fetched_at ← nowIso
   Store.run <| HasModel.save
     ({ owner, name, base_sha := base, head_sha := head, diff, fetched_at } : Store.DiffRow)
+
+/-- The most files kept at once (`cacheFile`), of every job together: the newest. -/
+def maxFilesKept : Nat := 200
+
+/-- The text kept of file `path` of `owner/name` at commit `sha`. -/
+def cachedFile (owner name sha path : String) : IO (Option String) :=
+  cachedDiff owner name (fileKey path) sha
+
+/-- Keep `text`, file `path` of `owner/name` at commit `sha`, beside the diffs, and only the newest
+    `keep` files with it. -/
+def cacheFile (owner name sha path text : String) (keep := maxFilesKept) : IO Unit := do
+  cacheDiff owner name (fileKey path) sha text
+  Store.run do
+    SQLite.exec (← read) s!"DELETE FROM pull_diff WHERE rowid IN (SELECT rowid FROM pull_diff \
+WHERE base_sha LIKE '{fileKey ""}%' ORDER BY fetched_at DESC, rowid DESC LIMIT -1 OFFSET {keep})"
 
 /-- The most recent revisions of a job's review kept, beside its first draft and what was posted. -/
 def maxRevisions : Nat := 100

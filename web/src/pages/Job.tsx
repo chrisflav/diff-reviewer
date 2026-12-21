@@ -53,9 +53,11 @@ import {
   type CategoryRules,
   type CommentActions,
 } from "../components/Comments";
-import { DiffView, type Selection } from "../components/DiffView";
+import { DiffView } from "../components/DiffView";
+import type { FileSource } from "../components/Expand";
 import { History } from "../components/History";
 import { parseDiff, type DiffFile } from "../diff";
+import { blobUrl } from "../pull";
 import { proposalsPath } from "../proposals";
 import {
   canKeepBoth,
@@ -87,6 +89,7 @@ import {
   rubricPath,
   storedCategories,
 } from "../rubric";
+import { inOneHunk, pickLine, type Selection } from "../selection";
 import { dropStash, reopen, stash, unstash, type Edits, type Stashed } from "../stash";
 import { UnsavedContext } from "../unsaved";
 import { useLoad } from "../useLoad";
@@ -161,6 +164,27 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     () => (diff === null ? null : parseDiff(diff.diff)),
     [diff],
   );
+  // The lines the diff leaves out, a file at a time, once the person asks for them.
+  const diffHead = diff?.headSha;
+  const ofOwner = job?.owner;
+  const ofName = job?.name;
+  const source = useMemo<FileSource | undefined>(() => {
+    if (diffHead === undefined || ofOwner === undefined || ofName === undefined) return undefined;
+    return {
+      load: async (path) => {
+        try {
+          const file = await api.file(id, path);
+          if (file.headSha !== diffHead)
+            throw new Error("the job has moved to another commit; reload the page.");
+          return file.text;
+        } catch (e) {
+          if (e instanceof UnauthorizedError) onUnauthorized();
+          throw e;
+        }
+      },
+      url: (path) => blobUrl(ofOwner, ofName, diffHead, path),
+    };
+  }, [id, diffHead, ofOwner, ofName, onUnauthorized]);
   // The notes to the agent, of a review job: fetched once the job is known, and after each write.
   const fetchNotes = useCallback(
     () => (loaded && !proposalJob ? api.notes(id) : Promise.resolve(null)),
@@ -1030,6 +1054,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
                 actions={actions}
                 reveal={reveal}
                 notes={noteNodes}
+                source={source}
                 composeNote={notesOpen ? composeNote : undefined}
               />
             </SuggestionChecksContext.Provider>
@@ -1535,6 +1560,7 @@ function DiffSection({
   actions,
   reveal,
   notes,
+  source,
   composeNote,
 }: {
   job: Job;
@@ -1551,36 +1577,24 @@ function DiffSection({
   actions: CommentActions;
   reveal: { file: string; key?: number } | null;
   notes: ReadonlyMap<string, ReadonlyMap<number, ReactNode>>;
+  source: FileSource | undefined;
   composeNote: ((s: Selection) => ReactNode) | undefined;
 }) {
   const onSelect = useCallback(
     (file: string, line: number, extend: boolean) =>
-      setSelection((s) => {
-        if (extend && s !== null && s.file === file)
-          return {
-            file,
-            anchor: s.anchor,
-            start: Math.min(s.anchor, line),
-            end: Math.max(s.anchor, line),
-          };
-        if (s !== null && s.file === file && s.start === line && s.end === line) return null;
-        return { file, start: line, end: line, anchor: line };
-      }),
-    [setSelection],
+      setSelection((s) => pickLine(files ?? [], s, file, line, extend)),
+    [files, setSelection],
   );
 
-  // A range typed into the form moves the selection only when the diff shows both ends, since
-  // the form lives under the last line.
+  // A range typed into the form moves the selection only when one hunk of the diff shows it all,
+  // since the form lives under the last line.
   const onRangeChange = useCallback(
     (start: number, end: number) =>
-      setSelection((s) => {
-        if (s === null || files === null) return s;
-        const f = files.find((x) => x.newPath === s.file);
-        const shown = (n: number) => f?.hunks.some((h) => h.lines.some((l) => l.newLine === n));
-        return shown(start) === true && shown(end) === true
+      setSelection((s) =>
+        s !== null && inOneHunk(files ?? [], s.file, start, end)
           ? { ...s, start, end, anchor: start }
-          : s;
-      }),
+          : s,
+      ),
     [files, setSelection],
   );
 
@@ -1643,6 +1657,7 @@ function DiffSection({
             suggestionSeed={suggestionSeed}
             reveal={reveal}
             notes={notes}
+            source={source}
             {...(composeNote === undefined ? {} : { composeNote })}
           />
         </>

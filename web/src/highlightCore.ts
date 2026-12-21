@@ -178,14 +178,19 @@ export function tokenize(h: HighlighterCore, lang: Lang, text: string): Token[][
 }
 
 /**
- * The tokens of each line of `text`, one side of a hunk, read after its prelude when it starts
- * inside a block comment; null for a line with nothing to colour (one the tokenizer skips, at
+ * The tokens of each line of `text`: one side of a hunk, read after its prelude when it starts
+ * inside a block comment, or a `whole` file, which needs none; null for a line with nothing to colour (one the tokenizer skips, at
  * `MAX_LINE_LENGTH` or longer, or whose tokens have no colour), which the page draws as plain
  * text rather than as spans that would only cost it a layout.
  */
-export function tokenizeSide(h: HighlighterCore, lang: Lang, text: string): (Token[] | null)[] {
+export function tokenizeSide(
+  h: HighlighterCore,
+  lang: Lang,
+  text: string,
+  whole = false,
+): (Token[] | null)[] {
   const lines = text.split("\n");
-  const p = prelude(lang, lines);
+  const p = whole ? null : prelude(lang, lines);
   const tokens =
     p === null ? tokenize(h, lang, text) : tokenize(h, lang, `${p}\n${text}`).slice(1);
   // The themes' text colours: a token of them, or of none, is coloured as plain text is.
@@ -209,6 +214,8 @@ export interface Request {
   id: number;
   lang: Lang;
   texts: string[];
+  /** The texts are whole files: each is read from its start as it is. */
+  whole?: boolean;
 }
 
 /**
@@ -240,7 +247,7 @@ export async function handle(req: Request, post: (r: Reply) => void): Promise<vo
   // A grammar that throws on a text is the file's failure, at once, not a stall to the budget.
   let tokens: (Token[] | null)[][];
   try {
-    tokens = req.texts.map((t) => tokenizeSide(h, req.lang, t));
+    tokens = req.texts.map((t) => tokenizeSide(h, req.lang, t, req.whole));
   } catch (e) {
     post({ id: req.id, kind: "failed", error: String(e) });
     return;

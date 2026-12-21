@@ -99,7 +99,8 @@ It is built in milestones. The first six are here:
   over the last 7, 30 and 365 days, beside everybody's and the first ten reviewers', from GitHub's
   own record. See [Review statistics](#review-statistics).
 - **A web front-end** (`web/`): sign in, register repositories, request a review, read a review,
-  edit it, approve or reject it. Every write names the version of the job it was made on, so a
+  edit it, approve or reject it, with [more of a file than its diff](#more-of-a-file-than-its-diff)
+  where that helps. Every write names the version of the job it was made on, so a
   stale page is refused rather than overwriting.
 - **The command-line tools** it started as: `diff-reviewer github` posts a review JSON to a pull
   request, and `diff-reviewer from-git` turns a commit range into one.
@@ -1968,6 +1969,35 @@ leave it notes on where to look.
   never posted; deleting one keeps it, marked, in the job's history, and a note a run was given is
   history already.
 
+## More of a file than its diff
+
+On a job's page, the diff can be expanded as on GitHub: the row between two hunks has a button for
+the 20 lines below the upper hunk and one for the 20 above the lower, or a single one when 20 lines
+or fewer are left; the first hunk is expanded upwards and the last downwards, and **Expand all
+lines** over a file shows all of it. Hunks whose gap is shown whole join, and the header between
+them goes. Above a hunk, lines go in without moving it on the screen.
+
+- **What is shown** is the file at the job's head commit, with its line number on both sides, and
+  highlighted whole, so that a line inside a comment that opens far above is coloured as one. A
+  file past 5000 lines is expanded step by step only, and its expanded lines are plain text.
+- **What has no controls:** a file added or deleted (its diff is all of it), a binary one, a rename
+  without a change, a file whose diff could not be fully read, and the inbox's
+  "[Changes since your last review](#the-inbox)": that diff's old side is the reviewed version
+  carried onto the new base, which is no commit's file.
+- **Comments stay on the diff.** GitHub takes a comment only on lines of the diff's hunks, all in
+  one hunk, so an expanded line cannot be picked (hovering its number says why), a shift-click in
+  another hunk starts a new selection there, and a comment over two hunks is refused even when the
+  page shows them joined.
+- **The route** is `GET /api/v1/jobs/{id}/file?path=…` (API 1.22.0), asked once a file, when it is
+  first expanded, with the credentials of the job's diff. It answers only a file the job's diff has
+  on its new side, at the job's head, up to 1 MiB: any other path is a `404` that never reaches
+  GitHub. A file kept is dropped as a diff is — when no live job is at its commit, or after 30
+  days — and the newest 200 are kept at most. When a file cannot be had, the page says why and
+  links to it on GitHub.
+- **Upgrading** needs nothing of kleis: the file is read with the request the platform already
+  makes for the inbox and for lake manifests, `GET /repos/{o}/{n}/contents/{path}?ref={sha}` of a
+  reviewed repository, which the `diff-reviewer-poster` grant allows.
+
 ## Post-review actions
 
 What follows a review on a pull request, beside the review itself. mathlib4, for instance, adds
@@ -2436,6 +2466,9 @@ fetch's and each check's outcome reported for the job `agent show` showed, kept 
 job and its runs as `checks`, its lines as text, a report that is not one refused, a failed fetch
 classed by its probe; and a run's head repository learnt from GitHub when it is queued or shown,
 the job it is a run of with it —
+more of a file than its diff: only a path the job's diff has on its new side, asked of GitHub once,
+its size, a file that is not text, one GitHub no longer has and the rate limit each with its status,
+and the kept files bounded and dropped with their job —
 discovery rules: queries refused that name a scope, hold an operator, a group, another space or
 a qualifier the scope sets or that changes the order, the length GitHub allows, the scope put in
 front, a hit of another repository or of none no match; jobs made of new heads within the size

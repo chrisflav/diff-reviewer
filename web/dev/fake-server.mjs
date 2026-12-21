@@ -14,6 +14,11 @@
  *     curl -X POST '127.0.0.1:8091/__fake/delay?ms=3000' # writes answer after a pause
  *     curl -X POST '127.0.0.1:8091/__fake/post?outcome=hang' # next post: ok, refuse or hang
  *
+ * The diff's files can be expanded: `docs/Long.lean` has 1500 lines and is renamed, `web/big.json`
+ * is refused as too large. How often a file was asked for:
+ *
+ *     curl 127.0.0.1:8091/__fake/file-reads
+ *
  * A claim (a post that may have reached GitHub) is settled by "Check GitHub" as found, posted.
  *
  * Rubrics live in a fake rubrics repository (`chrisflav/review-rubrics`), as the real server reads
@@ -57,6 +62,45 @@ const fakeSha = (seed) => createHash("sha1").update(String(seed)).digest("hex");
 
 const big = Array.from({ length: 450 }, (_, i) => `+export const n${i} = ${i};`).join("\n");
 
+/** Lines `from` to `to` of a made-up Lean file: `f(n)` each. */
+const lines = (from, to, f) => Array.from({ length: to - from + 1 }, (_, i) => f(from + i));
+
+/**
+ * `docs/Long.lean`, 1500 lines before and after: a comment that opens at line 700, far above the
+ * hunk inside it, and three changes.
+ */
+const longOld = lines(1, 1500, (n) =>
+  n === 700
+    ? "/- A comment that opens here,"
+    : n > 700 && n < 760
+      ? `   its line ${n}, with a theorem and a def that are not code`
+      : n === 760
+        ? "   and closes. -/"
+        : `theorem long_${n} (a b : Nat) : a + b + ${n} = b + a + ${n} := by omega`,
+);
+const longNew = longOld.with(29, "theorem renamed (n : Nat) : n + 0 = n := rfl");
+longNew[739] = "   its line 740, reworded: still a comment, not a theorem";
+longNew[1489] = "theorem last_change : True := trivial";
+const hunk = (at, fn) =>
+  [
+    `@@ -${at - 3},7 +${at - 3},7 @@ ${fn}`,
+    ...longOld.slice(at - 4, at - 1).map((l) => ` ${l}`),
+    `-${longOld[at - 1]}`,
+    `+${longNew[at - 1]}`,
+    ...longOld.slice(at, at + 3).map((l) => ` ${l}`),
+  ].join("\n");
+const longDiff = `diff --git a/docs/Short.lean b/docs/Long.lean
+similarity index 99%
+rename from docs/Short.lean
+rename to docs/Long.lean
+index 8888888..9999999 100644
+--- a/docs/Short.lean
++++ b/docs/Long.lean
+${hunk(30, "theorem long_26 (a b : Nat) :")}
+${hunk(740, "theorem long_699 (a b : Nat) :")}
+${hunk(1490, "theorem long_1486 (a b : Nat) :")}
+`;
+
 const diff = `diff --git a/DiffReviewer/Types.lean b/DiffReviewer/Types.lean
 index 1111111..2222222 100644
 --- a/DiffReviewer/Types.lean
@@ -72,7 +116,7 @@ index 1111111..2222222 100644
    | requestChanges
 +  | dismiss
    deriving Repr, BEq
-@@ -40,6 +41,7 @@ def LineRange.ofJson (j : Lean.Json) : Except String LineRange := do
+@@ -40,8 +41,9 @@ def LineRange.ofJson (j : Lean.Json) : Except String LineRange := do
  def InlineComment.toJson (c : InlineComment) : Lean.Json :=
    let fields : List (String × Lean.Json) := [
 -    ("file",       c.file),
@@ -82,6 +126,8 @@ index 1111111..2222222 100644
 +    ("end_line",   c.range.endLine),
 +    ("body",       c.body)
    ]
+   .mkObj fields
+
 diff --git a/README.md b/README.md
 index 3333333..4444444 100644
 --- a/README.md
@@ -107,7 +153,61 @@ ${big}
 diff --git a/web/public/logo.png b/web/public/logo.png
 index 6666666..7777777 100644
 Binary files a/web/public/logo.png and b/web/public/logo.png differ
-`;
+diff --git a/web/big.json b/web/big.json
+index aaaaaaa..bbbbbbb 100644
+--- a/web/big.json
++++ b/web/big.json
+@@ -50,3 +50,4 @@
+ [50],
+ [51],
++[51.5],
+ [52],
+diff --git a/web/old.ts b/web/old.ts
+deleted file mode 100644
+index ccccccc..0000000
+--- a/web/old.ts
++++ /dev/null
+@@ -1,2 +0,0 @@
+-export const gone = true;
+-export const old = 1;
+${longDiff}`;
+
+/** The new side of the diff's hunks of `path`, by line number. */
+function shownOf(path) {
+  const at = diff.indexOf(`+++ b/${path}\n`);
+  const out = new Map();
+  let n = 0;
+  for (const l of diff.slice(at).split("\n").slice(1)) {
+    if (l.startsWith("diff --git ")) break;
+    const m = /^@@ -\S+ \+(\d+)/.exec(l);
+    if (m !== null) n = Number(m[1]);
+    else if (n > 0 && (l === "" || l.startsWith("+") || l.startsWith(" "))) out.set(n++, l.slice(1));
+  }
+  return out;
+}
+
+/** The files the page may expand, whole, at the jobs' head: the hunks' lines and made-up others. */
+const headFiles = new Map([
+  [
+    "DiffReviewer/Types.lean",
+    (() => {
+      const shown = shownOf("DiffReviewer/Types.lean");
+      return lines(1, 130, (n) => {
+        if (shown.has(n)) return shown.get(n);
+        if (n === 14) return "/-- What a comment is on. The hunk below is far from where this opens:";
+        if (n > 14 && n < 24) return `line ${n} of a docstring, where def and theorem are words.`;
+        if (n === 24) return "-/";
+        return n % 4 === 0 ? "" : `def field${n} (c : InlineComment) : Nat := c.range.startLine + ${n}`;
+      })
+        .map((l) => `${l}\n`)
+        .join("");
+    })(),
+  ],
+  ["README.md", [...shownOf("README.md").values()].join("\n")],
+  ["docs/Long.lean", longNew.map((l) => `${l}\n`).join("")],
+]);
+/** How often the page asked for a file: `GET /__fake/file-reads`. */
+let fileReads = 0;
 
 const review = {
   rubric: { name: "default", version: 2 },
@@ -2185,6 +2285,7 @@ createServer(async (req, res) => {
     signedIn = false;
     return send(res, 200, {});
   }
+  if (url.pathname === "/__fake/file-reads") return send(res, 200, { fileReads });
   if (url.pathname === "/__fake/delay") {
     delay = Number(url.searchParams.get("ms") ?? 0);
     return send(res, 200, {});
@@ -2342,6 +2443,19 @@ createServer(async (req, res) => {
     const action = parts[4];
     if (action === undefined) return send(res, 200, job);
     if (action === "diff") return send(res, 200, { headSha: job.headSha, diff });
+    if (action === "file") {
+      const path = url.searchParams.get("path");
+      if (path === null) return send(res, 400, { error: "name the file: ?path=…" });
+      fileReads++;
+      if (path === "web/big.json")
+        return send(res, 413, {
+          error: `${path} is larger than 1048576 bytes, the most the platform shows`,
+        });
+      const text = headFiles.get(path);
+      if (text === undefined)
+        return send(res, 404, { error: `the diff of job ${job.id} does not name ${path}` });
+      return send(res, 200, { headSha: job.headSha, path, text });
+    }
     if (action === "revisions") return send(res, 200, page(revisions.get(job.id) ?? [], url));
     if (body.version !== job.version)
       return send(res, 409, { error: `job ${job.id} is at version ${job.version}` });

@@ -16,6 +16,9 @@
  * opens one, neither inside a string on its line, is read as if one were opened just before it (the
  * worker sees to it, under the budget: this thread does no work per line but splitting). A
  * string or a Markdown fence open across the start of a hunk is not caught.
+ *
+ * Once more of a file is shown than its hunks (`expand.ts`), the whole file is there, before and
+ * after the change, and is tokenized whole (`highlightWhole`): then nothing is guessed.
  */
 
 import type { DiffFile, Hunk } from "./diff";
@@ -151,9 +154,11 @@ export class WorkerPool {
   ) {}
 
   /** The tokens of `texts`; when `signal` aborts, the job is dropped, or its worker ended. */
-  run(lang: Lang, texts: string[], signal?: AbortSignal): Promise<Outcome> {
+  run(lang: Lang, texts: string[], signal?: AbortSignal, whole = false): Promise<Outcome> {
     const job = this.queue.then(() =>
-      signal?.aborted === true ? { kind: "cancelled" as const } : this.runOne(lang, texts, signal),
+      signal?.aborted === true
+        ? { kind: "cancelled" as const }
+        : this.runOne(lang, texts, signal, whole),
     );
     this.queue = job.catch(() => {});
     return job;
@@ -179,7 +184,12 @@ export class WorkerPool {
     return { kind: "failed" };
   }
 
-  private runOne(lang: Lang, texts: string[], signal?: AbortSignal): Promise<Outcome> {
+  private runOne(
+    lang: Lang,
+    texts: string[],
+    signal: AbortSignal | undefined,
+    whole: boolean,
+  ): Promise<Outcome> {
     const blocked = (b: Backoff | null | undefined) => b != null && this.now() < b.until;
     if (blocked(this.down) || blocked(this.failures.get(lang)))
       return Promise.resolve({ kind: "failed" });
@@ -229,7 +239,7 @@ export class WorkerPool {
           settle({ kind: "tokens", tokens: r.tokens });
         } else settle(r.core === true ? this.workerFailed() : this.failed(lang));
       };
-      w.postMessage({ id, lang, texts });
+      w.postMessage(whole ? { id, lang, texts, whole } : { id, lang, texts });
     });
   }
 }
@@ -344,5 +354,48 @@ async function read(
     return lines;
   });
   cache.set(f, out);
+  return out;
+}
+
+/** The tokens of each line of a whole file, after the change and before it. */
+export interface WholeTokens {
+  new: (Token[] | null)[];
+  old: (Token[] | null)[];
+}
+
+/** By the lines after the change, which are one object for as long as they are shown. */
+const wholes = new WeakMap<readonly string[], WholeTokens | "plain">();
+
+/** The whole file's tokens already read; null when they were not, or it was given up on. */
+export function cachedWhole(after: readonly string[]): WholeTokens | null {
+  const c = wholes.get(after);
+  return c === undefined || c === "plain" ? null : c;
+}
+
+/**
+ * The tokens of a whole file in `lang`, `after` the change and `before` it; null when it is past
+ * `MAX_FILE_LINES` or its budget, which is remembered, and when `signal` aborted or a load failed,
+ * which is not.
+ */
+export async function highlightWhole(
+  after: readonly string[],
+  before: readonly string[],
+  lang: Lang,
+  through: WorkerPool = defaultPool(),
+  signal?: AbortSignal,
+): Promise<WholeTokens | null> {
+  if (wholes.has(after)) return cachedWhole(after);
+  if (after.length > MAX_FILE_LINES || before.length > MAX_FILE_LINES) {
+    wholes.set(after, "plain");
+    return null;
+  }
+  const texts = [after, before].map((ls) => ls.map(withoutCr).join("\n"));
+  const outcome = await through.run(lang, texts, signal, true);
+  if (outcome.kind === "timeout") wholes.set(after, "plain");
+  if (outcome.kind !== "tokens") return null;
+  const side = (ls: readonly string[], k: number) =>
+    ls.map((l, i) => checked(outcome.tokens[k]?.[i], l));
+  const out = { new: side(after, 0), old: side(before, 1) };
+  wholes.set(after, out);
   return out;
 }
