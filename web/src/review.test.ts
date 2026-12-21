@@ -755,4 +755,32 @@ describe("comments on removed lines", () => {
     expect(r.review.comments[0]).toMatchObject({ start_line: 3, body: "reworded" });
     expect(r.review.comments[0]).not.toHaveProperty("side");
   });
+
+  it("take the side an edit gives them, either way", () => {
+    const [old, now] = toLocal(review(at("LEFT", 2), at(undefined, 2))).comments;
+    expect(mergeComment(old!, at(undefined, 2))).not.toHaveProperty("side");
+    expect(mergeComment(now!, at("LEFT", 2)).side).toBe("LEFT");
+  });
+
+  it("are not moved to one side by one writer and to other lines by another", () => {
+    const base = toLocal(review(at(undefined, 2, { id: "x" })));
+    const c = base.comments[0]!;
+    const mine = { ...base, comments: [{ ...c, side: "LEFT" as const }] };
+    const r = rebase(base, mine, review(at(undefined, 9, { id: "x" })));
+    // Line 9 of the old side is nobody's choice.
+    expect(r.conflicts).toHaveLength(1);
+    expect(r.review.comments[0]).toMatchObject({ start_line: 9 });
+    expect(r.review.comments[0]).not.toHaveProperty("side");
+  });
+
+  it("do not stand in for a deleted comment by the same lines of the other side", () => {
+    const base = toLocal(review(at(undefined, 2)));
+    const mine = { ...base, comments: [{ ...base.comments[0]!, body: "reworded" }] };
+    const standIn = (c: InlineComment) => {
+      const [conflict] = rebase(base, mine, review(c)).conflicts;
+      return conflict?.kind === "comment" ? conflict.theirs : undefined;
+    };
+    expect(standIn(at(undefined, 4, { body: "new" }))?.body).toBe("new");
+    expect(standIn(at("LEFT", 4, { body: "new" }))).toBeNull();
+  });
 });

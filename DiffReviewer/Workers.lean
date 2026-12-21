@@ -995,9 +995,9 @@ finding only what you have confirmed; what you could not confirm, ask as a quest
 - A comment's lines are line numbers of the file at the head commit (the right-hand side of the
   diff), and must lie in a hunk of the diff.
 - A point about code the change removes, and only that, may go on the removed lines instead: with
-  `\"side\": \"LEFT\"` the comment's lines are those of the file before the change (the left-hand side
-  of the diff), all in one hunk; `file` is still the file's new name, or for a deleted file the one
-  it had. Use it when what matters is what is gone, as for a lemma deleted without a deprecation,
+  `\"side\": \"LEFT\"` the comment's lines are those of the file before the change (the left-hand
+  side of the diff), all in one hunk; `file` is still the file's new name, or for a deleted file
+  the one it had. Use it when what matters is what is gone, as for a lemma deleted without a deprecation,
   and never for a point about what is there now: that goes on the new lines. A `LEFT` comment
   carries no `suggestion`, and a range is on one side.
 - Every finding is an inline comment, on the lines it is about. The summary (`body`) states no
@@ -1316,12 +1316,19 @@ def diffOf (s : Services) (job : Job) : IO (Except DiffError (String × String))
     re-review — one off the diff of the changes since its previous review, if it has one. A diff
     that cannot be had is not checked on submission, which posting checks again; posting
     (`strict`) refuses an incremental review whose diff since cannot be had, since nothing else
-    keeps its comments to the new lines. -/
+    keeps its comments to the new lines, and a review with comments on the old side when the whole
+    diff cannot be had: their numbers are of that alone, and one wrong one makes GitHub refuse the
+    review. -/
 def checkDiffs (s : Services) (job : Job) (r : Review) (strict := false) :
     IO (Except String Unit) := do
-  let full := (← diffOf s job).toOption.map (·.2)
-  if let some d := full then
-    if let .error e := Diff.check r d then return .error e
+  let whole ← diffOf s job
+  let full := whole.toOption.map (·.2)
+  match whole with
+  | .ok (_, d) => if let .error e := Diff.check r d then return .error e
+  | .error e =>
+    if strict && r.comments.any (·.side == .left) then
+      return .error s!"the pull request's diff could not be read to check the comments on removed \
+lines against it ({e.message}); try again, or delete those comments"
   if let some since := job.incrementalSince then
     match ← rangeDiffOf s job with
     | .ok d =>
@@ -1337,6 +1344,32 @@ the changes since it (`diff-reviewer agent diff … --since {since}`)"
         return .error s!"the diff since the review of {since} could not be read to check the \
 comments against it ({e.message})"
   return .ok ()
+
+/-- Why `r`'s comments on the old side would land on other lines than they were written on, if they
+    would: GitHub counts the old side's lines from the merge base with the base the pull request has
+    now, and a pull request retargeted to another branch keeps its head but not that. `p` is the
+    pull request as it is now. Its base moving on alone changes no line: the diff of the head from
+    there is the same, and it is by the diffs that this is told. Nothing is asked of GitHub without
+    such comments, or while the base is the one the job was made with. -/
+def checkBase (s : Services) (job : Job) (r : Review) (p : Except GitHub.Error GitHub.Pull) :
+    IO (Except String Unit) := do
+  if r.comments.all (·.side == .right) then return .ok ()
+  let unread (why : String) : Except String Unit :=
+    .error s!"whether the comments on removed lines are still on the lines they were written on \
+could not be told ({why}); try again, or delete those comments"
+  let p ← match p with
+    | .ok p => pure p
+    | .error e => return unread e.message
+  let some base := job.baseSha | return .ok ()
+  if p.baseSha == base then return .ok ()
+  let some head := job.headSha | return .ok ()
+  let of (b : String) := fetchDiff s job.owner job.name b head
+  match ← of base, ← of p.baseSha with
+  | .ok was, .ok now =>
+    return (Diff.checkBase r was now).mapError fun why =>
+      s!"the pull request's base has changed since the review was made, and {why}: delete the \
+comment, or make one on the new side, or review the pull request again"
+  | .error e, _ | _, .error e => return unread e.message
 
 /-! ## Posting -/
 
@@ -1631,8 +1664,14 @@ try again in a few minutes")
       | .error e =>
         return ← failed s!"an earlier attempt to post may have succeeded, and GitHub's reviews \
 could not be read to tell ({e.message})" true
-    let author ← if s.limits.githubLogin.isNone || direct then pure none else
-      match ← gh.getPull job.owner job.name job.prNumber with
+    let left := review.comments.any (·.side == .left)
+    let author ← if (s.limits.githubLogin.isNone || direct) && !left then pure none else
+      let pull ← gh.getPull job.owner job.name job.prNumber
+      if let .error e ← checkBase s job review pull then
+        let why := s!"job {id}'s review is not posted: {e}"
+        -- Nobody reads the answer to a direct post: the job says why.
+        return ← if direct then failed why false else return .error (.conflict why)
+      match pull with
       | .ok p =>
         refreshLabels s job p
         pure (some p.author)

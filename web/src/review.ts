@@ -580,12 +580,17 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+const hunksByLine = new WeakMap<DiffFile, ReadonlyMap<number, number>>();
+
 /**
  * For each line a file's diff shows, by its `lineKey` on each side that has it, the index of the
  * hunk that shows it.
  */
-export function lineHunks(f: DiffFile): Map<number, number> {
+export function lineHunks(f: DiffFile): ReadonlyMap<number, number> {
+  const known = hunksByLine.get(f);
+  if (known !== undefined) return known;
   const m = new Map<number, number>();
+  hunksByLine.set(f, m);
   f.hunks.forEach((h, hi) => {
     for (const l of h.lines) {
       if (l.newLine !== null) m.set(l.newLine, hi);
@@ -642,12 +647,16 @@ export function placeComments(files: DiffFile[], comments: LocalComment[]): Plac
   return p;
 }
 
-/** How many comments a file carries, for its header. */
+/**
+ * How many comments a file carries, for its header. Those on lines it shows: a file whose type
+ * changed is two entries of one path, the old deleted and the new added.
+ */
 export function commentsIn(p: Placement, f: DiffFile): number {
   const byLine = p.anchored.get(displayPath(f));
   if (byLine === undefined) return 0;
   let n = 0;
-  for (const cs of byLine.values()) n += cs.length;
+  const lines = lineHunks(f);
+  for (const [at, cs] of byLine) if (lines.has(at)) n += cs.length;
   return n;
 }
 

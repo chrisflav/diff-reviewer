@@ -698,7 +698,9 @@ merge it.
   found), and both by the agent's category and severity, and how often the decisions agree.
   Matching is by place only: read the numbers as where the agent looks, not whether it is right.
 - `missedHuman`: comments trusted reviewers made that the agent did not, in recent runs.
-- `unmatchedAgent`: comments the agent made that no trusted reviewer did.
+- `unmatchedAgent`: comments the agent made that no trusted reviewer did. In these, in
+  `missedHuman` and in `personEdits`, a comment with `side` `LEFT` is on lines of the file before
+  the change, for a point about what was removed; every other is on lines of the file after it.
 - `personEdits`: what a person changed in the agent's drafts before posting them — each comment
   before and after, or removed, or added; or `restored`, a comment the agents wrote that was left
   out of the draft, for the `reason` given — by the editor of their reviews, or past the number of

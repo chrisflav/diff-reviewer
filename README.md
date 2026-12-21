@@ -1218,12 +1218,12 @@ reviewed, without being shown that review, and the two are compared.
    says what it is scored for:
    - `full` — everything;
    - `partial` — comments were dropped (not anchored to the commit, or on the old side by
-     an import before API 1.23.0; see below), so its comments are not the whole review: its decision only;
+     an import before API 1.25.0; see below), so its comments are not the whole review: its decision only;
    - `decision` — an approval or a request for changes that says nothing else: its decision only.
 
    What is not kept is counted, on the sample (`dropped`) and on the import (`stats`). Every
    review is counted once, by the import that first looks at it:
-   - `droppedLeft` — comments on the old side of the diff, by an import before API 1.23.0. Since
+   - `droppedLeft` — comments on the old side of the diff, by an import before API 1.25.0. Since
      then they are kept, with their `side`. Samples imported before keep what they have: a review is
      looked at once;
    - `droppedOutdated` — comments not anchored to a line of the review's own commit: written
@@ -1994,7 +1994,7 @@ leave it notes on where to look.
 
 ## Comments on removed lines
 
-A comment has a `side` (API 1.23.0), as on GitHub. `"LEFT"` puts it on lines of the file before the
+A comment has a `side` (API 1.25.0), as on GitHub. `"LEFT"` puts it on lines of the file before the
 change, by their numbers there: for a point about what was removed, such as a lemma deleted without
 a deprecation. Without the field, or with `"RIGHT"`, the lines are the head's, as every comment's
 were before; reviews stored without it are read and written back unchanged.
@@ -2011,6 +2011,10 @@ were before; reviews stored without it are read and written back unchanged.
   deleted. In an [incremental re-review](#incremental-re-review), whose diff since has the last
   reviewed head on its old side, the lines are still numbered as in the whole diff, and are matched
   to the changes since by their text.
+- **When it is posted**, GitHub numbers the old side from the base the pull request has then. If
+  that is no longer the job's, the platform reads the diff from it, and refuses to post a review
+  whose `LEFT` comments would be on other lines, as after a retargeting to another branch; a base
+  branch that only moved on changes nothing. It refuses too when either diff cannot be read.
 - **No suggestion**: GitHub applies one to the new side alone, so a `LEFT` comment with one is
   refused.
 - **Agents** are told of `LEFT`, and to use it only for a point about what was removed. Every
@@ -2020,9 +2024,10 @@ were before; reviews stored without it are read and written back unchanged.
 - **Compared by side.** A comment at line 10 of one side is not at the place of one at line 10 of the
   other: a fan-out's merge keeps both, calibration does not pair them, and a rubric proposal reads a
   moved side as an edit.
-- **Rolling back** to a platform from before API 1.23.0 keeps the field but not its meaning: a
+- **Rolling back** to a platform from before API 1.25.0 keeps the field but not its meaning: a
   `LEFT` comment not yet posted would be checked and posted on the new side. Post or delete such
-  comments first.
+  comments first. Calibration samples and drafts with `LEFT` comments are scored as if those were on
+  the new side: the scores an older platform makes of them are wrong, and are not to be compared.
 - **kleis** needs no change: the `diff-reviewer-poster` grant allows `review_pr` on a reviewed
   repository without reading the review's body.
 - **Not yet:** the [inbox](#the-inbox) shows a thread's line without its side, which its GraphQL

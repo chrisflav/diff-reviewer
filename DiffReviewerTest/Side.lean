@@ -126,6 +126,9 @@ def theChangesAreCheckedByText : Test := do
   return check (accepts (ok (on .left "A.lean" 11 11))) "a line the changes remove"
     ++ check (!accepts (ok (on .left "A.lean" 12 12))) "one removed before"
     ++ check (!accepts (ok (on .left "A.lean" 11 12))) "a range partly removed before"
+    ++ check (!accepts (ok (on .left "A.lean" 10 10))) "a line they only show"
+    ++ check (!accepts (Diff.checkSince (reviewOf [on .left "A.lean" 11 11]) diff
+        (since.replace "-lemma gone" " lemma gone"))) "nor one of the same text still there"
     ++ check (!accepts (ok (on .left "Gone.lean" 1 1))) "a file they leave alone"
     ++ check (!accepts (ok (on .left "A.lean" 111 111))) "the numbers are the whole diff's"
     ++ check (accepts (ok (on .right "A.lean" 110 111))) "the new side is as before"
@@ -222,10 +225,119 @@ def aReviewOfRemovedLinesIsPosted : Test := withTempDb do
     ++ checkEq sent [[.left]] "with its side"
     ++ checkEq (held.map (·.comments.map (·.side))) (some [.left]) "and kept so in the history"
 
+/-- A type change is a deletion and an addition of one path: each side's lines are found. -/
+def aTypeChangeIsTwoEntries : Test := do
+  let d := "diff --git a/run b/run
+deleted file mode 100644
+--- a/run
++++ /dev/null
+@@ -1,2 +0,0 @@
+-one
+-two
+diff --git a/run b/run
+new file mode 120000
+--- /dev/null
++++ b/run
+@@ -0,0 +1 @@
++target
+"
+  let ok (c : InlineComment) := accepts (Diff.check (reviewOf [c]) d)
+  return check (ok (on .left "run" 2 2)) "the deleted entry's line"
+    ++ check (ok (on .right "run" 1 1)) "the added entry's"
+    ++ check (!ok (on .right "run" 2 2)) "not the other's"
+    ++ checkEq (Diff.linesAt d "run" false 1 1).toOption (some ["target"]) "nor for a note"
+
+/-- Without the whole diff, the old side's numbers cannot be checked: a review with a comment there
+    is not posted, though the diff of the changes since can be had. -/
+def leftNeedsTheWholeDiff : Test := withTempDb do
+  let svc ← services none none (← IO.mkRef #[])
+  let job : Job := { id := "j", owner := "acme", name := "widgets", prNumber := 7
+                   , createdAt := "", updatedAt := "", headSha := some headA, baseSha := some base
+                   , incrementalSince := some headB }
+  Platform.cacheDiff "acme" "widgets" headB headA diff
+  let left := reviewOf [on .left "A.lean" 11 11]
+  let right := reviewOf [on .right "A.lean" 11 11]
+  let strict ← Workers.checkDiffs svc job left (strict := true)
+  let submitted ← Workers.checkDiffs svc job left
+  let new ← Workers.checkDiffs svc job right (strict := true)
+  let full ← Workers.checkDiffs svc { job with incrementalSince := none } left (strict := true)
+  Platform.cacheDiff "acme" "widgets" base headA diff
+  let both ← Workers.checkDiffs svc job left (strict := true)
+  return check (has (refusal strict) "removed lines") "not posted, and why"
+    ++ check (accepts submitted) "taken from the agent: posting checks again"
+    ++ check (accepts new) "a comment on the new side needs only the changes"
+    ++ check (!accepts full) "a full review's neither"
+    ++ check (accepts both) "with both diffs, posted"
+
+/-- Comments on removed lines are posted only when the pull request's base now has them where they
+    were: retargeted, a pull request may not; its base branch moving on is no matter. -/
+def aRetargetedPullIsNotCommentedWrongly : Test := withTempDb do
+  let other := "eeeeeeee55555555eeeeeeee55555555eeeeeeee"
+  let gh ← FakeGitHub.new #[pull7]
+  -- What GitHub gives from each base; `none`, an error.
+  let from_ ← IO.mkRef (fun (_ : String) => some diff)
+  let asked ← IO.mkRef (#[] : Array String)
+  let client : GitHub.Client := { gh.client with
+    diff := fun _ _ b _ => do
+      asked.modify (·.push b)
+      return match (← from_.get) b with
+        | some d => .ok d
+        | none => .error (.indefinite "GitHub answered 502") }
+  let svc ← Workers.Services.new (some client) none (fun _ => pure ())
+  let st ← State.new cfg svc
+  let shifted := diff.replace "@@ -10,4 +10,3 @@" "@@ -14,4 +10,3 @@"
+  -- One post of a review with comment `c`, the pull request now on `base'`, its diff `d`.
+  let post (c : InlineComment) (base' : String) (d : Option String) (direct := false) :
+      IO (Except Workers.PostError Job × Nat × Array String × Option Job) := do
+    asked.set #[]
+    Platform.cacheDiff "acme" "widgets" other headA "stale"
+    let _ ← Platform.pruneDiffs "9999-01-01T00:00:00Z"
+    from_.set fun b => if b == base then some diff else d
+    gh.pulls.set #[{ pull7 with baseSha := base' }]
+    let before := (← gh.posted.get).size
+    let id := (field (← newJob st) "id").getD ""
+    let _ ← Platform.updateJob id fun j =>
+      return { j.setReview (reviewOf [c]) with
+        statusRaw := JobStatus.approved.toString, headSha := some headA, baseSha := some base }
+    let r ← Workers.postJob svc id (direct := direct)
+    let after ← Platform.findJob id
+    let _ ← Platform.updateJob id fun j =>
+      return { j with statusRaw := JobStatus.stale.toString }
+    return (r, (← gh.posted.get).size - before, ← asked.get, after)
+  let left := on .left "A.lean" 11 11
+  let why (r : Except Workers.PostError Job) : String := match r with
+    | .error (.conflict w) => w
+    | .error (.github w _) => s!"github: {w}"
+    | _ => ""
+  let (_, same, sameAsked, _) ← post left base none
+  let (_, moved, movedAsked, _) ← post left other (some diff)
+  let (re, retargeted, _, _) ← post left other (some shifted)
+  let (gone, goneN, _, _) ← post left other (some "")
+  let (unread, unreadN, _, _) ← post left other none
+  let (_, right, rightAsked, _) ← post (on .right "A.lean" 11 11) other (some shifted)
+  let (di, direct, _, directJob) ← post left other (some shifted) (direct := true)
+  return checkEq same 1 "on the job's base: posted"
+    ++ checkEq sameAsked #[base] "with no more asked of GitHub"
+    ++ checkEq moved 1 "the base branch moved on: posted"
+    ++ checkEq movedAsked #[base, other] "once the diff from there was read"
+    ++ checkEq retargeted 0 "the line is another there: not posted"
+    ++ check (has (why re) "base has changed" && has (why re) "A.lean:11-11" &&
+        has (why re) "delete the comment") "saying which, and what to do"
+    ++ check (goneN == 0 && has (why gone) "base has changed") "no longer in the diff: not either"
+    ++ check (unreadN == 0 && has (why unread) "502" && has (why unread) "try again")
+      "nor when it cannot be told"
+    ++ checkEq right 1 "comments on the new side are posted as before"
+    ++ checkEq rightAsked #[base] "asking nothing more"
+    ++ check (direct == 0 && has (why di) "base has changed") "a direct post neither"
+    ++ check ((directJob.bind (·.error)).any (has · "base has changed")) "and its job says why"
+
 def all : List (String × Test) :=
   [("sidesAreReadAndWritten", sidesAreReadAndWritten),
    ("linesAreCheckedOnTheirSide", linesAreCheckedOnTheirSide),
    ("theChangesAreCheckedByText", theChangesAreCheckedByText),
+   ("aTypeChangeIsTwoEntries", aTypeChangeIsTwoEntries),
+   ("leftNeedsTheWholeDiff", leftNeedsTheWholeDiff),
+   ("aRetargetedPullIsNotCommentedWrongly", aRetargetedPullIsNotCommentedWrongly),
    ("sidesArePosted", sidesArePosted),
    ("sidesAreTwoPlaces", sidesAreTwoPlaces),
    ("importsKeepBothSides", importsKeepBothSides),

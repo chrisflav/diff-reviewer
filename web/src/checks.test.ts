@@ -122,6 +122,7 @@ describe("suggestion checks", () => {
     const same = { ...stored.comments[0]!, body: "Reworded." };
     expect(verdictFor(c, stored, same)?.status).toBe("compiled");
     expect(verdictFor(c, stored, { ...same, suggestion: "y" })?.status).toBe("edited");
+    expect(verdictFor(c, stored, { ...same, side: "LEFT" })?.status).toBe("edited");
     expect(verdictFor(c, stored, { ...same, suggestion: `${same.suggestion}\n` })?.status).toBe(
       "compiled",
     );

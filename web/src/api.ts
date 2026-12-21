@@ -132,7 +132,7 @@ export interface InlineComment {
   start_line: number;
   end_line: number;
   /**
-   * Which version of the file the lines are of (API 1.23.0): `LEFT` the one before the change, for
+   * Which version of the file the lines are of (API 1.25.0): `LEFT` the one before the change, for
    * a comment on removed lines; absent, or `RIGHT`, the head's.
    */
   side?: Side;
@@ -1199,7 +1199,7 @@ export interface HumanComment {
   path: string;
   start_line: number;
   line: number;
-  /** As of an `InlineComment` (API 1.23.0). */
+  /** As of an `InlineComment` (API 1.25.0). */
   side?: Side;
   body: string;
 }
@@ -1307,7 +1307,7 @@ export interface AgentComment {
   file: string;
   start_line: number;
   end_line: number;
-  /** As of an `InlineComment` (API 1.23.0). */
+  /** As of an `InlineComment` (API 1.25.0). */
   side?: Side;
   body: string;
   category: string | null;

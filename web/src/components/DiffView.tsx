@@ -21,7 +21,7 @@ import {
 } from "../diff";
 import { contextLine, headerOf, partsOf, type Run } from "../expand";
 import { cachedHighlight, highlightFile, languageOf, type Token } from "../highlight";
-import { commentsIn, KEY, type LocalComment, type Placement } from "../review";
+import { commentsIn, KEY, lineHunks, type LocalComment, type Placement } from "../review";
 import type { Selection } from "../selection";
 import { CommentCard, CommentForm, type CommentActions } from "./Comments";
 import {
@@ -83,6 +83,13 @@ export function foldedPerFile(
   return out;
 }
 
+/** A comment to show: its file, the line it ends on (its `lineKey`), and its key. */
+export interface Reveal {
+  file: string;
+  line?: number;
+  key?: number;
+}
+
 export function DiffView({
   files,
   placement,
@@ -112,7 +119,7 @@ export function DiffView({
    * A file to unfold, to show a comment on it, and the comment's key, to unfold it too; a new
    * object each time it is asked for.
    */
-  reveal?: { file: string; key?: number } | null;
+  reveal?: Reveal | null;
   /** What to draw under a line besides its comments (notes to the agent), by file and `lineKey`. */
   notes?: ReadonlyMap<string, ReadonlyMap<number, ReactNode>>;
   /** Drawn under the comment form of a selection: another use of the lines picked. */
@@ -173,7 +180,10 @@ export function DiffView({
 
   useEffect(() => {
     if (reveal === null) return;
-    const f = files.find((x) => displayPath(x) === reveal.file);
+    // Two entries have the path of a file whose type changed: the one that shows the line.
+    const named = files.filter((x) => displayPath(x) === reveal.file);
+    const { line } = reveal;
+    const f = named.find((x) => line !== undefined && lineHunks(x).has(line)) ?? named[0];
     if (f !== undefined) setOpen((m) => new Map(m).set(fileId(f), true));
     if (reveal.key !== undefined) fold(reveal.key, false);
   }, [reveal, files, fold]);
@@ -224,7 +234,12 @@ export function DiffView({
       )}
       {files.map((f) => {
         const path = displayPath(f);
-        const sel = selection !== null && selection.file === path ? selection : null;
+        const sel =
+          selection !== null &&
+          selection.file === path &&
+          lineHunks(f).has(lineKey(selection.side, selection.end))
+            ? selection
+            : null;
         return (
           <FileView
             key={fileId(f)}

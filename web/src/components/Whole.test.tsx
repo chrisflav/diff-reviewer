@@ -15,7 +15,7 @@ vi.mock("../highlight", async (original) => ({
     f.hunks.map((h) => h.lines.map((l) => token(l.text, "#guess"))),
   cachedWhole: () => ({
     new: [null, null, null, null, token("x5", "#whole"), null, null, null, null],
-    old: [null, null, null, null, null, null, null, null],
+    old: [null, null, null, null, token("y5", "#old"), null, null, null],
   }),
 }));
 
@@ -58,6 +58,7 @@ it("takes a line the whole file has nothing to colour of as plain, not as the hu
   expect(colours()).toEqual(Array(7).fill("#guess"));
   await act(async () => host.querySelector<HTMLButtonElement>("button.step")?.click());
   expect(host.querySelectorAll("tr.expanded")).toHaveLength(2);
-  expect(colours()).toEqual(["#whole"]);
+  // The removed line by its old number, the new ones by theirs.
+  expect(colours()).toEqual(["#old", "#whole"]);
   act(() => root.unmount());
 });
