@@ -5,6 +5,7 @@ import {
   cachedHighlight,
   checked,
   highlightFile,
+  highlightWhole,
   hunkSides,
   languageOf,
   MAX_FILE_LINES,
@@ -528,4 +529,38 @@ describe("WorkerPool", () => {
     },
     20000,
   );
+});
+
+describe("highlightWhole", () => {
+  const colours = (t: Token[] | null | undefined) => (t ?? []).map((k) => k.light);
+
+  it("reads a line in the context of the whole file, on both sides", async () => {
+    const before = ["/- opened", ...Array.from({ length: 50 }, () => "theorem no : def"), "-/"];
+    const after = [...before, "theorem yes : True := trivial"];
+    const t = await highlightWhole(after, before, "lean", pool);
+    const comment = colours(t?.new[0]);
+    expect(colours(t?.new[30])).toEqual(comment);
+    expect(colours(t?.old[30])).toEqual(comment);
+    expect(colours(t?.new[52])).not.toEqual(comment);
+    expect(t?.old).toHaveLength(52);
+  });
+
+  it("guesses no comment open before the first line, as a hunk's reading does", async () => {
+    const after = ["// see src/**/", "const a = 1;"];
+    const t = await highlightWhole(["const g = 1; // x */", ...after], [], "typescript", pool);
+    expect(t?.new[0]?.length).toBeGreaterThan(1);
+  });
+
+  it("asks once for a file, and never for one that is too long", async () => {
+    const asked: Request[] = [];
+    const counted = new WorkerPool(() => inProcess(asked));
+    const after = ["def a := 1"];
+    await highlightWhole(after, [], "lean", counted);
+    await highlightWhole(after, [], "lean", counted);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.whole).toBe(true);
+    const long = Array.from({ length: MAX_FILE_LINES + 1 }, () => "x");
+    expect(await highlightWhole(long, [], "lean", counted)).toBeNull();
+    expect(asked).toHaveLength(1);
+  });
 });

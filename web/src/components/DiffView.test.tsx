@@ -3,15 +3,15 @@ import { describe, expect, it } from "vitest";
 import { parseDiff } from "../diff";
 import type { InlineComment, SuggestionWarning } from "../api";
 import { KEY, placeComments, toLocal } from "../review";
+import type { Selection } from "../selection";
 import { SuggestionWarningsContext, type CommentActions } from "./Comments";
 import {
   DiffView,
   FOLD_LINES,
   foldedPerFile,
-  Highlighted,
   keptFolds,
-  type Selection,
 } from "./DiffView";
+import { Highlighted } from "./Highlighted";
 
 const actions: CommentActions = {
   add: () => {},

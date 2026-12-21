@@ -13,6 +13,15 @@ export function pullUrl(owner: string, name: string, prNumber: number): string |
   return `https://github.com/${owner}/${name}/pull/${prNumber}`;
 }
 
+/** File `path` of `owner/name` at commit `sha` on GitHub, or null when a part is not one. */
+export function blobUrl(owner: string, name: string, sha: string, path: string): string | null {
+  const pull = pullUrl(owner, name, 1);
+  if (pull === null || !/^[0-9a-f]{7,64}$/i.test(sha)) return null;
+  const parts = path.split("/");
+  if (parts.some((p) => p === "" || p === "." || p === "..")) return null;
+  return `https://github.com/${owner}/${name}/blob/${sha}/${parts.map(encodeURIComponent).join("/")}`;
+}
+
 /** `color` if it is six hexadecimal digits, in lower case; the server checks, and so does this. */
 export function labelColor(color: string | null | undefined): string | null {
   return typeof color === "string" && /^[0-9a-fA-F]{6}$/.test(color) ? color.toLowerCase() : null;

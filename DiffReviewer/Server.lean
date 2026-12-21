@@ -963,6 +963,58 @@ private def diffReply (st : State) (job : Job) (text : Bool) : IO Reply := do
   | .error (.tooLarge why) => return .error why .payloadTooLarge
   | .error (.github why) => return .error s!"the diff could not be read: {why}" .badGateway
 
+/-- The largest file `fileReply` answers: 1 MiB. -/
+def maxFileBytes : Nat := 1024 * 1024
+
+/-- `GET /api/v1/jobs/{id}/file?path=…`: file `path` of the job's repository at the job's head
+    commit, for the front-end to show more of it around the diff's hunks. Only a file the job's diff
+    shows on its new side: another path is refused before GitHub is asked, and so are one the diff
+    deletes or renames away and a binary one. Read with `GitHub.Client.fileAt`, then kept as the
+    diffs are (`Platform.cacheFile`). -/
+private def fileReply (st : State) (job : Job) (query : String) : IO Reply := do
+  let some params := Oidc.queryParams query
+    | return .error "the query does not decode" .badRequest
+  let path ← match Oidc.param params "path" with
+    | .ok (some p) => pure p
+    | .ok none => return .error "name the file: ?path=…" .badRequest
+    | .error e => return .error e .badRequest
+  let (head, diff) ← match ← Workers.diffOf st.services job with
+    | .ok d => pure d
+    | .error .noHead => return .error Workers.DiffError.noHead.message .conflict
+    | .error .unavailable =>
+      return .error Workers.DiffError.unavailable.message .serviceUnavailable
+    | .error (.tooLarge why) => return .error why .payloadTooLarge
+    | .error (.github why) => return .error s!"the diff could not be read: {why}" .badGateway
+  let patches := Interdiff.parse diff
+  let some patch := patches.find? (·.newPath == some path)
+    | return .error (if patches.any (·.oldPath == some path) then
+        s!"the pull request deletes {path}, or renames it: it is not there at {head}"
+        else s!"the diff of job {job.id} does not name {path}") .notFound
+  let binary := s!"{path} is not a text file"
+  if patch.binary then return .error binary .unsupportedMediaType
+  let answer (text : String) : Reply :=
+    .json (.mkObj [("headSha", head), ("path", path), ("text", text)])
+  if let some text ← Platform.cachedFile job.owner job.name head path then return answer text
+  let some gh := st.services.github
+    | return .error Workers.DiffError.unavailable.message .serviceUnavailable
+  let tooLarge := s!"{path} is larger than {maxFileBytes} bytes, the most the platform shows"
+  -- A file that is not UTF-8 cannot be had as a string: reading it throws.
+  let read ← try gh.fileAt job.owner job.name path head
+    catch e =>
+      return .error s!"{path} could not be read as UTF-8 text: {e}" .unsupportedMediaType
+  match read with
+  | .ok none =>
+    return .error s!"GitHub has no {path} at {head}: the commit may be gone from it" .notFound
+  | .ok (some text) =>
+    if text.utf8ByteSize > maxFileBytes then return .error tooLarge .payloadTooLarge
+    if text.contains '\x00' then return .error binary .unsupportedMediaType
+    Platform.cacheFile job.owner job.name head path text
+    return answer text
+  | .error (.tooLarge _) => return .error tooLarge .payloadTooLarge
+  | .error (.rateLimited why) =>
+    return .error s!"GitHub's rate limit is reached, try again later: {why}" .serviceUnavailable
+  | .error e => return .error s!"{path} could not be read: {e.message}" .badGateway
+
 /-- The diff of the changes an incremental re-review reviews, as text: `since` must be the head its
     previous review was of (`400` otherwise, saying which), so that an agent reads the range its
     job is bound to and no other. -/
@@ -1657,6 +1709,7 @@ def apiRoutes : Array (String × Array String) :=
     ("jobs/{id}/post",           #["post"]),
     ("jobs/{id}/reconcile",      #["post"]),
     ("jobs/{id}/diff",           #["get"]),
+    ("jobs/{id}/file",           #["get"]),
     ("jobs/{id}/revisions",      #["get"]),
     ("jobs/{id}/runs",           #["post"]),
     ("jobs/{id}/actions",        #["post"]),
@@ -1753,6 +1806,10 @@ all, not '{k}'" .badRequest
   | ["jobs", id, "diff"], .get =>
     match ← Platform.findJob id with
     | some j => diffReply st j (text := false)
+    | none   => return .error "not found" .notFound
+  | ["jobs", id, "file"], .get =>
+    match ← Platform.findJob id with
+    | some j => fileReply st j r.query
     | none   => return .error "not found" .notFound
   | ["jobs", id, "revisions"], .get =>
     if (← Platform.findJob id).isNone then return .error "not found" .notFound
@@ -1883,7 +1940,8 @@ import is cancelled"), ("import", i.toJson)]) .conflict
   | ["repos"], _ | ["repos", _, _], _ | ["jobs"], _ | ["jobs", _], _
   | ["jobs", _, "review"], _ | ["jobs", _, "status"], _ | ["jobs", _, "post"], _
   | ["jobs", _, "reconcile"], _ | ["jobs", _, "revisions"], _
-  | ["jobs", _, "diff"], _ | ["jobs", _, "runs"], _ | ["jobs", _, "notes"], _
+  | ["jobs", _, "diff"], _ | ["jobs", _, "file"], _
+  | ["jobs", _, "runs"], _ | ["jobs", _, "notes"], _
   | ["jobs", _, "actions"], _
   | ["jobs", _, "notes", _], _ =>
     return .error "method not allowed" .methodNotAllowed

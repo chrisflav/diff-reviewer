@@ -1538,6 +1538,13 @@ export interface JobDiff {
   diff: string;
 }
 
+/** A file of a job's diff, whole, at the job's head (API 1.22.0). */
+export interface JobFile {
+  headSha: string;
+  path: string;
+  text: string;
+}
+
 /** Thrown when the server could not be reached at all. */
 /** What the eval set's pre-filter made of a sample (API 1.10.0). */
 export interface EvalAssessment {
@@ -2056,6 +2063,9 @@ export const api = {
     request<Job>("POST", `/api/v1/jobs/${seg(id)}/reconcile`, { version }),
   /** The pull request's diff at the job's head. */
   diff: (id: string) => request<JobDiff>("GET", `/api/v1/jobs/${seg(id)}/diff`),
+  /** A file of the job's diff, whole, at the job's head (API 1.22.0). */
+  file: (id: string, path: string) =>
+    request<JobFile>("GET", `/api/v1/jobs/${seg(id)}/file?path=${encodeURIComponent(path)}`),
   /** Post an approved review to GitHub, under the operator's account; the job becomes `posted`. */
   post: (id: string, version: number) =>
     request<Job>("POST", `/api/v1/jobs/${seg(id)}/post`, { version }),

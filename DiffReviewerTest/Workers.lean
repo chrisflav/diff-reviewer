@@ -245,6 +245,121 @@ def labelsFollowThePullRequest : Test := withTempDb do
     ++ checkEq ((Json.parse (filled.labelsRaw.getD "")).toOption.map names)
         (some ["WIP", "ready-to-merge"]) "the labels filled in"
 
+/-- A diff of a file renamed and changed, one deleted, a binary one and one git quotes. -/
+def filesDiff : String :=
+  "diff --git a/Old.lean b/New.lean
+similarity index 90%
+rename from Old.lean
+rename to New.lean
+--- a/Old.lean
++++ b/New.lean
+@@ -5,2 +5,2 @@
+ ctx
+-a
++b
+diff --git a/Gone.lean b/Gone.lean
+deleted file mode 100644
+--- a/Gone.lean
++++ /dev/null
+@@ -1 +0,0 @@
+-x
+diff --git a/x.png b/x.png
+Binary files a/x.png and b/x.png differ
+diff --git \"a/caf\\303\\251.lean\" \"b/caf\\303\\251.lean\"
+--- \"a/caf\\303\\251.lean\"
++++ \"b/caf\\303\\251.lean\"
+@@ -1 +1 @@
+-x
++y
+"
+
+/-- A file of a job's diff, whole, at the job's head: only a path the diff has on its new side,
+    asked of GitHub once, bounded, and each way it cannot be had said with a status of its own. -/
+def aFileOfTheDiffIsRead : Test := withTempDb do
+  let gh ← FakeGitHub.new #[pull7]
+  gh.diffText.set filesDiff
+  let reads ← IO.mkRef (#[] : Array (String × String × String))
+  let answer ← IO.mkRef (Except.ok (some "line 1\n") : Except GitHub.Error (Option String))
+  let throws ← IO.mkRef false
+  let client : GitHub.Client := { gh.client with
+    fileAt := fun o n path ref => do
+      reads.modify (·.push (s!"{o}/{n}", path, ref))
+      if ← throws.get then throw (IO.userError "non UTF-8 data")
+      answer.get }
+  let st ← State.new cfg (← Workers.Services.new (some client) none (fun _ => pure ()))
+  let job ← newJob st
+  let id := (field job "id").getD ""
+  let _ ← Platform.updateJob id fun j =>
+    return { j with headSha := some headA, baseSha := some base }
+  let get (q : String) : IO Reply :=
+    route st { req .get s!"/api/v1/jobs/{id}/file" with query := q }
+  let file ← get "path=New.lean"
+  let again ← get "path=New.lean"
+  let quoted ← get "path=caf%C3%A9.lean"
+  let asked ← reads.get
+  -- Refused before GitHub is asked.
+  let refused ← ["lakefile.lean", "..%2FNew.lean", ".%2FNew.lean", "%2FNew.lean", "Old.lean",
+    "Gone.lean"].mapM fun p => get s!"path={p}"
+  let binary ← get "path=x.png"
+  let malformed ← ["", "path=%zz", "path=New.lean&path=Old.lean"].mapM get
+  let noJob ← route st { req .get "/api/v1/jobs/nope/file" with query := "path=New.lean" }
+  let post ← route st (req .post s!"/api/v1/jobs/{id}/file" "{}")
+  let noCredential ← route st { req .get s!"/api/v1/jobs/{id}/file" (token := "wrong") with
+    query := "path=New.lean" }
+  let askedAfter ← reads.get
+  -- What GitHub may answer, for a file not kept.
+  let fresh (a : Except GitHub.Error (Option String)) : IO Reply := do
+    Platform.cacheFile "acme" "widgets" headB "none" "" (keep := 0)
+    answer.set a
+    get "path=New.lean"
+  let gone ← fresh (.ok none)
+  let limited ← fresh (.error (.rateLimited "GitHub answered 429"))
+  let down ← fresh (.error (.indefinite "GitHub answered 502"))
+  let large ← fresh (.ok (some ("".pushn 'x' (maxFileBytes + 1))))
+  let larger ← fresh (.error (.tooLarge 5))
+  let nul ← fresh (.ok (some "a\x00b"))
+  throws.set true
+  let latin ← fresh (.ok none)
+  throws.set false
+  -- Kept as the diffs are: while a live job is at the head, and only the newest.
+  let _ ← fresh (.ok (some "kept\n"))
+  Platform.cacheFile "acme" "widgets" headB "Other.lean" "x"
+  let _ ← Platform.pruneDiffs "2000-01-01T00:00:00Z"
+  let live ← Platform.cachedFile "acme" "widgets" headA "New.lean"
+  let orphan ← Platform.cachedFile "acme" "widgets" headB "Other.lean"
+  for i in [0:4] do
+    Platform.cacheFile "acme" "widgets" headA s!"{i}.lean" "x" (keep := 2)
+  let newest ← (List.range 4).filterM fun i =>
+    return (← Platform.cachedFile "acme" "widgets" headA s!"{i}.lean").isSome
+  let diffKept ← Platform.cachedDiff "acme" "widgets" base headA
+  return checkStatus file 200 "a file of the diff"
+    ++ checkEq (field file "text") (some "line 1\n") "its text"
+    ++ checkEq (field file "headSha") (some headA) "the job's head"
+    ++ check (file.body == again.body) "asked again: the same"
+    ++ checkStatus quoted 200 "a name git quotes"
+    ++ checkEq asked.toList [("acme/widgets", "New.lean", headA),
+        ("acme/widgets", "café.lean", headA)] "GitHub asked once a file, at the job's head"
+    ++ checkEq (refused.map (·.status.toCode)) (List.replicate 6 404)
+        "paths the diff's new side does not name"
+    ++ checkStatus binary 415 "a binary file"
+    ++ checkEq (malformed.map (·.status.toCode)) [400, 400, 400] "malformed queries"
+    ++ checkStatus noJob 404 "no such job"
+    ++ checkStatus post 405 "a write"
+    ++ checkStatus noCredential 401 "without the credential"
+    ++ checkEq askedAfter.size asked.size "none of them asked of GitHub"
+    ++ checkStatus gone 404 "a file or commit GitHub no longer has"
+    ++ checkStatus limited 503 "the rate limit"
+    ++ check ((field limited "error").any fun e => (e.splitOn "rate limit").length > 1) "and why"
+    ++ checkStatus down 502 "GitHub failing"
+    ++ checkStatus large 413 "a file past the limit"
+    ++ checkStatus larger 413 "one past what is read at all"
+    ++ checkStatus nul 415 "a file holding a NUL"
+    ++ checkStatus latin 415 "a file that is not UTF-8"
+    ++ checkEq live (some "kept\n") "a live job's file is kept"
+    ++ checkEq orphan none "one no live job is at is dropped"
+    ++ checkEq newest [2, 3] "only the newest are kept"
+    ++ check diffKept.isSome "and no diff is dropped for them"
+
 /-- Without orchestra, jobs stay pending and that is said once. -/
 def withoutOrchestraJobsWait : Test := withTempDb do
   let logs ← IO.mkRef #[]
@@ -1400,6 +1515,7 @@ def theAgentCliTalksToTheServer : Test := withTempDb do
 def all : List (String × Test) :=
   [("discoveryFindsNewHeads", discoveryFindsNewHeads),
    ("labelsFollowThePullRequest", labelsFollowThePullRequest),
+   ("aFileOfTheDiffIsRead", aFileOfTheDiffIsRead),
    ("withoutOrchestraJobsWait", withoutOrchestraJobsWait),
    ("anAgentReviewsAndItIsPosted", anAgentReviewsAndItIsPosted),
    ("aFailedPostStaysApproved", aFailedPostStaysApproved),

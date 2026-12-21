@@ -5,15 +5,26 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
 } from "react";
 import { displayPath, lineCount, numberDigits, type DiffFile, type DiffLine } from "../diff";
+import { contextLine, headerOf, partsOf, type Run } from "../expand";
 import { cachedHighlight, highlightFile, languageOf, type Token } from "../highlight";
 import { commentsIn, KEY, type LocalComment, type Placement } from "../review";
+import type { Selection } from "../selection";
 import { CommentCard, CommentForm, type CommentActions } from "./Comments";
+import {
+  ExpandedRow,
+  GapRow,
+  useExpansion,
+  useWholeHighlight,
+  WholeFile,
+  type Expansion,
+  type FileSource,
+} from "./Expand";
+import { Highlighted } from "./Highlighted";
 
 /** Lines over which a file starts folded, so that a large diff opens on its outline. */
 export const FOLD_LINES = 400;
@@ -63,14 +74,6 @@ export function foldedPerFile(
   return out;
 }
 
-/** The new-side lines picked for a new comment; `anchor` is where a shift-click extends from. */
-export interface Selection {
-  file: string;
-  start: number;
-  end: number;
-  anchor: number;
-}
-
 export function DiffView({
   files,
   placement,
@@ -84,6 +87,7 @@ export function DiffView({
   reveal = null,
   notes,
   composeNote,
+  source,
 }: {
   files: DiffFile[];
   placement: Placement;
@@ -104,6 +108,11 @@ export function DiffView({
   notes?: ReadonlyMap<string, ReadonlyMap<number, ReactNode>>;
   /** Drawn under the comment form of a selection: another use of the lines picked. */
   composeNote?: (selection: Selection) => ReactNode;
+  /**
+   * Where the lines the diff leaves out are had, to expand it. Only for a diff whose new side is a
+   * commit's files and whose old side is its base's: without it, nothing can be expanded.
+   */
+  source?: FileSource | undefined;
 }) {
   const total = files.reduce((n, f) => n + lineCount(f), 0);
   // By file, not by position, so that a fold stays with its file when the diff is reloaded.
@@ -197,9 +206,11 @@ export function DiffView({
       </div>
       {canAdd && (
         <p className="mute small-text">
-          Pick a line number on the new side to comment on it; shift-click another to cover a range.
-          With the keyboard: Tab to a file's line numbers, the arrow keys move between them, Enter
-          picks one.
+          Pick a line number on the new side to comment on it; shift-click another
+          of the same hunk to cover a range. With the keyboard: Tab to a file's line numbers, the
+          arrow keys move between them, Enter picks one.
+          {source !== undefined &&
+            " Lines shown by expanding a file take no comments: GitHub refuses them off the diff's hunks."}
         </p>
       )}
       {files.map((f) => {
@@ -228,6 +239,7 @@ export function DiffView({
             onFold={fold}
             notes={f.newPath === null ? undefined : notes?.get(path)}
             composeNote={sel === null ? undefined : composeNote}
+            source={source}
           />
         );
       })}
@@ -269,12 +281,15 @@ interface FileProps {
   onFold: (key: number, folded: boolean) => void;
   notes: ReadonlyMap<number, ReactNode> | undefined;
   composeNote: ((selection: Selection) => ReactNode) | undefined;
+  source: FileSource | undefined;
 }
 
 // Memoised: a keystroke or a pick in one file must not redraw every other file of a long diff.
 const FileView = memo(function FileView(props: FileProps) {
   const { id, file, open, onToggle, wrap, commentCount } = props;
   const path = displayPath(file);
+  // Kept here, so that a file folded and opened again is as expanded as it was.
+  const expansion = useExpansion(file, props.source);
   const adds = file.hunks.reduce((n, h) => n + h.lines.filter((l) => l.kind === "add").length, 0);
   const dels = file.hunks.reduce((n, h) => n + h.lines.filter((l) => l.kind === "del").length, 0);
   const renamedFrom =
@@ -318,9 +333,12 @@ const FileView = memo(function FileView(props: FileProps) {
         ) : file.hunks.length === 0 ? (
           <p className="mute file-note">No changed lines (a mode change or a pure rename).</p>
         ) : (
-          <div className={wrap ? "code wrap" : "code scroll"}>
-            <FileTable {...props} />
-          </div>
+          <>
+            {expansion !== null && <WholeFile expansion={expansion} path={path} />}
+            <div className={wrap ? "code wrap" : "code scroll"}>
+              <FileTable {...props} expansion={expansion} />
+            </div>
+          </>
         ))}
     </details>
   );
@@ -343,16 +361,20 @@ function FileTable({
   onFold,
   notes,
   composeNote,
-}: FileProps) {
+  expansion,
+}: FileProps & { expansion: Expansion | null }) {
   const path = displayPath(file);
   const commentable = canAdd && file.newPath !== null;
   const first = file.hunks.flatMap((h) => h.lines).find((l) => l.newLine !== null)?.newLine ?? null;
   // One line number per file is a tab stop (a roving tab index); the arrows move it.
   const [focusLine, setFocusLine] = useState<number | null>(null);
   const tabLine = focusLine ?? selection?.end ?? first;
-  const body = useRef<HTMLTableSectionElement>(null);
+  const own = useRef<HTMLTableSectionElement>(null);
+  const body = expansion?.body ?? own;
   // Highlighted once the file is open (this table is drawn only then), its lines plain until then.
   const tokens = useHighlight(file);
+  // The whole file's, once more of it is shown: read in its context, better than a hunk's alone.
+  const whole = useWholeHighlight(file, expansion?.source ?? null);
   // Closing the comment form puts focus back on the line it was opened from, not on the page.
   const refocus = (line: number) =>
     requestAnimationFrame(() =>
@@ -379,14 +401,58 @@ function FileTable({
   };
 
   const rows: ReactNode[] = [];
+  /** The lines of a run of gap `i`, shown by expanding it. */
+  const pushRun = (i: number, run: Run) => {
+    const gap = expansion?.gaps[i] ?? null;
+    const source = expansion?.source ?? null;
+    if (gap === null || source === null) return;
+    for (let n = run.from; n <= run.to; n++) {
+      const l = contextLine(source, gap, n);
+      rows.push(
+        <ExpandedRow
+          key={`x${n}`}
+          oldLine={n + gap.offset}
+          newLine={n}
+          text={l.text}
+          noNewline={l.noNewline}
+          tokens={whole?.new[n - 1] ?? null}
+          commentable={commentable}
+        />,
+      );
+    }
+  };
+  /** What is between hunk `i - 1` and hunk `i`: the lines shown of the gap, and the row between. */
+  const pushGap = (i: number) => {
+    const h = file.hunks[i];
+    const gap = expansion?.gaps[i] ?? null;
+    if (expansion === null || gap === null) {
+      if (h === undefined) return;
+      rows.push(
+        <tr key={`h${i}`} className="hunk">
+          <td colSpan={3} className="data">
+            {expansion === null ? h.header : headerOf(file, expansion.gaps, expansion.shown, i)}
+          </td>
+        </tr>,
+      );
+      return;
+    }
+    const parts = partsOf(gap, expansion.shown[i] ?? { top: 0, bottom: 0 });
+    pushRun(i, parts.top);
+    // A gap shown whole joins its hunks: no header between them.
+    if (parts.hidden.to === null || parts.hidden.to >= parts.hidden.from)
+      rows.push(
+        <GapRow
+          key={`h${i}`}
+          expansion={expansion}
+          at={i}
+          path={path}
+          header={headerOf(file, expansion.gaps, expansion.shown, i)}
+        />,
+      );
+    pushRun(i, parts.bottom);
+  };
   file.hunks.forEach((h, hi) => {
-    rows.push(
-      <tr key={`h${hi}`} className="hunk">
-        <td colSpan={3} className="data">
-          {h.header}
-        </td>
-      </tr>,
-    );
+    pushGap(hi);
     h.lines.forEach((l, li) => {
       const n = l.newLine;
       const selected =
@@ -395,7 +461,11 @@ function FileTable({
         <Row
           key={`l${hi}.${li}`}
           line={l}
-          tokens={tokens?.[hi]?.[li] ?? null}
+          tokens={
+            (n !== null ? whole?.new[n - 1] : whole?.old[(l.oldLine ?? 0) - 1]) ??
+            tokens?.[hi]?.[li] ??
+            null
+          }
           path={path}
           commentable={commentable}
           tabbable={n !== null && n === tabLine}
@@ -474,9 +544,10 @@ function FileTable({
         );
     });
   });
+  pushGap(file.hunks.length);
 
   return (
-    <table className={`lines digits-${digits(file)}`}>
+    <table className={`lines digits-${digits(file, expansion?.source?.lines.length ?? 0)}`}>
       <colgroup>
         <col className="num" />
         <col className="num" />
@@ -489,9 +560,12 @@ function FileTable({
   );
 }
 
-/** How wide the line numbers of `f` are, for the width of their columns (a class: no inline styles). */
-function digits(f: DiffFile): number {
-  let max = 1;
+/**
+ * How wide the line numbers of `f`, of `total` lines where known, are, for the width of their
+ * columns (a class: no inline styles).
+ */
+function digits(f: DiffFile, total: number): number {
+  let max = Math.max(1, total);
   for (const h of f.hunks) max = Math.max(max, h.oldStart + h.oldCount, h.newStart + h.newCount);
   return numberDigits(max);
 }
@@ -532,27 +606,6 @@ function useHighlight(file: DiffFile): (Token[] | null)[][] | null {
   // drawn at once.
   if (tokens !== null && tokens.of === file) return tokens.lines;
   return lang === null ? null : cachedHighlight(file);
-}
-
-/** A line's text as highlighted, each token an element whose text React escapes. */
-export function Highlighted({ tokens }: { tokens: Token[] }) {
-  return (
-    <>
-      {tokens.map((t, i) => {
-        const style: Record<string, string> = {};
-        if (t.light !== undefined) style["--tl"] = t.light;
-        if (t.dark !== undefined) style["--td"] = t.dark;
-        const cls = ["tok", t.italic ? "tok-i" : "", t.bold ? "tok-b" : ""]
-          .filter((c) => c !== "")
-          .join(" ");
-        return (
-          <span key={i} className={cls} style={style as CSSProperties}>
-            {t.content}
-          </span>
-        );
-      })}
-    </>
-  );
 }
 
 function Row({

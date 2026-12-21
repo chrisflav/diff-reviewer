@@ -1,6 +1,21 @@
 import { describe, expect, it } from "vitest";
 import type { InboxJob } from "./api";
-import { labelColor, labelStyle, labelTextColor, ownReviews, pullUrl } from "./pull";
+import { blobUrl, labelColor, labelStyle, labelTextColor, ownReviews, pullUrl } from "./pull";
+
+describe("blobUrl", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+
+  it("is the file at the commit, its name encoded", () => {
+    expect(blobUrl("acme", "widgets", sha, "docs/a b#1.md")).toBe(
+      `https://github.com/acme/widgets/blob/${sha}/docs/a%20b%231.md`,
+    );
+  });
+
+  it("is none for a path that would name another, or no commit", () => {
+    expect(blobUrl("acme", "widgets", sha, "../x")).toBeNull();
+    expect(blobUrl("acme", "widgets", "main", "x")).toBeNull();
+  });
+});
 
 describe("pullUrl", () => {
   it("is the pull request on github.com", () => {

@@ -601,6 +601,70 @@ tr.hunk td {
   overflow-wrap: anywhere;
 }
 
+/* The steps that show more of the file, in the columns of the line numbers. */
+table.lines tr.hunk td.steps {
+  padding: 0;
+}
+
+td.steps > div {
+  display: flex;
+}
+
+button.step {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--mute);
+}
+
+button.step:hover {
+  background: var(--pick-bg);
+  color: var(--text);
+}
+
+button.step[aria-disabled="true"] {
+  cursor: progress;
+}
+
+button.step svg {
+  display: block;
+  margin: auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+table.lines tr.hunk td.steps + td {
+  padding: 3px 8px;
+}
+
+.step-error {
+  display: block;
+  font-family: var(--ui);
+  color: var(--danger);
+}
+
+.file-lines {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 2px 6px;
+  font-size: 0.9em;
+}
+
+/* Where lines go in above the ones read, the page keeps its place itself (Expand.tsx). */
+table.lines tr.expanded {
+  overflow-anchor: none;
+}
+
 button.lnum {
   font: inherit;
   color: inherit;
