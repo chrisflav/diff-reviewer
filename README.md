@@ -2051,7 +2051,8 @@ them goes. Above a hunk, lines go in without moving it on the screen.
   first expanded, with the credentials of the job's diff. It answers only a file the job's diff has
   on its new side, at the job's head, up to 1 MiB: any other path is a `404` that never reaches
   GitHub. A file kept is dropped as a diff is — when no live job is at its commit, or after 30
-  days — and the newest 200 are kept at most. When a file cannot be had, the page says why and
+  days — and the newest 200, of 50 MB together, are kept at most. A file too large, not UTF-8 text
+  or gone from GitHub is not asked for again for ten minutes. When a file cannot be had, the page says why and
   links to it on GitHub.
 - **Upgrading** needs nothing of kleis: the file is read with the request the platform already
   makes for the inbox and for lake manifests, `GET /repos/{o}/{n}/contents/{path}?ref={sha}` of a

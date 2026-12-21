@@ -321,10 +321,13 @@ inductive Error where
   /-- GitHub refused for its rate limit (a `429`, or a `403` that says so): nothing was done, and
       asking again before the limit resets is refused too. -/
   | rateLimited (why : String)
+  /-- GitHub answered with bytes that are not UTF-8: a file in another encoding, or a diff of
+      one. -/
+  | notText (why : String)
   deriving Repr, BEq
 
 def Error.message : Error → String
-  | .definite why | .indefinite why | .rateLimited why => why
+  | .definite why | .indefinite why | .rateLimited why | .notText why => why
   | .tooLarge limit =>
     s!"the diff is larger than {limit} bytes, the most the platform reads (--max-diff-bytes)"
 
@@ -781,6 +784,7 @@ def Client.curl (token : String) (api : String) (maxDiffBytes : Nat := defaultMa
     -- 63: curl's "maximum file size exceeded".
     | .error (.noAnswer _ 63) => return .error (.tooLarge maxDiffBytes)
     | .error (.noAnswer why _) => return .error (.indefinite why)
+    | .error (.notText why) => return .error (.notText why)
     | .ok r =>
       if let some l := RateLimit.ofResponse? r then
         if RateLimit.ofSearch r then lastSearchRateLimit.set (some l)

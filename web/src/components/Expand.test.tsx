@@ -2,7 +2,7 @@
 import { act } from "react-dom/test-utils";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseDiff } from "../diff";
+import { parseDiff, type DiffFile } from "../diff";
 import { placeComments, toLocal } from "../review";
 import type { Selection } from "../selection";
 import type { CommentActions } from "./Comments";
@@ -44,7 +44,11 @@ let root: Root;
 let host: HTMLElement;
 let onSelect: ReturnType<typeof vi.fn>;
 
-function draw(source: FileSource | undefined, selection: Selection | null = null) {
+function draw(
+  source: FileSource | undefined,
+  selection: Selection | null = null,
+  shown: DiffFile[] = files,
+) {
   const review = toLocal({
     decision: "comment",
     body: "",
@@ -53,8 +57,8 @@ function draw(source: FileSource | undefined, selection: Selection | null = null
   act(() =>
     root.render(
       <DiffView
-        files={files}
-        placement={placeComments(files, review.comments)}
+        files={shown}
+        placement={placeComments(shown, review.comments)}
         editable
         canAdd
         selection={selection}
@@ -85,6 +89,24 @@ async function press(name: string) {
   await act(async () => b.click());
 }
 
+/** The numbers drawn of each line of the first file, on its old side and its new, in order. */
+function columns(): string[] {
+  const rows = host.querySelectorAll("table.lines > tbody > tr.ln");
+  return [...rows].map((r) => `${r.children[0]?.textContent}/${r.children[1]?.textContent}`);
+}
+
+/**
+ * Lay the first file's rows out one under another, each `ROW` high, as a browser would: jsdom has
+ * no layout. Scrolling is recorded, not done.
+ */
+const ROW = 17;
+function layOut() {
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const rows = [...(host.querySelector("table.lines > tbody")?.children ?? [])];
+    return { top: rows.indexOf(this) * ROW } as DOMRect;
+  });
+}
+
 /** The new-side numbers drawn of the first file, in order. */
 function numbers(): number[] {
   const table = host.querySelector("table.lines");
@@ -107,6 +129,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   act(() => root.unmount());
   host.remove();
 });
@@ -255,5 +278,99 @@ describe("expanding a file", () => {
     expect(next.dataset.line).toBe("30");
     await act(async () => next.click());
     expect(onSelect).toHaveBeenLastCalledWith("a.txt", "RIGHT", 30, false);
+  });
+
+  it("numbers the lines it adds on both sides, past lines added and removed above them", async () => {
+    // Two lines more after old line 3, and one less at old line 40: +2, then +1.
+    const grown = [...before.slice(0, 3), "more", "and more", ...before.slice(3)];
+    grown.splice(grown.indexOf("line 40"), 1);
+    const shifted = parseDiff(`diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,6 +1,8 @@
+ line 1
+ line 2
+ line 3
++more
++and more
+ line 4
+ line 5
+ line 6
+@@ -37,7 +39,6 @@
+ line 37
+ line 38
+ line 39
+-line 40
+ line 41
+ line 42
+ line 43
+`);
+    draw(sourceOf(async () => `${grown.join("\n")}\n`).source, null, shifted);
+    await press("Show lines 9–28 of a.txt");
+    expect(columns().slice(8, 11)).toEqual(["7/9", "8/10", "9/11"]);
+    await press("Show lines 29–38 of a.txt");
+    await press("Show lines 45–64 of a.txt");
+    const rows = [...host.querySelectorAll("table.lines > tbody > tr.expanded")];
+    expect(rows).toHaveLength(50);
+    // Every line stands under the numbers it has in the two files.
+    for (const r of rows) {
+      const [old, now, text] = [...r.children].map((c) => c.textContent ?? "");
+      expect(text?.trim()).toBe(before[Number(old) - 1]);
+      expect(text?.trim()).toBe(grown[Number(now) - 1]);
+    }
+    expect(columns().slice(-1)).toEqual(["63/64"]);
+  });
+
+  it("keeps the hunk below in its place when lines go in above it", async () => {
+    draw(good().source);
+    layOut();
+    await press("Show lines 7–26 of a.txt");
+    expect(window.scrollBy).toHaveBeenLastCalledWith(0, 20 * ROW);
+    await press("Show lines 47–66 of a.txt");
+    expect(window.scrollBy).toHaveBeenCalledTimes(2);
+    // The rest of that gap, from the hunk below: 13 lines more, and the row between gone.
+    await press("Show lines 34–46 of a.txt");
+    expect(window.scrollBy).toHaveBeenLastCalledWith(0, 12 * ROW);
+    // Downwards, nothing above moves, and the page is left where it is.
+    await press("Show lines 74–93 of a.txt");
+    expect(window.scrollBy).toHaveBeenCalledTimes(3);
+  });
+
+  it("leaves the page where it is for the rest of a gap opened from the hunk above", async () => {
+    draw(good().source);
+    layOut();
+    await press("Show lines from 74 on of a.txt");
+    await press("Show lines 34–53 of a.txt");
+    await press("Show lines 54–66 of a.txt");
+    await press("Show lines 94–100 of a.txt");
+    expect(window.scrollBy).not.toHaveBeenCalled();
+  });
+
+  it("says so, and keeps focus, when the file ends where its diff does", async () => {
+    const short = (at: number) =>
+      parseDiff(`diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n${hunk(at)}\n`);
+    // Lines above the hunk, none below.
+    draw(sourceOf(async () => `${after.slice(0, 33).join("\n")}\n`).source, null, short(30));
+    await press("Show lines from 34 on of a.txt");
+    expect(host.querySelector("[role=status]")?.textContent).toBe("a.txt has no more lines.");
+    expect(document.activeElement?.textContent).toContain("line 33");
+    // None above, either: the button that shows the whole file goes too.
+    const four = ["line 1", "line 2 changed", "line 3", "line 4", "line 5"];
+    const all = parseDiff(`diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,5 +1,5 @@
+ line 1
+-line 2
++line 2 changed
+ line 3
+ line 4
+ line 5
+`);
+    draw(sourceOf(async () => `${four.join("\n")}\n`).source, null, all);
+    await press("Expand all lines of a.txt");
+    expect(document.activeElement?.textContent).toBe("The diff shows all of the file.");
+    expect(host.querySelector("[role=status]")?.textContent).toContain("no more lines");
+    expect(host.querySelector("button.step")).toBeNull();
   });
 });

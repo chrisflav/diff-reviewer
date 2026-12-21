@@ -66,9 +66,11 @@ inductive Failure where
   /-- Sent, or perhaps sent, without an answer: no route, a refused handshake, a timeout. What the
       server did with it is unknown. -/
   | noAnswer (why : String) (exitCode : Nat)
+  /-- Answered, with bytes that are not UTF-8: no `String` holds them. -/
+  | notText (why : String)
 
 def Failure.message : Failure → String
-  | .refused why | .noAnswer why _ => why
+  | .refused why | .noAnswer why _ | .notText why => why
 
 /-- `s` as a double-quoted curl config value: curl knows the escapes `\\`, `\"`, `\t`, `\n`, `\r`
     and `\v` there. -/
@@ -148,15 +150,31 @@ def check (r : Request) : Option String :=
     some s!"{r.url}: a header holds a line break"
   else none
 
+/-- Run curl, handed `config` on its standard input: its exit code, its standard output as it is,
+    and its standard error. -/
+private def curl (config : String) : IO (UInt32 × ByteArray × String) := do
+  let child ← IO.Process.spawn { cmd := "curl", args := #["-q", "--config", "-"]
+                                 stdin := .piped, stdout := .piped, stderr := .piped }
+  -- In a block of its own, so that the handle goes, and curl reads to the end of its input.
+  let child ← do
+    let (stdin, child) ← child.takeStdin
+    stdin.putStr config
+    stdin.flush
+    pure child
+  let out ← IO.asTask child.stdout.readBinToEnd .dedicated
+  let err ← child.stderr.readBinToEnd
+  let code ← child.wait
+  return (code, ← IO.ofExcept out.get, (String.fromUTF8? err).getD "curl failed")
+
 /-- Run `request`. Any answer, `4xx` and `5xx` included, is a `Response`. -/
 def send (request : Request) : IO (Except Failure Response) := do
   if let some why := check request then return .error (.refused why)
   let (hh, headerFile) ← IO.FS.createTempFile
   hh.flush
-  let run (bodyFile : Option System.FilePath) : IO (Except Failure IO.Process.Output) := do
+  let run (bodyFile : Option System.FilePath) :
+      IO (Except Failure (UInt32 × ByteArray × String)) := do
     try
-      return .ok (← IO.Process.output { cmd := "curl", args := #["-q", "--config", "-"] }
-        (some (config request bodyFile (some headerFile))))
+      return .ok (← curl (config request bodyFile (some headerFile)))
     catch e => return .error (.refused s!"curl could not be run: {e}")
   let (out, dump) ← try
       let out ← match request.body with
@@ -173,14 +191,16 @@ def send (request : Request) : IO (Except Failure Response) := do
       pure (out, dump)
     finally
       try IO.FS.removeFile headerFile catch _ => pure ()
-  let out ← match out with
+  let (exitCode, bytes, stderr) ← match out with
     | .ok o => pure o
     | .error e => return .error e
-  if out.exitCode != 0 then
-    let why := out.stderr.trimAscii.toString
-    let why := if why.isEmpty then s!"curl exited {out.exitCode}" else why
-    return .error (.noAnswer s!"{request.method} {request.url}: {why}" out.exitCode.toNat)
-  let parts := out.stdout.splitOn statusMarker
+  if exitCode != 0 then
+    let why := stderr.trimAscii.toString
+    let why := if why.isEmpty then s!"curl exited {exitCode}" else why
+    return .error (.noAnswer s!"{request.method} {request.url}: {why}" exitCode.toNat)
+  let some stdout := String.fromUTF8? bytes
+    | return .error (.notText s!"{request.method} {request.url}: the answer is not UTF-8 text")
+  let parts := stdout.splitOn statusMarker
   let some code := parts.getLast?.bind (·.trimAscii.toString.toNat?)
     | return .error (.noAnswer s!"{request.method} {request.url}: curl did not report a status" 0)
   let body := statusMarker.intercalate (parts.dropLast)

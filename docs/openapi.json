@@ -911,7 +911,7 @@
       ],
       "get": {
         "summary": "A file of the diff, whole, at the job's head",
-        "description": "The text of file `path` at the job's head commit (API 1.22.0), to show more of it around the diff's hunks. Only a file the job's diff has on its new side: any other path is a `404` without a request to GitHub, one the pull request deletes or renames away included. Fetched from GitHub once and then kept as the diffs are, at most 200 files. `404` too when GitHub no longer has the file or the commit; `400` without `path`; `409` for a job that names no head commit yet; `413` for a file past 1 MiB, or a diff past `--max-diff-bytes`; `415` for a file that is not UTF-8 text; `502` when GitHub cannot be read; `503` when its rate limit is reached, or the platform has no GitHub token.",
+        "description": "The text of file `path` at the job's head commit (API 1.22.0), to show more of it around the diff's hunks. Only a file the job's diff has on its new side: any other path is a `404` without a request to GitHub, one the pull request deletes or renames away included. Fetched from GitHub once and then kept as the diffs are, at most 200 files and 50 MB; a file too large, not text or gone is not asked for again for ten minutes. `404` too when GitHub no longer has the file or the commit; `400` without `path`; `409` for a job that names no head commit yet; `413` for a file past 1 MiB, or a diff past `--max-diff-bytes`; `415` for a file that is not UTF-8 text; `502` when GitHub cannot be read; `503` when its rate limit is reached, or the platform has no GitHub token.",
         "operationId": "getJobFile",
         "parameters": [
           {

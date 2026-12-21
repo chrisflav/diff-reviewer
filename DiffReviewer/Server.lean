@@ -223,6 +223,9 @@ structure State where
   oidcProvider : IO.Ref (Option (Oidc.Provider × Int))
   /-- OpenID Connect sign-ins started, by client address. -/
   oidcByAddress : IO.Ref (Array (String × Lockout))
+  /-- The files GitHub had no text of (`fileReply`), by job repository, commit and path, each with
+      the answer and until when it is given without asking again. -/
+  fileRefusals : IO.Ref (Array (String × Reply × Int))
   /-- The current epoch second; replaced in the suite. -/
   clock : IO Int := nowEpoch
 
@@ -233,7 +236,8 @@ def State.new (cfg : Config) (services : Option Workers.Services := none)
     | none => Workers.Services.new
   return { cfg, sessions := ← IO.mkRef #[], services, loginByAddress := ← IO.mkRef #[]
          , loginGlobal := ← IO.mkRef {}, oidcPending := ← IO.mkRef #[]
-         , oidcProvider := ← IO.mkRef none, oidcByAddress := ← IO.mkRef #[], clock }
+         , oidcProvider := ← IO.mkRef none, oidcByAddress := ← IO.mkRef #[]
+         , fileRefusals := ← IO.mkRef #[], clock }
 
 def sessionCookieName : String := "diff_reviewer_session"
 
@@ -969,6 +973,13 @@ private def diffReply (st : State) (job : Job) (text : Bool) : IO Reply := do
 /-- The largest file `fileReply` answers: 1 MiB. -/
 def maxFileBytes : Nat := 1024 * 1024
 
+/-- How long a file GitHub has no text of is not asked for again, in seconds: too large, not text,
+    or not there. -/
+def fileRefusalSeconds : Int := 600
+
+/-- The most such files remembered: the newest. -/
+def maxFileRefusals : Nat := 200
+
 /-- `GET /api/v1/jobs/{id}/file?path=…`: file `path` of the job's repository at the job's head
     commit, for the front-end to show more of it around the diff's hunks. Only a file the job's diff
     shows on its new side: another path is refused before GitHub is asked, and so are one the diff
@@ -998,22 +1009,31 @@ private def fileReply (st : State) (job : Job) (query : String) : IO Reply := do
   let answer (text : String) : Reply :=
     .json (.mkObj [("headSha", head), ("path", path), ("text", text)])
   if let some text ← Platform.cachedFile job.owner job.name head path then return answer text
+  let now ← st.clock
+  let key := s!"{job.owner}/{job.name}@{head}:{path}"
+  if let some (_, reply, until_) := (← st.fileRefusals.get).find? (·.1 == key) then
+    if now < until_ then return reply
   let some gh := st.services.github
     | return .error Workers.DiffError.unavailable.message .serviceUnavailable
+  let refuse (why : String) (status : Status) : IO Reply := do
+    let reply := Reply.error why status
+    st.fileRefusals.modify fun rs =>
+      let rs := (rs.filter fun (k, _, t) => k != key && now < t).push
+        (key, reply, now + fileRefusalSeconds)
+      rs.extract (rs.size - maxFileRefusals) rs.size
+    return reply
   let tooLarge := s!"{path} is larger than {maxFileBytes} bytes, the most the platform shows"
-  -- A file that is not UTF-8 cannot be had as a string: reading it throws.
-  let read ← try gh.fileAt job.owner job.name path head
-    catch e =>
-      return .error s!"{path} could not be read as UTF-8 text: {e}" .unsupportedMediaType
-  match read with
+  match ← gh.fileAt job.owner job.name path head with
   | .ok none =>
-    return .error s!"GitHub has no {path} at {head}: the commit may be gone from it" .notFound
+    refuse s!"GitHub has no {path} at {head}: the commit may be gone from it" .notFound
   | .ok (some text) =>
-    if text.utf8ByteSize > maxFileBytes then return .error tooLarge .payloadTooLarge
-    if text.contains '\x00' then return .error binary .unsupportedMediaType
+    if text.utf8ByteSize > maxFileBytes then return ← refuse tooLarge .payloadTooLarge
+    if text.contains '\x00' then return ← refuse binary .unsupportedMediaType
     Platform.cacheFile job.owner job.name head path text
     return answer text
-  | .error (.tooLarge _) => return .error tooLarge .payloadTooLarge
+  | .error (.tooLarge _) => refuse tooLarge .payloadTooLarge
+  | .error (.notText _) =>
+    refuse s!"{path} is not UTF-8 text, which is all the platform shows" .unsupportedMediaType
   | .error (.rateLimited why) =>
     return .error s!"GitHub's rate limit is reached, try again later: {why}" .serviceUnavailable
   | .error e => return .error s!"{path} could not be read: {e.message}" .badGateway

@@ -488,9 +488,12 @@ function FileTable({
           key={`l${hi}.${li}`}
           line={l}
           tokens={
-            (n !== null ? whole?.new[n - 1] : whole?.old[(l.oldLine ?? 0) - 1]) ??
-            tokens?.[hi]?.[li] ??
-            null
+            // Read whole, a line without tokens has nothing to colour: the hunk's guess is wrong.
+            (whole === null
+              ? tokens?.[hi]?.[li]
+              : n !== null
+                ? whole.new[n - 1]
+                : whole.old[(l.oldLine ?? 0) - 1]) ?? null
           }
           path={path}
           commentable={commentable}

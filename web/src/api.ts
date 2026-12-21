@@ -1966,9 +1966,11 @@ async function request<T>(
     const msg =
       json !== null && typeof json === "object" && "error" in json
         ? String((json as { error: unknown }).error)
-        : `${res.status} ${res.statusText}`;
+        : `The server answered ${`${res.status} ${res.statusText}`.trim()}, without saying why.`;
     throw new ApiError(res.status, msg, json);
   }
+  if (json === null && text !== "" && text.trim() !== "null")
+    throw new ApiError(res.status, "The server's answer could not be read: it is not JSON.");
   return json as T;
 }
 

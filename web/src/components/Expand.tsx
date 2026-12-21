@@ -79,6 +79,8 @@ export interface Expansion {
   said: string;
   /** Whether all of the file is shown. */
   whole: boolean;
+  /** Whether the file turned out to have no lines but the diff's. */
+  nothing: boolean;
   step: (at: number, way: Way) => void;
   /** Show all of the file, or its diff alone again. */
   toggleWhole: () => void;
@@ -149,14 +151,18 @@ export function useExpansion(file: DiffFile, from: FileSource | undefined): Expa
         const gap = gapsOf(file, source.lines.length)?.[at] ?? null;
         const done = { source, busy: null, error: null };
         if (gap === null) {
-          // The diff ended where the file does.
+          // The diff ended where the file does: the row of the button goes, and focus with it.
           before.current = { keep: null, at, line: null };
           setState((s) => ({ ...s, ...done, said: `${path} has no more lines.` }));
           return;
         }
-        const { shown, added } = expand(gap, latest.current.shown[at] ?? none, way);
-        // The first hunk has lines above it alone, so however it is expanded that is upwards.
-        const upwards = way === "up" || at === 0;
+        const was = latest.current.shown[at] ?? none;
+        const { shown, added } = expand(gap, was, way);
+        // The last lines of a gap are read from the hunk below, which the button is over, unless
+        // the gap was opened from the one above alone; past the last hunk there is none below.
+        const upwards =
+          way === "up" ||
+          (way === "all" && at < file.hunks.length && (was.bottom > 0 || was.top === 0));
         const row = upwards ? (gapRow(at)?.nextElementSibling ?? null) : null;
         before.current = {
           keep: row === null ? null : { row, top: row.getBoundingClientRect().top },
@@ -185,6 +191,12 @@ export function useExpansion(file: DiffFile, from: FileSource | undefined): Expa
     }
     void run("file", (source) => {
       const n = source.lines.length;
+      if (gapsOf(file, n)?.every((g) => g === null) === true) {
+        before.current = { keep: null, at: "file", line: null };
+        const said = `${path} has no more lines than its diff shows.`;
+        setState((s) => ({ ...s, source, busy: null, error: null, said }));
+        return;
+      }
       if (n > MAX_WHOLE_LINES) {
         const why = `the file has ${n} lines, too many to show at once; expand it step by step.`;
         setState((s) => ({ ...s, source, busy: null, error: { at: "file", why } }));
@@ -214,14 +226,22 @@ export function useExpansion(file: DiffFile, from: FileSource | undefined): Expa
     const a = document.activeElement;
     if (a !== null && a !== document.body && a.isConnected) return;
     const next =
-      (typeof b.at === "number" ? gapRow(b.at)?.querySelector("button") : null) ??
-      body.current.querySelector(`:scope > tr[data-expanded="${b.line ?? ""}"]`);
-    if (next instanceof HTMLElement) next.focus({ preventScroll: true });
+      b.at === "file"
+        ? body.current.closest("details")?.querySelector(".file-lines .all-shown")
+        : (gapRow(b.at)?.querySelector("button") ??
+          (b.line === null
+            ? body.current.lastElementChild
+            : body.current.querySelector(`:scope > tr[data-expanded="${b.line}"]`)));
+    if (!(next instanceof HTMLElement)) return;
+    // A row takes focus only when it says so.
+    if (!next.hasAttribute("tabindex") && next.tagName === "TR") next.tabIndex = -1;
+    next.focus({ preventScroll: true });
   }, [now.shown, now.source]);
 
   if (gaps === null || from === undefined) return null;
-  // Nothing left out: the hunks are all of the file.
-  if (gaps.every((g) => g === null)) return null;
+  // Nothing left out, as the diff alone tells. When only the file did, that is said (`nothing`).
+  const nothing = gaps.every((g) => g === null);
+  if (nothing && now.source === null) return null;
   return {
     gaps,
     shown: now.shown,
@@ -230,6 +250,7 @@ export function useExpansion(file: DiffFile, from: FileSource | undefined): Expa
     error: now.error,
     said: now.said,
     whole,
+    nothing,
     step,
     toggleWhole,
     body,
@@ -309,20 +330,26 @@ function StepError({ why, url }: { why: string; url: string | null }) {
 
 /** Over a file's lines: all of it at once, or the diff alone again. */
 export function WholeFile({ expansion, path }: { expansion: Expansion; path: string }) {
-  const { whole, busy, error, said, toggleWhole, url } = expansion;
+  const { whole, nothing, busy, error, said, toggleWhole, url } = expansion;
   return (
     <div className="file-lines">
       {error !== null && error.at === "file" && <StepError why={error.why} url={url} />}
       {busy === "file" && <span className="mute">Loading the file…</span>}
-      <button
-        type="button"
-        className="ghost small"
-        aria-label={whole ? `Show only the diff of ${path}` : `Expand all lines of ${path}`}
-        aria-disabled={busy !== null}
-        onClick={toggleWhole}
-      >
-        {whole ? "Show only the diff" : "Expand all lines"}
-      </button>
+      {nothing ? (
+        <span className="mute all-shown" tabIndex={-1}>
+          The diff shows all of the file.
+        </span>
+      ) : (
+        <button
+          type="button"
+          className="ghost small"
+          aria-label={whole ? `Show only the diff of ${path}` : `Expand all lines of ${path}`}
+          aria-disabled={busy !== null}
+          onClick={toggleWhole}
+        >
+          {whole ? "Show only the diff" : "Expand all lines"}
+        </button>
+      )}
       <span className="sr-only" role="status">
         {said}
       </span>

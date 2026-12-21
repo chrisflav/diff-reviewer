@@ -280,13 +280,13 @@ def aFileOfTheDiffIsRead : Test := withTempDb do
   gh.diffText.set filesDiff
   let reads ← IO.mkRef (#[] : Array (String × String × String))
   let answer ← IO.mkRef (Except.ok (some "line 1\n") : Except GitHub.Error (Option String))
-  let throws ← IO.mkRef false
   let client : GitHub.Client := { gh.client with
     fileAt := fun o n path ref => do
       reads.modify (·.push (s!"{o}/{n}", path, ref))
-      if ← throws.get then throw (IO.userError "non UTF-8 data")
       answer.get }
+  let time ← IO.mkRef (1000 : Int)
   let st ← State.new cfg (← Workers.Services.new (some client) none (fun _ => pure ()))
+    (clock := time.get)
   let job ← newJob st
   let id := (field job "id").getD ""
   let _ ← Platform.updateJob id fun j =>
@@ -310,6 +310,7 @@ def aFileOfTheDiffIsRead : Test := withTempDb do
   -- What GitHub may answer, for a file not kept.
   let fresh (a : Except GitHub.Error (Option String)) : IO Reply := do
     Platform.cacheFile "acme" "widgets" headB "none" "" (keep := 0)
+    time.modify (· + fileRefusalSeconds)
     answer.set a
     get "path=New.lean"
   let gone ← fresh (.ok none)
@@ -318,9 +319,14 @@ def aFileOfTheDiffIsRead : Test := withTempDb do
   let large ← fresh (.ok (some ("".pushn 'x' (maxFileBytes + 1))))
   let larger ← fresh (.error (.tooLarge 5))
   let nul ← fresh (.ok (some "a\x00b"))
-  throws.set true
-  let latin ← fresh (.ok none)
-  throws.set false
+  let latin ← fresh (.error (.notText "not UTF-8"))
+  -- Such an answer is remembered for a while; one that may be other the next time is not.
+  let before := (← reads.get).size
+  let latinAgain ← get "path=New.lean"
+  let notAsked := (← reads.get).size - before
+  let _ ← fresh (.error (.rateLimited "GitHub answered 429"))
+  let _ ← get "path=New.lean"
+  let askedAgain := (← reads.get).size - before
   -- Kept as the diffs are: while a live job is at the head, and only the newest.
   let _ ← fresh (.ok (some "kept\n"))
   Platform.cacheFile "acme" "widgets" headB "Other.lean" "x"
@@ -331,6 +337,10 @@ def aFileOfTheDiffIsRead : Test := withTempDb do
     Platform.cacheFile "acme" "widgets" headA s!"{i}.lean" "x" (keep := 2)
   let newest ← (List.range 4).filterM fun i =>
     return (← Platform.cachedFile "acme" "widgets" headA s!"{i}.lean").isSome
+  -- Of `3.lean`, `2.lean` and one of 5 bytes, in at most 6 bytes: the two newest.
+  Platform.cacheFile "acme" "widgets" headA "big.lean" "ααx" (keepBytes := 6)
+  let inBytes ← ["2.lean", "3.lean", "big.lean"].filterM fun p =>
+    return (← Platform.cachedFile "acme" "widgets" headA p).isSome
   let diffKept ← Platform.cachedDiff "acme" "widgets" base headA
   return checkStatus file 200 "a file of the diff"
     ++ checkEq (field file "text") (some "line 1\n") "its text"
@@ -355,9 +365,13 @@ def aFileOfTheDiffIsRead : Test := withTempDb do
     ++ checkStatus larger 413 "one past what is read at all"
     ++ checkStatus nul 415 "a file holding a NUL"
     ++ checkStatus latin 415 "a file that is not UTF-8"
+    ++ check (latinAgain.body == latin.body) "asked again: the same"
+    ++ checkEq notAsked 0 "without asking GitHub"
+    ++ checkEq askedAgain 2 "which is asked again after a rate limit"
     ++ checkEq live (some "kept\n") "a live job's file is kept"
     ++ checkEq orphan none "one no live job is at is dropped"
     ++ checkEq newest [2, 3] "only the newest are kept"
+    ++ checkEq inBytes ["3.lean", "big.lean"] "and only so many bytes of them"
     ++ check diffKept.isSome "and no diff is dropped for them"
 
 /-- Without orchestra, jobs stay pending and that is said once. -/
@@ -1515,10 +1529,42 @@ def theAgentCliTalksToTheServer : Test := withTempDb do
       ++ checkEq (status submitted) 200 "submit"
   finally stop
 
+/-- The real client, through curl, against a server that answers as GitHub's contents API does: a
+    file that is not UTF-8 is an error of its own, one that is is read whole, and the platform says
+    of the first that it is not text. -/
+def aFileOfAnotherEncodingIsSaid : Test := withTempDb do
+  IO.FS.withTempDir fun site => do
+    let dir := site / "repos" / "acme" / "widgets" / "contents"
+    IO.FS.createDirAll dir
+    IO.FS.writeBinFile (dir / "latin.lean") (ByteArray.mk #[0x63, 0x61, 0x66, 0xe9, 0x0a])
+    IO.FS.writeFile (dir / "plain.lean") "-- naïve ∀\n"
+    let gh ← FakeGitHub.new #[pull7]
+    gh.diffText.set (filesDiff.replace "New.lean" "latin.lean")
+    let (port, stop) ← Server.serve { cfg with port := 0, siteDir := some site }
+      (← services gh none (← IO.mkRef #[]))
+    try
+      let real := GitHub.Client.curl "token" s!"http://127.0.0.1:{port}"
+      let latin ← real.fileAt "acme" "widgets" "latin.lean" headA
+      let plain ← real.fileAt "acme" "widgets" "plain.lean" headA
+      let svc ← Workers.Services.new (some { gh.client with fileAt := real.fileAt }) none
+        (fun _ => pure ())
+      let st ← State.new cfg svc
+      let job ← newJob st
+      let id := (field job "id").getD ""
+      let _ ← Platform.updateJob id fun j =>
+        return { j with headSha := some headA, baseSha := some base }
+      let reply ← route st
+        { req .get s!"/api/v1/jobs/{id}/file" with query := "path=latin.lean" }
+      return check (latin matches .error (.notText _)) "Latin-1: not text"
+        ++ checkEq (plain.toOption.join) (some "-- naïve ∀\n") "UTF-8: read whole"
+        ++ checkStatus reply 415 "and the platform says so"
+    finally stop
+
 def all : List (String × Test) :=
   [("discoveryFindsNewHeads", discoveryFindsNewHeads),
    ("labelsFollowThePullRequest", labelsFollowThePullRequest),
    ("aFileOfTheDiffIsRead", aFileOfTheDiffIsRead),
+   ("aFileOfAnotherEncodingIsSaid", aFileOfAnotherEncodingIsSaid),
    ("withoutOrchestraJobsWait", withoutOrchestraJobsWait),
    ("anAgentReviewsAndItIsPosted", anAgentReviewsAndItIsPosted),
    ("aFailedPostStaysApproved", aFailedPostStaysApproved),
