@@ -2302,9 +2302,9 @@ to them or asking for their review, on every registered repository, and whose mo
   1. Every finished agent review of the head approves, a `stale` one too, in whatever order they
      finished; one the server cannot read does not. What the operator rejected does not count,
      unless it finished last (`newestRejected`).
-  2. No review job of another commit was made or written since the inbox last read the pull
-     request, whatever became of it; an agent run of a commit in the timeline is none, as it takes
-     its draft's. Otherwise `mayBeOutdated`.
+  2. No review job of another commit was made since the inbox last read the pull request, whatever
+     became of it, or written since, when the timeline does not have its commit; an agent run of a
+     commit in the timeline is none, as it takes its draft's. Otherwise `mayBeOutdated`.
   3. That read is good: it did not fail, nothing is known to have changed since, the searches look
      for the pull request, and the repository's sync works — its last pass did not fail or meet a
      rate limit, and it searched in the last half hour, or three times its interval when that is
@@ -2313,6 +2313,8 @@ to them or asking for their review, on every registered repository, and whose mo
      (`incrementalSince`; `before` is then the strictest decision of the reviews it follows up, as
      approved, whatever a `direct` repository posted it as), and no sub-run of its fan-out failed
      (`partial`).
+  5. No other agent review of the head is under way (`anotherUnderWay`): somebody unsure asked
+     for one. The badge then says so, uncoloured.
 
   The page shows it all as a badge that links to the job, and narrows the inbox by it; a row whose
   last read failed says so too. SQLite reads the decisions and counts out of the stored reviews;

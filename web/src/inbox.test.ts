@@ -108,6 +108,10 @@ describe("the agent's review", () => {
     // The colour is the server's word alone, not worked out from the rest.
     expect(agentVerdict(agent())?.tone).toBe("comment");
     expect(agentVerdict(agent({ approves: true }))?.tone).toBe("approve");
+    expect(agentVerdict(agent({ decision: "request_changes", anotherUnderWay: true }))).toEqual({
+      text: "agent: request changes, another agent review of this version is under way",
+      tone: "plain",
+    });
   });
 
   it("gives no verdict of an older version or a review under way", () => {

@@ -937,6 +937,8 @@ export interface AgentReview {
   newestRejected: boolean;
   /** A sub-run of its fan-out failed: a part of the change was not reviewed. */
   partial: boolean;
+  /** Another agent review of this version is under way: somebody asked for one, unsure. */
+  anotherUnderWay?: boolean;
   /** The pull request may have a newer version than the one reviewed. */
   mayBeOutdated: boolean;
 }

@@ -2039,6 +2039,10 @@ table.inbox .read-error {
   color: var(--info);
 }
 
+.tag.v-plain {
+  color: var(--text);
+}
+
 .tag.v-wait {
   color: var(--warn);
   border-style: dashed;

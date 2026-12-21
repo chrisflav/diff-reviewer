@@ -10210,7 +10210,8 @@
           "mayBeOutdated",
           "approves",
           "others",
-          "newestRejected"
+          "newestRejected",
+          "anotherUnderWay"
         ],
         "properties": {
           "state": {
@@ -10342,11 +10343,11 @@
           },
           "mayBeOutdated": {
             "type": "boolean",
-            "description": "The pull request may have a newer version than the one reviewed: a review job of another commit was made or written since the inbox read it, that read failed, GitHub has changed it since, or the repository's sync has stopped."
+            "description": "The pull request may have a newer version than the one reviewed: a review job of another commit was made since the inbox read it (or written since, when the timeline does not have its commit), that read failed, GitHub has changed it since, or the repository's sync has stopped."
           },
           "approves": {
             "type": "boolean",
-            "description": "A plain approval of the whole latest version, with nothing in doubt: `current`, `decision` `approve`, no `others`, and none of `newestRejected`, `mayBeOutdated`, `incrementalSince` and `partial`."
+            "description": "A plain approval of the whole latest version, with nothing in doubt: `current`, `decision` `approve`, no `others`, and none of `newestRejected`, `mayBeOutdated`, `incrementalSince` `partial` and `anotherUnderWay`."
           },
           "others": {
             "type": "array",
@@ -10367,6 +10368,10 @@
           "newestRejected": {
             "type": "boolean",
             "description": "The operator rejected the agent review of the head that finished last: this is an earlier one."
+          },
+          "anotherUnderWay": {
+            "type": "boolean",
+            "description": "Another agent review of the head is under way: pending, queued or running, an agent run on its review, or a job that has no head yet."
           }
         }
       },

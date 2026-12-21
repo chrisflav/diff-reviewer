@@ -139,7 +139,7 @@ const sinceText: Record<Decision, string> = {
  */
 export function agentVerdict(r: AgentReview): {
   text: string;
-  tone: "approve" | "request_changes" | "comment" | "wait" | "older";
+  tone: "approve" | "request_changes" | "comment" | "wait" | "older" | "plain";
 } | null {
   switch (r.state) {
     case "inProgress":
@@ -162,6 +162,8 @@ export function agentVerdict(r: AgentReview): {
         out.push(`another run: ${o === null ? "not readable" : decisionText[o]}`);
       if (r.partial) out.push("a part not reviewed");
       if (r.mayBeOutdated) out.push("of a version that may be out of date");
+      if (r.anotherUnderWay === true)
+        out.push("another agent review of this version is under way");
       const what = r.outcome === null ? undefined : outcomeText[r.outcome.status];
       if (what !== undefined) {
         const now = r.outcome?.decision ?? null;
@@ -169,6 +171,8 @@ export function agentVerdict(r: AgentReview): {
       }
       const tone = r.mayBeOutdated
         ? "older"
+        : r.anotherUnderWay === true
+          ? "plain"
         : r.approves
           ? "approve"
           : d === "request_changes"

@@ -1030,11 +1030,13 @@ structure Shown where
   partial_       : Bool := false
   /-- Whether the pull request may have a head the review is not of. -/
   mayBeOutdated  : Bool := false
+  /-- Whether another agent review of the head is under way: asked for by somebody unsure. -/
+  anotherUnderWay : Bool := false
 
 /-- Whether it is a plain approval: see the list at `pick`. -/
 def Shown.approves (s : Shown) : Bool :=
   s.verdict.decision == .approve && s.others.isEmpty && !s.newestRejected && !s.mayBeOutdated &&
-    s.job.incrementalSince.isNone && !s.partial_
+    s.job.incrementalSince.isNone && !s.partial_ && !s.anotherUnderWay
 
 /-- Which agent review of a pull request its row tells of. -/
 inductive Pick where
@@ -1076,12 +1078,15 @@ def headOf (t : Tracked) (jobs : Array Job) : Option String :=
   (later.bind (·.headSha)) <|> t.headSha
 
 /-- Whether one of `jobs` says the pull request may have another head than the inbox read of `t`:
-    a review job of another commit, made or written since, whatever its status. A commit in the
-    timeline may be the head again, by a force-push back; only an agent run says nothing by it,
-    whose commit is its draft's, however old. -/
+    a review job of another commit, whatever its status, made since — or, of a commit the timeline
+    does not have, written since, as a job may learn its head late. A commit in the timeline may be
+    the head again, by a force-push back, but a job of one that was only written since was retired
+    or rejected, which says nothing of the head; nor does an agent run of one, whose commit is its
+    draft's, however old. -/
 def mayHaveMoved (t : Tracked) (jobs : Array Job) : Bool :=
-  jobs.any fun j => ofOther t j && !(j.isRun && inTimeline t j) &&
-    t.syncedAt.all fun at_ => at_ ≤ j.createdAt || at_ ≤ j.updatedAt
+  jobs.any fun j => ofOther t j && t.syncedAt.all fun at_ =>
+    if inTimeline t j then !j.isRun && at_ ≤ j.createdAt
+    else at_ ≤ j.createdAt || at_ ≤ j.updatedAt
 
 /-- How much a decision stands in the way of merging; one that does not read more than a comment. -/
 private def weight : Option Decision → Nat
@@ -1109,7 +1114,10 @@ private def weight : Option Decision → Nat
     3. The inbox has read it, and that is good: nothing has changed on GitHub since that it knows of, the read did
        not fail, the repository's sync works, and its searches look for the pull request.
     4. The review shown is of the whole change: no incremental re-review, and no part of its
-       fan-out failed. -/
+       fan-out failed.
+    5. No other agent review of the head is under way: pending, queued or running, an agent run
+       on the head's review, or a job not queued yet that has no head yet. Somebody unsure asked
+       for it. -/
 def pick (t : Tracked) (followed : Bool) (jobs : Array Job) (drafts : String → Option Draft)
     (parts : String → Bool) : Option Pick :=
   let head := headOf t jobs
@@ -1131,6 +1139,8 @@ def pick (t : Tracked) (followed : Bool) (jobs : Array Job) (drafts : String →
       | none => some x
       | some b => if rank b < rank x || (rank b == rank x && b.2.1.time < x.2.1.time)
         then some x else best
+  -- A job not queued yet may not have read its head.
+  let underWayHere := agents.filter fun j => underWay j && (ofHead j || j.headSha.isNone)
   let current : Option Pick := do
     guard (kept.any (stands ·.1))
     let (job, _, verdict) ← best
@@ -1142,10 +1152,9 @@ def pick (t : Tracked) (followed : Bool) (jobs : Array Job) (drafts : String →
       , newestRejected := gone.any fun (_, r) => kept.all fun (_, d) => d.time ≤ r.time
       , mayBeOutdated := mayHaveMoved t jobs || t.syncedAt.isNone || t.dirty ||
           t.error.isSome || !followed ||
-          (t.state == "open" && t.involvement.isEmpty) }
-  -- A job not queued yet may not have read its head.
-  let live := (agents.find? fun j => underWay j && (ofHead j || j.headSha.isNone)).map
-    Pick.inProgress
+          (t.state == "open" && t.involvement.isEmpty)
+      , anotherUnderWay := !underWayHere.isEmpty }
+  let live := underWayHere.head?.map Pick.inProgress
   let older := (finished.find? fun (j, _) => head.isSome && j.headSha.isSome && !ofHead j &&
     !rejected j && !hasStatus j [.failed]).map fun (j, _) => Pick.older j
   current <|> live <|> older
@@ -1268,7 +1277,7 @@ private def Pick.toJson (jobs : Array Job) (now : Std.HashMap String Now) (p : P
   let none_ : List (String × Json) :=
     [("approves", false), ("decision", .null), ("comments", .null), ("severities", .null),
      ("outcome", .null), ("before", .null), ("others", .arr #[]), ("newestRejected", false),
-     ("partial", false), ("mayBeOutdated", false)]
+     ("partial", false), ("mayBeOutdated", false), ("anotherUnderWay", false)]
   match p with
   | .inProgress j => of "inProgress" j none_
   | .older j => of "older" j none_
@@ -1295,7 +1304,8 @@ private def Pick.toJson (jobs : Array Job) (now : Std.HashMap String Now) (p : P
        ("before", optJson (fun ((p, d) : Job × Option Decision) =>
           .mkObj [("jobId", p.id), ("decision", decision d)]) before),
        ("others", .arr (s.others.map decision).toArray), ("newestRejected", s.newestRejected),
-       ("partial", s.partial_), ("mayBeOutdated", s.mayBeOutdated)]
+       ("partial", s.partial_), ("mayBeOutdated", s.mayBeOutdated),
+       ("anotherUnderWay", s.anotherUnderWay)]
 
 /-- A pull request to tell the agent's review of: its review jobs with their agent runs, newest
     first, and whether its repository's sync works (`SyncState.follows`). -/
