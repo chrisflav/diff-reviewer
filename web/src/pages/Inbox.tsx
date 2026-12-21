@@ -1,14 +1,17 @@
 import { useCallback } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, githubLink, type InboxItem } from "../api";
+import { AgentVerdict } from "../components/AgentVerdict";
 import { LabelChips } from "../components/PullRef";
 import { RuleFilter, useRuleChoices } from "../components/RuleFilter";
 import {
   age,
+  agentFilters,
   ciOf,
   inboxTabs,
   itemsOf,
   tabCounts,
+  underAgentFilter,
   type InboxTab,
 } from "../inbox";
 import { useLoad } from "../useLoad";
@@ -22,12 +25,13 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [params, setParams] = useSearchParams();
   const tab = tabOfParam(params.get("tab"));
   const rule = params.get("rule") ?? "";
+  const agent = agentFilters.find((f) => f.id === params.get("agent"))?.id ?? "";
   const fetchInbox = useCallback(() => api.inbox(rule === "" ? null : rule), [rule]);
   const { choices } = useRuleChoices(false);
   const { data, error, reload } = useLoad(fetchInbox, onUnauthorized);
   const now = Date.now();
 
-  const items = data?.items ?? [];
+  const items = (data?.items ?? []).filter((i) => underAgentFilter(i, agent));
   const counts = tabCounts(items);
   const shown = itemsOf(items, tab);
   const troubled = (data?.repos ?? []).filter((r) => r.error !== null);
@@ -76,6 +80,31 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
           Reload
         </button>
       </div>
+      <label className="field inline-field">
+        Agent review
+        <select
+          value={agent}
+          onChange={(e) => {
+            const v = e.target.value;
+            setParams(
+              (p) => {
+                const n = new URLSearchParams(p);
+                if (v === "") n.delete("agent");
+                else n.set("agent", v);
+                return n;
+              },
+              { replace: true },
+            );
+          }}
+        >
+          <option value="">any</option>
+          {agentFilters.map((f) => (
+            <option key={f.id} value={f.id}>
+              {f.label}
+            </option>
+          ))}
+        </select>
+      </label>
       {(choices.length > 1 || rule !== "") && (
         <RuleFilter
           value={rule}
@@ -97,7 +126,9 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
       {data === null ? (
         <p className="mute">Loading…</p>
       ) : shown.length === 0 ? (
-        <p className="mute">{emptyText[tab]}</p>
+        <p className="mute">
+          {agent === "" ? emptyText[tab] : "Nothing here with that agent review."}
+        </p>
       ) : (
         <div className="table-scroll">
           <table className="inbox">
@@ -166,6 +197,14 @@ function Row({
         )}
         {i.draft && <span className="tag">draft</span>}
         <LabelChips labels={i.labels} />
+        {i.error !== null && (
+          <p className="error small-text read-error">The last read from GitHub failed: {i.error}</p>
+        )}
+        {i.agentReview != null && (
+          <div className="verdict-line">
+            <AgentVerdict review={i.agentReview} />
+          </div>
+        )}
       </td>
       <td className="data">{i.author}</td>
       <td>

@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
-import type { InboxItem, ReviewThread, TimelineEvent } from "./api";
+import type { AgentReview, InboxItem, ReviewThread, TimelineEvent } from "./api";
 import {
   addressedText,
   age,
+  agentComments,
+  agentVerdict,
   ciOf,
   eventText,
   itemsOf,
   tabCounts,
   tabOf,
   threadsByReview,
+  underAgentFilter,
 } from "./inbox";
 
 const item = (number: number, over: Partial<InboxItem> = {}): InboxItem => ({
@@ -39,6 +42,114 @@ const item = (number: number, over: Partial<InboxItem> = {}): InboxItem => ({
   dirty: false,
   error: null,
   ...over,
+});
+
+const agent = (over: Partial<AgentReview> = {}): AgentReview => ({
+  state: "current",
+  approves: false,
+  jobId: "j",
+  runFor: null,
+  status: "draft",
+  headSha: "aaaa",
+  decision: "approve",
+  comments: 0,
+  severities: {},
+  incrementalSince: null,
+  outcome: null,
+  before: null,
+  others: [],
+  newestRejected: false,
+  partial: false,
+  mayBeOutdated: false,
+  ...over,
+});
+
+describe("the agent's review", () => {
+  const text = (over: Partial<AgentReview>) => agentVerdict(agent(over))?.text;
+
+  it("says the agent's verdict, and what it was posted as when that differs", () => {
+    expect(text({})).toBe("agent: approve");
+    expect(text({ outcome: { decision: "approve", status: "posted" } })).toBe(
+      "agent: approve, posted",
+    );
+    expect(text({ outcome: { decision: null, status: "draft" } })).toBe("agent: approve, draft");
+    expect(
+      text({ decision: "request_changes", outcome: { decision: "comment", status: "posted" } }),
+    ).toBe("agent: request changes, posted: comment");
+    expect(text({ outcome: { decision: "comment", status: "approved" } })).toBe(
+      "agent: approve, draft: comment",
+    );
+  });
+
+  it("says what limits the verdict, and does not colour it as an approval", () => {
+    const since = { incrementalSince: "0123456789abcdef" };
+    const before = { jobId: "p", decision: "request_changes" as const };
+    expect(agentVerdict(agent({ ...since, before }))).toEqual({
+      text: "agent: approve the changes since 0123456, before: request changes",
+      tone: "comment",
+    });
+    expect(text({ ...since, decision: "request_changes" })).toBe(
+      "agent: request changes to the changes since 0123456",
+    );
+    expect(agentVerdict(agent({ mayBeOutdated: true }))).toEqual({
+      text: "agent: approve, of a version that may be out of date",
+      tone: "older",
+    });
+    expect(agentVerdict(agent({ decision: "comment", partial: true }))?.text).toBe(
+      "agent: comment, a part not reviewed",
+    );
+    expect(text({ decision: "request_changes", others: ["approve", null] })).toBe(
+      "agent: request changes, another run: approve, another run: not readable",
+    );
+    expect(agentVerdict(agent({ newestRejected: true }))).toEqual({
+      text: "agent: approve (an earlier run; the newest was rejected)",
+      tone: "comment",
+    });
+    // The colour is the server's word alone, not worked out from the rest.
+    expect(agentVerdict(agent())?.tone).toBe("comment");
+    expect(agentVerdict(agent({ approves: true }))?.tone).toBe("approve");
+    expect(agentVerdict(agent({ decision: "request_changes", anotherUnderWay: true }))).toEqual({
+      text: "agent: request changes, another agent review of this version is under way",
+      tone: "plain",
+    });
+  });
+
+  it("gives no verdict of an older version or a review under way", () => {
+    const none = { decision: null, comments: null, severities: null };
+    expect(text({ state: "older", ...none })).toBe("agent reviewed an older version");
+    expect(text({ state: "inProgress", ...none })).toBe("agent review in progress");
+    expect(agentVerdict(agent({ state: "later" }))).toBeNull();
+  });
+
+  it("counts the comments, and those to be fixed", () => {
+    expect(agentComments(agent({ comments: 1 }))).toBe("1 comment");
+    expect(agentComments(agent({ comments: 4, severities: { nit: 2, blocker: 1 } }))).toBe(
+      "4 comments: 1 blocker",
+    );
+    expect(agentComments(agent({ comments: null }))).toBe("");
+  });
+
+  it("narrows the inbox", () => {
+    const items = [
+      item(1, { agentReview: agent({ approves: true }) }),
+      item(2, { agentReview: agent({ state: "older", decision: null }) }),
+      item(3, { agentReview: agent({ state: "inProgress", decision: null }) }),
+      item(4, { agentReview: null }),
+      // An older server says nothing.
+      item(5),
+      item(6, { agentReview: agent({ mayBeOutdated: true }) }),
+      item(7, { agentReview: agent({ incrementalSince: "aaaa" }) }),
+      item(8, { agentReview: agent({ partial: true }) }),
+      item(9, { agentReview: agent({ incrementalSince: "aaaa", others: [null] }) }),
+    ];
+    const under = (f: string) => items.filter((i) => underAgentFilter(i, f)).map((i) => i.number);
+    expect(under("approve")).toEqual([1]);
+    expect(under("request_changes")).toEqual([]);
+    expect(under("inProgress")).toEqual([3]);
+    expect(under("approveSince")).toEqual([7]);
+    expect(under("none")).toEqual([2, 4, 5, 6]);
+    expect(under("")).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  });
 });
 
 const event = (over: Partial<TimelineEvent>): TimelineEvent => ({

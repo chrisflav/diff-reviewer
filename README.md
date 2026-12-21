@@ -2340,6 +2340,37 @@ to them or asking for their review, on every registered repository, and whose mo
   printed for the job, whatever became of the threads since, drops any other, and keeps them on
   the job (`previousComments`), and the pull request's page shows the latest beside
   each thread. A [fan-out](#fan-out)'s general sub-run reports them; a category's is shown none.
+- **What the agent made of it** (`agentReview` of each pull request, API 1.26.0). The finished
+  reviews by an agent of the pull request's head (`current`), agent runs on a person's review
+  included: of several the strictest, with its decision and its comments by severity as the agent
+  submitted them (a fan-out's as merged and edited), and what the `others` decided where that
+  differs. Without one, that a review of the head is under way (`inProgress`), else that an agent
+  reviewed an older commit (`older`), without its verdict. What the review came to is its `outcome`,
+  so that the page can say *agent: request changes, posted: comment*; its decision is null while
+  nobody has decided: in a person's draft, and while an agent run's decision is only offered.
+
+  Doubt never reads as an approval. `approves`, which the page's filter and colour go by, needs
+  all of this:
+  1. Every finished agent review of the head approves, a `stale` one too, in whatever order they
+     finished; one the server cannot read does not. What the operator rejected does not count,
+     unless it finished last (`newestRejected`).
+  2. No review job of another commit was made since the inbox last read the pull request, whatever
+     became of it, or written since, when the timeline does not have its commit; an agent run of a
+     commit in the timeline is none, as it takes its draft's. Otherwise `mayBeOutdated`.
+  3. That read is good: it did not fail, nothing is known to have changed since, the searches look
+     for the pull request, and the repository's sync works — its last pass did not fail or meet a
+     rate limit, and it searched in the last half hour, or three times its interval when that is
+     longer. Otherwise `mayBeOutdated`.
+  4. The review is of the whole change: not only of the changes since an earlier one
+     (`incrementalSince`; `before` is then the strictest decision of the reviews it follows up, as
+     approved, whatever a `direct` repository posted it as), and no sub-run of its fan-out failed
+     (`partial`).
+  5. No other agent review of the head is under way (`anotherUnderWay`): somebody unsure asked
+     for one. The badge then says so, uncoloured.
+
+  The page shows it all as a badge that links to the job, and narrows the inbox by it; a row whose
+  last read failed says so too. SQLite reads the decisions and counts out of the stored reviews;
+  when that fails, the inbox comes without them and says so in its `note`.
 - **The pages.** The inbox is the front-end's landing page, with a tab for each state; a pull
   request's page (`/pulls/{owner}/{name}/{number}`) has its lifecycle, the operator's reviews and
   the platform's set apart and linked to their jobs, their threads with what became of each, what

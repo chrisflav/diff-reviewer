@@ -1425,11 +1425,33 @@ private def rulesRoute (st : State) (repo : Repo) (rest : List String) (m : Meth
 private def operator (st : State) : Option String :=
   st.services.limits.githubLogin.map String.toLower
 
-/-- The review jobs of `t`'s pull request among `jobs`, newest first, as `jobs` is; an agent run
-    is its job's, and not one of them. -/
+/-- The review jobs of `t`'s pull request among `jobs`, newest first, as `jobs` is, its agent runs
+    with them. -/
+private def reviewsOf (jobs : Array Job) (t : Inbox.Tracked) : Array Job :=
+  jobs.filter fun j => j.prNumber == t.number && j.name == t.name && j.owner == t.owner &&
+    j.isReview
+
+/-- `reviewsOf` without the agent runs: a run is its job's. -/
 private def jobsOf (jobs : Array Job) (t : Inbox.Tracked) : Array Job :=
-  jobs.filter fun j => j.owner == t.owner && j.name == t.name && j.prNumber == t.number &&
-    j.isReview && !j.isRun
+  (reviewsOf jobs t).filter (!·.isRun)
+
+/-- The agent's review of each of `pulls` (`Inbox.agentReviews`), and why there is none when they
+    could not be read: that costs a page these, not the rest of it. -/
+private def agentReviewsOf (st : State) (pulls : Array Inbox.Asked) :
+    IO (Array Json × Option String) := do
+  try return (← Inbox.agentReviews pulls, none)
+  catch e =>
+    st.services.log s!"the agent's reviews in the inbox: {e}"
+    return (pulls.map fun _ => .null, some "The agent's reviews could not be read: no row says \
+whether it has one. The server's log says why.")
+
+/-- Whether the sync of `repo`'s pull requests works (`Inbox.SyncState.follows`): it searched in the
+    time of three searches, or of `Inbox.followedSeconds`. -/
+private def followed (st : State) (sync : Inbox.SyncState) : IO Bool := do
+  let seconds := match operator st with
+    | some me => max Inbox.followedSeconds (3 * (st.services.limits.inbox me).searchSeconds)
+    | none => Inbox.followedSeconds
+  return sync.follows (isoOfEpoch ((← nowEpoch) - seconds))
 
 /-- `GET /api/v1/inbox`: every pull request of a registered repository the operator is involved
     in that is open, or was merged or closed in the last `Inbox.recentDays` days, as a row
@@ -1442,12 +1464,14 @@ private def inboxReply (st : State) (rule : Option String := none) : IO Reply :=
 follow")])
   let cutoff := isoOfEpoch ((← nowEpoch) - Inbox.recentDays * 86400)
   let jobs ← Platform.listJobs
-  let mut items := #[]
+  let mut pulls := #[]
+  let mut rows := #[]
   let mut repos := #[]
   for repo in ← Platform.listRepos do
     let sync ← Inbox.findSync repo.owner repo.name
     repos := repos.push (sync.toJson.setObjVal! "reReviewTriggers"
       (.arr (repo.reReviewTriggers.map (Json.str ·.toString)).toArray))
+    let followed ← followed st sync
     for t in ← Inbox.ofRepo repo.owner repo.name (threads := false) do
       let state := (Inbox.status me sync.teams repo.reReviewTriggers t).state
       if state == "none" then continue
@@ -1455,8 +1479,14 @@ follow")])
       -- Of one discovery rule's: a review job of the pull request that rule found.
       if let some id := rule then
         unless (jobsOf jobs t).any (·.ruleId == some id) do continue
-      items := items.push (Inbox.rowJson me sync.teams repo.reReviewTriggers (jobsOf jobs t) t)
-  return .json (.mkObj [("login", me), ("items", .arr items), ("repos", .arr repos)])
+      let reviews := reviewsOf jobs t
+      pulls := pulls.push { pull := t, jobs := reviews, followed }
+      rows := rows.push fun agent =>
+        Inbox.rowJson me sync.teams repo.reReviewTriggers (reviews.filter (!·.isRun)) agent t
+  let (agents, failed) ← agentReviewsOf st pulls
+  let items := (rows.zip agents).map fun (row, agent) => row agent
+  return .json (.mkObj ([("login", (me : Json)), ("items", .arr items), ("repos", .arr repos)] ++
+    (failed.map fun why => [("note", (why : Json))]).getD []))
 
 /-- Answer `k` for pull request `number` of registered repository `owner/name` in the inbox, with
     the operator's teams in its owner; `404` when it is not there. -/
@@ -1474,8 +1504,11 @@ private def withTracked (owner name number : String)
     (`Inbox.pullJson`). -/
 private def pullReply (st : State) (owner name number : String) : IO Reply :=
   withTracked owner name number fun repo teams t => do
-    let jobs := jobsOf (← Platform.listJobs) t
-    return .json ((Inbox.pullJson ((operator st).getD "") teams repo.reReviewTriggers jobs t)
+    let reviews := reviewsOf (← Platform.jobsOfPull repo.owner repo.name t.number) t
+    let followed ← followed st (← Inbox.findSync repo.owner repo.name)
+    let agent := (← agentReviewsOf st #[{ pull := t, jobs := reviews, followed }]).1[0]?.getD .null
+    let jobs := reviews.filter (!·.isRun)
+    return .json ((Inbox.pullJson ((operator st).getD "") teams repo.reReviewTriggers jobs agent t)
       |>.setObjVal! "login" ((operator st).map Json.str |>.getD .null)
       |>.setObjVal! "reReviewTriggers"
         (.arr (repo.reReviewTriggers.map (Json.str ·.toString)).toArray))

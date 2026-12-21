@@ -7,7 +7,9 @@
  */
 
 import type {
+  AgentReview,
   CommentAssessment,
+  Decision,
   InboxItem,
   ReviewThread,
   ThreadStatus,
@@ -114,6 +116,127 @@ export function ciOf(ci: string | null): {
       return { text: "running", tone: "wait" };
     default:
       return { text: "—", tone: "none" };
+  }
+}
+
+const decisionText: Record<Decision, string> = {
+  approve: "approve",
+  request_changes: "request changes",
+  comment: "comment",
+};
+
+const sinceText: Record<Decision, string> = {
+  approve: "approve the changes",
+  request_changes: "request changes to the changes",
+  comment: "comment on the changes",
+};
+
+/**
+ * The agent's review of a pull request in words, and the class that colours it. The verdict is the
+ * agent's own, with what limits it — the changes since an earlier review only, a part not reviewed,
+ * another run that says otherwise, a version that may be out of date — and what became of the
+ * review. Only what the server calls a plain approval is coloured as one.
+ */
+export function agentVerdict(r: AgentReview): {
+  text: string;
+  tone: "approve" | "request_changes" | "comment" | "wait" | "older" | "plain";
+} | null {
+  switch (r.state) {
+    case "inProgress":
+      return { text: "agent review in progress", tone: "wait" };
+    case "older":
+      return { text: "agent reviewed an older version", tone: "older" };
+    case "current": {
+      const d = r.decision;
+      let first = "agent: reviewed";
+      if (d !== null)
+        first =
+          r.incrementalSince === null
+            ? `agent: ${decisionText[d]}`
+            : `agent: ${sinceText[d]} since ${r.incrementalSince.slice(0, 7)}`;
+      if (r.newestRejected) first += " (an earlier run; the newest was rejected)";
+      const out = [first];
+      if (r.before !== null && r.before.decision !== null)
+        out.push(`before: ${decisionText[r.before.decision]}`);
+      for (const o of r.others)
+        out.push(`another run: ${o === null ? "not readable" : decisionText[o]}`);
+      if (r.partial) out.push("a part not reviewed");
+      if (r.mayBeOutdated) out.push("of a version that may be out of date");
+      if (r.anotherUnderWay === true)
+        out.push("another agent review of this version is under way");
+      const what = r.outcome === null ? undefined : outcomeText[r.outcome.status];
+      if (what !== undefined) {
+        const now = r.outcome?.decision ?? null;
+        out.push(now === null || now === d ? what : `${what}: ${decisionText[now]}`);
+      }
+      const tone = r.mayBeOutdated
+        ? "older"
+        : r.anotherUnderWay === true
+          ? "plain"
+        : r.approves
+          ? "approve"
+          : d === "request_changes"
+            ? d
+            : "comment";
+      return { text: out.join(", "), tone };
+    }
+    default:
+      return null;
+  }
+}
+
+const outcomeText: Partial<Record<string, string>> = {
+  posted: "posted",
+  draft: "draft",
+  approved: "draft",
+};
+
+/** How much the agent commented, and what of it is to be fixed: "3 comments: 1 blocker". */
+export function agentComments(r: AgentReview): string {
+  if (r.comments === null) return "";
+  const by = (["blocker", "major"] as const)
+    .filter((s) => (r.severities?.[s] ?? 0) > 0)
+    .map((s) => `${r.severities?.[s]} ${s}`);
+  const n = `${r.comments} comment${r.comments === 1 ? "" : "s"}`;
+  return by.length === 0 ? n : `${n}: ${by.join(", ")}`;
+}
+
+/** What the inbox may be narrowed to by the agent's review. */
+export const agentFilters = [
+  { id: "approve", label: "approves" },
+  { id: "approveSince", label: "approves only the changes since" },
+  { id: "request_changes", label: "requests changes" },
+  { id: "comment", label: "comments" },
+  { id: "inProgress", label: "in progress" },
+  { id: "none", label: "none known of the latest version" },
+] as const;
+
+/** Whether `i` is under filter `f` of `agentFilters`; anything is under one not known. */
+export function underAgentFilter(i: InboxItem, f: string): boolean {
+  const r = i.agentReview ?? null;
+  // Of the latest version, for all the inbox knows.
+  const known = r !== null && r.state === "current" && !r.mayBeOutdated;
+  switch (f) {
+    case "approve":
+      return r !== null && r.approves;
+    case "approveSince":
+      return (
+        known &&
+        r.decision === "approve" &&
+        r.incrementalSince !== null &&
+        !r.partial &&
+        !r.newestRejected &&
+        r.others.length === 0
+      );
+    case "request_changes":
+    case "comment":
+      return known && r.decision === f;
+    case "inProgress":
+      return r?.state === "inProgress";
+    case "none":
+      return !known && r?.state !== "inProgress";
+    default:
+      return true;
   }
 }
 

@@ -897,9 +897,50 @@ export interface InboxItem {
   threads: ThreadCounts;
   involvement: string[];
   latestJob: InboxJob | null;
+  /** The agent's review of the head, or of an older commit (API 1.26.0); null without one. */
+  agentReview?: AgentReview | null;
   syncedAt: string | null;
   dirty: boolean;
   error: string | null;
+}
+
+/** What a pull request's row says of the agent's review (API 1.26.0). */
+export interface AgentReview {
+  /** Of the head and finished, of the head and under way, or of an older commit only. */
+  state: "current" | "inProgress" | "older" | string;
+  jobId: string;
+  /** For an agent run, the job it ran for. */
+  runFor: string | null;
+  status: JobStatus | string;
+  headSha: string | null;
+  /**
+   * Whether it is a plain approval of the whole latest version, with nothing in doubt: the server's
+   * word, never to be worked out here.
+   */
+  approves: boolean;
+  /** Of an incremental re-review, the commit it reviews the changes since: no more than those. */
+  incrementalSince: string | null;
+  /** As the agent submitted it, of a `current` one only. */
+  decision: Decision | null;
+  comments: number | null;
+  severities: Partial<Record<Severity, number>> | null;
+  /**
+   * The review it went into: its status, and what it says now or was posted as, null while nobody
+   * has decided.
+   */
+  outcome: { decision: Decision | null; status: JobStatus | string } | null;
+  /** Of the reviews an incremental one follows up, the strictest as a person approved it. */
+  before: { jobId: string; decision: Decision | null } | null;
+  /** What other finished agent reviews of the head decided, where that differs: this is strictest. */
+  others: (Decision | null)[];
+  /** The review that finished last was rejected; this is an earlier one. */
+  newestRejected: boolean;
+  /** A sub-run of its fan-out failed: a part of the change was not reviewed. */
+  partial: boolean;
+  /** Another agent review of this version is under way: somebody asked for one, unsure. */
+  anotherUnderWay?: boolean;
+  /** The pull request may have a newer version than the one reviewed. */
+  mayBeOutdated: boolean;
 }
 
 export interface LastReview {
