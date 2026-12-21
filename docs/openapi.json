@@ -3434,7 +3434,7 @@
     "/api/v1/inbox": {
       "get": {
         "summary": "The operator's inbox",
-        "description": "Every pull request of a registered repository the operator is involved in that is open, or was merged or closed in the last 14 days, with whose move it is (none of whose is left out), and how far the sync has got with each repository. Empty, with a `note`, when `$DIFF_REVIEWER_GITHUB_LOGIN` is not set.",
+        "description": "Every pull request of a registered repository the operator is involved in that is open, or was merged or closed in the last 14 days, with whose move it is (none of whose is left out), and how far the sync has got with each repository. Empty, with a `note`, when `$DIFF_REVIEWER_GITHUB_LOGIN` is not set. A `note` with items says that the agent's reviews could not be read: every `agentReview` is then null (API 1.26.0).",
         "operationId": "getInbox",
         "parameters": [
           {
@@ -10193,7 +10193,7 @@
       },
       "InboxAgentReview": {
         "type": "object",
-        "description": "What an agent made of a pull request in the inbox (API 1.26.0): the newest finished review of its head, else one of its head under way, else one of an older commit. A review a person started is none of an agent's, an agent run of it is; a failed, rejected or stale review of the head is none.",
+        "description": "What an agent made of a pull request in the inbox (API 1.26.0): the newest finished review of its head, else one of its head under way, else one of an older commit. The head is the one the inbox read last, or that of a review job of a newer one. A review a person started is none of an agent's, an agent run of it is; a failed, rejected or stale review of the head is none, nor is an agent run in a rejected review, or a review that does not read.",
         "required": [
           "state",
           "jobId",
@@ -10203,7 +10203,11 @@
           "decision",
           "comments",
           "severities",
-          "outcome"
+          "outcome",
+          "incrementalSince",
+          "before",
+          "partial",
+          "mayBeOutdated"
         ],
         "properties": {
           "state": {
@@ -10247,7 +10251,7 @@
               "request_changes",
               null
             ],
-            "description": "The decision as the agent submitted it, a fan-out's as merged and edited. Null unless `current`, or when it does not read."
+            "description": "The decision as the agent submitted it, a fan-out's as merged and edited. Null unless `current`."
           },
           "comments": {
             "type": [
@@ -10271,7 +10275,7 @@
               "object",
               "null"
             ],
-            "description": "What the review it went into says now, or was posted as. Null unless `current`, and for a person's review not yet approved.",
+            "description": "The review it went into: its status, and its decision now or as posted, null while nobody has decided (a person's draft, or one an agent run's decision is offered to). Null unless `current`.",
             "required": [
               "decision",
               "status"
@@ -10293,6 +10297,49 @@
                 "type": "string"
               }
             }
+          },
+          "incrementalSince": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Of an incremental re-review, the commit it reviews the changes since: its decision is about no more than those."
+          },
+          "before": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "jobId",
+              "decision"
+            ],
+            "properties": {
+              "jobId": {
+                "type": "string"
+              },
+              "decision": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "comment",
+                  "approve",
+                  "request_changes",
+                  null
+                ]
+              }
+            },
+            "description": "Of the reviews an incremental one follows up, the strictest, by the decision approved rather than the one posted. Null when it is no incremental one, or they are not known."
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "A sub-run of its fan-out failed: a part of the change was not reviewed."
+          },
+          "mayBeOutdated": {
+            "type": "boolean",
+            "description": "The pull request may have a newer version than the one reviewed: a review job is of a head the inbox has not read, its last read failed, or GitHub has changed it since."
           }
         }
       },

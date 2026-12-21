@@ -913,12 +913,23 @@ export interface AgentReview {
   runFor: string | null;
   status: JobStatus | string;
   headSha: string | null;
-  /** As the agent submitted it, of a `current` one only; null when it cannot be read. */
+  /** Of an incremental re-review, the commit it reviews the changes since: no more than those. */
+  incrementalSince: string | null;
+  /** As the agent submitted it, of a `current` one only. */
   decision: Decision | null;
   comments: number | null;
   severities: Partial<Record<Severity, number>> | null;
-  /** What the review it went into says now, or was posted as; null while a person has yet to say. */
+  /**
+   * The review it went into: its status, and what it says now or was posted as, null while nobody
+   * has decided.
+   */
   outcome: { decision: Decision | null; status: JobStatus | string } | null;
+  /** Of the reviews an incremental one follows up, the strictest as a person approved it. */
+  before: { jobId: string; decision: Decision | null } | null;
+  /** A sub-run of its fan-out failed: a part of the change was not reviewed. */
+  partial: boolean;
+  /** The pull request may have a newer version than the one reviewed. */
+  mayBeOutdated: boolean;
 }
 
 export interface LastReview {

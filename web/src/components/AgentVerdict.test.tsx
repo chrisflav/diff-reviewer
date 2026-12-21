@@ -13,7 +13,11 @@ const review: AgentReview = {
   decision: "request_changes",
   comments: 2,
   severities: { major: 1, nit: 1 },
+  incrementalSince: null,
   outcome: null,
+  before: null,
+  partial: false,
+  mayBeOutdated: false,
 };
 
 const html = (r: AgentReview | null | undefined) =>

@@ -100,6 +100,7 @@ import {
 import { inOneHunk, pickLine, type Selection } from "../selection";
 import { dropStash, reopen, stash, unstash, type Edits, type Stashed } from "../stash";
 import { UnsavedContext } from "../unsaved";
+import { sendAnswer, takesRunsAt } from "../answer";
 import { useLoad } from "../useLoad";
 
 const actionLabel: Partial<Record<JobStatus, string>> = {
@@ -376,7 +377,11 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   }, [running, id, setJob, reloadNotes]);
 
   // No agent run is started on a job done with.
-  const takesRuns = job?.status !== "posted" && job?.status !== "stale";
+  // The page may stay on an older version for its unsaved edits: `seen` is then what the job is now.
+  const [seen, setSeen] = useState<{ id: string; version: number; status: string } | null>(null);
+  const knownStatus =
+    seen !== null && seen.id === job?.id && seen.version > job.version ? seen.status : job?.status;
+  const takesRuns = takesRunsAt(knownStatus);
   // Notes anchored in the diff, on either side, drawn with their threads under the line they end on.
   const noteNodes = useMemo(() => {
     const out = new Map<string, Map<number, ReactNode>>();
@@ -674,27 +679,25 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       .finally(() => setBusy(false));
   };
 
-  const answerNote: AnswerNote = (n, body, widen) => {
+  const answerNote: AnswerNote = async (n, body, widen) => {
     const version = Math.max(job.version, seenVersion.current);
-    return api
-      .answerNote(job.id, version, n.id, body, widen)
-      .then(() => {
-        reloadNotes();
-        return null;
-      })
-      .catch(async (e: unknown) => {
+    const { refused, now } = await sendAnswer(
+      { version, status: knownStatus ?? job.status },
+      () => api.answerNote(job.id, version, n.id, body, widen),
+      () => api.job(job.id),
+      (e) => {
         if (e instanceof UnauthorizedError) onUnauthorized();
-        // Said at the form, which keeps the text.
-        const why = e instanceof Error ? e.message : String(e);
-        if (!(e instanceof ApiError) || e.status !== 409) return why;
-        // The job changed elsewhere: the answer is sent against what it is now, not refused again.
-        const now = await api.job(job.id).catch(() => null);
-        if (now === null || now.version <= version) return why;
-        seenVersion.current = Math.max(seenVersion.current, now.version);
-        // With nothing else unsaved the page shows it too; edits stay on the version they are of.
-        if (editsRef.current === null && openForms.current.size <= 1) setJob(now);
-        return "The job has changed since this page read it, and your answer was not sent. Send it again.";
-      });
+      },
+    );
+    if (now !== null) {
+      seenVersion.current = Math.max(seenVersion.current, now.version);
+      setSeen({ id: now.id, version: now.version, status: now.status });
+      // With nothing else unsaved the page shows it too; edits stay on the version they are of.
+      if (editsRef.current === null && openForms.current.size <= 1) setJob(now);
+    }
+    // Sent, or refused for what somebody else did, which may have been a reply.
+    if (refused === null || now !== null) reloadNotes();
+    return refused;
   };
   answerRef.current = answerNote;
   // Of the notes shown: another job's may have been marked before.

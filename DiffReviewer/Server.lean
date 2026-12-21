@@ -1431,6 +1431,16 @@ private def reviewsOf (jobs : Array Job) (t : Inbox.Tracked) : Array Job :=
 private def jobsOf (jobs : Array Job) (t : Inbox.Tracked) : Array Job :=
   (reviewsOf jobs t).filter (!·.isRun)
 
+/-- The agent's review of each of `pulls` (`Inbox.agentReviews`), and why there is none when they
+    could not be read: that costs a page these, not the rest of it. -/
+private def agentReviewsOf (st : State) (pulls : Array (Inbox.Tracked × Array Job)) :
+    IO (Array Json × Option String) := do
+  try return (← Inbox.agentReviews pulls, none)
+  catch e =>
+    st.services.log s!"the agent's reviews in the inbox: {e}"
+    return (pulls.map fun _ => .null, some "The agent's reviews could not be read: no row says \
+whether it has one. The server's log says why.")
+
 /-- `GET /api/v1/inbox`: every pull request of a registered repository the operator is involved
     in that is open, or was merged or closed in the last `Inbox.recentDays` days, as a row
     (`Inbox.rowJson`), with how far the sync has got with each repository. Without
@@ -1460,8 +1470,10 @@ follow")])
       pulls := pulls.push (t, reviews)
       rows := rows.push fun agent =>
         Inbox.rowJson me sync.teams repo.reReviewTriggers (reviews.filter (!·.isRun)) agent t
-  let items := (rows.zip (← Inbox.agentReviews pulls)).map fun (row, agent) => row agent
-  return .json (.mkObj [("login", me), ("items", .arr items), ("repos", .arr repos)])
+  let (agents, failed) ← agentReviewsOf st pulls
+  let items := (rows.zip agents).map fun (row, agent) => row agent
+  return .json (.mkObj ([("login", (me : Json)), ("items", .arr items), ("repos", .arr repos)] ++
+    (failed.map fun why => [("note", (why : Json))]).getD []))
 
 /-- Answer `k` for pull request `number` of registered repository `owner/name` in the inbox, with
     the operator's teams in its owner; `404` when it is not there. -/
@@ -1480,7 +1492,7 @@ private def withTracked (owner name number : String)
 private def pullReply (st : State) (owner name number : String) : IO Reply :=
   withTracked owner name number fun repo teams t => do
     let reviews := reviewsOf (← Platform.jobsOfPull repo.owner repo.name t.number) t
-    let agent := (← Inbox.agentReviews #[(t, reviews)])[0]?.getD .null
+    let agent := (← agentReviewsOf st #[(t, reviews)]).1[0]?.getD .null
     let jobs := reviews.filter (!·.isRun)
     return .json ((Inbox.pullJson ((operator st).getD "") teams repo.reReviewTriggers jobs agent t)
       |>.setObjVal! "login" ((operator st).map Json.str |>.getD .null)

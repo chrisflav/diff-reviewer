@@ -2291,13 +2291,21 @@ to them or asking for their review, on every registered repository, and whose mo
 - **What the agent made of it** (`agentReview` of each pull request, API 1.26.0). The newest
   finished review by an agent of the pull request's head (`current`), an agent run on a person's
   review included: its decision and its comments by severity as the agent submitted them (a
-  fan-out's as merged and edited), and as `outcome` what the review says now or was posted as, so
-  that the page can say *agent: request changes, posted: comment*. A person's draft has no
-  `outcome` until it is approved. Without one, that a review of the head is under way
-  (`inProgress`), else that an agent reviewed an older commit (`older`), without its verdict; a
-  failed, rejected or stale review of the head is none. The page shows it as a badge that links to
-  the job, and narrows the inbox by it. SQLite reads the decisions and counts out of the stored
-  reviews.
+  fan-out's as merged and edited). Without one, that a review of the head is under way
+  (`inProgress`), else that an agent reviewed an older commit (`older`), without its verdict. A
+  failed, rejected or stale review of the head is none, nor is an agent run in a review a person
+  rejected, or a review the server cannot read. What the review came to is its `outcome`, so that
+  the page can say *agent: request changes, posted: comment*; its decision is null while nobody
+  has decided: in a person's draft, and while an agent run's decision is only offered.
+
+  A verdict of less than the whole latest version says so, and is not counted as an approval.
+  `mayBeOutdated`: a review job is of a head newer than the inbox has read, or the last read
+  failed, or GitHub has changed the pull request since. `incrementalSince`: the review is of the
+  changes since that commit only; `before` is then the strictest decision of the reviews it
+  follows up, as approved, whatever a `direct` repository posted it as. `partial`: a sub-run of its
+  fan-out failed. The page shows it all as a badge that links to the job, and narrows the inbox by
+  it; a row whose last read failed says so too. SQLite reads the decisions and counts out of the
+  stored reviews; when that fails, the inbox comes without them and says so in its `note`.
 - **The pages.** The inbox is the front-end's landing page, with a tab for each state; a pull
   request's page (`/pulls/{owner}/{name}/{number}`) has its lifecycle, the operator's reviews and
   the platform's set apart and linked to their jobs, their threads with what became of each, what

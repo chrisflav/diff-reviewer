@@ -991,7 +991,11 @@ const agentReview = (over) => ({
   decision: null,
   comments: null,
   severities: null,
+  incrementalSince: null,
   outcome: null,
+  before: null,
+  partial: false,
+  mayBeOutdated: false,
   ...over,
 });
 const inboxItems = [
@@ -1046,6 +1050,34 @@ const inboxItems = [
     ci: "PENDING",
     lastReview: myReview,
     agentReview: agentReview({ state: "inProgress", status: "running" }),
+  }),
+  inboxPull(48, {
+    title: "Follow a force-push",
+    state: "waitingForMe",
+    since: hoursAgo(1.6),
+    lastReview: myReview,
+    agentReview: agentReview({
+      decision: "approve",
+      comments: 0,
+      severities: { nit: 0, minor: 0, major: 0, blocker: 0 },
+      incrementalSince: fakeBase,
+      before: { jobId: "j-posted", decision: "request_changes" },
+      outcome: { decision: "approve", status: "draft" },
+    }),
+  }),
+  inboxPull(49, {
+    title: "Retry a refused search",
+    state: "waitingForMe",
+    since: hoursAgo(1.3),
+    lastReview: myReview,
+    error: "GitHub answered 502",
+    agentReview: agentReview({
+      decision: "approve",
+      comments: 0,
+      severities: { nit: 0, minor: 0, major: 0, blocker: 0 },
+      mayBeOutdated: true,
+      outcome: { decision: "approve", status: "posted" },
+    }),
   }),
   inboxPull(47, {
     title: "Tidy the README",

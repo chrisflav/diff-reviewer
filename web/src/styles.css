@@ -2022,6 +2022,11 @@ table.inbox td {
   margin-top: 4px;
 }
 
+table.inbox .read-error {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
 .tag.v-approve {
   color: var(--accent);
 }

@@ -197,6 +197,9 @@ function Row({
         )}
         {i.draft && <span className="tag">draft</span>}
         <LabelChips labels={i.labels} />
+        {i.error !== null && (
+          <p className="error small-text read-error">The last read from GitHub failed: {i.error}</p>
+        )}
         {i.agentReview != null && (
           <div className="verdict-line">
             <AgentVerdict review={i.agentReview} />

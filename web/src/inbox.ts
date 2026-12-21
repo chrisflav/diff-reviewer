@@ -125,9 +125,17 @@ const decisionText: Record<Decision, string> = {
   comment: "comment",
 };
 
+const sinceText: Record<Decision, string> = {
+  approve: "approve the changes",
+  request_changes: "request changes to the changes",
+  comment: "comment on the changes",
+};
+
 /**
  * The agent's review of a pull request in words, and the class that colours it. The verdict is the
- * agent's own; what the review came to beside it, when that is something else.
+ * agent's own, with what limits it — the changes since an earlier review only, a part not reviewed,
+ * a version that may be out of date — and what became of the review. Only an approval of all of the
+ * latest version is coloured as one.
  */
 export function agentVerdict(r: AgentReview): {
   text: string;
@@ -139,17 +147,41 @@ export function agentVerdict(r: AgentReview): {
     case "older":
       return { text: "agent reviewed an older version", tone: "older" };
     case "current": {
-      const verdict = r.decision === null ? "reviewed" : decisionText[r.decision];
-      const now = r.outcome?.decision ?? null;
-      const outcome =
-        r.outcome === null || now === null || now === r.decision
-          ? ""
-          : `, ${r.outcome.status === "posted" ? "posted" : "draft"}: ${decisionText[now]}`;
-      return { text: `agent: ${verdict}${outcome}`, tone: r.decision ?? "comment" };
+      const d = r.decision;
+      const out: string[] = [];
+      if (d === null) out.push("agent: reviewed");
+      else if (r.incrementalSince === null) out.push(`agent: ${decisionText[d]}`);
+      else out.push(`agent: ${sinceText[d]} since ${r.incrementalSince.slice(0, 7)}`);
+      if (r.before !== null && r.before.decision !== null)
+        out.push(`before: ${decisionText[r.before.decision]}`);
+      if (r.partial) out.push("a part not reviewed");
+      if (r.mayBeOutdated) out.push("of a version that may be out of date");
+      if (r.outcome !== null) {
+        const now = r.outcome.decision;
+        const what = r.outcome.status === "posted" ? "posted" : "draft";
+        out.push(now === null || now === d ? what : `${what}: ${decisionText[now]}`);
+      }
+      const tone = r.mayBeOutdated
+        ? "older"
+        : d === null || (d === "approve" && !approvesAll(r))
+          ? "comment"
+          : d;
+      return { text: out.join(", "), tone };
     }
     default:
       return null;
   }
+}
+
+/** Whether `r` approves all of the latest version, for all the inbox knows. */
+function approvesAll(r: AgentReview): boolean {
+  return (
+    r.state === "current" &&
+    r.decision === "approve" &&
+    r.incrementalSince === null &&
+    !r.partial &&
+    !r.mayBeOutdated
+  );
 }
 
 /** How much the agent commented, and what of it is to be fixed: "3 comments: 1 blocker". */
@@ -165,24 +197,30 @@ export function agentComments(r: AgentReview): string {
 /** What the inbox may be narrowed to by the agent's review. */
 export const agentFilters = [
   { id: "approve", label: "approves" },
+  { id: "approveSince", label: "approves only the changes since" },
   { id: "request_changes", label: "requests changes" },
   { id: "comment", label: "comments" },
   { id: "inProgress", label: "in progress" },
-  { id: "none", label: "none of the latest version" },
+  { id: "none", label: "none known of the latest version" },
 ] as const;
 
 /** Whether `i` is under filter `f` of `agentFilters`; anything is under one not known. */
 export function underAgentFilter(i: InboxItem, f: string): boolean {
   const r = i.agentReview ?? null;
+  // Of the latest version, for all the inbox knows.
+  const known = r !== null && r.state === "current" && !r.mayBeOutdated;
   switch (f) {
     case "approve":
+      return r !== null && approvesAll(r);
+    case "approveSince":
+      return known && r.decision === "approve" && r.incrementalSince !== null;
     case "request_changes":
     case "comment":
-      return r?.state === "current" && r.decision === f;
+      return known && r.decision === f;
     case "inProgress":
       return r?.state === "inProgress";
     case "none":
-      return r?.state !== "current" && r?.state !== "inProgress";
+      return !known && r?.state !== "inProgress";
     default:
       return true;
   }
