@@ -14,11 +14,22 @@ comments: the comments of one stand or fall together, and drawn one by one they 
 interval too narrow. For the difference of two runs the same pull requests are drawn for both, so
 that what makes a pull request hard for both cancels.
 
+It is honest only with enough of them. Over 2 pull requests a nominal 95% covers 51%, over 5 it
+covers 84%, over 10 90%, over 30 94%: with few, what the draws cannot show is what the pull requests
+not seen would have said. So there is none below `minPulls`, and below `soundPulls` it is marked
+`approximate`. A pull request with no comment that counts says nothing, and is not one of them.
+
 The draws come of a generator of fixed seed, over the pull requests in the order of their numbers:
 the same verdicts give the same interval every time it is read.
 -/
 
 namespace DiffReviewer.EvalInterval
+
+/-- The fewest pull requests an interval is given for. -/
+def minPulls : Nat := 5
+
+/-- The fewest for which it is not marked approximate. -/
+def soundPulls : Nat := 15
 
 /-- What one pull request says of recall: the half-points earned on its comments, and how many
     comments there are. -/
@@ -56,11 +67,11 @@ def recall (c : Cluster) : Option Int :=
   if c.comments == 0 then none
   else some (((c.credit * 20000 + 2 * c.comments) / (4 * c.comments) : Nat) : Int)
 
-/-- The middle 95% of `stat` over the draws of `cs`, in its units: `none` with fewer than two pull
-    requests, which say nothing of how pull requests differ, or when no draw has a value. -/
+/-- The middle 95% of `stat` over the draws of `cs`, in its units: `none` with fewer than `minPulls`
+    pull requests, or when no draw has a value. -/
 def interval {α : Type} [Inhabited α] (cs : Array α) (add : α → α → α) (zero : α)
     (stat : α → Option Int) : Option (Int × Int) := Id.run do
-  if cs.size < 2 then return none
+  if cs.size < minPulls then return none
   let mut s := seed
   let mut out : Array Int := Array.mkEmpty resamples
   for _ in [0:resamples] do
@@ -77,14 +88,23 @@ def interval {α : Type} [Inhabited α] (cs : Array α) (add : α → α → α)
 
 private def fraction (n : Int) : Json := .num ⟨n, 4⟩
 
-/-- `{"low", "high"}` of an interval in ten-thousandths, or `null`. -/
-def toJson : Option (Int × Int) → Json
-  | some (lo, hi) => .mkObj [("low", fraction lo), ("high", fraction hi)]
-  | none => .null
+/-- An interval over `pulls` pull requests as the API gives it: `low` and `high` null when there is
+    none, and whether it is `approximate`. -/
+private def fields (pulls : Nat) (i : Option (Int × Int)) : List (String × Json) :=
+  [("low", (i.map (fraction ·.1)).getD .null), ("high", (i.map (fraction ·.2)).getD .null),
+   ("pulls", pulls), ("approximate", i.isSome && pulls < soundPulls)]
+
+/-- The pull requests of `cs` that have a comment that counts. -/
+def clusters (cs : List (Nat × Cluster)) : Array Cluster :=
+  (byPull Cluster.add cs).filter (·.comments > 0)
 
 /-- The interval of recall over the pull requests of `cs`. -/
 def ofRecall (cs : List (Nat × Cluster)) : Option (Int × Int) :=
-  interval (byPull Cluster.add cs) Cluster.add {} recall
+  interval (clusters cs) Cluster.add {} recall
+
+/-- `ofRecall` as the API gives it: `{"low", "high", "pulls", "approximate"}`. -/
+def recallJson (cs : List (Nat × Cluster)) : Json :=
+  .mkObj (fields (clusters cs).size (ofRecall cs))
 
 /-- What two runs say of the same pull request. -/
 abbrev Pair := Cluster × Cluster
@@ -95,13 +115,12 @@ def Pair.add (x y : Pair) : Pair := (x.1.add y.1, x.2.add y.2)
 def difference (p : Pair) : Option Int := return (← recall p.2) - (← recall p.1)
 
 /-- The difference of two runs' recall over the pull requests of `ps`, both runs' of each, with its
-    interval: `{"value", "low", "high"}`, or `null`. -/
+    interval: `{"value", "low", "high", "pulls", "approximate"}`, or `null` with no comment. -/
 def differenceJson (ps : List (Nat × Pair)) : Json :=
-  let cs := byPull Pair.add ps
-  match difference (cs.foldl Pair.add ({}, {})), interval cs Pair.add ({}, {}) difference with
-  | some d, some (lo, hi) =>
-    .mkObj [("value", fraction d), ("low", fraction lo), ("high", fraction hi)]
-  | some d, none => .mkObj [("value", fraction d), ("low", .null), ("high", .null)]
-  | none, _ => .null
+  let cs := (byPull Pair.add ps).filter fun p => p.1.comments + p.2.comments > 0
+  match difference (cs.foldl Pair.add ({}, {})) with
+  | some d => .mkObj (("value", fraction d) ::
+      fields cs.size (interval cs Pair.add ({}, {}) difference))
+  | none => .null
 
 end DiffReviewer.EvalInterval

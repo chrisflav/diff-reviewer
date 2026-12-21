@@ -97,6 +97,26 @@ def countsAs (ls : List Label) (id : Nat) : Option Nat :=
     | .repeat => l.of
     | _ => none
 
+/-- Whether any of `ls` says more than that a comment counts, as one without a label does. -/
+def labelled (ls : List Label) : Bool := ls.any (·.kind != .valid)
+
+/-- `ls` for the comments `ids` alone, some of a sample's. A repeat of one not among them stands for
+    it, so that the point they make still counts, once: the first does, and the rest repeat that. -/
+def restrict (ls : List Label) (ids : List Nat) : List Label := Id.run do
+  let mut stands : List (Nat × Nat) := []
+  let mut out : List Label := []
+  for l in ls.filter (ids.contains ·.id) do
+    match l.of with
+    | some n =>
+      if ids.contains n then out := out ++ [l]
+      else match stands.lookup n with
+        | some first => out := out ++ [{ l with of := some first }]
+        | none =>
+          stands := (n, l.id) :: stands
+          out := out ++ [{ l with kind := .valid, of := none }]
+    | none => out := out ++ [l]
+  return out
+
 /-- Why `ls` cannot label the comments `ids` of a sample: each label is of one of them, and each has
     one at most; all but `valid` say why, in at most `maxReasonChars`; and a `repeat`, and nothing
     else, names another comment of the sample that counts itself, so is neither a repeat nor left

@@ -1483,9 +1483,15 @@ page, or with all the item's labels at once:
 
 ```json
 POST …/eval/items/{id}
-{"labels": [{"id": 2101, "label": "disputed", "reason": "Overruled in the thread."},
+{"version": 3,
+ "labels": [{"id": 2101, "label": "disputed", "reason": "Overruled in the thread."},
             {"id": 2102, "label": "repeat", "of": 2100, "reason": "The same lemma."}]}
 ```
+
+`version` is the item's, as last read: labels made of an older state of it are refused (`409`), since
+they replace all it has. Labels this build cannot read — a later one wrote them — are an error
+(`labelsError`), never taken for none: the item is not frozen, and a version that holds some is
+neither run nor scored.
 
 Freezing a version freezes the labels with it. A version frozen before there were any has none, and
 its scores do not change.
@@ -1495,7 +1501,11 @@ and learnt from, or of the `test` split, held out (`{"split": "test"}` on the sa
 item is added or accepted, with none preselected; through the API it is `dev` unless the request
 says otherwise, so hold items out before anybody reads their results. The page keeps
 the test split's comment-by-comment results shut behind a note that reading them to change the rubric
-spoils the split; its aggregates are open. Nothing but that note keeps them from being read.
+spoils the split; its aggregates are open. The page of a held-out sample's review or judge job has
+the note too. Nothing but that note keeps them from being read. **A pull request is in one split**:
+what is learnt from one sample of it is learnt of the others, so adding or accepting an item whose
+pull request has an accepted one in the other split is refused (`409`, naming both), and so is
+freezing such a set. An accepted item may be moved alone, so that the rest can follow.
 
 ### Runs
 
@@ -1552,14 +1562,25 @@ made only such a point (`excluded.agentComments`) is neither a catch nor an extr
 **How sure it is** (API 1.21.0). `recallInterval` gives the 95% interval of both recalls: the pull
 requests judged are drawn 2000 times with replacement and recall worked out of each draw, and the
 middle 95% is the interval. Whole pull requests are drawn, since the comments of one stand or fall
-together; the seed is fixed, so it does not jump from one read to the next. With fewer than two
-pull requests there is none.
+together; the seed is fixed, so it does not jump from one read to the next. Each interval says over
+how many pull requests it is (`pulls`), which leaves out those with no comment that counts. With few
+it is too narrow: this is how often a nominal 95% interval holds the true recall, over simulated
+sets.
+
+| Pull requests | 2 | 5 | 10 | 30 |
+| --- | --- | --- | --- | --- |
+| Holds it | 51% | 84% | 90% | 94% |
+
+So none is given below 5 pull requests, and from 5 to 14 it is marked `approximate`.
 
 `GET …/eval/compare?a=…&b=…` puts two runs of one version side by side, over the samples both have
 judged, and lists every comment of the person's that counts whose verdict flipped, up or down, with
 the `difference` of the two recalls and its interval, the same pull requests drawn for both: an
-interval that holds 0 does not tell the runs apart. Runs of two versions are refused (`409`) unless
-`force=true`.
+interval that holds 0, or is over fewer than 10 pull requests, does not tell the runs apart, and the
+page says "no clear difference". Runs of two versions are refused (`409`) unless
+`force=true`. Then both runs are scored by one set of labels, the newer version's (`labelsVersion`),
+over the comments both versions have, so that a label changed between them does not read as a change
+of the agent; and a sample either version holds out is held out.
 
 ### Contamination
 

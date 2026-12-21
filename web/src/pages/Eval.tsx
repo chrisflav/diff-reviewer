@@ -5,6 +5,7 @@ import {
   ApiError,
   UnauthorizedError,
   type EvalAggregate,
+  type EvalCompare,
   type EvalEstimate,
   type EvalFlip,
   type EvalInterval,
@@ -294,7 +295,7 @@ function SetItems({ owner, name, nonce, onChanged, onUnauthorized }: SectionProp
                       owner={owner}
                       name={name}
                       item={i}
-                      onSave={(labels) => update(i, { labels })}
+                      onSave={(labels, version) => update(i, { labels, version })}
                       onUnauthorized={onUnauthorized}
                     />
                   </td>
@@ -310,7 +311,9 @@ function SetItems({ owner, name, nonce, onChanged, onUnauthorized }: SectionProp
                       <select
                         aria-label={`Split of #${i.sample?.prNumber ?? "?"}`}
                         value={i.split ?? "dev"}
-                        onChange={(e) => update(i, { split: e.target.value as EvalSplit })}
+                        onChange={(e) =>
+                          update(i, { split: e.target.value as EvalSplit, version: i.version })
+                        }
                       >
                         <option value="dev">dev</option>
                         <option value="test">test</option>
@@ -327,14 +330,16 @@ function SetItems({ owner, name, nonce, onChanged, onUnauthorized }: SectionProp
                         <SplitButton
                           action="Accept"
                           what={`#${i.sample?.prNumber ?? "?"}`}
-                          onPick={(split) => update(i, { status: "accepted", split })}
+                          onPick={(split) =>
+                            update(i, { status: "accepted", split, version: i.version })
+                          }
                         />
                       )}
                       {i.status !== "rejected" && (
                         <button
                           type="button"
                           className="ghost"
-                          onClick={() => update(i, { status: "rejected" })}
+                          onClick={() => update(i, { status: "rejected", version: i.version })}
                         >
                           Reject
                         </button>
@@ -966,6 +971,68 @@ function ResultView({ r }: { r: EvalResult }) {
   );
 }
 
+/** How many flips went up and how many down, in words. */
+function FlipCount({ flips }: { flips: EvalFlip[] }) {
+  const up = flips.filter((f) => f.direction === "up").length;
+  return (
+    <p className="small-text">
+      <span className="agree">{up} better</span> in B,{" "}
+      <span className="disagree">{flips.length - up} worse</span>, of the person's comments both
+      runs judged.
+    </p>
+  );
+}
+
+/**
+ * The comments whose verdict differs between the runs, by sample; those of samples held out, and how
+ * many they are, apart behind a note.
+ */
+export function Flips({ c }: { c: EvalCompare }) {
+  const heldOut = (sid: string) => c.samples.find((x) => x.sampleId === sid)?.split === "test";
+  const all = flipsBySample(c);
+  const open = all.filter(([sid]) => !heldOut(sid));
+  const held = all.filter(([sid]) => heldOut(sid));
+  const flip = ([sid, fs]: [string, EvalFlip[]]) => {
+    const s = c.samples.find((x) => x.sampleId === sid);
+    return (
+      <div key={sid}>
+        <h3>
+          #{s?.prNumber} {s?.title}{" "}
+          <span className="small-text">
+            {deltaText(recallDelta(s?.recallA ?? null, s?.recallB ?? null))} points
+          </span>
+        </h3>
+        <ul>
+          {fs.map((f) => (
+            <li key={f.commentId}>
+              comment <span className="data">{f.commentId}</span>:{" "}
+              <span className={f.direction === "up" ? "agree" : "disagree"}>
+                {flipText(f)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  };
+  return (
+    <>
+      <h2>Flips</h2>
+      <FlipCount flips={open.flatMap(([, fs]) => fs)} />
+      {held.length > 0 && (
+        <p className="mute small-text">Samples held out are not counted here, but below.</p>
+      )}
+      {open.map(flip)}
+      {held.length > 0 && (
+        <HeldOut>
+          <FlipCount flips={held.flatMap(([, fs]) => fs)} />
+          {held.map(flip)}
+        </HeldOut>
+      )}
+    </>
+  );
+}
+
 export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const { owner = "", name = "" } = useParams();
   const [params] = useSearchParams();
@@ -990,31 +1057,6 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
     [owner, name, a, b, suspect, force],
   );
   const { data: c, error } = useLoad(fetch, onUnauthorized);
-  const flips = c === null ? [] : flipsBySample(c);
-  const heldOut = (sid: string) => c?.samples.find((x) => x.sampleId === sid)?.split === "test";
-  const flip = ([sid, fs]: [string, EvalFlip[]]) => {
-    const s = c?.samples.find((x) => x.sampleId === sid);
-    return (
-      <div key={sid}>
-        <h3>
-          #{s?.prNumber} {s?.title}{" "}
-          <span className="small-text">
-            {deltaText(recallDelta(s?.recallA ?? null, s?.recallB ?? null))} points
-          </span>
-        </h3>
-        <ul>
-          {fs.map((f) => (
-            <li key={f.commentId}>
-              comment <span className="data">{f.commentId}</span>:{" "}
-              <span className={f.direction === "up" ? "agree" : "disagree"}>
-                {flipText(f)}
-              </span>
-            </li>
-          ))}
-        </ul>
-      </div>
-    );
-  };
   const forced = `?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}&force=true`;
   return (
     <>
@@ -1045,6 +1087,8 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
             <p className="notice warn-notice small-text">
               The runs are of different versions of the set: only the samples both have are
               compared, in the aggregates as comment by comment.
+              {c.labelsVersion !== undefined &&
+                ` Both are scored by the labels of version ${c.labelsVersion}, the newer one, over the comments both versions have, so their own pages may say otherwise.`}
             </p>
           )}
           <div className="table-scroll">
@@ -1116,16 +1160,7 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
               </tbody>
             </table>
           </div>
-          <h2>Flips</h2>
-          <p className="small-text">
-            <span className="agree">{c.up} better</span> in B,{" "}
-            <span className="disagree">{c.down} worse</span>, of the person's comments both runs
-            judged.
-          </p>
-          {flips.filter((f) => !heldOut(f[0])).map(flip)}
-          {flips.some((f) => heldOut(f[0])) && (
-            <HeldOut>{flips.filter((f) => heldOut(f[0])).map(flip)}</HeldOut>
-          )}
+          <Flips c={c} />
           {(c.onlyA.length > 0 || c.onlyB.length > 0) && (
             <p className="mute small-text">
               Only in A: {c.onlyA.length}; only in B: {c.onlyB.length}.

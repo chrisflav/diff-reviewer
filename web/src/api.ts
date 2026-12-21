@@ -421,6 +421,8 @@ export interface Job {
   runId?: string | null;
   /** On `GET /jobs/{id}`: whether the run is an eval run (a review of one, or a judge). */
   evalRun?: boolean;
+  /** On `GET /jobs/{id}`: whether it is an eval job of a sample held out (API 1.21.0). */
+  heldOut?: boolean;
   /** Legacy: the style notes version the agent was given, before the rubrics repository. */
   notesVersion?: number | null;
   /**
@@ -1591,17 +1593,24 @@ export interface EvalLabel {
 /** `dev` may be read and learnt from; `test` is held out (API 1.21.0). */
 export type EvalSplit = "dev" | "test";
 
-/** A 95% interval, bootstrapped over pull requests; null with fewer than two (API 1.21.0). */
-export type EvalInterval = { low: number; high: number } | null;
+/** A 95% interval, bootstrapped over pull requests (API 1.21.0). */
+export interface EvalInterval {
+  /** Null, as `high` is, with fewer than five pull requests. */
+  low: number | null;
+  high: number | null;
+  /** The pull requests with a comment that counts. */
+  pulls: number;
+  /** Given, but over fewer than fifteen: such an interval is too narrow. */
+  approximate: boolean;
+}
 
 export interface EvalRecallInterval {
-  pulls: number;
   overall: EvalInterval;
   substantive: EvalInterval;
 }
 
 /** Recall in B less recall in A, over the same pull requests, with its interval (API 1.21.0). */
-export type EvalDifference = { value: number; low: number | null; high: number | null } | null;
+export type EvalDifference = (EvalInterval & { value: number }) | null;
 
 export interface EvalItem {
   id: string;
@@ -1616,7 +1625,11 @@ export interface EvalItem {
   decidedAt: string | null;
   /** Absent before API 1.21.0, as `split` is. */
   labels?: EvalLabel[];
+  /** Why the labels stored do not read; `labels` is then empty, and the item not frozen. */
+  labelsError?: string | null;
   split?: EvalSplit;
+  /** Sent back with a write, which is refused (409) when the item has changed since. */
+  version?: number;
   sample: {
     prNumber: number;
     title: string;
@@ -1857,6 +1870,8 @@ export interface EvalCompare {
   /** API 1.21.0. */
   difference?: { overall: EvalDifference; substantive: EvalDifference };
   sameVersion: boolean;
+  /** The version whose labels score both runs, the newer of theirs (API 1.21.0). */
+  labelsVersion?: number;
   flips: EvalFlip[];
   up: number;
   down: number;
@@ -1867,7 +1882,7 @@ export interface EvalCompare {
     recallA: number | null;
     recallB: number | null;
     suspect: boolean;
-    /** API 1.21.0. */
+    /** `test` when either version holds it out (API 1.21.0). */
     split?: EvalSplit | null;
     flips: EvalFlip[];
   }[];
@@ -2253,7 +2268,12 @@ export const api = {
     owner: string,
     name: string,
     id: string,
-    body: { status?: "accepted" | "rejected"; labels?: EvalLabel[]; split?: EvalSplit },
+    body: {
+      status?: "accepted" | "rejected";
+      labels?: EvalLabel[];
+      split?: EvalSplit;
+      version?: number | undefined;
+    },
   ) => request<EvalItem>("POST", `${evalPath(owner, name)}/items/${seg(id)}`, body),
   evalVersions: (owner: string, name: string) =>
     request<Page<EvalVersion>>("GET", `${evalPath(owner, name)}/versions?limit=200`),

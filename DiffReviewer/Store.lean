@@ -733,6 +733,9 @@ structure EvalItemRow where
   labels : Option String
   /-- `test` when it is held out, `dev` when it may be learnt from (`0023`); none is `dev`. -/
   split : Option String
+  /-- Counts a person's writes of it, so that one made of an older state is refused (`0023`); none
+      is 1. -/
+  version : Option Int
   deriving Repr
 
 /-- One frozen version of a repository's eval set (`0016`): the accepted samples, with what each
@@ -1741,6 +1744,7 @@ def migration0023 : Db.Migration.Migration where
   name := "0023_eval_labels"
   steps := [.addColumn "eval_item" "labels" { type := .text, nullable := true },
             .addColumn "eval_item" "split" { type := .text, nullable := true },
+            .addColumn "eval_item" "version" { type := .int, nullable := true },
             .addColumn "eval_run" "split" { type := .text, nullable := true }]
 
 /-- The migrations, in the order they are applied. Appended to, never edited. -/

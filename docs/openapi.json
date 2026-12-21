@@ -4574,7 +4574,7 @@
       "post": {
         "summary": "Add a sample by hand",
         "operationId": "createEvalItem",
-        "description": "An `accepted` item of an `eval` sample of the repository's (`400` for a pool sample, a deleted one or another repository's; `409` when it is in the set already).",
+        "description": "An `accepted` item of an `eval` sample of the repository's (`400` for a pool sample, a deleted one or another repository's; `409` when it is in the set already). `409` when the sample's pull request has an accepted item in the other split (API 1.21.0).",
         "requestBody": {
           "required": true,
           "content": {
@@ -4661,7 +4661,7 @@
       "post": {
         "summary": "Accept or reject an item, label its comments, or move it to a split",
         "operationId": "decideEvalItem",
-        "description": "At least one of `status`, `labels` and `split`; what is left out stays (`labels` and `split`: API 1.21.0). What a frozen version holds does not change. `409` when the item is accepted while another item of the same sample is not rejected: a sample is in the set once.",
+        "description": "At least one of `status`, `labels` and `split`; what is left out stays (`labels` and `split`: API 1.21.0). What a frozen version holds does not change. `409` when the item is accepted while another item of the same sample is not rejected: a sample is in the set once. `409` too when the item has changed since `version`, and when accepting it would put its pull request in both splits; a move of an accepted item alone is taken, and such a set is not frozen.",
         "requestBody": {
           "required": true,
           "content": {
@@ -4690,6 +4690,10 @@
                       "test"
                     ],
                     "description": "`dev` may be read comment by comment and learnt from; `test` is held out. `dev` unless a person said otherwise (API 1.21.0)."
+                  },
+                  "version": {
+                    "type": "integer",
+                    "description": "The item's `version` as last read: needed with `labels`, which replace all it has (`400` without), and checked whenever it is given (API 1.21.0)."
                   }
                 }
               }
@@ -4808,7 +4812,7 @@
       "post": {
         "summary": "Freeze the accepted items",
         "operationId": "freezeEvalVersion",
-        "description": "The next version: every accepted item, with what its sample's human review says now. `409` with none accepted, more than 60, or one whose sample was deleted. The labels and the split of each item are frozen with it (API 1.21.0); `409` when an item's labels no longer fit its sample's comments.",
+        "description": "The next version: every accepted item, with what its sample's human review says now. `409` with none accepted, more than 60, or one whose sample was deleted. The labels and the split of each item are frozen with it (API 1.21.0); `409` when an item's labels no longer fit its sample's comments. `409` too when labels do not read, or a pull request is in both splits.",
         "requestBody": {
           "required": true,
           "content": {
@@ -5255,7 +5259,7 @@
       "get": {
         "summary": "Two runs compared",
         "operationId": "compareEvalRuns",
-        "description": "The aggregates side by side, over the samples both runs have judged, and every one of the person's comments whose verdict differs between the runs (`up`: better in `b`). `409` when the runs are of two versions of the set, unless `force=true`.",
+        "description": "The aggregates side by side, over the samples both runs have judged, and every one of the person's comments whose verdict differs between the runs (`up`: better in `b`). `409` when the runs are of two versions of the set, unless `force=true`. Forced, both are scored by the newer version's labels (`labelsVersion`), so a run's own page may give it other figures.",
         "parameters": [
           {
             "name": "a",
@@ -6532,6 +6536,10 @@
               }
             ],
             "description": "What its agent reported of its build and suggestion checks at the head it is at (API 1.18.0: a report of an earlier head is left out), in every answer that gives the job whole (`GET /api/v1/jobs/{id}`, and the answers of the routes that change it); null for a job of another kind than a review, and for one with no report whose repository does not check suggestions (`checkSuggestions`) or that no agent ran, unless a suggestion an agent drafted is in its review (API 1.12.0); with each suggestion's status (`suggestions`, `statuses`, API 1.18.0)."
+          },
+          "heldOut": {
+            "type": "boolean",
+            "description": "In `GET /api/v1/jobs/{id}`: whether it is an eval review or its judge, of a sample its version holds out (the `test` split; API 1.21.0)."
           }
         }
       },
@@ -10407,6 +10415,17 @@
                 "type": "null"
               }
             ]
+          },
+          "labelsError": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the labels stored do not read, null when they do; `labels` is then empty (API 1.21.0). Such an item is not frozen."
+          },
+          "version": {
+            "type": "integer",
+            "description": "Counts the writes of the item; sent back with a write, which is refused when the item has changed since (API 1.21.0)."
           }
         }
       },
@@ -10445,36 +10464,46 @@
         }
       },
       "EvalInterval": {
-        "type": [
-          "object",
-          "null"
-        ],
-        "description": "A 95% interval: 2000 draws of the pull requests judged, with replacement, from a fixed seed, so that the same verdicts give the same interval. Null with fewer than two pull requests (API 1.21.0).",
+        "type": "object",
+        "description": "A 95% interval: 2000 draws of the pull requests judged, with replacement, from a fixed seed, so that the same verdicts give the same interval (API 1.21.0).",
         "required": [
           "low",
-          "high"
+          "high",
+          "pulls",
+          "approximate"
         ],
         "properties": {
           "low": {
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Null, as `high` is, with fewer than 5 pull requests."
           },
           "high": {
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "pulls": {
+            "type": "integer",
+            "description": "The pull requests it is over: those with a comment that counts."
+          },
+          "approximate": {
+            "type": "boolean",
+            "description": "Given, but over fewer than 15 pull requests: such an interval is too narrow (over 5 it holds the true value 84% of the time, not 95%)."
           }
         }
       },
       "EvalRecallInterval": {
         "type": "object",
-        "description": "The intervals of a run's recall, over `pulls` pull requests (API 1.21.0).",
+        "description": "The intervals of a run's recall, each over the pull requests with a comment of its kind (API 1.21.0).",
         "required": [
-          "pulls",
           "overall",
           "substantive"
         ],
         "properties": {
-          "pulls": {
-            "type": "integer"
-          },
           "overall": {
             "$ref": "#/components/schemas/EvalInterval"
           },
@@ -10488,11 +10517,13 @@
           "object",
           "null"
         ],
-        "description": "Recall in `b` less recall in `a`, with its 95% interval, the same pull requests drawn for both; `low` and `high` null with fewer than two (API 1.21.0).",
+        "description": "Recall in `b` less recall in `a`, with its 95% interval, the same pull requests drawn for both; null with no comment that counts (API 1.21.0).",
         "required": [
           "value",
           "low",
-          "high"
+          "high",
+          "pulls",
+          "approximate"
         ],
         "properties": {
           "value": {
@@ -10502,13 +10533,22 @@
             "type": [
               "number",
               "null"
-            ]
+            ],
+            "description": "Null, as `high` is, with fewer than 5 pull requests."
           },
           "high": {
             "type": [
               "number",
               "null"
             ]
+          },
+          "pulls": {
+            "type": "integer",
+            "description": "The pull requests it is over: those with a comment that counts."
+          },
+          "approximate": {
+            "type": "boolean",
+            "description": "Given, but over fewer than 15 pull requests: such an interval is too narrow (over 5 it holds the true value 84% of the time, not 95%)."
           }
         }
       },
@@ -10576,6 +10616,13 @@
               "test"
             ],
             "description": "`dev` may be read comment by comment and learnt from; `test` is held out. `dev` unless a person said otherwise (API 1.21.0)."
+          },
+          "labelsError": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the labels stored do not read, null when they do; `labels` is then empty (API 1.21.0). A version with such an item is neither run nor scored."
           }
         }
       },
@@ -11165,7 +11212,7 @@
             "type": "array",
             "items": {
               "type": "object",
-              "description": "`sampleId`, `prNumber`, `title`, `recallA`, `recallB`, `suspect`, `split` (API 1.21.0) and `flips`."
+              "description": "`sampleId`, `prNumber`, `title`, `recallA`, `recallB`, `suspect`, `split` (`test` when either run's version holds it out; API 1.21.0) and `flips`."
             }
           },
           "onlyA": {
@@ -11179,6 +11226,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "labelsVersion": {
+            "type": "integer",
+            "description": "The version whose labels and substantive comments score both runs: theirs, or with `force` of two versions the newer, over the comments both versions have (API 1.21.0)."
           }
         }
       },

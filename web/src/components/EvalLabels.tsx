@@ -1,4 +1,4 @@
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   api,
   type CommentLabel,
@@ -7,7 +7,14 @@ import {
   type EvalSplit,
   type HumanComment,
 } from "../api";
-import { commentLabels, labelProblem, labelText, MAX_REASON, withLabel } from "../eval";
+import {
+  commentLabels,
+  labelProblem,
+  labelText,
+  MAX_REASON,
+  sameLabels,
+  withLabel,
+} from "../eval";
 import { useLoad } from "../useLoad";
 
 /** A comment's label, where it has one that keeps it from counting on its own, and why. */
@@ -47,6 +54,8 @@ export function LabelFields({
     if (kind === "repeat" && others[0] !== undefined) next.of = label.of ?? others[0].id;
     onChange(next);
   };
+  // Each control says whose it is: there is one of each for every comment of the sample.
+  const whose = `the comment on ${comment.path}:${comment.line} (${comment.id})`;
   return (
     <li>
       <span className="data small-text">
@@ -56,7 +65,11 @@ export function LabelFields({
       <div className="actions">
         <label>
           Label{" "}
-          <select value={label.label} onChange={(e) => set(e.target.value as CommentLabel)}>
+          <select
+            aria-label={`Label of ${whose}`}
+            value={label.label}
+            onChange={(e) => set(e.target.value as CommentLabel)}
+          >
             {commentLabels.map((k) => (
               <option key={k} value={k} disabled={k === "repeat" && others.length === 0}>
                 {labelText(k, null)}
@@ -68,6 +81,7 @@ export function LabelFields({
           <label>
             of{" "}
             <select
+              aria-label={`What ${whose} repeats`}
               value={label.of}
               onChange={(e) => onChange({ ...label, of: Number(e.target.value) })}
             >
@@ -83,6 +97,7 @@ export function LabelFields({
           <label>
             Why{" "}
             <input
+              aria-label={`Why, of ${whose}`}
               value={label.reason}
               maxLength={MAX_REASON}
               onChange={(e) => onChange({ ...label, reason: e.target.value })}
@@ -105,7 +120,8 @@ export function LabelEditor({
   owner: string;
   name: string;
   item: EvalItem;
-  onSave: (labels: EvalLabel[]) => void;
+  /** `version` is the item's, as the labels edited were read. */
+  onSave: (labels: EvalLabel[], version: number | undefined) => void;
   onUnauthorized: () => void;
 }) {
   const fetch = useCallback(
@@ -113,7 +129,16 @@ export function LabelEditor({
     [owner, name, item.sampleId],
   );
   const { data, error } = useLoad(fetch, onUnauthorized);
-  const [labels, setLabels] = useState<EvalLabel[]>(item.labels ?? []);
+  const stored = item.labels ?? [];
+  const [labels, setLabels] = useState<EvalLabel[]>(stored);
+  // What the edits were made to. The item may be read again meanwhile, for another change of it:
+  // labels that somebody else changed are not silently written over, nor taken for the edits' base.
+  const [base, setBase] = useState({ labels: stored, version: item.version });
+  const moved = !sameLabels(stored, base.labels);
+  const saved = sameLabels(stored, labels);
+  useEffect(() => {
+    if (saved && moved) setBase({ labels: stored, version: item.version });
+  }, [saved, moved, stored, item.version]);
   if (error !== null) return <p className="error">{error}</p>;
   if (data === null) return <p className="mute">Loading…</p>;
   const problem = labelProblem(labels);
@@ -134,9 +159,33 @@ export function LabelEditor({
           />
         ))}
       </ul>
+      {item.labelsError != null && (
+        <p className="error small-text">
+          {item.labelsError}. Saving replaces them; until then the item is not frozen.
+        </p>
+      )}
+      {moved && !saved && (
+        <p className="warn small-text">
+          These labels were changed elsewhere since you began.{" "}
+          <button
+            type="button"
+            className="ghost small"
+            onClick={() => {
+              setLabels(stored);
+              setBase({ labels: stored, version: item.version });
+            }}
+          >
+            Drop my changes and show them
+          </button>
+        </p>
+      )}
       {problem !== null && <p className="warn small-text">{problem}</p>}
       <div className="actions">
-        <button type="button" disabled={problem !== null} onClick={() => onSave(labels)}>
+        <button
+          type="button"
+          disabled={problem !== null}
+          onClick={() => onSave(labels, moved && !saved ? base.version : item.version)}
+        >
           Save labels
         </button>
       </div>
@@ -183,15 +232,24 @@ export function SplitButton({
   );
 }
 
+/** What reading a held-out sample costs. */
+export function HeldOutNote({ one = false }: { one?: boolean }) {
+  return (
+    <p className="notice warn-notice small-text">
+      {one ? "This sample is held out" : "These samples are held out"} (the test split). Reading{" "}
+      {one ? "it" : "them"} to change the rubric spoils the split: what it then measures is how well
+      the rubric was fitted to it. {one ? "The run's figures" : "The figures above"} are free to
+      read.
+    </p>
+  );
+}
+
 /** What says a held-out sample comment by comment: shut, behind why it is best left so. */
 export function HeldOut({ children }: { children: ReactNode }) {
   return (
     <details className="held-out">
       <summary>The test split, comment by comment</summary>
-      <p className="notice warn-notice small-text">
-        These samples are held out. Reading them to change the rubric spoils the split: what it then
-        measures is how well the rubric was fitted to it. The figures above are free to read.
-      </p>
+      <HeldOutNote />
       {children}
     </details>
   );

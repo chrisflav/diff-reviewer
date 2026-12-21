@@ -150,20 +150,51 @@ export function labelProblem(labels: EvalLabel[]): string | null {
   return null;
 }
 
+/** The fewest pull requests an interval is given for, and a difference is called clear for. */
+const MIN_PULLS = 5;
+const CLEAR_PULLS = 10;
+
+/** `x` at one decimal, or at two when it would read as 0 there and is not. */
+function rounded(x: number): number {
+  const one = Math.round(x * 10) / 10;
+  return one === 0 ? Math.round(x * 100) / 100 : one;
+}
+
+/** How far to trust an interval, after it. */
+function trust(i: EvalInterval): string {
+  return i.approximate ? `, approximate (${i.pulls} pull requests)` : "";
+}
+
+function noInterval(i: EvalInterval): string {
+  return i.pulls === 0 ? "" : `no interval below ${MIN_PULLS} pull requests (${i.pulls})`;
+}
+
 /** An interval as the pages show it, or nothing: `95%: 41% to 63%`. */
-export function intervalText(i: EvalInterval | undefined): string {
+export function intervalText(i: EvalInterval | null | undefined): string {
   if (i == null) return "";
-  return `95%: ${percent(i.low)} to ${percent(i.high)}`;
+  if (i.low === null || i.high === null) return noInterval(i);
+  return `95%: ${rounded(i.low * 100)}% to ${rounded(i.high * 100)}%${trust(i)}`;
 }
 
-function percent(x: number): string {
-  return `${Math.round(x * 1000) / 10}%`;
-}
-
-/** A difference's interval in points, with whether it tells the runs apart. */
+/**
+ * A difference's interval in points, with whether it tells the runs apart: only when it leaves out
+ * 0, as the server gave it rather than as it is rounded here, and over enough pull requests.
+ */
 export function differenceText(d: EvalDifference | undefined): string {
-  if (d == null || d.low === null || d.high === null) return "";
-  const points = (x: number) => deltaText(Math.round(x * 1000) / 10);
-  const apart = d.low > 0 || d.high < 0;
-  return `95%: ${points(d.low)} to ${points(d.high)}${apart ? "" : ", no clear difference"}`;
+  if (d == null) return "";
+  if (d.low === null || d.high === null) return noInterval(d);
+  const points = (x: number) => deltaText(rounded(x * 100));
+  const clear = (d.low > 0 || d.high < 0) && d.pulls >= CLEAR_PULLS;
+  return `95%: ${points(d.low)} to ${points(d.high)}${trust(d)}${clear ? "" : ", no clear difference"}`;
+}
+
+/** Whether two sets of labels say the same, in whatever order. */
+export function sameLabels(a: EvalLabel[], b: EvalLabel[]): boolean {
+  const key = (ls: EvalLabel[]) =>
+    ls
+      .filter((l) => l.label !== "valid")
+      .map((l) => JSON.stringify([l.id, l.label, l.of ?? null, l.reason.trim()]))
+      .sort()
+      .join();
+  return key(a) === key(b);
 }

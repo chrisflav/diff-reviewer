@@ -638,7 +638,9 @@ private def oneJobJson (job : Job) : IO Json := do
   let j ← if job.kind? == some .picker then
       pure (j.setObjVal! "picker" (← Discovery.pickerJson job))
     else pure j
-  return j.setObjVal! "evalRun" (job.kind? == some .judge || (← Eval.isEvalJob job))
+  let evalRun := job.kind? == some .judge || (← Eval.isEvalJob job)
+  return j.setObjVal! "evalRun" evalRun
+    |>.setObjVal! "heldOut" (evalRun && (← Eval.isHeldOut job))
     |>.setObjVal! "checks" (← Checks.jobJson job checkSuggestions)
     |>.setObjVal! "agentRuns" (.arr shown)
 
@@ -1532,8 +1534,12 @@ private def evalRoute (st : State) (repo : Repo) (rest : List String) (m : Metho
     let labels : Except String (Option (List EvalLabel.Label)) := match j.getObjVal? "labels" with
       | .error _ | .ok .null => .ok none
       | .ok ls => some <$> EvalLabel.listOfJson ls
+    let version : Except String (Option Nat) := match j.getObjVal? "version" with
+      | .error _ | .ok .null => .ok none
+      | .ok v => some <$> v.getNat?.mapError fun _ => "'version' must be a whole number"
     let update : Except String Eval.ItemUpdate := do
-      return { status := ← text "status", split := ← text "split", labels := ← labels }
+      return { status := ← text "status", split := ← text "split", labels := ← labels
+             , version := ← version }
     let update ← match update with
       | .ok u => pure u
       | .error e => return .error e .badRequest

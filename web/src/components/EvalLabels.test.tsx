@@ -1,8 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import type { EvalResult, HumanComment } from "../api";
-import { Results } from "../pages/Eval";
+import type { EvalAggregate, EvalCompare, EvalResult, HumanComment } from "../api";
+import { Flips, Results } from "../pages/Eval";
 import { LabelFields, LabelTag, SplitButton } from "./EvalLabels";
 
 const comment = (id: number): HumanComment => ({
@@ -67,6 +67,8 @@ describe("LabelFields", () => {
     expect(fields({ id: 9, label: "wrong", reason: "x" })).toContain("Why");
     const repeat = fields({ id: 9, label: "repeat", reason: "x", of: 10 });
     expect(repeat).toContain("A.lean:10 (10)");
+    for (const name of ["Label of", "What", "Why, of"])
+      expect(repeat).toContain(`aria-label="${name} the comment on A.lean:9 (9)`);
   });
 });
 
@@ -107,5 +109,65 @@ describe("Results", () => {
       </MemoryRouter>,
     );
     expect(open).not.toContain("held-out");
+  });
+});
+
+describe("Flips", () => {
+  const side = {
+    id: "r",
+    setVersion: 1,
+    rubricSha: null,
+    label: "",
+    createdAt: "",
+    aggregate: {} as EvalAggregate,
+  };
+  const flip = (sampleId: string, commentId: number, direction: "up" | "down") => ({
+    sampleId,
+    commentId,
+    a: direction === "up" ? ("missed" as const) : ("caught" as const),
+    b: direction === "up" ? ("caught" as const) : ("missed" as const),
+    direction,
+  });
+  const sample = (sampleId: string, split: "dev" | "test") => ({
+    sampleId,
+    split,
+    prNumber: 1,
+    title: `Title of ${sampleId}`,
+    recallA: 0,
+    recallB: 1,
+    suspect: false,
+    flips: [],
+  });
+  const compare: EvalCompare = {
+    a: side,
+    b: side,
+    sameVersion: true,
+    flips: [flip("s-dev", 101, "up"), flip("s-test", 202, "down"), flip("s-test", 203, "down")],
+    up: 1,
+    down: 2,
+    samples: [sample("s-dev", "dev"), sample("s-test", "test")],
+    onlyA: [],
+    onlyB: [],
+  };
+
+  it("keeps the flips of samples held out, and their count, behind the note", () => {
+    const html = renderToStaticMarkup(<Flips c={compare} />);
+    const at = html.indexOf('<details class="held-out">');
+    const [open, held] = [html.slice(0, at), html.slice(at)];
+    expect(open).toContain("101");
+    expect(open).toContain("1 better");
+    expect(open).toContain("0 worse");
+    expect(open).not.toMatch(/202|203|Title of s-test/);
+    expect(held).toContain("Title of s-test");
+    expect(held).toContain("2 worse");
+    expect(held).toContain("spoils the split");
+  });
+
+  it("says nothing of a split when none is held out", () => {
+    const html = renderToStaticMarkup(
+      <Flips c={{ ...compare, samples: [sample("s-dev", "dev"), sample("s-test", "dev")] }} />,
+    );
+    expect(html).not.toContain("held");
+    expect(html).toContain("2 worse");
   });
 });
