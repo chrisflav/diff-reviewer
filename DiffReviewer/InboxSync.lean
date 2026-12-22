@@ -1,4 +1,5 @@
 import DiffReviewer.Inbox
+import DiffReviewer.Discovery
 
 open Lean (Json)
 
@@ -19,8 +20,14 @@ What the workers do for the inbox on every pass (`step`), for each registered re
     search found any longer — merged, closed, or the operator no longer involved — is `dirty`
     once, so that reading it says which; one the operator is no longer involved in is then left
     alone until a search finds it again. When a search is cut short, nothing is taken as gone.
-  * **Reading**, the lifecycle of each `dirty` pull request, and of each open one the operator is
-    involved in that was last read more than `refreshSeconds` ago — a thread resolved does not
+  * **Found by discovery** (`checkFound`), with each search: the open pull requests discovery found
+    for the operator (`Inbox.foundJob`), which no search of theirs looks for. Their heads, sizes
+    and states are read through GraphQL, `Discovery.sizesBatch` a query, one point each, and one
+    whose head or state moved, or that was never read, is `dirty`. They are kept as any other,
+    with no involvement and their size.
+  * **Reading**, the lifecycle of each `dirty` pull request, of each open one the operator is
+    involved in that was last read more than `refreshSeconds` ago, and of each found one last read
+    more than `foundSeconds` ago, for its checks and labels — a thread resolved does not
     move `updated_at` — through GraphQL, `batch` pull requests a query (`Inbox.pullsQuery`), at
     most `perPass` a pass over all repositories. A merged or closed pull request is kept, marked
     so, and not read again unless a search finds it open.
@@ -47,6 +54,9 @@ structure Settings where
   /-- Seconds after which an open pull request the operator is involved in is read again, moved
       or not. -/
   refreshSeconds : Nat := 6 * 3600
+  /-- Seconds after which an open pull request discovery found for the operator is read again:
+      its checks and labels change without a search or its head telling. -/
+  foundSeconds   : Nat := 1800
   /-- Seconds between reads of the operator's teams. -/
   teamsSeconds   : Nat := 86400
   /-- Pull requests read by one GraphQL query. -/
@@ -154,14 +164,57 @@ def discover (gh : GitHub.Client) (login : String) (repo : Repo) (now : String) 
 /-- The pull requests of `rows` to read now, most needed first: never read, then moved, then the
     most recently updated, and those whose last read failed after all of them; not one waiting
     out its backoff at `now`. -/
-def toRead (rows : Array Inbox.Tracked) (staleBefore now : String) : Array Inbox.Tracked :=
+def toRead (rows : Array Inbox.Tracked) (staleBefore now : String) (found : List Nat := [])
+    (foundBefore : String := "") : Array Inbox.Tracked :=
   let due := rows.filter fun t =>
     !t.retryAt.any (now < ·) &&
-    (t.dirty || (t.state == "open" && !t.involvement.isEmpty && t.syncedAt.all (· < staleBefore)))
+    (t.dirty || (t.state == "open" && !t.involvement.isEmpty && t.syncedAt.all (· < staleBefore)) ||
+      (t.state == "open" && found.contains t.number && t.syncedAt.all (· < foundBefore)))
   let rank (t : Inbox.Tracked) : Nat :=
     if t.failures > 0 then 3 else if t.syncedAt.isNone then 0 else if t.dirty then 1 else 2
   due.toList.mergeSort (fun a b => rank a < rank b ||
     (rank a == rank b && (a.updatedAt.getD "") ≥ (b.updatedAt.getD ""))) |>.toArray
+
+/-- The open pull requests of `repo` discovery found for the operator (`Inbox.foundJob`) and the
+    inbox does not have as closed or merged: their numbers. -/
+def foundNumbers (repo : Repo) (rows : Array Inbox.Tracked) : IO (List Nat) := do
+  let jobs ← Store.run <| HasModel.fetch <| query% do
+    let j ← from Store.JobRow
+    guard j.owner = repo.owner
+    guard j.name = repo.name
+    select j
+  let jobs := (jobs.map Job.ofRow).filter (·.ruleId.isSome)
+  let numbers := (jobs.toList.map (·.prNumber)).eraseDups
+  return numbers.filter fun n =>
+    (Inbox.foundJob (jobs.filter (·.prNumber == n))).isSome &&
+      (rows.find? (·.number == n)).all (·.state == "open")
+
+/-- The pull requests discovery found for the operator in `repo` (`foundNumbers`), as GitHub has
+    them now (`Discovery.sizesQuery`): each kept with its size, and `dirty` — to be read — when it
+    was never read, or its head, its state or whether it is a draft moved. Answers their numbers. -/
+def checkFound (gh : GitHub.Client) (settings : Settings) (repo : Repo) :
+    IO (Except Stop (List Nat)) := do
+  let rows ← Inbox.ofRepo repo.owner repo.name (threads := false)
+  let numbers ← foundNumbers repo rows
+  for batch in (List.range ((numbers.length + Discovery.sizesBatch - 1) / Discovery.sizesBatch)).map
+      fun i => (numbers.drop (i * Discovery.sizesBatch)).take Discovery.sizesBatch do
+    if let some s ← graphqlPaused gh settings.reserve then return .error s
+    match ← gh.graphql (Discovery.sizesQuery batch.length)
+        (Discovery.sizesVariables repo.owner repo.name batch.toArray) with
+    | .error (.rateLimited why) =>
+      return .error (← limitedStop gh why ((← gh.graphqlRateLimit).map (·.resetAt)))
+    | .error e => return .error (.failed s!"reading the found pull requests: {e.message}")
+    | .ok a =>
+      for i in [0:batch.length] do
+        let some p := Discovery.PullInfo.ofAnswer? a.data i | continue
+        -- With its threads, if it has any: they are written back.
+        let t := (← Inbox.find repo.owner repo.name p.number).getD
+          { owner := repo.owner, name := repo.name, number := p.number }
+        let moved := t.headSha != some p.headSha || t.state != p.state || t.draft != p.draft
+        Inbox.save { t with additions := some p.additions, deletions := some p.deletions
+                            changedFiles := some p.changedFiles
+                            dirty := t.dirty || moved || t.syncedAt.isNone }
+  return .ok numbers
 
 /-- Read the lifecycle of `batch`, pull requests of `owner/name`, in one GraphQL query, and keep
     what it says. Answers the query's cost in points. -/
@@ -251,14 +304,21 @@ def step (gh : GitHub.Client) (log : String → IO Unit) (settings : Settings) :
       match ← discover gh settings.login repo nowS with
       | .ok () =>
         sync := { sync with searchedAt := some nowS, error := none, failures := 0, retryAt := none }
+        match ← checkFound gh settings repo with
+        | .ok _ => pure ()
+        | .error s@(.limited _ _) =>
+          stop sync s
+          return
+        | .error (.failed why) => sync := { sync with error := some why }
       | .error s@(.limited _ _) =>
         stop sync s
         return
       | .error (.failed why) =>
         sync := { sync with error := some why, failures := sync.failures + 1
                             retryAt := some (isoOfEpoch (now + backoff (sync.failures + 1))) }
-    let due := toRead (← Inbox.ofRepo repo.owner repo.name (threads := false))
-      (isoOfEpoch (now - settings.refreshSeconds)) nowS
+    let rows ← Inbox.ofRepo repo.owner repo.name (threads := false)
+    let due := toRead rows (isoOfEpoch (now - settings.refreshSeconds)) nowS
+      (← foundNumbers repo rows) (isoOfEpoch (now - settings.foundSeconds))
     let due := due.extract 0 budget
     -- One whose last read failed is read alone: a query that fails as a whole fails each of its
     -- pull requests, and one GitHub will not answer for must not keep the others waiting.

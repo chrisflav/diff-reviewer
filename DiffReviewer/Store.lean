@@ -632,6 +632,11 @@ structure InboxPullRow where
       so that one pull request GitHub will not answer for does not hold up the others. -/
   failures : Option Int
   retry_at : Option String
+  /-- Of a pull request a discovery rule or picker found, as `Discovery.sizesQuery` last read it:
+      lines added and deleted and files changed (`0025`). None of the others. -/
+  additions : Option Int
+  deletions : Option Int
+  changed_files : Option Int
   deriving Repr
 
 /-- How far the inbox's sync has got with one registered repository (`0013`): when its searches
@@ -1811,13 +1816,22 @@ def migration0024 : Db.Migration.Migration where
     .createIndex "note_reply" noteReplyPullIndex,
     .createIndex "note_reply" noteReplyUnreadIndex]
 
+/-- `0025_inbox_found_sizes`: the size of a pull request the inbox keeps because discovery found
+    it, by which its tab sorts. -/
+def migration0025 : Db.Migration.Migration where
+  name := "0025_inbox_found_sizes"
+  steps := [
+    .addColumn "inbox_pull" "additions" { type := .int, nullable := true },
+    .addColumn "inbox_pull" "deletions" { type := .int, nullable := true },
+    .addColumn "inbox_pull" "changed_files" { type := .int, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
    migration0018, migration0019, migration0020, migration0021, migration0022,
-   migration0023, migration0024]
+   migration0023, migration0024, migration0025]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

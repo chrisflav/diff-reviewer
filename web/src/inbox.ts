@@ -17,10 +17,11 @@ import type {
 } from "./api";
 
 export type InboxTab =
-  "waiting" | "requested" | "assigned" | "author" | "closed";
+  "waiting" | "found" | "requested" | "assigned" | "author" | "closed";
 
 export const inboxTabs: { id: InboxTab; label: string }[] = [
   { id: "waiting", label: "Waiting for me" },
+  { id: "found", label: "Found for you" },
   { id: "requested", label: "Requested" },
   { id: "assigned", label: "Assigned" },
   { id: "author", label: "Waiting on author" },
@@ -47,6 +48,8 @@ export function tabOf(state: string): InboxTab | null {
     case "merged":
     case "closed":
       return "closed";
+    case "found":
+      return "found";
     default:
       return null;
   }
@@ -59,6 +62,7 @@ export function tabOf(state: string): InboxTab | null {
  */
 export function itemsOf(items: InboxItem[], tab: InboxTab): InboxItem[] {
   const under = items.filter((i) => tabOf(i.state) === tab);
+  if (tab === "found") return [...under].sort(quickestFirst);
   const key = (i: InboxItem): string =>
     (tab === "waiting"
       ? i.since
@@ -71,10 +75,39 @@ export function itemsOf(items: InboxItem[], tab: InboxTab): InboxItem[] {
   });
 }
 
+/** Its size in lines changed; null when not read. */
+export function linesOf(i: InboxItem): number | null {
+  return i.size == null ? null : i.size.additions + i.size.deletions;
+}
+
+/**
+ * Found pull requests, quickest to act on first: a plain approval of the whole latest version,
+ * then the smallest, then the one found last.
+ */
+function quickestFirst(a: InboxItem, b: InboxItem): number {
+  const approves = (i: InboxItem) => (i.agentReview?.approves === true ? 0 : 1);
+  if (approves(a) !== approves(b)) return approves(a) - approves(b);
+  const la = linesOf(a) ?? Infinity;
+  const lb = linesOf(b) ?? Infinity;
+  if (la !== lb) return la < lb ? -1 : 1;
+  const fa = a.found?.at ?? "";
+  const fb = b.found?.at ?? "";
+  return fa < fb ? 1 : fa > fb ? -1 : 0;
+}
+
+/** A picker's reason, cut for the row: the whole is shown on asking. */
+export function shortReason(reason: string, max = 120): { short: string; cut: boolean } {
+  const one = reason.replace(/\s+/g, " ").trim();
+  return one.length <= max
+    ? { short: one, cut: false }
+    : { short: `${one.slice(0, max - 1)}…`, cut: true };
+}
+
 /** How many pull requests are under each tab. */
 export function tabCounts(items: InboxItem[]): Record<InboxTab, number> {
   const out: Record<InboxTab, number> = {
     waiting: 0,
+    found: 0,
     requested: 0,
     assigned: 0,
     author: 0,

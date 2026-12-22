@@ -235,6 +235,10 @@ structure Tracked where
   /-- Reads that failed in a row, and when the next may be. -/
   failures    : Nat := 0
   retryAt     : Option String := none
+  /-- Of one discovery found (`foundJob`), its size as last read; none of the others. -/
+  additions    : Option Nat := none
+  deletions    : Option Nat := none
+  changedFiles : Option Nat := none
   deriving Repr, Inhabited
 
 def Tracked.slug (t : Tracked) : String := s!"{t.owner}/{t.name}#{t.number}"
@@ -265,7 +269,8 @@ def Tracked.ofRow (r : Store.InboxPullRow) (threads := true) : Tracked :=
   , searchUpdatedAt := r.search_updated_at, seenAt := r.seen_at
   , fetchedUpdatedAt := r.fetched_updated_at, syncedAt := r.synced_at, dirty := r.dirty
   , error := r.error, countsRaw := r.thread_counts, failures := (r.failures.getD 0).toNat
-  , retryAt := r.retry_at }
+  , retryAt := r.retry_at, additions := r.additions.map (·.toNat)
+  , deletions := r.deletions.map (·.toNat), changedFiles := r.changed_files.map (·.toNat) }
 
 def Tracked.toRow (t : Tracked) : Store.InboxPullRow :=
   { owner := t.owner, name := t.name, number := t.number, title := t.title, author := t.author
@@ -280,7 +285,9 @@ def Tracked.toRow (t : Tracked) : Store.InboxPullRow :=
   , involvement := rawOfStrings t.involvement, search_updated_at := t.searchUpdatedAt
   , seen_at := t.seenAt, fetched_updated_at := t.fetchedUpdatedAt, synced_at := t.syncedAt
   , dirty := t.dirty, error := t.error, thread_counts := t.countsRaw
-  , failures := some t.failures, retry_at := t.retryAt }
+  , failures := some t.failures, retry_at := t.retryAt
+  , additions := t.additions.map Int.ofNat, deletions := t.deletions.map Int.ofNat
+  , changed_files := t.changedFiles.map Int.ofNat }
 
 /-! ## Reading GitHub's answer -/
 
@@ -1038,6 +1045,20 @@ def Shown.approves (s : Shown) : Bool :=
   s.verdict.decision == .approve && s.others.isEmpty && !s.newestRejected && !s.mayBeOutdated &&
     s.job.incrementalSince.isNone && !s.partial_ && !s.anotherUnderWay
 
+/-! ### Found for the operator -/
+
+/-- The review job by which discovery found a pull request for the operator, among `jobs`, its
+    review jobs: the newest a discovery rule, a picker or autoReview made (`ruleId`), unless that
+    one was rejected or made stale — then the pull request was dismissed, or moved on without
+    the rule finding it again. -/
+def foundJob (jobs : Array Job) : Option Job := do
+  let j ← (jobs.filter fun j => j.isReview && !j.isRun && j.ruleId.isSome).foldl
+    (init := none) fun (best : Option Job) j =>
+      if best.any fun b => j.createdAt < b.createdAt || (j.createdAt == b.createdAt && j.id ≤ b.id)
+      then best else some j
+  guard !j.status?.any ([JobStatus.rejected, .stale].contains ·)
+  return j
+
 /-- Which agent review of a pull request its row tells of. -/
 inductive Pick where
   /-- One of the head. -/
@@ -1111,8 +1132,10 @@ private def weight : Option Decision → Nat
        rejected, or an agent run put into a review they rejected, does not count — but it may not
        be the one that finished last.
     2. The platform knows of no other head the pull request may have (`mayHaveMoved`).
-    3. The inbox has read it, and that is good: nothing has changed on GitHub since that it knows of, the read did
-       not fail, the repository's sync works, and its searches look for the pull request.
+    3. The inbox has read it, and that is good: nothing has changed on GitHub since that it knows of,
+       the read did not fail, the repository's sync works, and it follows the pull request — by a
+       search of the operator's, or as one discovery found for them (`foundJob`), whose heads the
+       sync asks for with each search.
     4. The review shown is of the whole change: no incremental re-review, and no part of its
        fan-out failed.
     5. No other agent review of the head is under way: pending, queued or running, an agent run
@@ -1152,7 +1175,7 @@ def pick (t : Tracked) (followed : Bool) (jobs : Array Job) (drafts : String →
       , newestRejected := gone.any fun (_, r) => kept.all fun (_, d) => d.time ≤ r.time
       , mayBeOutdated := mayHaveMoved t jobs || t.syncedAt.isNone || t.dirty ||
           t.error.isSome || !followed ||
-          (t.state == "open" && t.involvement.isEmpty)
+          (t.state == "open" && t.involvement.isEmpty && (foundJob jobs).isNone)
       , anotherUnderWay := !underWayHere.isEmpty }
   let live := underWayHere.head?.map Pick.inProgress
   let older := (finished.find? fun (j, _) => head.isSome && j.headSha.isSome && !ofHead j &&
@@ -1336,12 +1359,33 @@ def agentReviews (pulls : Array Asked) : IO (Array Json) := Store.run do
       | _ => []
   return (pulls.zip picks).map fun (a, p) => optJson (Pick.toJson a.jobs now) p
 
+/-- Whether pull request `t` is one the inbox shows as found for the operator: open, found by
+    discovery (`foundJob`), and nothing else of theirs — `state`, `status`'s, is `none`. -/
+def isFound (state : String) (t : Tracked) (jobs : Array Job) : Option Job :=
+  if state == "none" && t.state == "open" then foundJob jobs else none
+
 /-- A pull request as a row of the inbox: what it is, whose move, why, and how many of the
     operator's threads are open. `jobs` are its review jobs, newest first, and `agent` its agent's
-    review (`agentReviews`). -/
+    review (`agentReviews`). One discovery `found` for the operator, with its rule's name, is
+    `found`, and says by which job, rule and reason. -/
 def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs : Array Job)
-    (agent : Json) (t : Tracked) : Json :=
+    (agent : Json) (t : Tracked) (found : Option (Job × Option String) := none) : Json :=
   let st := status me teams triggers t
+  let foundJson : Json := match found with
+    | some (j, rule) => .mkObj [("jobId", j.id), ("ruleId", optJson Json.str j.ruleId),
+        ("rule", optJson Json.str rule), ("pickReason", optJson Json.str j.pickReason),
+        ("at", j.createdAt)]
+    | none => .null
+  let st := match found with
+    | some (j, rule) =>
+      let by_ := rule.getD (if j.ruleId == some "autoReview" then "autoReview" else "a rule")
+      { st with state := "found", since := some j.createdAt
+                reasons := #[{ kind := "found", time := some j.createdAt
+                               text := s!"found by {by_}" }] }
+    | none => st
+  let size : Json := match t.additions, t.deletions, t.changedFiles with
+    | some a, some d, some f => .mkObj [("additions", a), ("deletions", d), ("changedFiles", f)]
+    | _, _, _ => .null
   let last : Json := match st.lastReview with
     | some e => .mkObj [("at", e.time), ("state", optJson Json.str e.state),
                         ("commit", optJson Json.str e.commit), ("url", optJson Json.str e.url)]
@@ -1358,6 +1402,7 @@ def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs 
           ("lastReview", last), ("threads", (keptCounts me t).toJson),
           ("involvement", .arr (t.involvement.map Json.str).toArray),
           ("latestJob", optJson jobJson jobs[0]?), ("agentReview", agent),
+          ("found", foundJson), ("size", size),
           ("syncedAt", optJson Json.str t.syncedAt), ("dirty", t.dirty),
           ("error", optJson Json.str t.error)]
 
@@ -1365,7 +1410,7 @@ def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs 
     marked, each review the platform posted linked to its job — its review threads with what
     became of each the operator started and what the agent last said of it, and its jobs. -/
 def pullJson (me : String) (teams : List String) (triggers : List Trigger) (jobs : Array Job)
-    (agent : Json) (t : Tracked) : Json :=
+    (agent : Json) (t : Tracked) (found : Option (Job × Option String) := none) : Json :=
   let me := me.toLower
   let events := t.events.map fun e =>
     let j := e.toJson.setObjVal! "mine" (e.actor == me && e.kind == "review")
@@ -1385,7 +1430,7 @@ def pullJson (me : String) (teams : List String) (triggers : List Trigger) (jobs
     th.toJson.setObjVal! "mine" (first.any (·.author == me))
       |>.setObjVal! "status" st |>.setObjVal! "repliedBy" who
       |>.setObjVal! "assessment" assessment
-  (rowJson me teams triggers jobs agent t).setObjVal! "events" (.arr events)
+  (rowJson me teams triggers jobs agent t found).setObjVal! "events" (.arr events)
     |>.setObjVal! "threads" (.arr threads) |>.setObjVal! "truncated" t.truncated
     |>.setObjVal! "jobs" (.arr (jobs.map jobJson))
 

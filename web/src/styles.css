@@ -2022,6 +2022,20 @@ table.inbox td {
   margin-top: 4px;
 }
 
+.found-by {
+  margin-top: 4px;
+}
+
+.found-by p,
+.found-by details {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.found-by summary {
+  cursor: pointer;
+}
+
 table.inbox .read-error {
   margin: 4px 0 0;
   overflow-wrap: anywhere;

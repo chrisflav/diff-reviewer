@@ -2284,6 +2284,18 @@ to them or asking for their review, on every registered repository, and whose mo
   backfill included: the first pass finds every open pull request the operator ever reviewed.
   On mathlib4, with about 1500 open pull requests, that is the few dozen the operator is in, not
   the rest.
+- **Found for the operator** (API 1.27.0). A pull request a discovery rule, a picker or autoReview
+  made a review job of (`ruleId`) is the operator's to read too, though no search of theirs finds
+  it: their own tab, *Found for you*, holds every open one whose newest such job was not rejected
+  or made stale, and that they are in nothing else of (those are under the other tabs as before).
+  Each row says by which rule (`found`), with a picker's reason, and its size; the quickest to act
+  on come first: a plain approval of the whole latest version, then the smallest. With each search
+  the sync asks GitHub for their heads, sizes and states, in `Discovery.sizesQuery`, one query of
+  50 and one GraphQL point; one never read, or whose head, state or draft moved, is read as below,
+  in the same batches as the others, and each is read again every 30 minutes for its checks and
+  labels. So the rules' pull requests cost one point per 50 a search, and their reads, a query per
+  10 of them, every 30 minutes and on each push. One closed or merged leaves the tab. Kleis's
+  rules allow it as they are: the documents are the inbox's own and discovery's.
 - **Read through GraphQL.** A pull request found is read with one GraphQL query per 10 of them:
   its title, author, state, labels, heads, assignees and requested reviewers (people and teams),
   the state of its head's checks, its latest 100 review threads (each with its first comment and
@@ -2357,10 +2369,11 @@ to them or asking for their review, on every registered repository, and whose mo
   2. No review job of another commit was made since the inbox last read the pull request, whatever
      became of it, or written since, when the timeline does not have its commit; an agent run of a
      commit in the timeline is none, as it takes its draft's. Otherwise `mayBeOutdated`.
-  3. That read is good: it did not fail, nothing is known to have changed since, the searches look
-     for the pull request, and the repository's sync works — its last pass did not fail or meet a
-     rate limit, and it searched in the last half hour, or three times its interval when that is
-     longer. Otherwise `mayBeOutdated`.
+  3. That read is good: it did not fail, nothing is known to have changed since, the sync follows
+     the pull request (a search of the operator's finds it, or it was found for them, above), and
+     the repository's sync works — its last pass did not fail or meet a rate limit, and it
+     searched in the last half hour, or three times its interval when that is longer. Otherwise
+     `mayBeOutdated`.
   4. The review is of the whole change: not only of the changes since an earlier one
      (`incrementalSince`; `before` is then the strictest decision of the reviews it follows up, as
      approved, whatever a `direct` repository posted it as), and no sub-run of its fan-out failed

@@ -8,6 +8,7 @@ import {
   ciOf,
   eventText,
   itemsOf,
+  shortReason,
   tabCounts,
   tabOf,
   threadsByReview,
@@ -38,6 +39,8 @@ const item = (number: number, over: Partial<InboxItem> = {}): InboxItem => ({
   threads: { open: 0, replied: 0, outdated: 0, resolved: 0 },
   involvement: [],
   latestJob: null,
+  found: null,
+  size: null,
   syncedAt: null,
   dirty: false,
   error: null,
@@ -152,6 +155,40 @@ describe("the agent's review", () => {
   });
 });
 
+describe("found for you", () => {
+  const found = (n: number, approves: boolean, lines: number | null, at: string) =>
+    item(n, {
+      state: "found",
+      found: { jobId: `j${n}`, ruleId: "r", rule: "quick", pickReason: null, at },
+      size: lines === null ? null : { additions: lines, deletions: 0, changedFiles: 1 },
+      agentReview: agent({ approves }),
+    });
+
+  it("has a tab of its own, quickest to act on first", () => {
+    const items = [
+      found(1, false, 5, "2026-12-01"),
+      found(2, true, 300, "2026-12-01"),
+      found(3, false, null, "2026-12-03"),
+      found(4, true, 20, "2026-12-01"),
+      found(5, false, 5, "2026-12-02"),
+      item(6, { state: "waitingForMe" }),
+    ];
+    expect(tabOf("found")).toBe("found");
+    expect(tabCounts(items).found).toBe(5);
+    expect(itemsOf(items, "found").map((i) => i.number)).toEqual([4, 2, 5, 1, 3]);
+  });
+
+  it("cuts a picker's reason for the row", () => {
+    expect(shortReason("Small.\n  And tested.")).toEqual({
+      short: "Small. And tested.",
+      cut: false,
+    });
+    const long = shortReason("x".repeat(200), 50);
+    expect(long.cut).toBe(true);
+    expect(long.short).toHaveLength(50);
+  });
+});
+
 const event = (over: Partial<TimelineEvent>): TimelineEvent => ({
   kind: "comment",
   at: "2026-12-01T00:00:00Z",
@@ -229,6 +266,7 @@ describe("itemsOf", () => {
   it("counts each tab, leaving out what is under none", () => {
     expect(tabCounts(items)).toEqual({
       waiting: 2,
+      found: 0,
       requested: 2,
       assigned: 0,
       author: 0,

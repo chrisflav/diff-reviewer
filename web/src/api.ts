@@ -851,6 +851,7 @@ export type InboxState =
   | "approved"
   | "merged"
   | "closed"
+  | "found"
   | "none";
 
 /** Why a pull request is in the state it is: what fired, who did it, and when. */
@@ -897,11 +898,29 @@ export interface InboxItem {
   threads: ThreadCounts;
   involvement: string[];
   latestJob: InboxJob | null;
+  /**
+   * For a pull request discovery found for the operator, who is in nothing else of it (`found`):
+   * the review job, its rule, and a picker's reason (API 1.27.0).
+   */
+  found?: InboxFound | null;
+  /** Of one discovery found, its size as last read (API 1.27.0). */
+  size?: { additions: number; deletions: number; changedFiles: number } | null;
   /** The agent's review of the head, or of an older commit (API 1.26.0); null without one. */
   agentReview?: AgentReview | null;
   syncedAt: string | null;
   dirty: boolean;
   error: string | null;
+}
+
+/** How discovery found a pull request for the operator (API 1.27.0). */
+export interface InboxFound {
+  jobId: string;
+  ruleId: string | null;
+  /** The rule's name, `autoReview` for the repository's own discovery; null for one deleted. */
+  rule: string | null;
+  /** Why a picker chose it. */
+  pickReason: string | null;
+  at: string;
 }
 
 /** What a pull request's row says of the agent's review (API 1.26.0). */

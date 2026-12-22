@@ -1,12 +1,14 @@
 import { useCallback } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, githubLink, type InboxItem } from "../api";
+import { api, githubLink, type InboxFound, type InboxItem } from "../api";
 import { AgentVerdict } from "../components/AgentVerdict";
 import { LabelChips } from "../components/PullRef";
 import { RuleFilter, useRuleChoices } from "../components/RuleFilter";
 import {
   age,
   agentFilters,
+  linesOf,
+  shortReason,
   ciOf,
   inboxTabs,
   itemsOf,
@@ -175,7 +177,8 @@ function Row({
   const reason = i.reasons[0];
   const ci = ciOf(i.ci);
   const when =
-    tab === "waiting" ? i.since : tab === "closed" ? i.closedAt : i.updatedAt;
+    tab === "waiting" || tab === "found" ? i.since : tab === "closed" ? i.closedAt : i.updatedAt;
+  const lines = linesOf(i);
   return (
     <tr className={i.draft ? "draft-pr" : undefined}>
       <td>
@@ -205,6 +208,7 @@ function Row({
             <AgentVerdict review={i.agentReview} />
           </div>
         )}
+        {i.found != null && <FoundBy found={i.found} lines={lines} />}
       </td>
       <td className="data">{i.author}</td>
       <td>
@@ -236,8 +240,31 @@ function Row({
   );
 }
 
+/** By what discovery found a pull request, with a picker's reason, cut unless asked for. */
+function FoundBy({ found, lines }: { found: InboxFound; lines: number | null }) {
+  const reason = found.pickReason === null ? null : shortReason(found.pickReason);
+  return (
+    <div className="found-by small-text">
+      <span className="mute">
+        {found.rule === null ? "a rule since deleted" : found.rule}
+        {lines !== null && ` · ${lines} line${lines === 1 ? "" : "s"} changed`}
+      </span>
+      {reason !== null &&
+        (reason.cut ? (
+          <details>
+            <summary title={found.pickReason ?? undefined}>{reason.short}</summary>
+            <p>{found.pickReason}</p>
+          </details>
+        ) : (
+          <p>{reason.short}</p>
+        ))}
+    </div>
+  );
+}
+
 const emptyText: Record<InboxTab, string> = {
   waiting: "Nothing is waiting for you.",
+  found: "No discovery rule or picker found a pull request for you that you are not in already.",
   requested: "No review is requested of you.",
   assigned: "Nothing is assigned to you.",
   author: "Nothing you reviewed is waiting on its author.",
