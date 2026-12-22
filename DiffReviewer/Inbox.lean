@@ -736,14 +736,21 @@ def fired (me : String) (teams : List String) (t : Tracked) (last : Event) (trig
         , text := s!"label {name} removed{by_ e.actor}" }]
     | none => #[]
 
-/-- The accounts known to do a bot's work, whose comments say nothing a person said: GitHub
-    Actions, and mathlib's. -/
+/-- The accounts known to do a bot's work, whose comments say nothing a person said: GitHub's
+    apps that post on mathlib4 — GitHub Actions, Dependabot and mathlib's own (`mathlib-bors`,
+    `mathlib-merge-conflicts`, `mathlib-dependent-issues`, `mathlib-update-dependencies`,
+    `mathlib-splicebot`, `mathlib-triage`) — and the bot accounts that are users
+    (`mathlib4-merge-conflict-bot`, `leanprover-community-bot-assistant`, `leanprover-bot`).
+    GraphQL names an app by its slug alone, without the `[bot]` REST adds, so an app must be
+    listed to be known. -/
 def knownBots : List String :=
-  ["github-actions", "mathlib-bors", "leanprover-community-mathlib4-bot",
-   "mathlib4-merge-conflict-bot"]
+  ["github-actions", "dependabot", "mathlib-bors", "mathlib-merge-conflicts",
+   "mathlib-dependent-issues", "mathlib-update-dependencies", "mathlib-splicebot",
+   "mathlib-triage", "mathlib4-merge-conflict-bot", "leanprover-community-bot-assistant",
+   "leanprover-bot", "leanprover-community-mathlib4-bot"]
 
-/-- Whether `login` is a bot's: one of `knownBots`, or a GitHub app's (`…[bot]`). A guess by any
-    other part of the name would take a person for one. -/
+/-- Whether `login` is a bot's: one of `knownBots`, or a GitHub app's as REST names it (`…[bot]`).
+    A guess by any other part of the name would take a person for one. -/
 def isBot (login : String) : Bool :=
   let l := login.toLower
   l.endsWith "[bot]" || knownBots.contains l

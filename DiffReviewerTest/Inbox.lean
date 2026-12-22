@@ -1071,6 +1071,27 @@ def ownPullsInTheApi : Test := withTempDb do
       "merged: in the closed ones"
     ++ checkEq ((of 8).getObjValD "own") Json.null "and no rank"
 
+/-- mathlib's bots are bots, apps by their GraphQL login (no `[bot]`) too: their comments are no
+    new comments on the operator's own pull request, nor news since a review began; a person
+    whose name ends like a bot's is a person. -/
+def mathlibBotsAreBots : Test := do
+  let bots := ["mathlib-merge-conflicts", "mathlib-dependent-issues", "mathlib-bors",
+    "mathlib-update-dependencies", "mathlib-splicebot", "mathlib-triage", "github-actions",
+    "dependabot", "dependabot[bot]", "mathlib4-merge-conflict-bot",
+    "leanprover-community-bot-assistant", "leanprover-bot", "Mathlib-Dependent-Issues"]
+  let people := ["alice", "talbot", "robot", "mathlib-fan", "bors"]
+  let botComments := [commitNode tReview headA (who := me),
+    commentNode 1 tAfter "mathlib-dependent-issues" "This PR depends on #1.",
+    commentNode 2 tAfter "mathlib-merge-conflicts" "This PR has conflicts."]
+  let some t := (tracked (prNode 7 (author := me) (timeline := botComments))).toOption
+    | return #["the pull request did not read"]
+  let waits := Inbox.ownWaits me t
+  return checkEq (bots.filter (!Inbox.isBot ·)) [] "every bot"
+    ++ checkEq (people.filter Inbox.isBot) [] "no person"
+    ++ checkEq (waits.toList.map (·.kind)) ["open"] "no new comments of bots'"
+    ++ checkEq (Inbox.ownRank waits) 4 "not the operator's move"
+    ++ checkEq (Inbox.sinceDraft me t tReview).size 0 "no news since a review began"
+
 def all : List (String × Test) :=
   [("stateBeforeAReview", stateBeforeAReview),
    ("triggersFireAfterTheLastReview", triggersFireAfterTheLastReview),
@@ -1091,6 +1112,7 @@ def all : List (String × Test) :=
    ("anInboxlessDatabaseIsMigrated", anInboxlessDatabaseIsMigrated),
    ("ownPullsSayWhatTheyWaitOn", ownPullsSayWhatTheyWaitOn),
    ("ownPullsAreFollowed", ownPullsAreFollowed),
-   ("ownPullsInTheApi", ownPullsInTheApi)]
+   ("ownPullsInTheApi", ownPullsInTheApi),
+   ("mathlibBotsAreBots", mathlibBotsAreBots)]
 
 end DiffReviewerTest.Inbox

@@ -2321,10 +2321,13 @@ to them or asking for their review, on every registered repository, and whose mo
   what happened from the start of the agent's review on is said on the row and on the job's page
   (`sinceDraft`), and is no plain approval: labels added or removed, by anyone; reviews by anyone
   but the operator, bots too; comments by others than the operator and the known bots
-  (`github-actions`, `mathlib-bors`, `leanprover-community-mathlib4-bot`,
-  `mathlib4-merge-conflict-bot`, and GitHub's apps, `…[bot]`); the state changed. And a pull
-  request that now carries a label its rule's query leaves out (`-label:`), or has grown past the
-  rule's size limit, moves out of the tab into a folded list, "no longer matches its rule"
+  (`github-actions`, `dependabot`, `mathlib-bors`, `mathlib-merge-conflicts`,
+  `mathlib-dependent-issues`, `mathlib-update-dependencies`, `mathlib-splicebot`,
+  `mathlib-triage`, `mathlib4-merge-conflict-bot`, `leanprover-community-bot-assistant`,
+  `leanprover-bot`, `leanprover-community-mathlib4-bot`, and any login REST gives as `…[bot]`;
+  GraphQL names an app without that suffix, so mathlib's apps are listed); the state changed.
+  And a pull request that now carries a label its rule's query leaves out (`-label:`), or has
+  grown past the rule's size limit, moves out of the tab into a folded list, "no longer matches its rule"
   (`found.noLongerMatches`), its job kept: the operator may still want it, and it comes back once
   the label goes. No row of that list is a plain approval.
 - **My pull requests** (API 1.28.0). Every open pull request of the operator's own is in a tab of
