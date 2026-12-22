@@ -18,6 +18,7 @@ import {
   underAgentFilter,
   type InboxTab,
 } from "../inbox";
+import { poolText } from "../rules";
 import { useLoad } from "../useLoad";
 
 /** The path of a pull request's page. */
@@ -40,6 +41,10 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const shown = itemsOf(items, tab);
   const leftOut = tab === "found" ? leftOutOf(items) : [];
   const troubled = (data?.repos ?? []).filter((r) => r.error !== null);
+  // The repositories with a ready target, for the found tab.
+  const pools = (data?.repos ?? []).flatMap((r) =>
+    r.pool == null ? [] : [{ repo: `${r.owner}/${r.name}`, pool: r.pool }],
+  );
 
   return (
     <>
@@ -128,6 +133,18 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
         />
       )}
 
+      {tab === "found" && pools.length > 0 && (
+        <p className="mute small-text ready-pools">
+          {pools.map(({ repo, pool }, i) => (
+            <span key={repo}>
+              {i > 0 && "; "}
+              {pools.length > 1 && `${repo}: `}
+              {poolText(pool)}
+            </span>
+          ))}
+          .
+        </p>
+      )}
       {data === null ? (
         <p className="mute">Loading…</p>
       ) : shown.length === 0 && leftOut.length === 0 ? (

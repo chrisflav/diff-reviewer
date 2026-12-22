@@ -63,6 +63,9 @@ structure RepoRow where
   /-- What may be done on a pull request once its review is posted, as a JSON array of
       `PostActions.Action` (`0015`); none is none. -/
   post_actions : Option String
+  /-- How many pull requests discovery keeps ready for the operator, reviewed by the agent at their
+      head (`0027`); none is no target. -/
+  ready_target : Option Int
   deriving Repr
 
 /-- One review of one pull request at one head commit: queued, run, drafted, approved, posted. -/
@@ -931,6 +934,9 @@ structure RuleRow where
   /-- When the workers last ran it, and what that came to when it went wrong. -/
   ran_at : Option String
   error : Option String
+  /-- Its place in filling the repository's ready target, lower first (`0027`); none takes no
+      part in it. -/
+  priority : Option Int
   deriving Repr
 
 /-- What a picker job was given and what it picked (`0019`). -/
@@ -1835,13 +1841,19 @@ def migration0026 : Db.Migration.Migration where
   name := "0026_inbox_mergeable"
   steps := [.addColumn "inbox_pull" "mergeable" { type := .bool, nullable := true }]
 
+/-- `0027_ready_target`: a repository's ready target, and a rule's priority in filling it. -/
+def migration0027 : Db.Migration.Migration where
+  name := "0027_ready_target"
+  steps := [.addColumn "repo" "ready_target" { type := .int, nullable := true },
+            .addColumn "discovery_rule" "priority" { type := .int, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
    migration0018, migration0019, migration0020, migration0021, migration0022,
-   migration0023, migration0024, migration0025, migration0026]
+   migration0023, migration0024, migration0025, migration0026, migration0027]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

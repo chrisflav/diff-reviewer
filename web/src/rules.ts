@@ -1,10 +1,18 @@
-import { AUTO_REVIEW, type DiscoveryRule, type PickerPick, type RuleWrite } from "./api";
+import {
+  AUTO_REVIEW,
+  type DiscoveryRule,
+  type PickerPick,
+  type ReadyPool,
+  type RuleWrite,
+} from "./api";
 
 /** What the platform refuses of a rule; it checks again, this only says it sooner. */
 export const MAX_RULES = 20;
 export const MAX_QUERY_CHARS = 200;
 export const MAX_CRITERIA_CHARS = 4000;
 export const MAX_PICKS = 50;
+export const MAX_PRIORITY = 1000;
+export const MAX_READY_TARGET = 500;
 
 /** A rule as its form edits it: numbers as typed, "" for none. */
 export interface RuleForm {
@@ -19,6 +27,8 @@ export interface RuleForm {
   pickN: string;
   criteria: string;
   pickEveryHours: string;
+  /** Its place in the ready target; "" for none. */
+  priority: string;
 }
 
 export const blankRule: RuleForm = {
@@ -33,6 +43,7 @@ export const blankRule: RuleForm = {
   pickN: "3",
   criteria: "",
   pickEveryHours: "24",
+  priority: "",
 };
 
 export function formOfRule(r: DiscoveryRule): RuleForm {
@@ -48,6 +59,7 @@ export function formOfRule(r: DiscoveryRule): RuleForm {
     pickN: r.pickN === null ? "3" : String(r.pickN),
     criteria: r.criteria,
     pickEveryHours: String(r.pickEveryHours),
+    priority: r.priority == null ? "" : String(r.priority),
   };
 }
 
@@ -94,6 +106,8 @@ export function ruleWrite(f: RuleForm): RuleWrite | string {
   }
   const every = wholeIn(f.pickEveryHours, "Hours between pickers", 1, 720, false);
   if (typeof every === "string" || every === null) return every ?? "";
+  const priority = f.pick ? null : wholeIn(f.priority, "Priority", 1, MAX_PRIORITY, true);
+  if (typeof priority === "string") return priority;
   return {
     name,
     query,
@@ -105,7 +119,18 @@ export function ruleWrite(f: RuleForm): RuleWrite | string {
     pickN,
     criteria: f.criteria,
     pickEveryHours: every,
+    priority,
   };
+}
+
+/** A ready target as typed: a whole number, `null` for none ("" clears it), or why not. */
+export function readyTargetOf(text: string): number | null | string {
+  return wholeIn(text, "The ready target", 1, MAX_READY_TARGET, true);
+}
+
+/** Where a ready target stands, in a few words: "18 of 20 ready, 2 under way". */
+export function poolText(p: ReadyPool): string {
+  return `${p.ready} of ${p.target} ready${p.underWay > 0 ? `, ${p.underWay} under way` : ""}`;
 }
 
 /** What a rule does, in a line. */
@@ -121,6 +146,7 @@ export function ruleSummary(r: DiscoveryRule): string {
   return [
     what,
     ...size,
+    ...(r.priority == null ? [] : [`priority ${r.priority} in the ready target`]),
     `up to ${r.maxJobsPerDay} reviews a day`,
     ...(r.fanout ? [] : ["one run each"]),
   ].join(", ");

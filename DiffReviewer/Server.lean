@@ -502,6 +502,18 @@ private def page (query : String) (xs : Array Json) : IO Reply := do
 private def parseBody (body : String) : Except String Json :=
   (Json.parse body).mapError (s!"the body is not valid JSON: " ++ ·)
 
+/-- `readyTarget` of a write of a repository's settings: left out keeps it (`none`), `null` clears
+    it, a whole number from 1 to `maxReadyTarget` sets it. -/
+def readyTargetOf (j : Json) : Except String (Option (Option Nat)) :=
+  match j.getObjVal? "readyTarget" with
+  | .error _ => .ok none
+  | .ok .null => .ok (some none)
+  | .ok v => match v.getNat? with
+    | .ok n => if 1 ≤ n && n ≤ maxReadyTarget then .ok (some (some n))
+      else .error s!"'readyTarget' must be a whole number from 1 to {maxReadyTarget}, or null"
+    | .error _ => .error s!"'readyTarget' must be a whole number from 1 to {maxReadyTarget}, or \
+null"
+
 /-- Register a repository or change its settings. Every field is optional. `prType` fixes the pull
     request type of the repository's reviews (a type of its current rubric; `""` for none, the
     agent's pick), which a fan-out needs (`DiffReviewer.Fanout`), and `maxFanout` bounds the
@@ -509,7 +521,8 @@ private def parseBody (body : String) : Except String Json :=
     `checkSuggestions` whether the agent is asked to check its suggestions; `reReviewTriggers`
     names what puts a pull request back in the inbox's *waiting for me* (`Trigger.ofString?`);
     `postActions` lists what may be done on a pull request once its review is posted
-    (`PostActions.listOfJson`). All six are kept when left out. `mode` and
+    (`PostActions.listOfJson`); `readyTarget` how many pull requests discovery keeps ready
+    (`readyTargetOf`: `null` clears it). All seven are kept when left out. `mode` and
     `autoReview` take their defaults when left out, as they always have; `trustedReviewers` keeps
     what it was, so that a client that does not know it cannot wipe it. The style notes are no
     setting: they are the rubrics repository's `<owner>/<name>/style.md`, and `styleNotes` (or
@@ -608,9 +621,12 @@ labelRemoved:<label>" .badRequest
     | .ok a => match PostActions.listOfJson a with
       | .ok as => pure (some as)
       | .error e => return .error e .badRequest
+  let readyTarget ← match readyTargetOf j with
+    | .ok t => pure t
+    | .error e => return .error e .badRequest
   match ← Platform.putRepo owner name
       { mode, autoReview, trustedReviewers := trusted, evalShare, prType, maxFanout
-      , incremental, checkSuggestions, reReviewTriggers := triggers, postActions
+      , incremental, checkSuggestions, reReviewTriggers := triggers, postActions, readyTarget
       , expected } with
   | .ok (existed, repo) => return .json repo.toJson (if existed then .ok else .created)
   | .error (.invalid why) => return .error why .badRequest
@@ -1349,7 +1365,19 @@ private def ruleJson (rule : Discovery.Rule) : IO Json := do
   let since := isoOfEpoch ((← nowEpoch) - 86400)
   return rule.toJson (some (← Discovery.ruleJobsSince rule.owner rule.name rule.id since))
 
-/-- `/api/v1/repos/{owner}/{name}/rules…` and `…/pickers…` of registered repository `repo`. -/
+/-- The operator's login, in lower case: whose reviews the inbox follows. -/
+private def operator (st : State) : Option String :=
+  st.services.limits.githubLogin.map String.toLower
+
+/-- Where `repo`'s ready target stands: the target (`null` for none), the pool
+    (`Discovery.poolNow`, `null` without a target) and the settings' version. -/
+private def targetJson (st : State) (repo : Repo) : IO Json := do
+  let pool ← Discovery.poolNow repo ((operator st).getD "")
+  return .mkObj [("readyTarget", (repo.readyTarget.map fun n => (n : Json)).getD .null),
+    ("pool", (pool.map (·.toJson)).getD .null), ("version", repo.version)]
+
+/-- `/api/v1/repos/{owner}/{name}/rules…`, `…/pickers…` and `…/ready-target` of registered
+    repository `repo`. -/
 private def rulesRoute (st : State) (repo : Repo) (rest : List String) (m : Method) (r : Req) :
     IO Reply := do
   let body : IO (Except Reply Json) := do
@@ -1365,7 +1393,29 @@ private def rulesRoute (st : State) (repo : Repo) (rest : List String) (m : Meth
   match rest, m with
   | ["rules"], .get =>
     return .json (.mkObj [("items", .arr (← (← Discovery.rulesOf repo.owner repo.name).mapM
-      ruleJson)), ("autoReview", repo.autoReview)])
+      ruleJson)), ("autoReview", repo.autoReview),
+      ("readyTarget", (repo.readyTarget.map fun n => (n : Json)).getD .null),
+      ("pool", ((← Discovery.poolNow repo ((operator st).getD "")).map (·.toJson)).getD .null)])
+  | ["ready-target"], .get => return .json (← targetJson st repo)
+  -- The target alone, so that the rules page cannot change the other settings.
+  | ["ready-target"], .put =>
+    let j ← match ← body with
+      | .ok j => pure j
+      | .error rep => return rep
+    let readyTarget ← match readyTargetOf j with
+      | .ok (some t) => pure t
+      | .ok none => return .error "'readyTarget' is missing: a whole number, or null" .badRequest
+      | .error e => return .error e .badRequest
+    let expected ← match j.getObjVal? "version" with
+      | .error _ | .ok .null => pure none
+      | .ok v => match v.getNat? with
+        | .ok n => pure (some n)
+        | .error _ => return .error "'version' must be a whole number" .badRequest
+    match ← Platform.putRepo repo.owner repo.name { readyTarget := some readyTarget, expected } with
+    | .ok (_, repo) => return .json (← targetJson st repo)
+    | .error (.invalid why) => return .error why .badRequest
+    | .error (.conflict why) => return .error why .conflict
+    | .error .notFound => return .error "not found" .notFound
   | ["rules"], .post =>
     let j ← match ← body with
       | .ok j => pure j
@@ -1415,15 +1465,11 @@ private def rulesRoute (st : State) (repo : Repo) (rest : List String) (m : Meth
       return .error "not found" .notFound
     | none => return .error "not found" .notFound
   | ["rules"], _ | ["rules", _], _ | ["rules", _, "preview"], _ | ["rules", _, "run"], _
-  | ["pickers"], _ | ["pickers", _], _ =>
+  | ["pickers"], _ | ["pickers", _], _ | ["ready-target"], _ =>
     return .error "method not allowed" .methodNotAllowed
   | _, _ => return .error "not found" .notFound
 
 /-! ## The inbox -/
-
-/-- The operator's login, in lower case: whose reviews the inbox follows. -/
-private def operator (st : State) : Option String :=
-  st.services.limits.githubLogin.map String.toLower
 
 /-- The review jobs of `t`'s pull request among `jobs`, newest first, as `jobs` is, its agent runs
     with them. -/
@@ -1493,12 +1539,16 @@ follow")])
   let mut repos := #[]
   for repo in ← Platform.listRepos do
     let sync ← Inbox.findSync repo.owner repo.name
-    repos := repos.push (sync.toJson.setObjVal! "reReviewTriggers"
-      (.arr (repo.reReviewTriggers.map (Json.str ·.toString)).toArray))
+    let rules ← Discovery.rulesOf repo.owner repo.name
+    let tracked ← Inbox.ofRepo repo.owner repo.name (threads := false)
+    -- Where its ready target stands, for the found tab's "N of 20 ready".
+    let pool := repo.readyTarget.map (Discovery.poolOf me sync.teams repo rules tracked jobs ·)
+    repos := repos.push ((sync.toJson.setObjVal! "reReviewTriggers"
+      (.arr (repo.reReviewTriggers.map (Json.str ·.toString)).toArray)).setObjVal! "pool"
+      ((pool.map (·.toJson)).getD .null))
     let followed ← followed st sync
     let foundFresh ← foundFreshness st
-    let rules ← Discovery.rulesOf repo.owner repo.name
-    for t in ← Inbox.ofRepo repo.owner repo.name (threads := false) do
+    for t in tracked do
       let state := (Inbox.status me sync.teams repo.reReviewTriggers t).state
       -- One the operator is in nothing of: shown when discovery found it for them.
       let found := (Inbox.isFound state t (jobsOf jobs t)).map fun j => (j, ruleName rules j.ruleId)
@@ -1883,6 +1933,7 @@ def apiRoutes : Array (String × Array String) :=
     ("repos/{owner}/{name}/rules/{ruleId}/preview",   #["post"]),
     ("repos/{owner}/{name}/rules/{ruleId}/run",       #["post"]),
     ("repos/{owner}/{name}/pickers",                  #["get"]),
+    ("repos/{owner}/{name}/ready-target",             #["get", "put"]),
     ("repos/{owner}/{name}/pickers/{jobId}",          #["get"]),
     ("inbox",                                     #["get"]),
     ("pulls/{owner}/{name}/{number}",             #["get"]),
@@ -2072,6 +2123,8 @@ import is cancelled"), ("import", i.toJson)]) .conflict
     withRepo owner name fun repo => rulesRoute st repo ("rules" :: rest) m r
   | "repos" :: owner :: name :: "pickers" :: rest, m =>
     withRepo owner name fun repo => rulesRoute st repo ("pickers" :: rest) m r
+  | "repos" :: owner :: name :: "ready-target" :: rest, m =>
+    withRepo owner name fun repo => rulesRoute st repo ("ready-target" :: rest) m r
   | ["inbox"], .get => inboxReply st (queryParam r.query "rule")
   | ["pulls", owner, name, number], .get => pullReply st owner name number
   | ["pulls", owner, name, number, "changes"], .get => changesReply st owner name number

@@ -2085,6 +2085,121 @@ def runRule (s : Services) (gh : GitHub.Client) (repo : Repo) (rule : Discovery.
 review jobs in 24 hours (--max-jobs-per-day); the rule's other matches wait" }
   return .ok out
 
+/-- A pull request a run of the ready target may review: matched by `rule`, the `index`th of the
+    target's rules, and read (`info`). `reReview` when discovery reviewed it at another head, and
+    the operator did not reject that review. -/
+structure TargetCandidate where
+  rule     : Discovery.Rule
+  index    : Nat
+  hit      : GitHub.SearchHit
+  info     : Discovery.PullInfo
+  reReview : Bool
+
+/-- The order a ready target is filled in: re-reviews first — a pull request discovery reviewed
+    before, at another head, that its rule still matches — so that a push does not let the pool
+    decay while new pull requests take its place; then each rule's new matches, the higher
+    priority first. Within each, by the rules' order, and the longest open first: what has waited
+    longest for a review. -/
+def targetOrder (a b : TargetCandidate) : Bool :=
+  let rank (c : TargetCandidate) : Nat := if c.reReview then 0 else 1
+  rank a < rank b || (rank a == rank b && (a.index < b.index ||
+    (a.index == b.index && (a.hit.createdAt < b.hit.createdAt ||
+      (a.hit.createdAt == b.hit.createdAt && a.hit.number < b.hit.number)))))
+
+/-- A run of `repo`'s ready target (`Repo.readyTarget`) by `rules`, its target rules in their
+    order (`Discovery.targetRules`): while fewer pull requests are ready or under way than the
+    target (`Discovery.poolNow`), review jobs of the rules' matches — within each rule's size
+    limit, not the operator's own, with no review job of their head — in `targetOrder`, one for
+    each place free, while each rule's cap and the repository's allow. Nothing is searched once the
+    target is reached. Answers each rule's run, with why it made nothing it could have (`note`):
+    the target reached, rules before it having filled it, or a cap. -/
+def runTarget (s : Services) (gh : GitHub.Client) (repo : Repo) (rules : Array Discovery.Rule) :
+    IO (Array (Discovery.Rule × Except String RuleRun)) := do
+  let some pool ← Discovery.poolNow repo (s.limits.githubLogin.getD "") | return #[]
+  if pool.gap == 0 then
+    let note := s!"target reached: {pool.text}, of {pool.target}"
+    return rules.map fun r => (r, .ok { note := some note })
+  let since := isoOfEpoch ((← nowEpoch) - 86400)
+  let mut runs : Array (Except String RuleRun) := #[]
+  let mut cands : Array TargetCandidate := #[]
+  for (rule, index) in rules.zipIdx do
+    let hits ← match ← searchRule gh repo rule 1 with
+      | .ok h => pure (h.extract 0 Discovery.hitsPerRun)
+      | .error e =>
+        runs := runs.push (.error e)
+        continue
+    let infos ← match ← pullInfos s gh repo.owner repo.name hits with
+      | .ok i => pure i
+      | .error e =>
+        runs := runs.push (.error e)
+        continue
+    let mut run : RuleRun := { matched := hits.size }
+    for h in hits do
+      let some p := infos.find? (·.number == h.number) | continue
+      if p.draft || p.state != "open" then continue
+      let jobs := (← Platform.jobsOfPull repo.owner repo.name h.number).filter (·.isReview)
+      retireOlder s (jobs.filter Discovery.ruleMade) p.headSha
+      if Discovery.byOperator s.limits.githubLogin h.author then continue
+      unless rule.fits (some p.lines) (some p.changedFiles) do continue
+      run := { run with fit := run.fit + 1 }
+      if jobs.any (·.headSha == some p.headSha) then continue
+      if cands.any (·.hit.number == h.number) then continue
+      cands := cands.push { rule, index, hit := h, info := p
+                          , reReview := jobs.any fun j =>
+                              !j.isRun && j.ruleId.isSome && j.statusRaw != "rejected" }
+    runs := runs.push (.ok run)
+  let ordered := cands.toList.mergeSort targetOrder
+  let mut gap := pool.gap
+  let mut capped : Array String := #[]
+  let mut repoCapped := false
+  let mut taken : Array Nat := #[]
+  for c in ordered do
+    if gap == 0 || repoCapped then break
+    if capped.contains c.rule.id then continue
+    match ← Discovery.createRuleJob repo c.rule s.limits.maxJobsPerDay c.hit.number c.info.headSha
+        (some c.info.baseSha) (some c.hit.title) (some c.hit.body) c.hit.labels since with
+    | .ok job =>
+      gap := gap - 1
+      taken := taken.push c.hit.number
+      runs := runs.modify c.index fun r => r.map fun run => { run with made := run.made.push job }
+      s.log s!"new job {job.id} for {repo.slug}#{c.hit.number} at {c.info.headSha} (rule \
+'{c.rule.label}', ready target{if c.reReview then ", a re-review" else ""})"
+    | .error (.exists_ _) => pure ()
+    | .error .ruleCap => capped := capped.push c.rule.id
+    | .error .repoCap => repoCapped := true
+  let after : Discovery.Pool := { pool with underWay := pool.underWay + taken.size }
+  let madeBefore (i : Nat) : Bool := (runs.extract 0 i).any fun
+    | .ok r => !r.made.isEmpty
+    | .error _ => false
+  return (rules.zip runs).mapIdx fun i (rule, r) => (rule, r.map fun run =>
+    let left := ordered.any fun c => c.rule.id == rule.id && !taken.contains c.hit.number
+    let note :=
+      if !left then none
+      else if capped.contains rule.id then
+        some s!"the rule has made {rule.maxJobsPerDay} review jobs in 24 hours, the most it \
+allows (maxJobsPerDay); its other matches wait"
+      else if repoCapped then
+        some s!"{repo.slug} has spent its {s.limits.maxJobsPerDay} review jobs in 24 hours \
+(--max-jobs-per-day); the rule's other matches wait"
+      else if run.made.isEmpty && madeBefore i then
+        some s!"waiting for higher-priority rules: they filled the target ({after.text}, of \
+{after.target})"
+      else some s!"target reached: {after.text}, of {after.target}"
+    { run with note })
+
+/-- `runTarget`, and each of its rules marked as run, with why it made nothing it could have. -/
+def runTargetNow (s : Services) (gh : GitHub.Client) (repo : Repo)
+    (rules : Array Discovery.Rule) : IO (Array (Discovery.Rule × Except String RuleRun)) := do
+  let now ← nowIso
+  let results ← runTarget s gh repo rules
+  for (rule, r) in results do
+    match r with
+    | .ok run => Discovery.markRan rule.id now run.note
+    | .error why =>
+      Discovery.markRan rule.id now (some why)
+      s.log s!"rule '{rule.label}' of {repo.slug}: {why}"
+  return results
+
 /-- The review jobs of `repo` under way — pending to approved, not an agent run — as a picker is
     told of them, one a pull request, newest first, at most 100. -/
 private def reviewingOf (repo : Repo) : IO (Array Job) := do
@@ -2102,7 +2217,9 @@ private def reviewingOf (repo : Repo) : IO (Array Job) := do
     and within the size limit, and the review job its head has, if any. What counts as new is
     what a run would take: open and ready, within the limit, not the operator's own
     (`Discovery.byOperator`: `mine`, counted apart and never new), and — for a rule without a
-    picker — with no review job of its head, or — for one with — no review under way. -/
+    picker — with no review job of its head, or — for one with — no review under way. A rule of
+    the ready target (one with a priority, of a repository with a target) makes no more than the
+    target has room for: where it stands is `target`, and `targetNote` says when it is reached. -/
 def previewRule (s : Services) (repo : Repo) (rule : Discovery.Rule) :
     IO (Except String Json) := do
   let some gh := s.github
@@ -2143,7 +2260,17 @@ def previewRule (s : Services) (repo : Repo) (rule : Discovery.Rule) :
       ("leftOut", if own then Json.str Discovery.operatorsOwnText else .null),
       ("reviewJob", (reviewed.map fun j => Json.str j.id).getD .null)])
   let room := min (rule.maxJobsPerDay - ruleToday) (s.limits.maxJobsPerDay - repoToday)
+  -- One of the ready target's makes no more than the target has room for.
+  let pool ← if rule.priority.isSome && !rule.picks then
+      Discovery.poolNow repo (s.limits.githubLogin.getD "") else pure none
+  let room := match pool with
+    | some p => min room p.gap
+    | none => room
+  let targetNote := pool.bind fun p =>
+    if p.gap == 0 && fresh > 0 then some s!"target reached: {p.text}, of {p.target}" else none
   return .ok (.mkObj [("rule", rule.toJson (some ruleToday)),
+    ("target", (pool.map (·.toJson)).getD .null),
+    ("targetNote", (targetNote.map Json.str).getD .null),
     ("search", Discovery.scopedQuery repo.owner repo.name rule.query),
     ("matched", hits.size), ("fit", fit), ("mine", mine),
     ("new", fresh), ("wouldMake", ((if rule.picks then 0 else min fresh room : Nat) : Json)),
@@ -2237,12 +2364,23 @@ def runRuleNow (s : Services) (repo : Repo) (rule : Discovery.Rule) :
       return .error e
   let some gh := s.github
     | return .error (.failed "GitHub is not configured (DIFF_REVIEWER_GITHUB_TOKEN_FILE)")
+  let answer (r : RuleRun) : Json :=
+    .mkObj [("ruleId", rule.id), ("pickerJob", .null), ("matched", r.matched),
+      ("fit", r.fit), ("made", .arr (r.made.map (·.toJson))),
+      ("note", (r.note.map Json.str).getD .null)]
+  -- One of the ready target's: the target is filled by all of them, in their order; a disabled
+  -- one run now takes its place among them.
+  let target := Discovery.targetRules repo ((← Discovery.rulesOf repo.owner repo.name).map
+    fun r => if r.id == rule.id then { r with enabled := true } else r)
+  if target.any (·.id == rule.id) then
+    match (← runTargetNow s gh repo target).find? (·.1.id == rule.id) with
+    | some (_, .ok r) => return .ok (answer r)
+    | some (_, .error why) => return .error (.failed why)
+    | none => pure ()
   match ← runRule s gh repo rule with
   | .ok r =>
     Discovery.markRan rule.id now r.note
-    return .ok (.mkObj [("ruleId", rule.id), ("pickerJob", .null), ("matched", r.matched),
-      ("fit", r.fit), ("made", .arr (r.made.map (·.toJson))),
-      ("note", (r.note.map Json.str).getD .null)])
+    return .ok (answer r)
   | .error why =>
     Discovery.markRan rule.id now (some why)
     return .error (.failed why)
@@ -2279,8 +2417,14 @@ def runRules (s : Services) : IO Unit := do
     unless swept.any (now < · + Int.ofNat s.limits.ruleSearchSeconds) do
       s.ruleSweeps.modify fun xs => (xs.filter (·.1 != repo.slug)).push (repo.slug, now)
       retireMovedOn s gh repo
-    for rule in ← Discovery.rulesOf repo.owner repo.name do
+    let rules ← Discovery.rulesOf repo.owner repo.name
+    -- The ready target's rules run together, in their order, once any of them is due.
+    let target := Discovery.targetRules repo rules
+    if ← target.anyM (ruleDue s repo · now) then
+      let _ ← runTargetNow s gh repo target
+    for rule in rules do
       unless rule.enabled do continue
+      if target.any (·.id == rule.id) then continue
       unless ← ruleDue s repo rule now do continue
       match ← runRuleNow s repo rule with
       | .ok _ => pure ()

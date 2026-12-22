@@ -101,6 +101,9 @@ def maxReasonChars : Nat := 500
 
 def maxSummaryChars : Nat := 2000
 
+/-- The largest priority a rule may have. -/
+def maxPriority : Nat := 1000
+
 /-- The hits a rule without a picker looks at a run: the most recently updated page of its
     search. A new head moves its pull request to the top. -/
 def hitsPerRun : Nat := 100
@@ -222,6 +225,9 @@ structure Rule where
   updatedAt     : String
   ranAt         : Option String := none
   error         : Option String := none
+  /-- Its place in filling the repository's ready target (`Repo.readyTarget`), lower first; none
+      takes no part in it, and runs on its own. A rule with a picker has none. -/
+  priority      : Option Nat := none
   deriving Repr, Inhabited
 
 def Rule.slug (r : Rule) : String := s!"{r.owner}/{r.name}"
@@ -321,7 +327,7 @@ def Rule.ofRow (row : Store.RuleRow) : Rule :=
   , pickN := row.pick_n.map (·.toNat), criteria := row.criteria
   , pickEveryHours := row.pick_every_hours.toNat, version := row.version.toNat
   , createdAt := row.created_at, updatedAt := row.updated_at, ranAt := row.ran_at
-  , error := row.error }
+  , error := row.error, priority := row.priority.map (·.toNat) }
 
 def Rule.toRow (r : Rule) : Store.RuleRow :=
   { id := r.id, owner := r.owner, name := r.name, label := r.label, query := r.query
@@ -329,7 +335,8 @@ def Rule.toRow (r : Rule) : Store.RuleRow :=
   , max_jobs_per_day := r.maxJobsPerDay, enabled := r.enabled, fanout := r.fanout
   , pick_n := r.pickN.map Int.ofNat, criteria := r.criteria
   , pick_every_hours := r.pickEveryHours, version := r.version, created_at := r.createdAt
-  , updated_at := r.updatedAt, ran_at := r.ranAt, error := r.error }
+  , updated_at := r.updatedAt, ran_at := r.ranAt, error := r.error
+  , priority := r.priority.map Int.ofNat }
 
 /-- A rule as the API answers it; `jobsToday` is how many review jobs it made in the last 24
     hours, when known. -/
@@ -341,7 +348,8 @@ def Rule.toJson (r : Rule) (jobsToday : Option Nat := none) : Json :=
           ("pickN", optNat r.pickN), ("criteria", r.criteria),
           ("pickEveryHours", r.pickEveryHours), ("version", r.version),
           ("createdAt", r.createdAt), ("updatedAt", r.updatedAt), ("ranAt", optStr r.ranAt),
-          ("error", optStr r.error), ("jobsToday", optNat jobsToday)]
+          ("error", optStr r.error), ("jobsToday", optNat jobsToday),
+          ("priority", optNat r.priority)]
 
 /-- Why something asked of the rules was not done. -/
 inductive Error where
@@ -414,7 +422,12 @@ def Rule.update (r : Rule) (j : Json) : Except String Rule := do
     | some none =>
       throw s!"'pickEveryHours' must be a whole number from 1 to {maxPickEveryHours}"
     | none => pure r.pickEveryHours
+  let priority := ((← optNatIn j "priority" 1 maxPriority).getD r.priority)
+  if pickN.isSome && priority.isSome then
+    throw "a rule with a picker has no 'priority': its picker chooses what to review, apart from \
+the ready target"
   return { r with label, query, maxLines, maxFiles, maxJobsPerDay, pickN, criteria, pickEveryHours
+                  priority
                   enabled := (← boolAt j "enabled").getD r.enabled
                   fanout := (← boolAt j "fanout").getD r.fanout }
 
@@ -547,6 +560,80 @@ def createRuleJob (repo : Repo) (rule : Rule) (cap : Nat) (number : Nat) (head :
       return .error .repoCap
     HasModel.save job.toRow
     return .ok job
+
+/-! ## The ready target -/
+
+/-- Where a repository's ready target stands (`Repo.readyTarget`): how many pull requests are
+    ready for the operator, and how many on their way. -/
+structure Pool where
+  target   : Nat
+  ready    : Nat := 0
+  underWay : Nat := 0
+  deriving Repr, Inhabited, BEq
+
+/-- How many review jobs the target has room for. -/
+def Pool.gap (p : Pool) : Nat := p.target - (p.ready + p.underWay)
+
+def Pool.text (p : Pool) : String := s!"{p.ready} ready, {p.underWay} under way"
+
+def Pool.toJson (p : Pool) : Json :=
+  .mkObj [("target", p.target), ("ready", p.ready), ("underWay", p.underWay), ("gap", p.gap)]
+
+/-- Where `repo`'s ready target of `target` stands, for the operator `me`, a member of `teams`,
+    from what the inbox keeps of its pull requests (`tracked`), `jobs`, its review jobs, and its
+    `rules`. A pull request counts by the review job discovery found it by (`Inbox.foundJob`: the
+    newest a rule, a picker or autoReview made, not rejected nor stale):
+
+      * *under way*, while that job is pending, queued or running;
+      * *ready*, once it is a draft of the head the inbox has: an agent review the operator has
+        not acted on, which "Found for you" shows unfolded.
+
+    Not one the inbox has as closed or merged, as the operator's own, or as one they are in
+    otherwise (another tab shows it, and it is no longer only found), nor one that no longer
+    matches its rule (`Rule.leftOut`, folded away). One the inbox does not have yet counts by its
+    job alone. -/
+def poolOf (me : String) (teams : List String) (repo : Repo) (rules : Array Rule)
+    (tracked : Array Inbox.Tracked) (jobs : Array Job) (target : Nat) : Pool := Id.run do
+  let mine := jobs.filter fun j => j.owner == repo.owner && j.name == repo.name && j.isReview
+  let numbers := mine.foldl (init := #[]) fun acc j =>
+    if acc.contains j.prNumber then acc else acc.push j.prNumber
+  let mut pool : Pool := { target }
+  for n in numbers do
+    let some f := Inbox.foundJob (mine.filter (·.prNumber == n)) | continue
+    if let some t := tracked.find? (·.number == n) then
+      if t.state != "open" then continue
+      if (Inbox.status me teams repo.reReviewTriggers t).state != "none" then continue
+      let rule := rules.find? fun r => some r.id == f.ruleId
+      let lines := match t.additions, t.deletions with
+        | some a, some d => some (a + d)
+        | _, _ => none
+      if (rule.bind (·.leftOut (t.labels.toList.map (·.name)) lines t.changedFiles)).isSome then
+        continue
+      if f.status?.any ([JobStatus.pending, .queued, .running].contains ·) then
+        pool := { pool with underWay := pool.underWay + 1 }
+      else if f.status? == some .draft && t.headSha.all (some · == f.headSha) then
+        pool := { pool with ready := pool.ready + 1 }
+    else
+      if f.status?.any ([JobStatus.pending, .queued, .running].contains ·) then
+        pool := { pool with underWay := pool.underWay + 1 }
+      else if f.status? == some .draft then pool := { pool with ready := pool.ready + 1 }
+  return pool
+
+/-- `poolOf` now, for `repo` and the operator `me`; none without a target. -/
+def poolNow (repo : Repo) (me : String) : IO (Option Pool) := do
+  let some target := repo.readyTarget | return none
+  let teams := (← Inbox.findSync repo.owner repo.name).teams
+  let tracked ← Inbox.ofRepo repo.owner repo.name (threads := false)
+  let jobs ← Platform.jobsOfRepo repo.owner repo.name
+  return some (poolOf me.toLower teams repo (← rulesOf repo.owner repo.name) tracked jobs target)
+
+/-- The rules of `rules` that fill `repo`'s ready target, in their order: with a priority and no
+    picker, enabled, lower priority first, then the older; none without a target. -/
+def targetRules (repo : Repo) (rules : Array Rule) : Array Rule :=
+  if repo.readyTarget.isNone then #[] else
+  let rs := rules.filter fun r => r.enabled && r.priority.isSome && !r.picks
+  rs.toList.mergeSort (fun a b => a.priority.getD 0 < b.priority.getD 0 ||
+    (a.priority == b.priority && a.createdAt ≤ b.createdAt)) |>.toArray
 
 /-! ## What GitHub says of a hit -/
 

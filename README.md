@@ -2233,6 +2233,38 @@ one asked for by hand. `GET /api/v1/jobs?rule=…` (an id, `autoReview` or `none
 `GET /api/v1/inbox?rule=…` (the pull requests with a review job that rule found) make each its own
 lane, and so do the front-end's jobs list and inbox.
 
+### The ready target
+
+A repository may have a **ready target** (`readyTarget`, 1 to 500, none by default; API 1.29.0):
+how many pull requests discovery keeps reviewed and waiting for the operator. A pull request is
+*ready* when the inbox's "Found for you" shows it unfolded with a finished agent review of its
+current head: it is open, neither the operator's own nor one they are in otherwise, it still
+matches its rule, and the review job discovery found it by is a draft of the head it has now. One
+whose job is pending, queued or running is *under way*, on its way to ready. The target is set
+on the rules page, `PUT /api/v1/repos/{owner}/{name}/ready-target` (`{"readyTarget": 20}`, `null`
+clears it; every other setting is kept), or with the repository's other settings.
+
+- **Priority.** A rule with a `priority` (1 to 1000, a lower number first; none by default) takes
+  part in the target; a rule with a picker cannot have one. The rules with a priority run
+  together, in their order, whenever one of them is due (and on "run now" of any of them): while
+  fewer pull requests are ready or under way than the target, each place free becomes a review
+  job of a match — within the rule's size limit, not the operator's own, with no review job of
+  its head — and nothing is made once the target is reached. A rule without a priority runs on
+  its own as before, outside the target, and so do pickers.
+- **Order.** Re-reviews come first: a pull request discovery reviewed before, at another head,
+  that its rule still matches. A ready pull request that gets a push stops being ready, and
+  without this its place would go to a new match while its review went stale, so the pool would
+  decay as authors answer the reviews. Then the higher-priority rule's new matches, and within a
+  rule the pull request open longest first, since it has waited longest for a review.
+- **Caps.** Each rule's `maxJobsPerDay` and `--max-jobs-per-day` still bound what the target
+  makes. A rule that made nothing it could have says why (`error`, and `note` of "run now"):
+  `target reached: 18 ready, 2 under way, of 20`, `waiting for higher-priority rules: …` when
+  those before it took the places left, or the cap it met.
+- **Where it stands.** `GET …/ready-target` and `GET …/rules` answer the target and its `pool`
+  (`ready`, `underWay` and `gap`, the places free); a rule's preview answers it as `target`, makes
+  no more than the gap (`wouldMake`) and says when the target is reached (`targetNote`); and the
+  inbox's repositories carry it, which the found tab shows as "18 of 20 ready".
+
 ### Pickers
 
 A rule may say **pick the top n** (`pickN`, 1 to 50), with `criteria`, free text by the operator

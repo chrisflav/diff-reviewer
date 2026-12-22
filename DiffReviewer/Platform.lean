@@ -118,6 +118,9 @@ def defaultMaxFanout : Nat := 8
     and the default. -/
 def maxFanoutLimit : Nat := maxCategories + 1
 
+/-- The largest ready target a repository may set. -/
+def maxReadyTarget : Nat := 500
+
 /-- What, after the operator's last review of a pull request, puts it back in the inbox's
     *waiting for me* (`DiffReviewer.Inbox`): a repository's rule, since repositories mark "the
     author is done" differently. Each fires on what someone other than the operator did after that
@@ -213,6 +216,10 @@ structure Repo where
       (`PostActions.listEntriesOfRaw`): what is written back, so that a write of other settings
       keeps them. Set with `postActions` whenever that is written. -/
   postActionsRaw : Option String := none
+  /-- How many pull requests discovery keeps ready for the operator: found for them and reviewed
+      by the agent at their head (`Discovery.Pool`). Rules with a `priority` make review jobs only
+      while fewer are ready or under way; none is no target, and every rule runs as it would. -/
+  readyTarget : Option Nat := none
   /-- Incremented by every write of the settings, so that a stale page is refused (`409`) rather
       than overwriting what it never saw. -/
   version    : Nat := 1
@@ -238,6 +245,7 @@ def Repo.toJson (r : Repo) : Json :=
           ("postActions", .arr (r.postActions.map (·.toJson)).toArray),
           ("invalidPostActions", .arr (PostActions.invalidOf
             (PostActions.listEntriesOfRaw r.postActionsRaw) |>.map (·.toJson))),
+          ("readyTarget", (r.readyTarget.map fun (n : Nat) => (n : Json)).getD .null),
           ("version", r.version), ("createdAt", r.createdAt)]
 
 /-- The strings a column holding a JSON array of strings holds; anything else is none. -/
@@ -265,6 +273,7 @@ private def Repo.ofRow (row : Store.RepoRow) : Repo :=
   , checkSuggestions := row.check_suggestions.getD false
   , reReviewTriggers := triggersOfRaw row.re_review_triggers
   , postActions := PostActions.listOfRaw row.post_actions, postActionsRaw := row.post_actions
+  , readyTarget := row.ready_target.map (·.toNat)
   , version := (row.version.getD 1).toNat }
 
 /-- The repository as its row, for a write. -/
@@ -278,6 +287,7 @@ private def Repo.toRow (r : Repo) : Store.RepoRow :=
   , check_suggestions := some r.checkSuggestions
   , re_review_triggers := some (rawOfStrings (r.reReviewTriggers.map (·.toString)))
   , post_actions := r.postActionsRaw
+  , ready_target := r.readyTarget.map Int.ofNat
   , version := some r.version }
 
 /-! ## Provenance -/
@@ -821,6 +831,8 @@ structure RepoUpdate where
   checkSuggestions : Option Bool := none
   reReviewTriggers : Option (List Trigger) := none
   postActions      : Option (List PostActions.Action) := none
+  /-- The ready target: `some none` clears it. -/
+  readyTarget      : Option (Option Nat) := none
   /-- The version of the settings the client last read (0 for a repository not yet registered);
       `none` writes whatever is there. -/
   expected         : Option Nat := none
@@ -903,6 +915,7 @@ were read (version {v}, now {current}); reload them"
                  checkSuggestions := u.checkSuggestions.getD old.checkSuggestions
                  reReviewTriggers := u.reReviewTriggers.getD old.reReviewTriggers
                  postActions := u.postActions.getD old.postActions
+                 readyTarget := u.readyTarget.getD old.readyTarget
                  postActionsRaw := (u.postActions.map PostActions.listToRaw).orElse
                    fun _ => old.postActionsRaw
                  version := old.version + 1 }
@@ -1048,6 +1061,17 @@ def jobsOfPull (owner name : String) (prNumber : Nat) : IO (Array Job) := do
     guard j.owner = owner
     guard j.name = name
     guard j.pr_number = (prNumber : Int)
+    select j
+    order_by_desc j.created_at
+    order_by_desc j.id
+  return rows.map Job.ofRow
+
+/-- The jobs of `owner/name`, newest first. -/
+def jobsOfRepo (owner name : String) : IO (Array Job) := do
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let j ← from Store.JobRow
+    guard j.owner = owner
+    guard j.name = name
     select j
     order_by_desc j.created_at
     order_by_desc j.id

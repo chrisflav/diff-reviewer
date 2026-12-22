@@ -25,6 +25,8 @@ each pull request's head, base, size and state from the fake.
 
 namespace DiffReviewerTest.Discovery
 
+def has (s t : String) : Bool := (s.splitOn t).length > 1
+
 structure FakeSearch where
   gh       : FakeGitHub
   /-- Each pull request's changed lines and files; one not listed has 10 lines in 1 file. -/
@@ -38,11 +40,13 @@ structure FakeSearch where
   graphqlReads : IO.Ref Nat
   /-- Pull requests the search does not find, as if they no longer matched the query. -/
   hidden   : IO.Ref (Array Nat)
+  /-- A query holding the first finds only the pull requests of the second. -/
+  only     : IO.Ref (Array (String × Array Nat))
 
 def FakeSearch.new (pulls : Array GitHub.Pull) : IO FakeSearch := do
   return { gh := ← FakeGitHub.new pulls, sizes := ← IO.mkRef #[], updated := ← IO.mkRef #[]
          , foreign := ← IO.mkRef #[], queries := ← IO.mkRef #[], graphqlReads := ← IO.mkRef 0
-         , hidden := ← IO.mkRef #[] }
+         , hidden := ← IO.mkRef #[], only := ← IO.mkRef #[] }
 
 def FakeSearch.client (f : FakeSearch) : GitHub.Client :=
   { f.gh.client with
@@ -51,7 +55,9 @@ def FakeSearch.client (f : FakeSearch) : GitHub.Client :=
       if page > 1 then return .ok { items := #[] }
       let updated ← f.updated.get
       let hidden ← f.hidden.get
-      let own := ((← f.gh.pulls.get).filter fun p => !hidden.contains p.number).map fun p =>
+      let only := (← f.only.get).find? fun (s, _) => has q s
+      let found (n : Nat) : Bool := !hidden.contains n && only.all (·.2.contains n)
+      let own := ((← f.gh.pulls.get).filter (found ·.number)).map fun p =>
         ({ number := p.number, title := p.title, body := p.body, author := p.author
          , updatedAt := ((updated.find? (·.1 == p.number)).map (·.2)).getD "2026-12-01T00:00:00Z"
          , createdAt := "2026-11-01T00:00:00Z", labels := p.labels, draft := p.draft
@@ -99,8 +105,6 @@ def newRule (st : State) (body : String) : IO String := do
 
 def reviewJobs : IO (Array Job) := do
   return (← Platform.listJobs).filter (·.isReview)
-
-def has (s t : String) : Bool := (s.splitOn t).length > 1
 
 /-- A rule's query cannot reach past the repository: a scope, an operator or a group is refused,
     checked as it is written; the platform's scope is put in front of the rest; and a hit of
@@ -695,6 +699,97 @@ def oldPicksOfOwnAreLeft : Test := withTempDb do
       "settled: the operator's left"
     ++ checkEq made #[9] "made: not the operator's"
 
+/-- Rules with a priority fill the repository's ready target together, the higher priority
+    first, and make nothing once it is reached, saying why; a rule without one runs as before,
+    outside it; the preview and the rules say where the target stands; and the target and the
+    priorities are checked as they are written. -/
+def aReadyTargetFillsByPriority : Test := withTempDb do
+  let f ← FakeSearch.new ((List.range 7).toArray.map fun i => pull (7 + i) (head (7 + i)))
+  f.only.set #[("label:ag", #[7, 8]), ("label:ring", #[9, 10, 11, 12]), ("label:free", #[13])]
+  let svc ← f.services (limits := operatorLimits)
+  let st ← State.new cfg svc
+  register st
+  let target ← route st (req .put "/api/v1/repos/acme/widgets/ready-target"
+    "{\"readyTarget\": 2}")
+  let ag ← newRule st "{\"name\": \"AG\", \"query\": \"label:ag\", \"priority\": 1}"
+  let ring ← newRule st "{\"name\": \"Ring\", \"query\": \"label:ring\", \"priority\": 2}"
+  let free ← newRule st "{\"name\": \"Free\", \"query\": \"label:free\"}"
+  Workers.runRules svc
+  let first ← reviewJobs
+  let ringNote := (← Discovery.findRule ring).bind (·.error)
+  let raised ← route st (req .put "/api/v1/repos/acme/widgets/ready-target"
+    "{\"readyTarget\": 5}")
+  let ran ← route st (req .post s!"{rulesPath}/{ring}/run" "{}")
+  let second ← reviewJobs
+  let preview ← route st (req .post s!"{rulesPath}/{ring}/preview" "{}")
+  let rules ← route st (req .get rulesPath)
+  let bad ← [ "{\"priority\": 0}", "{\"priority\": \"high\"}",
+      "{\"priority\": 1, \"pickN\": 2, \"criteria\": \"Any.\"}"].mapM fun b =>
+    return (← route st (req .put s!"{rulesPath}/{free}" b)).status.toCode.toNat
+  let badTarget ← ["{\"readyTarget\": 0}", "{}", "{\"readyTarget\": 501}"].mapM fun b =>
+    return (← route st (req .put "/api/v1/repos/acme/widgets/ready-target" b)).status.toCode.toNat
+  let cleared ← route st (req .put "/api/v1/repos/acme/widgets/ready-target"
+    "{\"readyTarget\": null}")
+  let numbers (js : Array Job) (id : String) : List Nat :=
+    ((js.filter (·.ruleId == some id)).map (·.prNumber)).toList.mergeSort
+  return checkStatus target 200 "setting the target"
+    ++ checkEq (numbers first ag) [7, 8] "the higher priority first"
+    ++ checkEq (numbers first ring) [] "the lower: nothing, the target reached"
+    ++ check (ringNote.any (has · "waiting for higher-priority rules")) "saying why"
+    ++ checkEq (numbers first free) [13] "a rule without a priority, outside the target"
+    ++ checkStatus raised 200 "raising the target"
+    ++ checkEq (num (bodyJson raised) ["pool", "gap"]) (some 2) "room for two more"
+    ++ checkEq (numbers second ring) [9, 10] "the lower priority's, the longest open first"
+    ++ check ((str (bodyJson ran) ["note"]).any (has · "target reached: 0 ready, 5 under way"))
+      "and why it made no more"
+    ++ checkEq (num (bodyJson preview) ["new"], num (bodyJson preview) ["wouldMake"])
+      (some 2, some 0) "the preview: new matches, none made"
+    ++ check ((str (bodyJson preview) ["targetNote"]).any (has · "target reached"))
+      "saying why"
+    ++ checkEq (num (bodyJson rules) ["readyTarget"], num (bodyJson rules) ["pool", "underWay"])
+      (some 5, some 5) "the rules: the target and where it stands"
+    ++ checkEq bad [400, 400, 400] "a priority of 0, not a number, or with a picker"
+    ++ checkEq badTarget [400, 400, 400] "a target of 0, none, or past the most"
+    ++ checkEq (str (bodyJson cleared) ["readyTarget"], (bodyJson cleared).getObjValD "pool")
+      (none, .null) "cleared"
+
+/-- A ready pull request that moves on is reviewed again ahead of new matches, even a higher
+    priority rule's: the pool does not decay. -/
+def aMovedReadyPullComesFirst : Test := withTempDb do
+  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8), pull 9 (head 9), pull 10 (head 10)]
+  f.only.set #[("label:ag", #[7]), ("label:ring", #[8, 9])]
+  let svc ← f.services (limits := operatorLimits)
+  let st ← State.new cfg svc
+  register st
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets/ready-target" "{\"readyTarget\": 2}")
+  let ag ← newRule st "{\"name\": \"AG\", \"query\": \"label:ag\", \"priority\": 1}"
+  let ring ← newRule st "{\"name\": \"Ring\", \"query\": \"label:ring\", \"priority\": 2}"
+  Workers.runRules svc
+  let first ← reviewJobs
+  let track (n : Nat) (sha : String) : IO Unit :=
+    Inbox.save { owner := "acme", name := "widgets", number := n, title := s!"Pull {n}"
+                 author := "alice", headSha := some sha }
+  for j in first do
+    let _ ← Platform.updateJob j.id fun j => .ok { j with statusRaw := "draft" }
+    track j.prNumber (head j.prNumber)
+  let full ← route st (req .post s!"{rulesPath}/{ring}/run" "{}")
+  -- #8 moves on, and the higher priority rule finds a new one.
+  f.gh.pulls.set #[pull 7 (head 7), pull 8 (head 18), pull 9 (head 9), pull 10 (head 10)]
+  f.updated.set #[(8, "2026-12-02T00:00:00Z")]
+  f.only.set #[("label:ag", #[7, 10]), ("label:ring", #[8, 9])]
+  track 8 (head 18)
+  let inbox ← route st (req .get "/api/v1/inbox")
+  let _ ← route st (req .post s!"{rulesPath}/{ring}/run" "{}")
+  let made := (← reviewJobs).filter fun j => !first.any (·.id == j.id)
+  let pools := ((bodyJson inbox).getObjValD "repos").getArr?.toOption.getD #[]
+  return checkEq ((first.map (·.prNumber)).toList.mergeSort) [7, 8] "the first two"
+    ++ check ((str (bodyJson full) ["note"]).any (has · "target reached: 2 ready, 0 under way"))
+      "both ready: the target reached"
+    ++ checkEq (pools.toList.map (num · ["pool", "ready"])) [some 1] "the inbox: one still ready"
+    ++ checkEq (made.toList.map fun j => (j.prNumber, j.headSha, j.ruleId))
+      [(8, some (head 18), some ring)] "#8 again, before #10 of the higher priority"
+    ++ checkEq ((← Discovery.findRule ag).bind (·.error)).isSome true "AG says why it waits"
+
 def all : List (String × Test) :=
   [("queriesAreScoped", queriesAreScoped),
    ("aRuleReviewsWhatFits", aRuleReviewsWhatFits),
@@ -712,6 +807,8 @@ def all : List (String × Test) :=
    ("theInboxByRule", theInboxByRule),
    ("ownPullsAreNotDiscovered", ownPullsAreNotDiscovered),
    ("pickersLeaveOwnOut", pickersLeaveOwnOut),
-   ("oldPicksOfOwnAreLeft", oldPicksOfOwnAreLeft)]
+   ("oldPicksOfOwnAreLeft", oldPicksOfOwnAreLeft),
+   ("aReadyTargetFillsByPriority", aReadyTargetFillsByPriority),
+   ("aMovedReadyPullComesFirst", aMovedReadyPullComesFirst)]
 
 end DiffReviewerTest.Discovery

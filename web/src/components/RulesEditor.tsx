@@ -12,6 +12,8 @@ import {
   blankRule,
   formOfRule,
   MAX_RULES,
+  poolText,
+  readyTargetOf,
   ruleSummary,
   ruleWrite,
   type RuleForm,
@@ -41,6 +43,8 @@ export function RulesEditor({
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<{ id: string; p: RulePreview } | null>(null);
   const [ran, setRan] = useState<{ id: string; r: RuleRun } | null>(null);
+  // The ready target as typed; null until it is edited.
+  const [target, setTarget] = useState<string | null>(null);
 
   const fail = (e: unknown) => {
     if (e instanceof UnauthorizedError) return onUnauthorized();
@@ -104,6 +108,16 @@ export function RulesEditor({
     }
     act(api.previewRule(owner, name, r.id, edits).then((p) => setPreview({ id: r.id, p })));
   };
+  const saveTarget = () => {
+    const t = readyTargetOf(target ?? "");
+    if (typeof t === "string") return setProblem(t);
+    act(
+      api.setReadyTarget(owner, name, t).then(() => {
+        setTarget(null);
+        reload();
+      }),
+    );
+  };
   const run = (r: DiscoveryRule) =>
     act(
       api.runRule(owner, name, r.id).then((x) => {
@@ -134,6 +148,35 @@ export function RulesEditor({
         its own" above is the rule that reviews every one of them
         {data?.autoReview === true ? " (on)." : " (off)."}
       </p>
+      {data !== null && data.readyTarget !== undefined && (
+        <div className="ready-target">
+          <label className="field">
+            Ready target
+            <span className="pair">
+              <input
+                value={target ?? (data.readyTarget === null ? "" : String(data.readyTarget))}
+                onChange={(e) => setTarget(e.target.value)}
+                inputMode="numeric"
+                className="narrow"
+                placeholder="none"
+                disabled={busy}
+              />
+              {target !== null && (
+                <button type="button" className="small" disabled={busy} onClick={saveTarget}>
+                  Save
+                </button>
+              )}
+            </span>
+          </label>
+          <p className="mute small-text">
+            How many pull requests to keep reviewed and ready for you.{" "}
+            {data.pool != null && <strong>{poolText(data.pool)}.</strong>} Rules with a priority
+            fill it together, the lower number first, and make nothing once it is reached; a pull
+            request that is pushed to after its review is reviewed again before new ones. Rules
+            without a priority run on their own.
+          </p>
+        </div>
+      )}
       {problem !== null && (
         <p className="error" role="alert">
           {problem}
@@ -234,6 +277,18 @@ export function RulesEditor({
               Reviews a day
               <input {...field("maxJobsPerDay")} inputMode="numeric" className="narrow" />
             </label>
+            {!form.pick && (
+              <label className="field">
+                Priority
+                <input
+                  {...field("priority")}
+                  inputMode="numeric"
+                  className="narrow"
+                  placeholder="none"
+                  title="Its place in the ready target, the lower first; none: outside it"
+                />
+              </label>
+            )}
           </div>
           <label className="check">
             <input
@@ -360,8 +415,10 @@ those by itself. `}
         {p.rule.pickN === null
           ? `A run now would make ${p.wouldMake} review job${p.wouldMake === 1 ? "" : "s"}`
           : `A picker would pick at most ${p.wouldPick}`}{" "}
-        (this rule made {p.ruleJobsToday} in the last 24 h, the repository {p.repoJobsToday}).
-        Nothing was made.
+        (this rule made {p.ruleJobsToday} in the last 24 h, the repository {p.repoJobsToday}
+        {p.target != null && `; the ready target: ${poolText(p.target)}`}).
+        {p.targetNote != null && <span className="warn"> {p.targetNote}.</span>} Nothing was
+        made.
       </p>
       {p.items.length > 0 && (
         <div className="table-scroll">
