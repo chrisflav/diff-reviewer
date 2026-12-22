@@ -2200,7 +2200,9 @@ has up to 20, each named, each enabled or not, each a GitHub search of its open 
   turn; `POST …/rules/{ruleId}/preview` answers what it matches now — the first 100, most recently
   updated first, each with its size, whether it is open and ready now (`ready`) and within the
   limit (`fits`) and the review job its head has, if any — and how many jobs a run would make, or
-  a picker pick, counted as the run would count them, and makes nothing. A preview's body may
+  a picker pick, counted as the run would count them, and makes nothing. The operator's own pull
+  requests among the matches are counted apart (`mine`, API 1.28.0), each saying why it is left
+  out (`leftOut`), and are neither within the limit nor new. A preview's body may
   carry fields the page has not saved (`{"maxLines": 80}`), which are tried as if saved.
 - **When.** The workers search a rule without a picker every 5 minutes, and look at the first 100
   of its matches, most recently updated first (a push moves a pull request to the top): a review
@@ -2216,6 +2218,12 @@ has up to 20, each named, each enabled or not, each a GitHub search of its open 
   requests with such a job left (one GraphQL query of 50) and retire the rest. A rule never
   retires a job it did not make — one asked for by hand, or autoReview's — and, as everywhere, not
   one a person started or ran the agent on.
+- **Never the operator's own.** No discovery — autoReview, a rule, a picker — makes a review job of
+  a pull request whose author is the operator (`DIFF_REVIEWER_GITHUB_LOGIN`, the logins compared
+  without case), whatever a rule's query says: autoReview and a rule's run pass over it, and a
+  picker is not shown it. Its re-reviews, incremental or not, are discovery's new heads, so none is
+  made either. A person may still ask for a review of one by hand (`POST /api/v1/jobs`, or the pull
+  request's page), and run the agent on it as on any other; jobs made before are left as they are.
 
 **autoReview** keeps its meaning: an unfiltered rule with no picker and no cap but
 `--max-jobs-per-day`, listing the open pull requests as it always has. It stays a setting of the
@@ -2241,12 +2249,12 @@ exactly those.
    review jobs (`409`, which is not kept as the rule's error) — and at most `--max-picker-jobs-per-day` (4 by default) a repository, every rule
    together (`429`), both checked before anything is asked of GitHub. Its candidates are read
    then: the rule's matches, at most 200 (two pages of the search), within its size limit, with no
-   review job under way (pending to approved) — each with its number, title, author, labels, size,
-   when it was opened and last updated, its description (HTML comments taken out, cut to 1000
-   characters) and, when the operator is in it, whose move it is in the inbox and how they are in
-   it. It is also told what is under review on the platform and what the rule's pickers picked
-   and passed over in the last 14 days (at most 5 of them), so that it does not pick the same
-   again. With no candidate, no job is made, and the rule says so.
+   review job under way (pending to approved), and not the operator's own — each with its number,
+   title, author, labels, size, when it was opened and last updated, its description (HTML
+   comments taken out, cut to 1000 characters) and, when the operator is in it, whose move it is
+   in the inbox and how they are in it. It is also told what is under review on the platform and
+   what the rule's pickers picked and passed over in the last 14 days (at most 5 of them), so that
+   it does not pick the same again. With no candidate, no job is made, and the rule says so.
 2. **Queued** through the proposals' orchestra client, narrowed to the platform alone
    (`services: diff-reviewer`), with no pull request checked out: as an eval curator is. Its agent
    reads through the proposals' routes, `agent proposal show` (`GET
@@ -2261,8 +2269,9 @@ exactly those.
    have now, recording the rule, the picker job (`pickerJob`) and the reason (`pickReason`), while
    the rule's cap and `--max-jobs-per-day` allow. Each such job reads its title and description
    from GitHub when it is queued, whole: the picker was shown them cut. What became of each pick —
-   `made`, `exists` (its head had a review job), `capped`, `closed`, `draft`, `ruleOff` (the rule
-   was disabled or deleted since: nothing is made) or `failed` — is kept on it, and the picker job
+   `made`, `exists` (its head had a review job), `capped`, `closed`, `draft`, `own` (the operator's
+   own, of a picker made before those were left out of the candidates), `ruleOff` (the rule was
+   disabled or deleted since: nothing is made) or `failed` — is kept on it, and the picker job
    is `merged`. A picker of a repository no longer registered is `failed`. A picker that fails, or
    is never submitted, makes nothing; a person does not move its status (`409`): run its rule
    again for another.
@@ -2278,9 +2287,12 @@ The platform is also where the operator keeps track of their own reviews, whoeve
 every review posted under their name (`DIFF_REVIEWER_GITHUB_LOGIN`), every pull request assigned
 to them or asking for their review, on every registered repository, and whose move each one is.
 
-- **Found by search.** Every 5 minutes, per registered repository, four searches of its open pull
+- **Found by search.** Every 5 minutes, per registered repository, five searches of its open pull
   requests: `reviewed-by`, `assignee`, `review-requested` (which GitHub takes to include requests
-  of a team the operator is in) and `mentions` of the operator. Whatever they find is kept,
+  of a team the operator is in), `mentions` of the operator, and `author`, their own (API
+  1.28.0). A proxy whose rules predate the fifth refuses it: the sync then has those of the
+  operator's own the other four find, says so in the server's log, and asks again an hour later.
+  Whatever they find is kept,
   backfill included: the first pass finds every open pull request the operator ever reviewed.
   On mathlib4, with about 1500 open pull requests, that is the few dozen the operator is in, not
   the rest.
@@ -2315,6 +2327,22 @@ to them or asking for their review, on every registered repository, and whose mo
   rule's size limit, moves out of the tab into a folded list, "no longer matches its rule"
   (`found.noLongerMatches`), its job kept: the operator may still want it, and it comes back once
   the label goes. No row of that list is a plain approval.
+- **My pull requests** (API 1.28.0). Every open pull request of the operator's own is in a tab of
+  its own, whatever else they are in — requested, assigned, mentioned, found by a rule — and in no
+  other (`state` `mine`); merged or closed, it goes to "Recently closed" as the others do. Its
+  reasons say what it waits on, each apart: changes requested, by whom (each reviewer's latest
+  approval or request for changes counts, and a dismissal takes it back); CI failing (the head's
+  checks, `FAILURE` or `ERROR`); a merge conflict; new comments — comments, reviews and replies
+  in threads by others than the operator and the known bots, from the operator's last commit,
+  force-push, comment or review on, as the timeline read has them —; then what others are to do:
+  the reviews requested, of whom; the approvals, by whom; the `maintainer-merge` and
+  `ready-to-merge` labels. The first four are the operator's move: the tab sorts by the first of
+  them a pull request has, in that order, then those that wait on others, each most recently
+  updated first (`own.rank`, `own.needsMe`). The operator's own are read every 30 minutes, as
+  found ones are, for their checks; whether one merges is read through REST
+  (`GET /repos/{owner}/{name}/pulls/{number}`'s `mergeable`, one request a read), which the
+  GraphQL document does not ask, and mathlib's `merge-conflict` label says so too. GitHub
+  computes `mergeable` when first asked after a push, so a conflict may show a read late.
 - **Read through GraphQL.** A pull request found is read with one GraphQL query per 10 of them:
   its title, author, state, labels, heads, assignees and requested reviewers (people and teams),
   the state of its head's checks, its latest 100 review threads (each with its first comment and
@@ -2353,9 +2381,10 @@ to them or asking for their review, on every registered repository, and whose mo
   own; GitHub makes one of each reply — is not a review here: it answers no trigger, and the
   commit last reviewed stays the one before. A mention in the description dates from when the
   pull request was opened, so one added later by editing the description is not caught.
-  Otherwise it is *approved* when their last review approved, and *waiting on author* when it did not. Each state
-  says why: "label awaiting-author removed by X", "review re-requested by X", "mentioned by X in a
-  comment", with when.
+  Otherwise it is *approved* when their last review approved, and *waiting on author* when it did
+  not. The operator's own, open, is *mine* before any of these (above). Each state says why:
+  "label awaiting-author removed by X", "review re-requested by X", "mentioned by X in a comment",
+  with when.
 - **Per repository.** `reReviewTriggers` in the repository's settings (`PUT
   /api/v1/repos/{owner}/{name}`, and the settings page), `["mention", "reRequest"]` by default.
   For mathlib4, whose reviewers mark a pull request `awaiting-author` and whose authors remove the

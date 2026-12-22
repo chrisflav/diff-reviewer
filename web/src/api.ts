@@ -548,6 +548,8 @@ export interface RulePreview {
   search: string;
   matched: number;
   fit: number;
+  /** The operator's own among the matches, never reviewed by discovery (API 1.28.0). */
+  mine?: number;
   new: number;
   wouldMake: number;
   wouldPick: number;
@@ -568,6 +570,8 @@ export interface RulePreview {
     ready?: boolean;
     /** Within the size limit. */
     fits: boolean;
+    /** Why a run leaves it out whatever it matches: the operator's own (API 1.28.0). */
+    leftOut?: string | null;
     reviewJob: string | null;
   }[];
 }
@@ -605,7 +609,16 @@ export interface PickerCandidate {
 export interface PickerPick {
   number: number;
   reason: string;
-  outcome: "made" | "exists" | "capped" | "closed" | "draft" | "ruleOff" | "failed" | null;
+  outcome:
+    | "made"
+    | "exists"
+    | "capped"
+    | "closed"
+    | "draft"
+    | "own"
+    | "ruleOff"
+    | "failed"
+    | null;
   jobId: string | null;
   note: string | null;
 }
@@ -854,6 +867,7 @@ export type InboxState =
   | "merged"
   | "closed"
   | "found"
+  | "mine"
   | "none";
 
 /** Why a pull request is in the state it is: what fired, who did it, and when. */
@@ -909,6 +923,12 @@ export interface InboxItem {
   size?: { additions: number; deletions: number; changedFiles: number } | null;
   /** The agent's review of the head, or of an older commit (API 1.26.0); null without one. */
   agentReview?: AgentReview | null;
+  /**
+   * Of the operator's own (`mine`), where it goes in its tab: the first of changes requested, CI
+   * failing, a merge conflict and new comments it has (0 to 3), else 4; and whether that is the
+   * operator's move (API 1.28.0). Its reasons say what it waits on.
+   */
+  own?: { rank: number; needsMe: boolean } | null;
   syncedAt: string | null;
   dirty: boolean;
   error: string | null;

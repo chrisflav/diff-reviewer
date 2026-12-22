@@ -71,11 +71,11 @@ def mergedNode (at_ who : String) : Json :=
   .mkObj [("__typename", "MergedEvent"), ("createdAt", at_), ("actor", login who),
           ("commit", .mkObj [("oid", base)])]
 
-def commitNode (at_ sha : String) : Json :=
+def commitNode (at_ sha : String) (who := "alice") : Json :=
   .mkObj [("__typename", "PullRequestCommit"),
           ("commit", .mkObj [("oid", sha), ("messageHeadline", "Fix it"),
                              ("committedDate", at_),
-                             ("author", .mkObj [("user", login "alice")])])]
+                             ("author", .mkObj [("user", login who)])])]
 
 /-- A review thread of comments `(id, author, body)`. -/
 def threadNode (id : String) (comments : List (Nat × String × String)) (resolved := false)
@@ -448,16 +448,26 @@ structure FakeHub where
       does; and the documents of sizes sent. -/
   oldProxy : IO.Ref Bool
   sizeDocs : IO.Ref (Array String)
+  /-- Whether the proxy refuses the `author:` search, as one whose rules predate it does. -/
+  noAuthor : IO.Ref Bool
+  /-- The pull requests whose REST read says they do not merge; the others merge. -/
+  conflicts : IO.Ref (List Nat)
+  /-- The pull requests read through REST. -/
+  restReads : IO.Ref (Array Nat)
 
 def FakeHub.new : IO FakeHub := do
   return { hits := ← IO.mkRef #[], nodes := ← IO.mkRef #[], queries := ← IO.mkRef #[]
          , searches := ← IO.mkRef 0, limited := ← IO.mkRef false, partial_ := ← IO.mkRef []
          , broken := ← IO.mkRef false, sized := ← IO.mkRef #[], oldProxy := ← IO.mkRef false
-         , sizeDocs := ← IO.mkRef #[] }
+         , sizeDocs := ← IO.mkRef #[], noAuthor := ← IO.mkRef false
+         , conflicts := ← IO.mkRef [], restReads := ← IO.mkRef #[] }
 
 def FakeHub.client (f : FakeHub) : GitHub.Client where
   listOpenPulls _ _ := return .ok #[]
-  getPull _ _ _ := return .error (.definite "GitHub answered 404: Not Found")
+  getPull _ _ n := do
+    f.restReads.modify (·.push n)
+    return .ok { number := n, title := "", body := "", headSha := headA, baseSha := base
+               , mergeable := some !((← f.conflicts.get).contains n) }
   diff _ _ _ _ := return .ok ""
   listReviews _ _ _ := return .ok #[]
   postReview _ _ _ _ _ _ := return .error (.definite "GitHub answered 403: not here")
@@ -466,11 +476,15 @@ def FakeHub.client (f : FakeHub) : GitHub.Client where
     if ← f.limited.get then
       return .error (.rateLimited "GitHub answered 403: API rate limit exceeded")
     if ← f.broken.get then return .error (.definite "GitHub answered 502: Bad Gateway")
+    if (← f.noAuthor.get) && (q.splitOn " author:").length > 1 then
+      return .error (.definite
+        "the GitHub proxy refused the request (403): kleis: this query is not allowed")
     unless (q.splitOn "repo:acme/widgets is:pr is:open ").length > 1 do
       return .error (.definite s!"GitHub answered 422: {q}")
     let items := (← f.hits.get).filterMap fun (qual, n, at_) =>
       if (q.splitOn s!"{qual}:{me}").length > 1 && page == 1 then
-        some { number := n, title := s!"PR {n}", body := "", updatedAt := at_, author := "alice" }
+        some { number := n, title := s!"PR {n}", body := "", updatedAt := at_
+             , author := if qual == "author" then me else "alice" }
       else none
     return .ok { items }
   graphql q vars := do
@@ -914,6 +928,128 @@ queue_entry, review, version, created_at, updated_at) VALUES ('j1', 'acme', 'wid
     ++ checkEq (kept.map (·.number)) #[7] "the inbox keeps a pull request"
     ++ checkEq sync.teams ["acme/x"] "and the sync's state"
 
+/-! ## The operator's own pull requests -/
+
+/-- Each reason's kind and text. -/
+def waitsOf (st : Inbox.Status) : List (String × String) :=
+  st.reasons.toList.map fun r => (r.kind, r.text)
+
+/-- The operator's own pull request, open, is `mine`, whatever else they are in, its login in any
+    case; what it waits on is read from its reviews — each reviewer's latest decision, a dismissal
+    taking it back —, its checks, its labels, whether it merges, and what others wrote since the
+    operator's last push or comment, bots aside; what is the operator's move comes first, and says
+    where it goes in the tab. Merged, it is `merged`. -/
+def ownPullsSayWhatTheyWaitOn : Test := do
+  let timeline := [reviewNode 1 tBefore "alice" "CHANGES_REQUESTED",
+    reviewNode 2 tBefore "bob" "APPROVED", reviewNode 3 tBefore "carol" "CHANGES_REQUESTED",
+    commitNode tReview headA (who := me), commentNode 5 tReview me "Fixed, I think.",
+    reviewNode 4 tAfter "carol" "DISMISSED", commentNode 6 tAfter "alice" "Not quite.",
+    commentNode 7 tAfter "github-actions" "Build done."]
+  let node := prNode 7 (author := "ChrisFlav") (timeline := timeline)
+    (requests := [user "dave", team "acme/reviewers"])
+    (labels := ["maintainer-merge", "t-algebra"]) (assignees := [me])
+  let some st := statusOf node | return #["the pull request did not read"]
+  let other := stateOf (prNode 7 (timeline := timeline) (requests := [team "acme/reviewers"]))
+  let merged := stateOf (prNode 7 (author := me) (state := "MERGED"))
+  let some t := (tracked node).toOption | return #["the pull request did not read"]
+  let failing := Inbox.ownWaits me { t with ci := some "FAILURE", mergeable := some false
+                                            events := #[], labels := #[] }
+  let quiet : Inbox.Tracked := { owner := "acme", name := "widgets", number := 8, author := me }
+  let waiting := Inbox.ownWaits me { t with events := #[], labels := #[] }
+  let bare := Inbox.ownWaits me quiet
+  let byLabel := Inbox.ownWaits me { quiet with labels := #[{ name := "merge-conflict" }] }
+  return checkEq st.state "mine" "the operator's own, though requested and assigned"
+    ++ checkEq (waitsOf st)
+      [("changesRequested", "changes requested by alice"),
+       ("newComments", "2 new comments by carol, alice since your last push or comment"),
+       ("reviewRequested", "review requested from dave, acme/reviewers"),
+       ("approved", "approved by bob"), ("maintainer-merge", "maintainer-merge")]
+      "what it waits on, the operator's move first"
+    ++ checkEq (Inbox.ownRank st.reasons) 0 "first in the tab"
+    ++ checkEq other "requested" "another's is what it was"
+    ++ checkEq merged "merged" "merged, the operator's own"
+    ++ checkEq ((failing.map (·.kind)).toList) ["ciFailing", "conflict", "reviewRequested"]
+      "CI failing, a conflict"
+    ++ checkEq (Inbox.ownRank failing) 1 "after changes requested"
+    ++ checkEq (Inbox.ownRank waiting) 4 "waiting on others: after what is the operator's"
+    ++ checkEq (bare.toList.map (·.kind)) ["open"] "nothing to wait on"
+    ++ checkEq (Inbox.ownRank byLabel) 2 "a conflict by its label"
+
+/-- The sync searches the operator's own pull requests (`author:`), keeps them as `authored` and
+    reads each, open, once more through REST, for whether it merges; they are read again at
+    `foundSeconds`. A proxy that refuses the search is no failure: it is asked again in an hour,
+    and the others go on. -/
+def ownPullsAreFollowed : Test := withTempDb do
+  InboxSync.authorRefusedUntil.set 0
+  let f ← FakeHub.new
+  let gh := f.client
+  let logs ← IO.mkRef #[]
+  let log (m : String) : IO Unit := logs.modify (·.push m)
+  let _ ← Platform.putRepo "acme" "widgets" {}
+  f.hits.set #[("author", 20, tAfter), ("reviewed-by", 21, tAfter)]
+  f.conflicts.set [20]
+  setNode f 20 (prNode 20 (author := me))
+  setNode f 21 (prNode 21 (timeline := [reviewNode 1 tReview me]))
+  InboxSync.step gh log settings
+  let some t20 ← Inbox.find "acme" "widgets" 20 | return #["#20 is not kept"]
+  let rest ← f.restReads.get
+  let sync ← Inbox.findSync "acme" "widgets"
+  let state := (Inbox.status me sync.teams [] t20).state
+  let synced := { t20 with syncedAt := some tReview, dirty := false }
+  let due (own : String) := (InboxSync.toRead #[synced] tBefore tLater [] tAfter tAfter own).map
+    (·.number)
+  -- A proxy whose rules predate the search.
+  f.noAuthor.set true
+  let before ← f.searches.get
+  InboxSync.step gh log settings
+  let refused ← f.searches.get
+  let afterRefusal ← Inbox.findSync "acme" "widgets"
+  InboxSync.step gh log settings
+  let skipped ← f.searches.get
+  let some t20' ← Inbox.find "acme" "widgets" 20 | return #["#20 is gone"]
+  InboxSync.authorRefusedUntil.set 0
+  return checkEq t20.involvement ["authored"] "found as the operator's own"
+    ++ checkEq t20.mergeable (some false) "whether it merges, through REST"
+    ++ checkEq rest #[20] "only the operator's own read through REST"
+    ++ checkEq state "mine" "in its tab"
+    ++ check ((Inbox.ownWaits me t20).any (·.kind == "conflict")) "with its conflict"
+    ++ checkEq (due me) #[20] "read again at foundSeconds"
+    ++ checkEq (due "") #[] "not as another's"
+    ++ checkEq (refused - before) 5 "the refused search, and the four"
+    ++ checkEq afterRefusal.error none "no failure"
+    ++ check ((← logs.get).any fun m => (m.splitOn "refuses the search of your own").length > 1)
+      "said in the log"
+    ++ checkEq (skipped - refused) 4 "not asked again within the hour"
+    ++ checkEq t20'.state "open" "still kept"
+
+/-- The inbox answers the operator's own as `mine`, with where each goes in the tab; merged, it is
+    in the closed ones. -/
+def ownPullsInTheApi : Test := withTempDb do
+  let gh ← FakeGitHub.new #[pull7]
+  let orch ← FakeOrchestra.new
+  let logs ← IO.mkRef #[]
+  let svc0 : Workers.Services ← DiffReviewerTest.Workers.services (some gh) (some orch) logs
+  let svc : Workers.Services := { svc0 with limits := { svc0.limits with githubLogin := some me } }
+  let st ← State.new cfg svc
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets" "{\"mode\": \"staged\"}")
+  let save (node : Json) (n : Nat) : IO Unit := do
+    if let .ok t := tracked node n then
+      Inbox.save { t with involvement := ["authored"], dirty := false, syncedAt := some tAfter }
+  save (prNode 7 (author := me) (timeline := [reviewNode 1 tReview "alice" "CHANGES_REQUESTED"]))
+    7
+  save (prNode 8 (author := me) (state := "MERGED") (updatedAt := ← nowIso)) 8
+  let inbox ← route st (req .get "/api/v1/inbox")
+  let items := ((bodyJson inbox).getObjValD "items").getArr?.toOption.getD #[]
+  let of (n : Nat) := (items.find? fun i => (i.getObjValAs? Nat "number").toOption == some n).getD
+    .null
+  let own := (of 7).getObjValD "own"
+  return checkEq ((of 7).getObjValAs? String "state" |>.toOption) (some "mine") "its state"
+    ++ checkEq (own.getObjValAs? Nat "rank" |>.toOption, own.getObjValAs? Bool "needsMe"
+        |>.toOption) (some 0, some true) "where it goes"
+    ++ checkEq ((of 8).getObjValAs? String "state" |>.toOption) (some "merged")
+      "merged: in the closed ones"
+    ++ checkEq ((of 8).getObjValD "own") Json.null "and no rank"
+
 def all : List (String × Test) :=
   [("stateBeforeAReview", stateBeforeAReview),
    ("triggersFireAfterTheLastReview", triggersFireAfterTheLastReview),
@@ -931,6 +1067,9 @@ def all : List (String × Test) :=
    ("foundPullsAreFollowed", foundPullsAreFollowed),
    ("theFoundSizesDocumentMatchesItsPattern", theFoundSizesDocumentMatchesItsPattern),
    ("theInboxThroughTheApi", theInboxThroughTheApi),
-   ("anInboxlessDatabaseIsMigrated", anInboxlessDatabaseIsMigrated)]
+   ("anInboxlessDatabaseIsMigrated", anInboxlessDatabaseIsMigrated),
+   ("ownPullsSayWhatTheyWaitOn", ownPullsSayWhatTheyWaitOn),
+   ("ownPullsAreFollowed", ownPullsAreFollowed),
+   ("ownPullsInTheApi", ownPullsInTheApi)]
 
 end DiffReviewerTest.Inbox

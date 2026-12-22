@@ -268,6 +268,7 @@ describe("tabOf", () => {
     expect(tabOf("approved")).toBe("author");
     expect(tabOf("merged")).toBe("closed");
     expect(tabOf("closed")).toBe("closed");
+    expect(tabOf("mine")).toBe("mine");
   });
   it("puts what it does not know under none", () => {
     expect(tabOf("none")).toBeNull();
@@ -297,12 +298,41 @@ describe("itemsOf", () => {
   it("counts each tab, leaving out what is under none", () => {
     expect(tabCounts(items)).toEqual({
       waiting: 2,
+      mine: 0,
       found: 0,
       requested: 2,
       assigned: 0,
       author: 0,
       closed: 2,
     });
+  });
+});
+
+describe("my pull requests", () => {
+  const mine = (n: number, rank: number, updatedAt: string): InboxItem =>
+    item(n, {
+      state: "mine",
+      author: "chrisflav",
+      updatedAt,
+      own: { rank, needsMe: rank < 4 },
+    });
+  const items = [
+    mine(1, 4, "2026-12-05T00:00:00Z"),
+    mine(2, 3, "2026-12-01T00:00:00Z"),
+    mine(3, 0, "2026-12-01T00:00:00Z"),
+    mine(4, 4, "2026-12-06T00:00:00Z"),
+    mine(5, 0, "2026-12-02T00:00:00Z"),
+    mine(6, 1, "2026-12-01T00:00:00Z"),
+    item(7, { state: "merged", author: "chrisflav", closedAt: "2026-12-02T00:00:00Z" }),
+  ];
+  it("puts what is the operator's move first, then what waits on others", () => {
+    expect(itemsOf(items, "mine").map((i) => i.number)).toEqual([5, 3, 6, 2, 4, 1]);
+  });
+  it("counts them in their tab alone; merged, they are closed", () => {
+    const counts = tabCounts(items);
+    expect(counts.mine).toBe(6);
+    expect(counts.closed).toBe(1);
+    expect(counts.requested + counts.author + counts.waiting).toBe(0);
   });
 });
 

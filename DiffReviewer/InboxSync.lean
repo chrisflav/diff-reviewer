@@ -13,7 +13,9 @@ What the workers do for the inbox on every pass (`step`), for each registered re
     that may not read them, or an owner that is a person, has none.
   * **Discovery**, every `searchSeconds`: four searches of the repository's open pull requests
     (`GitHub.involvedQuery`), `reviewed-by`, `assignee`, `review-requested` (which takes in
-    requests of the operator's teams) and `mentions`, each paged to its end. A pull request found
+    requests of the operator's teams) and `mentions`, each paged to its end; and a fifth, `author`,
+    for the operator's own (`authored`), which a proxy whose rules predate it refuses: the inbox
+    then has those of them the four find, and asks again in an hour. A pull request found
     is kept with what it was found as and the `updated_at` the search gave; one whose `updated_at`
     is later than the one its lifecycle was read at is `dirty` — later, not different: GitHub's
     search index lags, and may give an older one than GraphQL did. A kept open pull request no
@@ -26,11 +28,13 @@ What the workers do for the inbox on every pass (`step`), for each registered re
     whose head or state moved, or that was never read, is `dirty`. They are kept as any other,
     with no involvement and their size.
   * **Reading**, the lifecycle of each `dirty` pull request, of each open one the operator is
-    involved in that was last read more than `refreshSeconds` ago, and of each found one last read
-    more than `foundSeconds` ago, for its checks and labels — a thread resolved does not
-    move `updated_at` — through GraphQL, `batch` pull requests a query (`Inbox.pullsQuery`), at
-    most `perPass` a pass over all repositories. A merged or closed pull request is kept, marked
-    so, and not read again unless a search finds it open.
+    involved in that was last read more than `refreshSeconds` ago, and of each found one and each
+    of the operator's own last read more than `foundSeconds` ago, for its checks and labels — a
+    thread resolved does not move `updated_at` — through GraphQL, `batch` pull requests a query
+    (`Inbox.pullsQuery`), at most `perPass` a pass over all repositories. Each of the operator's
+    own that is open is read once more through REST (`GET /repos/{owner}/{name}/pulls/{number}`),
+    for whether it merges without conflicts, which the GraphQL document does not ask. A merged or
+    closed pull request is kept, marked so, and not read again unless a search finds it open.
 
 Bounded as the calibration imports are: GitHub's search, 30 requests a minute, is not asked
 anything once its limit is used up, and GraphQL, whose points are a budget apart from REST's, not
@@ -131,13 +135,28 @@ def searchAll (gh : GitHub.Client) (query : String) :
       if p.items.size < 100 then return .ok (all, true)
   return .ok (all, false)
 
+/-- Until when the proxy is taken to refuse the search of the operator's own pull requests
+    (`author:`), which a deployment whose rules predate it does. -/
+initialize authorRefusedUntil : IO.Ref Int ← IO.mkRef 0
+
+/-- How long the proxy's refusal of the `author:` search is taken to stand. -/
+def authorRetrySeconds : Int := 3600
+
 /-- Discovery for `repo`: its searches, and what they found kept (see the module's comment). -/
-def discover (gh : GitHub.Client) (login : String) (repo : Repo) (now : String) :
-    IO (Except Stop Unit) := do
+def discover (gh : GitHub.Client) (login : String) (repo : Repo) (now : String)
+    (log : String → IO Unit := fun _ => pure ()) : IO (Except Stop Unit) := do
   let mut found : Array (GitHub.SearchHit × List String) := #[]
   let mut complete := true
-  for (as_, qualifier) in searches do
+  let nowE ← nowEpoch
+  let own := if (← authorRefusedUntil.get) ≤ nowE then [("authored", "author")] else []
+  for (as_, qualifier) in searches ++ own do
     match ← searchAll gh (GitHub.involvedQuery repo.owner repo.name qualifier login) with
+    | .error (.failed why) =>
+      if qualifier == "author" && (why.splitOn "proxy refused").length > 1 then
+        log s!"inbox: the proxy refuses the search of your own pull requests ({why}); asking \
+again in an hour"
+        authorRefusedUntil.set (nowE + authorRetrySeconds)
+      else return .error (.failed why)
     | .error stop => return .error stop
     | .ok (hits, all) =>
       complete := complete && all
@@ -163,10 +182,13 @@ def discover (gh : GitHub.Client) (login : String) (repo : Repo) (now : String) 
 
 /-- The pull requests of `rows` to read now, most needed first: never read, then moved, then the
     most recently updated, and those whose last read failed after all of them; not one waiting
-    out its backoff at `now`. -/
+    out its backoff at `now`. Those of `own`, the operator, are read again at `foundBefore`, as
+    the found ones are. -/
 def toRead (rows : Array Inbox.Tracked) (staleBefore now : String)
-    (found : List (Nat × Bool) := []) (foundBefore searchBefore : String := "") :
-    Array Inbox.Tracked :=
+    (found : List (Nat × Bool) := []) (foundBefore searchBefore : String := "")
+    (own : String := "") : Array Inbox.Tracked :=
+  let ownDue (t : Inbox.Tracked) : Bool := t.state == "open" && !own.isEmpty &&
+    t.author == own.toLower && t.syncedAt.all (· < foundBefore)
   -- A found one is read again at `foundBefore`, for its checks, which move no `updatedAt`; one
   -- with an approving draft also within a search's interval of the last time it was read or seen
   -- unmoved, as the operator's are through their search.
@@ -181,7 +203,7 @@ def toRead (rows : Array Inbox.Tracked) (staleBefore now : String)
   let due := rows.filter fun t =>
     !t.retryAt.any (now < ·) &&
     (t.dirty || (t.state == "open" && !t.involvement.isEmpty && t.syncedAt.all (· < staleBefore)) ||
-      foundDue t)
+      foundDue t || ownDue t)
   let approving (t : Inbox.Tracked) : Bool := found.lookup t.number == some true
   let rank (t : Inbox.Tracked) : Nat :=
     if t.failures > 0 then 3 else if t.syncedAt.isNone then 0
@@ -275,6 +297,16 @@ it for an hour"
                             seenAt := if updated then some nowS else t.seenAt }
   return .ok numbers
 
+/-- Whether `t`, one of the operator's (`login`) own and open, merges without conflicts, as
+    GitHub's REST read of it says now; none of the others, or when GitHub is still computing it.
+    When the read fails, what was kept. -/
+def readMergeable (gh : GitHub.Client) (login owner name : String) (t : Inbox.Tracked) :
+    IO (Option Bool) := do
+  unless t.state == "open" && t.author == login.toLower do return none
+  match ← gh.getPull owner name t.number with
+  | .ok p => return p.mergeable
+  | .error _ => return t.mergeable
+
 /-- Read the lifecycle of `batch`, pull requests of `owner/name`, in one GraphQL query, and keep
     what it says. Answers the query's cost in points. -/
 def read (gh : GitHub.Client) (login owner name : String) (batch : Array Inbox.Tracked)
@@ -320,7 +352,8 @@ def read (gh : GitHub.Client) (login owner name : String) (batch : Array Inbox.T
         match t.withLifecycle login node with
         | .ok t' =>
           let t' := t'.withCounts login
-          Inbox.save { t' with fetchedUpdatedAt := t'.updatedAt, syncedAt := some now
+          let mergeable ← readMergeable gh login owner name t'
+          Inbox.save { t' with mergeable, fetchedUpdatedAt := t'.updatedAt, syncedAt := some now
                                dirty := false, error := none, failures := 0, retryAt := none }
         | .error e => failed t s!"GitHub's answer could not be read: {e}"
     let cost := ((a.data.getObjVal? "rateLimit").toOption.bind
@@ -360,7 +393,7 @@ def step (gh : GitHub.Client) (log : String → IO Unit) (settings : Settings) :
     sync := { sync with resetAt := none }
     if sync.searchedAt.all (· ≤ isoOfEpoch (now - settings.searchSeconds)) &&
         !sync.retryAt.any (nowS < ·) then
-      match ← discover gh settings.login repo nowS with
+      match ← discover gh settings.login repo nowS log with
       | .ok () =>
         sync := { sync with searchedAt := some nowS, error := none, failures := 0, retryAt := none }
         match ← checkFound gh settings repo log with
@@ -378,7 +411,7 @@ def step (gh : GitHub.Client) (log : String → IO Unit) (settings : Settings) :
     let rows ← Inbox.ofRepo repo.owner repo.name (threads := false)
     let due := toRead rows (isoOfEpoch (now - settings.refreshSeconds)) nowS
       (← foundNumbers repo rows) (isoOfEpoch (now - settings.foundSeconds))
-      (isoOfEpoch (now - settings.searchSeconds))
+      (isoOfEpoch (now - settings.searchSeconds)) settings.login
     let due := due.extract 0 budget
     -- One whose last read failed is read alone: a query that fails as a whole fails each of its
     -- pull requests, and one GitHub will not answer for must not keep the others waiting.
