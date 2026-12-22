@@ -96,6 +96,9 @@ structure Event where
   /-- A review that is only replies in threads, without a body, a decision or a thread of its
       own: GitHub makes one of each reply. Not a review for the inbox's purposes. -/
   reply   : Bool := false
+  /-- A review with comments in threads, as the threads read say: what it wrote is there, and
+      not in its body. -/
+  threaded : Bool := false
   deriving Repr, BEq, Inhabited
 
 private def optJson {α : Type} (f : α → Json) : Option α → Json
@@ -109,7 +112,7 @@ def Event.toJson (e : Event) : Json :=
           ("subject", optJson Json.str e.subject), ("team", e.team),
           ("body", optJson Json.str e.body), ("url", optJson Json.str e.url),
           ("place", optJson Json.str e.place), ("jobId", optJson Json.str e.jobId),
-          ("reply", e.reply)]
+          ("reply", e.reply), ("threaded", e.threaded)]
 
 private def str? (j : Json) (k : String) : Option String := (j.getObjValAs? String k).toOption
 
@@ -126,7 +129,8 @@ def Event.ofJson? (j : Json) : Option Event := do
          , state := str? j "state", commit := str? j "commit", label := str? j "label"
          , subject := str? j "subject", team := (j.getObjValAs? Bool "team").toOption.getD false
          , body := str? j "body", url := str? j "url", place := str? j "place"
-         , jobId := str? j "jobId", reply := (j.getObjValAs? Bool "reply").toOption.getD false }
+         , jobId := str? j "jobId", reply := (j.getObjValAs? Bool "reply").toOption.getD false
+         , threaded := (j.getObjValAs? Bool "threaded").toOption.getD false }
 
 /-- A review of a person's or a team's that is requested. -/
 structure Requested where
@@ -589,6 +593,10 @@ def Tracked.withLifecycle (t : Tracked) (login : String) (j : Json) : Except Str
     (fun a b => a.time ≤ b.time) |>.toArray
   let events := events.map fun e =>
     if e.kind == "review" && e.id.any replies.contains then { e with reply := true } else e
+  -- Which reviews have comments in the threads read.
+  let events := events.map fun e =>
+    if e.kind == "review" && e.id.any (fun id => threads.any (·.comments.any (·.reviewId == id)))
+    then { e with threaded := true } else e
   let total (x : Json) := (nat? x "totalCount").getD 0
   let timelineCut := (nat? timeline "filteredCount").getD 0 > (nodes j "timelineItems").size
   let ci := (nodes j "commits")[0]?.bind fun n =>
@@ -769,13 +777,30 @@ def lastOwnMove (me : String) (t : Tracked) : Option String :=
   (t.events.reverse.find? fun e => e.actor == me &&
     ["commit", "forcePush", "comment", "review"].contains e.kind).map (·.time)
 
-/-- What others wrote on `t` from `me`'s last push or comment on (`lastOwnMove`; all that was read,
-    when the timeline has none of theirs): comments, reviews and replies in threads, by anyone but
-    `me` and the bots (`isBot`). -/
+/-- Whether review `e` wrote anything: a body, or comments in threads (`Event.threaded`). An
+    approval, a request for changes or a dismissal with neither is a decision, no comment. -/
+def Event.wrote (e : Event) : Bool :=
+  e.threaded || e.body.any (!·.trimAscii.isEmpty)
+
+/-- What others wrote on `t` after `me`'s last push or comment (`lastOwnMove`; all that was read,
+    when the timeline has none of theirs), not in the same second, which they had seen: comments,
+    and reviews that wrote anything (`Event.wrote`) — replies in threads too —, by anyone but `me`
+    and the bots (`isBot`). -/
 def newComments (me : String) (t : Tracked) : Array Event :=
   let since := lastOwnMove me t
-  t.events.filter fun e => (e.kind == "comment" || e.kind == "review") && !e.actor.isEmpty &&
-    e.actor != me && !isBot e.actor && since.all (· ≤ e.time)
+  t.events.filter fun e => (e.kind == "comment" || (e.kind == "review" && e.wrote)) &&
+    !e.actor.isEmpty && e.actor != me && !isBot e.actor && since.all (· < e.time)
+
+/-- How request for changes `e` of `t` was answered since, if it was: its reviewer's review asked
+    for again (`re-review requested`), or commits pushed after it (`new commits`), as far as the
+    timeline tells — a commit by the time it was committed, a force-push by the time it was
+    pushed: the GraphQL document reads no push time of a commit. -/
+def answerOf (t : Tracked) (e : Event) : Option String :=
+  if t.events.any fun x => x.kind == "reviewRequested" && x.subject == some e.actor &&
+      e.time < x.time then some "re-review requested"
+  else if t.events.any fun x => (x.kind == "commit" || x.kind == "forcePush") && e.time < x.time
+  then some "new commits"
+  else none
 
 /-- `xs` without repeats, in order. -/
 private def distinct (xs : Array String) : Array String :=
@@ -785,14 +810,17 @@ private def distinct (xs : Array String) : Array String :=
 def ownMoves : List String := ["changesRequested", "ciFailing", "conflict", "newComments"]
 
 /-- What one of the operator's own pull requests waits on, the operator's move first, in the order
-    of `ownMoves`; then what others are to do: reviews requested, approvals, the labels of
-    `mergeLabels`. Each a `Reason`, its `kind` one of those named. With none, it waits on nothing
-    the inbox can tell (`open`). -/
+    of `ownMoves` — a request for changes only while it is not answered (`answerOf`) —; then what
+    others are to do: requests for changes answered (`changesAnswered`), reviews requested,
+    approvals, the labels of `mergeLabels`. Each a `Reason`, its `kind` one of those named. With
+    none, it waits on nothing the inbox can tell (`open`). -/
 def ownWaits (me : String) (t : Tracked) : Array Reason := Id.run do
   let me := me.toLower
   let list (xs : Array String) : String := ", ".intercalate (distinct xs).toList
   let decided := decisions me t
-  let changes := decided.filter (·.state == some "CHANGES_REQUESTED")
+  let requested := decided.filter (·.state == some "CHANGES_REQUESTED")
+  let changes := requested.filter (answerOf t · |>.isNone)
+  let answered := requested.filterMap fun e => (answerOf t e).map (e, ·)
   let approvals := decided.filter (·.state == some "APPROVED")
   let labels := t.labels.map (·.name.toLower)
   let mut out : Array Reason := #[]
@@ -810,6 +838,11 @@ def ownWaits (me : String) (t : Tracked) : Array Reason := Id.run do
     out := out.push { kind := "newComments", time := some e.time, actor := e.actor, url := e.url
                     , text := s!"{n} new comment{if n == 1 then "" else "s"} by \
 {list (fresh.map (·.actor))} since your last push or comment" }
+  if let some (e, _) := answered.back? then
+    out := out.push { kind := "changesAnswered", time := some e.time, actor := e.actor
+                    , url := e.url
+                    , text := s!"changes requested by {list (answered.map (·.1.actor))}, \
+answered: {list (answered.map (·.2))}" }
   unless t.requests.isEmpty do
     let ev := t.events.reverse.find? (·.kind == "reviewRequested")
     out := out.push { kind := "reviewRequested", time := ev.map (·.time)

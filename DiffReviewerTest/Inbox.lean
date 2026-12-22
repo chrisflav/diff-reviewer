@@ -936,18 +936,28 @@ def waitsOf (st : Inbox.Status) : List (String × String) :=
 
 /-- The operator's own pull request, open, is `mine`, whatever else they are in, its login in any
     case; what it waits on is read from its reviews — each reviewer's latest decision, a dismissal
-    taking it back —, its checks, its labels, whether it merges, and what others wrote since the
-    operator's last push or comment, bots aside; what is the operator's move comes first, and says
-    where it goes in the tab. Merged, it is `merged`. -/
+    taking it back, a request for changes answered by a re-request or a push after it waiting on
+    the reviewer —, its checks, its labels, whether it merges, and what others wrote after the
+    operator's last push or comment — not in the same second, not a review that wrote nothing,
+    bots aside; what is the operator's move comes first, and says where it goes in the tab.
+    Merged, it is `merged`. -/
 def ownPullsSayWhatTheyWaitOn : Test := do
-  let timeline := [reviewNode 1 tBefore "alice" "CHANGES_REQUESTED",
-    reviewNode 2 tBefore "bob" "APPROVED", reviewNode 3 tBefore "carol" "CHANGES_REQUESTED",
-    commitNode tReview headA (who := me), commentNode 5 tReview me "Fixed, I think.",
-    reviewNode 4 tAfter "carol" "DISMISSED", commentNode 6 tAfter "alice" "Not quite.",
-    commentNode 7 tAfter "github-actions" "Build done."]
+  let timeline := [reviewNode 2 tBefore "bob" "APPROVED",
+    reviewNode 3 tBefore "carol" "CHANGES_REQUESTED",
+    reviewNode 4 tBefore "erin" "CHANGES_REQUESTED",
+    reviewNode 5 tBefore "frank" "CHANGES_REQUESTED",
+    commitNode tReview headA (who := me), requestNode tReview me (user "carol"),
+    commentNode 6 tReview "alice" "Seen in the same second.",
+    commentNode 7 tReview me "Fixed, I think.",
+    reviewNode 1 tAfter "alice" "CHANGES_REQUESTED", reviewNode 8 tAfter "frank" "DISMISSED",
+    commentNode 9 tAfter "alice" "Not quite.", reviewNode 10 tAfter "bob" "COMMENTED",
+    reviewNode 11 tAfter "bob" "COMMENTED" (body := "Nice."),
+    reviewNode 12 tAfter "gina" "COMMENTED",
+    commentNode 13 tAfter "github-actions" "Build done."]
   let node := prNode 7 (author := "ChrisFlav") (timeline := timeline)
     (requests := [user "dave", team "acme/reviewers"])
     (labels := ["maintainer-merge", "t-algebra"]) (assignees := [me])
+    (threads := [threadNode "t1" [(201, "gina", "Why this?")] (review := 12)])
   let some st := statusOf node | return #["the pull request did not read"]
   let other := stateOf (prNode 7 (timeline := timeline) (requests := [team "acme/reviewers"]))
   let merged := stateOf (prNode 7 (author := me) (state := "MERGED"))
@@ -958,14 +968,25 @@ def ownPullsSayWhatTheyWaitOn : Test := do
   let waiting := Inbox.ownWaits me { t with events := #[], labels := #[] }
   let bare := Inbox.ownWaits me quiet
   let byLabel := Inbox.ownWaits me { quiet with labels := #[{ name := "merge-conflict" }] }
+  -- Alice's request for changes answered by a push.
+  let push : Inbox.Event := { kind := "forcePush", time := tLater, actor := me }
+  let pushed := Inbox.ownWaits me
+    { t with labels := #[], requests := #[], events := t.events.push push }
   return checkEq st.state "mine" "the operator's own, though requested and assigned"
     ++ checkEq (waitsOf st)
       [("changesRequested", "changes requested by alice"),
-       ("newComments", "2 new comments by carol, alice since your last push or comment"),
+       ("newComments", "3 new comments by alice, bob, gina since your last push or comment"),
+       ("changesAnswered",
+        "changes requested by carol, erin, answered: re-review requested, new commits"),
        ("reviewRequested", "review requested from dave, acme/reviewers"),
        ("approved", "approved by bob"), ("maintainer-merge", "maintainer-merge")]
       "what it waits on, the operator's move first"
     ++ checkEq (Inbox.ownRank st.reasons) 0 "first in the tab"
+    ++ checkEq (waitsOf { st with reasons := pushed })
+      [("changesAnswered", "changes requested by carol, erin, alice, answered: re-review \
+requested, new commits"), ("approved", "approved by bob")]
+      "every request for changes answered, and nothing written since the push"
+    ++ checkEq (Inbox.ownRank pushed) 4 "waiting on others"
     ++ checkEq other "requested" "another's is what it was"
     ++ checkEq merged "merged" "merged, the operator's own"
     ++ checkEq ((failing.map (·.kind)).toList) ["ciFailing", "conflict", "reviewRequested"]

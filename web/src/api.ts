@@ -1150,6 +1150,8 @@ export interface TimelineEvent {
    * inbox does not count it as a review. Absent from a server before it.
    */
   reply?: boolean;
+  /** A review with comments in the threads read (API 1.28.0). */
+  threaded?: boolean;
 }
 
 export interface ThreadComment {

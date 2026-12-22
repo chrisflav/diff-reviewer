@@ -3619,7 +3619,7 @@
                           "items": {
                             "type": "object"
                           },
-                          "description": "Its timeline, oldest first: each `{kind, at, actor, id, state, commit, label, subject, team, body, url, place, jobId, reply, mine}`; `reply` marks a review that is only replies in threads, which the inbox does not count as a review."
+                          "description": "Its timeline, oldest first: each `{kind, at, actor, id, state, commit, label, subject, team, body, url, place, jobId, reply, threaded, mine}`; `reply` marks a review that is only replies in threads, which the inbox does not count as a review; `threaded` (API 1.28.0) a review with comments in the threads read."
                         },
                         "threads": {
                           "type": "array",
@@ -10085,7 +10085,7 @@
               "mine",
               "none"
             ],
-            "description": "`mine` (API 1.28.0): the operator's own pull request, open, whatever else they are in; its `reasons` say what it waits on, each with its `kind`: `changesRequested`, `ciFailing`, `conflict`, `newComments` (the operator's move), then `reviewRequested`, `approved`, `maintainer-merge`, `ready-to-merge`, or `open` when none holds."
+            "description": "`mine` (API 1.28.0): the operator's own pull request, open, whatever else they are in; its `reasons` say what it waits on, each with its `kind`: `changesRequested` (not answered since), `ciFailing`, `conflict`, `newComments` (the operator's move), then `changesAnswered` (a request for changes answered by a re-request or a push), `reviewRequested`, `approved`, `maintainer-merge`, `ready-to-merge`, or `open` when none holds."
           },
           "since": {
             "type": [

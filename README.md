@@ -2331,14 +2331,19 @@ to them or asking for their review, on every registered repository, and whose mo
   its own, whatever else they are in — requested, assigned, mentioned, found by a rule — and in no
   other (`state` `mine`); merged or closed, it goes to "Recently closed" as the others do. Its
   reasons say what it waits on, each apart: changes requested, by whom (each reviewer's latest
-  approval or request for changes counts, and a dismissal takes it back); CI failing (the head's
-  checks, `FAILURE` or `ERROR`); a merge conflict; new comments — comments, reviews and replies
-  in threads by others than the operator and the known bots, from the operator's last commit,
-  force-push, comment or review on, as the timeline read has them —; then what others are to do:
-  the reviews requested, of whom; the approvals, by whom; the `maintainer-merge` and
-  `ready-to-merge` labels. The first four are the operator's move: the tab sorts by the first of
-  them a pull request has, in that order, then those that wait on others, each most recently
-  updated first (`own.rank`, `own.needsMe`). The operator's own are read every 30 minutes, as
+  approval or request for changes counts, and a dismissal takes it back), while not answered;
+  CI failing (the head's checks, `FAILURE` or `ERROR`); a merge conflict; new comments — comments,
+  and reviews that wrote something (a body, or comments in threads: an approval or a dismissal
+  alone is none), by others than the operator and the known bots, after the operator's last
+  commit, force-push, comment or review, not in the same second, as the timeline read has them —;
+  then what others are to do: the requests for changes answered (`changesAnswered`, "changes
+  requested by alice, answered: re-review requested") — the reviewer's review asked for again,
+  or a commit or force-push after the request —; the reviews requested, of whom; the approvals,
+  by whom; the `maintainer-merge` and `ready-to-merge` labels. A commit counts by when it was
+  committed: the GraphQL document reads no push time but a force-push's, so a commit made
+  before a request and pushed after it does not answer it. The first four are the operator's
+  move: the tab sorts by the first of them a pull request has, in that order, then those that
+  wait on others, each most recently updated first (`own.rank`, `own.needsMe`). The operator's own are read every 30 minutes, as
   found ones are, for their checks; whether one merges is read through REST
   (`GET /repos/{owner}/{name}/pulls/{number}`'s `mergeable`, one request a read), which the
   GraphQL document does not ask, and mathlib's `merge-conflict` label says so too. GitHub
