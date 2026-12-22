@@ -169,11 +169,18 @@ export function RulesEditor({
             </span>
           </label>
           <p className="mute small-text">
-            How many pull requests to keep reviewed and ready for you.{" "}
+            How many pull requests to keep reviewed and waiting for you in "Found for you": open,
+            not yours, none you are in otherwise, with an agent review of their current head you
+            have not acted on yet.{" "}
             {data.pool != null && <strong>{poolText(data.pool)}.</strong>} Rules with a priority
-            fill it together, the lower number first, and make nothing once it is reached; a pull
-            request that is pushed to after its review is reviewed again before new ones. Rules
-            without a priority run on their own.
+            run together, every 5 minutes or when you run one of them now: while fewer are ready
+            or under way than the target, they review their matches, the lower priority number
+            first and the longest open first within a rule, among each rule's 500 most recently
+            updated matches. A ready pull request pushed to since is reviewed again before any new
+            one, unless you rejected its review; one whose review you approved or posted is done.
+            After a review job of theirs fails, they make none for an hour. Every rule keeps its
+            reviews-a-day cap. Pull requests other rules found count toward the target; rules
+            without a priority, and pickers, run on their own.
           </p>
         </div>
       )}
@@ -221,6 +228,11 @@ export function RulesEditor({
                   className="ghost small"
                   disabled={busy}
                   onClick={() => run(r)}
+                  title={
+                    r.priority != null && data.readyTarget != null
+                      ? "Runs every rule of the ready target, in their order"
+                      : undefined
+                  }
                 >
                   Run now
                 </button>
@@ -233,7 +245,9 @@ export function RulesEditor({
                   Delete
                 </button>
               </span>
-              {ran?.id === r.id && <RunResult run={ran.r} />}
+              {ran?.id === r.id && (
+                <RunResult run={ran.r} group={r.priority != null && data.readyTarget != null} />
+              )}
               {preview?.id === r.id && (
                 <PreviewView owner={owner} name={name} preview={preview.p} />
               )}
@@ -365,9 +379,10 @@ export function RulesEditor({
   );
 }
 
-function RunResult({ run }: { run: RuleRun }) {
+function RunResult({ run, group }: { run: RuleRun; group: boolean }) {
   return (
     <p className="notice small-text" role="status">
+      {group && "Ran every rule of the ready target, in their order; this one: "}
       {run.pickerJob !== null ? (
         <>
           A picker job was made:{" "}

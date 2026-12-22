@@ -1066,17 +1066,6 @@ def jobsOfPull (owner name : String) (prNumber : Nat) : IO (Array Job) := do
     order_by_desc j.id
   return rows.map Job.ofRow
 
-/-- The jobs of `owner/name`, newest first. -/
-def jobsOfRepo (owner name : String) : IO (Array Job) := do
-  let rows ← Store.run <| HasModel.fetch <| query% do
-    let j ← from Store.JobRow
-    guard j.owner = owner
-    guard j.name = name
-    select j
-    order_by_desc j.created_at
-    order_by_desc j.id
-  return rows.map Job.ofRow
-
 /-- The jobs in one of `statuses`, oldest first: the order the workers take them in. -/
 def jobsWithStatus (statuses : List JobStatus) : IO (Array Job) := do
   let names := statuses.map (·.toString)

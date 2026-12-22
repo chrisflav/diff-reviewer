@@ -3247,7 +3247,7 @@
       "post": {
         "summary": "Run a rule now",
         "operationId": "runRule",
-        "description": "Runs the rule at once rather than at its next turn, enabled or not. A rule with a priority, of a repository with a ready target, runs with the target's other rules, in their order, and makes no more than the target has room for (`note` says why it made nothing, API 1.29.0). Without a picker: a review job for each new head it matches within its size limit, while its cap and `--max-jobs-per-day` allow (`note` says when one did not). With one: a picker job (`pickerJob`), refused while the rule has one under way (`409`), past `--max-picker-jobs-per-day` (`429`), or with no candidate (`409`). `502` when GitHub could not be asked. The body is `{}`.",
+        "description": "Runs the rule at once rather than at its next turn, enabled or not. A rule with a priority, of a repository with a ready target, runs with the target's other rules, in their order, and makes no more than the target has room for (`note` says why it made nothing, API 1.29.0): only matches that would count once reviewed, none whose review the operator approved or posted, and none for an hour after a review job of those rules failed. While a run of the target is under way, another is refused (409). Without a picker: a review job for each new head it matches within its size limit, while its cap and `--max-jobs-per-day` allow (`note` says when one did not). With one: a picker job (`pickerJob`), refused while the rule has one under way (`409`), past `--max-picker-jobs-per-day` (`429`), or with no candidate (`409`). `502` when GitHub could not be asked. The body is `{}`.",
         "requestBody": {
           "required": false,
           "content": {

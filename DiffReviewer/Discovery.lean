@@ -579,6 +579,17 @@ def Pool.text (p : Pool) : String := s!"{p.ready} ready, {p.underWay} under way"
 def Pool.toJson (p : Pool) : Json :=
   .mkObj [("target", p.target), ("ready", p.ready), ("underWay", p.underWay), ("gap", p.gap)]
 
+/-- Whether pull request `t`, as the inbox keeps it, is one the ready target does not count —
+    closed or merged, one the operator is in (another tab shows it), or one that no longer
+    matches `rule` (`Rule.leftOut`) — and so not one to review for it. -/
+def outsidePool (me : String) (teams : List String) (repo : Repo) (rule : Option Rule)
+    (t : Inbox.Tracked) : Bool :=
+  let lines := match t.additions, t.deletions with
+    | some a, some d => some (a + d)
+    | _, _ => none
+  t.state != "open" || (Inbox.status me teams repo.reReviewTriggers t).state != "none" ||
+    (rule.bind (·.leftOut (t.labels.toList.map (·.name)) lines t.changedFiles)).isSome
+
 /-- Where `repo`'s ready target of `target` stands, for the operator `me`, a member of `teams`,
     from what the inbox keeps of its pull requests (`tracked`), `jobs`, its review jobs, and its
     `rules`. A pull request counts by the review job discovery found it by (`Inbox.foundJob`: the
@@ -601,14 +612,7 @@ def poolOf (me : String) (teams : List String) (repo : Repo) (rules : Array Rule
   for n in numbers do
     let some f := Inbox.foundJob (mine.filter (·.prNumber == n)) | continue
     if let some t := tracked.find? (·.number == n) then
-      if t.state != "open" then continue
-      if (Inbox.status me teams repo.reReviewTriggers t).state != "none" then continue
-      let rule := rules.find? fun r => some r.id == f.ruleId
-      let lines := match t.additions, t.deletions with
-        | some a, some d => some (a + d)
-        | _, _ => none
-      if (rule.bind (·.leftOut (t.labels.toList.map (·.name)) lines t.changedFiles)).isSome then
-        continue
+      if outsidePool me teams repo (rules.find? fun r => some r.id == f.ruleId) t then continue
       if f.status?.any ([JobStatus.pending, .queued, .running].contains ·) then
         pool := { pool with underWay := pool.underWay + 1 }
       else if f.status? == some .draft && t.headSha.all (some · == f.headSha) then
@@ -619,13 +623,40 @@ def poolOf (me : String) (teams : List String) (repo : Repo) (rules : Array Rule
       else if f.status? == some .draft then pool := { pool with ready := pool.ready + 1 }
   return pool
 
+/-- The review jobs discovery made of `repo`'s pull requests (a rule's, a picker's or
+    autoReview's), with only what `poolOf` and a run of the target read of them: not their reviews,
+    descriptions or titles. -/
+def foundJobsOf (repo : Repo) : IO (Array Job) := do
+  let text (x : String) : String := s!"'{x.replace "'" "''"}'"
+  Store.run do
+    let rows ← Sqlite.query s!"SELECT id, pr_number, head_sha, status, kind, run_for, rule_id, \
+created_at, updated_at FROM review_job WHERE owner = {text repo.owner} AND \
+name = {text repo.name} AND rule_id IS NOT NULL"
+    return rows.filterMap fun r => do
+      return ({ id := ← r.text? "id", owner := repo.owner, name := repo.name
+              , prNumber := ← (← r.text? "pr_number").toNat?, headSha := r.text? "head_sha"
+              , statusRaw := ← r.text? "status", kindRaw := r.text? "kind"
+              , runFor := r.text? "run_for", ruleId := r.text? "rule_id"
+              , createdAt := ← r.text? "created_at", updatedAt := ← r.text? "updated_at" } : Job)
+
+/-- What `poolOf` reads of `repo`, read once: the operator's teams, what the inbox keeps of its
+    pull requests, and the review jobs discovery made of them (`foundJobsOf`). -/
+structure PoolInputs where
+  teams   : List String
+  tracked : Array Inbox.Tracked
+  found   : Array Job
+
+def PoolInputs.read (repo : Repo) : IO PoolInputs := do
+  return { teams := (← Inbox.findSync repo.owner repo.name).teams
+         , tracked := ← Inbox.ofRepo repo.owner repo.name (threads := false)
+         , found := ← foundJobsOf repo }
+
 /-- `poolOf` now, for `repo` and the operator `me`; none without a target. -/
 def poolNow (repo : Repo) (me : String) : IO (Option Pool) := do
   let some target := repo.readyTarget | return none
-  let teams := (← Inbox.findSync repo.owner repo.name).teams
-  let tracked ← Inbox.ofRepo repo.owner repo.name (threads := false)
-  let jobs ← Platform.jobsOfRepo repo.owner repo.name
-  return some (poolOf me.toLower teams repo (← rulesOf repo.owner repo.name) tracked jobs target)
+  let i ← PoolInputs.read repo
+  return some (poolOf me.toLower i.teams repo (← rulesOf repo.owner repo.name) i.tracked i.found
+    target)
 
 /-- The rules of `rules` that fill `repo`'s ready target, in their order: with a priority and no
     picker, enabled, lower priority first, then the older; none without a target. -/

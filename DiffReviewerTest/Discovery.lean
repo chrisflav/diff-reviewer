@@ -790,6 +790,68 @@ def aMovedReadyPullComesFirst : Test := withTempDb do
       [(8, some (head 18), some ring)] "#8 again, before #10 of the higher priority"
     ++ checkEq ((← Discovery.findRule ag).bind (·.error)).isSome true "AG says why it waits"
 
+/-- The target's gap holds across runs: a pull request the operator is in is not taken, since it
+    would never count as ready; a run makes nothing more while the pool is full; after a failed
+    review job none is made for an hour; a pull request whose review was posted is done, and a
+    push to it, or to one whose review was rejected, is no re-review; and a run while another is
+    under way is refused. -/
+def theTargetHoldsItsGap : Test := withTempDb do
+  -- Jobs of one pull request with `statuses`, oldest first, found by a rule.
+  let reReview (statuses : List String) : Option Bool :=
+    Workers.targetReReview (statuses.toArray.zipIdx.map fun (st, i) =>
+      ({ id := s!"j{i}", owner := "acme", name := "widgets", prNumber := 7, statusRaw := st
+       , ruleId := some "r", createdAt := s!"2026-12-0{i + 1}T00:00:00Z"
+       , updatedAt := "2026-12-01T00:00:00Z" } : Job))
+  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8), pull 9 (head 9), pull 10 (head 10),
+    pull 11 (head 11)]
+  f.only.set #[("label:ag", #[7, 8, 9]), ("label:ring", #[10, 11])]
+  let svc ← f.services (limits := operatorLimits)
+  let st ← State.new cfg svc
+  register st
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets/ready-target" "{\"readyTarget\": 2}")
+  let ag ← newRule st "{\"name\": \"AG\", \"query\": \"label:ag\", \"priority\": 1}"
+  let ring ← newRule st "{\"name\": \"Ring\", \"query\": \"label:ring\", \"priority\": 2}"
+  -- The operator is assigned #7: another tab's, never ready.
+  Inbox.save { owner := "acme", name := "widgets", number := 7, title := "Pull 7", author := "alice"
+               headSha := some (head 7), assignees := #["operator"], involvement := ["assigned"] }
+  let run : IO Reply := route st (req .post s!"{rulesPath}/{ag}/run" "{}")
+  let _ ← run
+  let first ← reviewJobs
+  let again ← run
+  let second ← reviewJobs
+  -- #8's review fails: nothing is made for an hour, though the gap is open again.
+  let some j8 := first.find? (·.prNumber == 8) | return #["no job of #8"]
+  let _ ← Platform.updateJob j8.id fun j => .ok { j with statusRaw := "failed" }
+  let afterFail ← run
+  let third ← reviewJobs
+  -- The operator rejects #8's review, and #9's is posted; then both are pushed to.
+  let _ ← Platform.updateJob j8.id fun j => .ok { j with statusRaw := "rejected" }
+  let some j9 := first.find? (·.prNumber == 9) | return #["no job of #9"]
+  let _ ← Platform.updateJob j9.id fun j => .ok { j with statusRaw := "posted" }
+  f.gh.pulls.set #[pull 7 (head 7), pull 8 (head 18), pull 9 (head 19), pull 10 (head 10),
+    pull 11 (head 11)]
+  f.updated.set #[(8, "2026-12-02T00:00:00Z"), (9, "2026-12-02T00:00:00Z")]
+  let _ ← run
+  let fourth ← (← reviewJobs).filterM fun j => return !third.any (·.id == j.id)
+  Workers.targetRunning.set #["acme/widgets"]
+  let busy ← route st (req .post s!"{rulesPath}/{ring}/run" "{}")
+  Workers.targetRunning.set #[]
+  let numbers (js : Array Job) : List Nat := (js.map (·.prNumber)).toList.mergeSort
+  return checkEq (numbers first) [8, 9] "not #7, which the operator is in"
+    ++ checkEq second.size first.size "nothing more while the pool is full"
+    ++ check ((str (bodyJson again) ["note"]).any (has · "target reached: 0 ready, 2 under way"))
+      "saying so"
+    ++ checkEq third.size first.size "nothing after a failure"
+    ++ check ((str (bodyJson afterFail) ["note"]).any (has · "failed at")) "saying why"
+    ++ checkEq ((fourth.toList.map fun j => (j.prNumber, j.ruleId)).mergeSort (·.1 ≤ ·.1))
+      [(8, some ag), (10, some ring)]
+      "#9 posted is done; #8 rejected, a new match, not a re-review ahead of the rest"
+    ++ checkStatus busy 409 "a run while another is under way"
+    ++ checkEq (reReview ["draft"], reReview ["stale"], reReview ["running", "rejected"],
+        reReview ["draft", "failed"], reReview ["posted", "draft"], reReview [])
+      (some true, some true, some false, some false, none, some false)
+      "re-reviews: decided by the newest, none of a posted review"
+
 def all : List (String × Test) :=
   [("queriesAreScoped", queriesAreScoped),
    ("aRuleReviewsWhatFits", aRuleReviewsWhatFits),
@@ -809,6 +871,7 @@ def all : List (String × Test) :=
    ("pickersLeaveOwnOut", pickersLeaveOwnOut),
    ("oldPicksOfOwnAreLeft", oldPicksOfOwnAreLeft),
    ("aReadyTargetFillsByPriority", aReadyTargetFillsByPriority),
-   ("aMovedReadyPullComesFirst", aMovedReadyPullComesFirst)]
+   ("aMovedReadyPullComesFirst", aMovedReadyPullComesFirst),
+   ("theTargetHoldsItsGap", theTargetHoldsItsGap)]
 
 end DiffReviewerTest.Discovery
