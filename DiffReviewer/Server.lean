@@ -1453,6 +1453,30 @@ private def followed (st : State) (sync : Inbox.SyncState) : IO Bool := do
     | none => Inbox.followedSeconds
   return sync.follows (isoOfEpoch ((← nowEpoch) - seconds))
 
+/-- The name of the discovery rule of id `id` among `rules`; autoReview's is its own. -/
+private def ruleName (rules : Array Discovery.Rule) (id : Option String) : Option String :=
+  if id == some Discovery.autoReviewId then some "autoReview" else
+    id.bind fun id => (rules.find? (·.id == id)).map (·.label)
+
+/-- Why pull request `t`, found by `job`, no longer matches the rule among `rules` that made it
+    (`Discovery.Rule.leftOut`); none of autoReview's, which has no query. -/
+private def leftOutOf (rules : Array Discovery.Rule) (job : Job) (t : Inbox.Tracked) :
+    Option String := do
+  let r ← rules.find? fun r => some r.id == job.ruleId
+  let lines := match t.additions, t.deletions with
+    | some a, some d => some (a + d)
+    | _, _ => none
+  r.leftOut (t.labels.toList.map (·.name)) lines t.changedFiles
+
+/-- Whether a pull request discovery found was read, or seen unmoved, within two of the searches'
+    intervals (`Inbox.pick`'s line 3): its sync's stand-in for the operator's searches. -/
+private def foundFreshness (st : State) : IO (Inbox.Tracked → Bool) := do
+  let seconds := match operator st with
+    | some me => 2 * (st.services.limits.inbox me).searchSeconds
+    | none => 600
+  let since := isoOfEpoch ((← nowEpoch) - seconds)
+  return fun t => t.syncedAt.any (since ≤ ·) || t.seenAt.any (since ≤ ·)
+
 /-- `GET /api/v1/inbox`: every pull request of a registered repository the operator is involved
     in that is open, or was merged or closed in the last `Inbox.recentDays` days, as a row
     (`Inbox.rowJson`), with how far the sync has got with each repository. Without
@@ -1472,17 +1496,26 @@ follow")])
     repos := repos.push (sync.toJson.setObjVal! "reReviewTriggers"
       (.arr (repo.reReviewTriggers.map (Json.str ·.toString)).toArray))
     let followed ← followed st sync
+    let foundFresh ← foundFreshness st
+    let rules ← Discovery.rulesOf repo.owner repo.name
     for t in ← Inbox.ofRepo repo.owner repo.name (threads := false) do
       let state := (Inbox.status me sync.teams repo.reReviewTriggers t).state
-      if state == "none" then continue
+      -- One the operator is in nothing of: shown when discovery found it for them.
+      let found := (Inbox.isFound state t (jobsOf jobs t)).map fun j => (j, ruleName rules j.ruleId)
+      if state == "none" && found.isNone then continue
+      -- Closed or merged: the operator's to see only if they were in it, not if discovery found it.
+      if (state == "merged" || state == "closed") &&
+          (Inbox.status me sync.teams repo.reReviewTriggers { t with state := "open" }).state ==
+            "none" then continue
       if t.state != "open" && !t.closedAt.any (· ≥ cutoff) then continue
       -- Of one discovery rule's: a review job of the pull request that rule found.
       if let some id := rule then
         unless (jobsOf jobs t).any (·.ruleId == some id) do continue
       let reviews := reviewsOf jobs t
-      pulls := pulls.push { pull := t, jobs := reviews, followed }
+      pulls := pulls.push { pull := t, me, jobs := reviews, followed, foundFresh := foundFresh t }
       rows := rows.push fun agent =>
-        Inbox.rowJson me sync.teams repo.reReviewTriggers (reviews.filter (!·.isRun)) agent t
+        Inbox.rowJson me sync.teams repo.reReviewTriggers (reviews.filter (!·.isRun)) agent t found
+          (found.bind fun (j, _) => leftOutOf rules j t)
   let (agents, failed) ← agentReviewsOf st pulls
   let items := (rows.zip agents).map fun (row, agent) => row agent
   return .json (.mkObj ([("login", (me : Json)), ("items", .arr items), ("repos", .arr repos)] ++
@@ -1506,9 +1539,17 @@ private def pullReply (st : State) (owner name number : String) : IO Reply :=
   withTracked owner name number fun repo teams t => do
     let reviews := reviewsOf (← Platform.jobsOfPull repo.owner repo.name t.number) t
     let followed ← followed st (← Inbox.findSync repo.owner repo.name)
-    let agent := (← agentReviewsOf st #[{ pull := t, jobs := reviews, followed }]).1[0]?.getD .null
+    let asked : Inbox.Asked :=
+      { pull := t, me := (operator st).getD "", jobs := reviews, followed
+        foundFresh := (← foundFreshness st) t }
+    let agent := (← agentReviewsOf st #[asked]).1[0]?.getD .null
     let jobs := reviews.filter (!·.isRun)
-    return .json ((Inbox.pullJson ((operator st).getD "") teams repo.reReviewTriggers jobs agent t)
+    let me := (operator st).getD ""
+    let rules ← Discovery.rulesOf repo.owner repo.name
+    let found := (Inbox.isFound (Inbox.status me teams repo.reReviewTriggers t).state t jobs).map
+      fun j => (j, ruleName rules j.ruleId)
+    let leftOut := found.bind fun (j, _) => leftOutOf rules j t
+    return .json ((Inbox.pullJson me teams repo.reReviewTriggers jobs agent t found leftOut)
       |>.setObjVal! "login" ((operator st).map Json.str |>.getD .null)
       |>.setObjVal! "reReviewTriggers"
         (.arr (repo.reReviewTriggers.map (Json.str ·.toString)).toArray))
@@ -1890,7 +1931,11 @@ all, not '{k}'" .badRequest
   | ["jobs"], .post => createJob st r.body
   | ["jobs", id], .get =>
     match ← Platform.findJob id with
-    | some j => return .json (← oneJobJson j)
+    | some j =>
+      -- What happened on its pull request since the agent drafted it, which only `GET` says.
+      let since ← if j.isReview then Inbox.sinceDraftOf ((operator st).getD "") j
+        else pure (.arr #[])
+      return .json ((← oneJobJson j).setObjVal! "sinceDraft" since)
     | none   => return .error "not found" .notFound
   | ["jobs", id, "runs"], .post => startRun id r.body
   | ["jobs", id, "actions"], .post => runActions st id r.body

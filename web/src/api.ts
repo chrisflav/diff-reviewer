@@ -367,6 +367,8 @@ export interface PullLabel {
 }
 
 export interface Job {
+  /** What happened on its pull request since its agent's draft; `GET` alone says (API 1.27.0). */
+  sinceDraft?: SinceDraft[];
   id: string;
   owner: string;
   name: string;
@@ -851,6 +853,7 @@ export type InboxState =
   | "approved"
   | "merged"
   | "closed"
+  | "found"
   | "none";
 
 /** Why a pull request is in the state it is: what fired, who did it, and when. */
@@ -897,11 +900,43 @@ export interface InboxItem {
   threads: ThreadCounts;
   involvement: string[];
   latestJob: InboxJob | null;
+  /**
+   * For a pull request discovery found for the operator, who is in nothing else of it (`found`):
+   * the review job, its rule, and a picker's reason (API 1.27.0).
+   */
+  found?: InboxFound | null;
+  /** Of one discovery found, its size as last read (API 1.27.0). */
+  size?: { additions: number; deletions: number; changedFiles: number } | null;
   /** The agent's review of the head, or of an older commit (API 1.26.0); null without one. */
   agentReview?: AgentReview | null;
   syncedAt: string | null;
   dirty: boolean;
   error: string | null;
+}
+
+/** What happened on a pull request since an agent drafted its review (API 1.27.0). */
+export interface SinceDraft {
+  /** `labeled`, `unlabeled`, `review`, `comment`, `merged`, `closed`, `reopened`, … */
+  kind: string;
+  actor: string;
+  at: string;
+  label: string | null;
+  /** A review's: `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`. */
+  state: string | null;
+  url: string | null;
+}
+
+/** How discovery found a pull request for the operator (API 1.27.0). */
+export interface InboxFound {
+  jobId: string;
+  ruleId: string | null;
+  /** The rule's name, `autoReview` for the repository's own discovery; null for one deleted. */
+  rule: string | null;
+  /** Why a picker chose it. */
+  pickReason: string | null;
+  /** Why it no longer matches its rule: a label the rule leaves out, or a size past its limit. */
+  noLongerMatches?: string | null;
+  at: string;
 }
 
 /** What a pull request's row says of the agent's review (API 1.26.0). */
@@ -939,6 +974,8 @@ export interface AgentReview {
   partial: boolean;
   /** Another agent review of this version is under way: somebody asked for one, unsure. */
   anotherUnderWay?: boolean;
+  /** What happened on the pull request since the agent's review began (API 1.27.0). */
+  sinceDraft?: SinceDraft[];
   /** The pull request may have a newer version than the one reviewed. */
   mayBeOutdated: boolean;
 }

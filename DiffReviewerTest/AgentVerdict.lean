@@ -12,7 +12,8 @@ open DiffReviewer
 open DiffReviewer.Server
 open DiffReviewerTest.Server
 open DiffReviewerTest.Workers (headA headB services submission)
-open DiffReviewerTest.Inbox (me tracked prNode reviewNode tBefore tReview tAfter tLater)
+open DiffReviewerTest.Inbox (me tracked prNode reviewNode labelNode commentNode tBefore tReview
+  tAfter tLater)
 
 /-!
 # The agent's review in the inbox
@@ -346,6 +347,8 @@ structure Case where
   jobs     : Array Job
   drafts   : List (String × Inbox.Draft)
   parts    : List String
+  /-- Of one discovery found, whether it was read or seen unmoved lately. -/
+  fresh    : Bool := true
 
 /-- The later of two instants. -/
 def later (a b : String) : String := if a < b then b else a
@@ -360,6 +363,7 @@ def Case.shouldApprove (c : Case) : Bool := Id.run do
     | some id => ((c.jobs.find? (·.id == id)).map (·.statusRaw)).getD "gone"
   let mut lastKept := ""
   let mut lastRefused := ""
+  let mut firstKept : Option String := none
   let mut sound := false
   for j in c.jobs do
     if j.kindRaw.any (· != "review") then continue
@@ -382,15 +386,36 @@ def Case.shouldApprove (c : Case) : Bool := Id.run do
       lastRefused := later lastRefused d.time
       continue
     lastKept := later lastKept d.time
+    firstKept := some ((firstKept.map fun f => if j.createdAt < f then j.createdAt else f).getD
+      j.createdAt)
     unless d.verdict.any (·.decision == .approve) do return false
     let stands := ["draft", "approved", "posted", "merged"].contains j.statusRaw ||
       (j.statusRaw == "stale" && j.runFor.isSome)
     if stands && !["stale", "failed"].contains (final j) && j.incrementalSince.isNone &&
         !c.parts.contains j.id then sound := true
   -- 3.
+  -- Followed: by a search of the operator's, or as a pull request discovery found for them, whose
+  -- newest job a rule made was not dismissed.
+  let ruled := c.jobs.filter fun j =>
+    j.ruleId.isSome && j.runFor.isNone && j.kindRaw.all (· == "review")
+  let newest := ruled.foldl (init := (none : Option Job)) fun b j =>
+    match b with
+    | some b =>
+      if b.createdAt < j.createdAt || (b.createdAt == j.createdAt && b.id < j.id) then some j
+      else some b
+    | none => some j
+  let found := newest.any fun j => !["rejected", "stale"].contains j.statusRaw
   let good := c.followed && t.syncedAt.isSome && !t.dirty && t.error.isNone &&
-    !t.involvement.isEmpty
-  return sound && lastRefused < lastKept && good
+    (!t.involvement.isEmpty || (found && c.fresh))
+  -- 6. News from the start of the first review kept on: labels and the state, by anyone; reviews
+  -- by anyone but the operator; comments by people, which bots with names like theirs are too.
+  let bots := ["mathlib-bors", "github-actions", "dependabot[bot]"]
+  let news := t.events.any fun e => firstKept.any (· ≤ e.time) &&
+    (["labeled", "unlabeled", "merged", "closed", "reopened", "convertToDraft",
+      "readyForReview"].contains e.kind ||
+     (e.kind == "review" && e.actor != me) ||
+     (e.kind == "comment" && e.actor != me && !bots.contains e.actor))
+  return sound && lastRefused < lastKept && good && !news
 
 /-- Pull request `number` and its jobs at random, few values of each field, so that they often
     meet: heads of commits the timeline has and has not, one never read, agent runs, incremental
@@ -418,6 +443,7 @@ def Case.random (below : Nat → IO Nat) (number : Nat) : IO Case := do
       , headSha := head, statusRaw := status, createdAt := made, updatedAt := later made updated
       , runFor, startedBy := if ← once 5 then some "person" else none
       , kindRaw := if ← once 12 then some "calibration" else none
+      , ruleId := if ← once 3 then some "r" else none
       , previousJob := previous, incrementalSince := previous.map fun _ => headB }
     jobs := jobs.push job
     unless ← once 6 do
@@ -427,8 +453,15 @@ def Case.random (below : Nat → IO Nat) (number : Nat) : IO Case := do
         { version := 2, time := ← pick times, verdict := decision.map ({ decision := · }) }
       drafts := (job.id, draft) :: drafts
     if ← once 12 then parts := job.id :: parts
-  let events : Array Inbox.Event := if ← once 2 then #[{ kind := "commit", time := tBefore
-                                                         commit := some headB }] else #[]
+  let mut events : Array Inbox.Event := if ← once 2 then #[{ kind := "commit", time := tBefore
+                                                             commit := some headB }] else #[]
+  -- What happened since: labels, comments and reviews by people, the operator and bots.
+  for _ in [0:← below 3] do
+    let kind ← pick #["labeled", "unlabeled", "comment", "comment", "review", "mention", "closed",
+      "assigned", "commit"]
+    let actor ← pick #["alice", "talbot", "robot", "snirbroshi", me, "mathlib-bors",
+      "github-actions", "dependabot[bot]"]
+    events := events.push { kind, actor, time := ← pick times, label := some "awaiting-author" }
   let read := !(← once 15)
   let pull : Inbox.Tracked :=
     { owner := "acme", name := "widgets", number, title := "", author := "alice"
@@ -437,7 +470,7 @@ def Case.random (below : Nat → IO Nat) (number : Nat) : IO Case := do
     , involvement := if ← once 15 then [] else ["reviewed"] }
   -- Newest first or not: the rule must not depend on it.
   let ordered := if ← once 2 then jobs.reverse else jobs
-  return { pull, followed := !(← once 15), jobs := ordered, drafts, parts }
+  return { pull, followed := !(← once 15), jobs := ordered, drafts, parts, fresh := !(← once 6) }
 
 /-- What `c` looks like when it goes wrong. -/
 def Case.describe (c : Case) : String :=
@@ -456,7 +489,8 @@ def noApprovalInDoubt : Test := do
   let mut wrong : Array String := #[]
   for i in [0:30000] do
     let c ← Case.random below (i + 1)
-    let shown := Inbox.pick c.pull c.followed c.jobs (c.drafts.lookup ·) (c.parts.contains ·)
+    let shown := Inbox.pick c.pull c.followed c.jobs (c.drafts.lookup ·) (c.parts.contains ·) me
+      c.fresh
     let approves := match shown with
       | some (.current s) => s.approves
       | _ => false
@@ -476,7 +510,7 @@ def noApprovalInDoubtStored : Test := withTempDb do
   let below (n : Nat) : IO Nat := gen.modifyGet fun g => randNat g 0 (n - 1)
   let mut approving := 0
   let mut wrong : Array String := #[]
-  for round in [0:150] do
+  for round in [0:300] do
     let mut cases : Array Case := #[]
     for p in [0:(← below 6) + 1] do
       -- Fan-outs are left to the other test: the store keeps their sub-runs apart.
@@ -494,7 +528,7 @@ def noApprovalInDoubtStored : Test := withTempDb do
                            , created_at := d.time } : Store.RevisionRow)
       cases := cases.push c
     let rows ← Inbox.agentReviews <| ← cases.mapM fun c => do
-      return { pull := c.pull, followed := c.followed
+      return { pull := c.pull, followed := c.followed, me, foundFresh := c.fresh
                jobs := ← Platform.jobsOfPull "acme" "widgets" c.pull.number : Inbox.Asked }
     for (c, row) in cases.zip rows do
       let approves := row.getObjValD "approves" == Json.bool true
@@ -518,6 +552,164 @@ def aDirectRepositoryPosts : Test := withTempDb do
   let review := (← Inbox.agentReviews #[{ pull, jobs, followed := true }])[0]?.getD .null
   return checkStatus done 200 "the review" ++ checkEq (← gh.posted.get).size 1 "posted"
     ++ checkEq (line review) s!"current {id} request_changes / posted comment" "as a comment"
+
+/-- Pull requests discovery found for the operator, who is in nothing of them: shown as found,
+    with the rule, a picker's reason and the size, filtered by rule; not those the operator is in,
+    which their tabs show, nor those dismissed, moved on, closed or reviewed by hand. -/
+def foundForYou : Test := withTempDb do
+  let st ← inboxOf 0
+  let made ← route st (req .post "/api/v1/repos/acme/widgets/rules"
+    "{\"name\": \"quick approvals\", \"query\": \"label:easy\"}")
+  let rule := (field made "id").getD ""
+  let pull (n : Nat) (mine : Bool := false) (state := "OPEN") : IO Unit := do
+    let timeline := if mine then [reviewNode 1 tReview me] else []
+    let now ← nowIso
+    if let .ok t := tracked (prNode n (timeline := timeline) (state := state) (updatedAt := now)) n
+    then
+      Inbox.save { t with involvement := if mine then ["reviewed"] else [], dirty := false
+                          syncedAt := some now, additions := some (n * 10)
+                          deletions := some 1, changedFiles := some 1 }
+  let agent (d : String) := ("agent", stored d)
+  for n in [1:9] do pull n (mine := n == 6) (state := if n == 7 then "MERGED" else "OPEN")
+  -- Merged a moment ago: the operator's, it would be under "Recently closed"; it is not.
+  pull 9 (mine := true) (state := "MERGED")
+  let byRule (n : Nat) (id status : String) (more : Job → Job := fun j => j) := do
+    addJob n id status (now := "approve") (revisions := [agent "approve"])
+      (more := fun j => more { j with ruleId := some rule })
+  byRule 1 "a1" "draft"
+  byRule 2 "a2" "draft" fun j => { j with pickReason := some "Small, and tested." }
+  byRule 3 "a3" "rejected"
+  byRule 4 "a4" "draft" (more := ({ · with createdAt := tBefore }))
+  byRule 4 "b4" "stale"
+  addJob 5 "a5" "draft" (now := "approve") (revisions := [agent "approve"])
+  byRule 6 "a6" "draft"
+  byRule 7 "a7" "draft"
+  byRule 9 "a9" "draft"
+  addJob 8 "a8" "draft" (now := "approve") (revisions := [agent "approve"])
+    (more := ({ · with ruleId := some "autoReview" }))
+  let items (q : String := "") : IO (Array Json) := do
+    let r ← route st { req .get "/api/v1/inbox" with query := q }
+    return ((bodyJson r).getObjValD "items").getArr?.toOption.getD #[]
+  let all ← items
+  let ofRule ← items s!"rule={rule}"
+  let row (n : Nat) : Json := ((all.find? fun i => (i.getObjValAs? Nat "number").toOption ==
+    some n)).getD .null
+  let s (j : Json) (k : String) : String := (j.getObjValAs? String k).toOption.getD "-"
+  let numbers (xs : Array Json) : List Nat :=
+    (xs.toList.filterMap (·.getObjValAs? Nat "number" |>.toOption)).mergeSort
+  let page := bodyJson (← route st (req .get "/api/v1/pulls/acme/widgets/1"))
+  return checkEq (numbers all) [1, 2, 6, 8, 9]
+      "the found ones and the operator's, but not a found one merged"
+    ++ checkEq (s (row 1) "state") "found" "found for them"
+    ++ checkEq (s (row 6) "state") "waitingOnAuthor" "one of theirs is in its own tab"
+    ++ checkEq (s (row 1 |>.getObjValD "found") "rule") "quick approvals" "by its rule"
+    ++ checkEq (s (row 8 |>.getObjValD "found") "rule") "autoReview" "or autoReview"
+    ++ checkEq (s (row 2 |>.getObjValD "found") "pickReason") "Small, and tested."
+        "with a picker's reason"
+    ++ checkEq (s ((row 1).getObjValD "reasons" |>.getArrVal? 0 |>.toOption |>.getD .null) "text")
+        "found by quick approvals" "which the row says"
+    ++ checkEq ((row 1).getObjValD "size").compress
+        "{\"additions\":10,\"changedFiles\":1,\"deletions\":1}" "and its size"
+    ++ checkEq (line ((row 1).getObjValD "agentReview"))
+        "current a1 approve / draft approve, approves" "and the agent's review"
+    ++ checkEq (numbers ofRule) [1, 2, 6, 9] "the rule's"
+    ++ checkEq (s page "state") "found" "the pull request's page says so too"
+
+/-- mathlib4#47627 as it happened: a picker chose it, the agent approved it at night, and hours
+    later another reviewer commented and added `awaiting-author`, which the rule's query leaves out.
+    No plain approval any more, what happened is said, on the row and on the job's page, and the
+    pull request moves out of the tab, its job kept. What the operator or a bot did is no news, and
+    a size past the rule's limit is left out as a label is. -/
+def sinceTheDraft : Test := withTempDb do
+  let st ← inboxOf 0
+  let made ← route st (req .post "/api/v1/repos/acme/widgets/rules"
+    "{\"name\": \"picked\", \"query\": \"-label:awaiting-author \
+-label:\\\"awaiting zulip\\\" -label:WIP\", \"maxLines\": 100}")
+  let rule := (field made "id").getD ""
+  let night := "2026-12-21T23:20:00Z"
+  let morning := "2026-12-22T02:23:00Z"
+  let pull (n : Nat) (timeline : List Json) (lines : Nat := 10) (labels : List String := []) :
+      IO Unit := do
+    if let .ok t := tracked (prNode n (timeline := timeline) (labels := labels)) n then
+      let now ← nowIso
+      Inbox.save { t with involvement := [], dirty := false, syncedAt := some now
+                          additions := some lines, deletions := some 0, changedFiles := some 1 }
+  -- 1: the sequence; 2: only the operator and a bot since; 3: too large since; 4: a review.
+  pull 1 [labelNode morning "SnirBroshi" "awaiting-author" (removed := false),
+          commentNode 501 morning "SnirBroshi" "This is wrong: see the lemma below."]
+    (labels := ["awaiting-author"])
+  pull 2 [commentNode 502 morning me "Looks fine.", commentNode 503 morning "mathlib-bors" "Ok"]
+  pull 3 [] (lines := 500)
+  pull 4 [reviewNode 9 morning "alice" "CHANGES_REQUESTED"]
+  -- 5: a person whose name ends as a bot's; 6: a bot requesting changes; 7: a comment after the
+  -- review began, before its draft; 8: a label the rule leaves out, nothing since.
+  pull 5 [commentNode 504 morning "talbot" "No."]
+  pull 6 [reviewNode 10 morning "mathlib-bors" "CHANGES_REQUESTED"]
+  pull 7 [commentNode 505 "2026-12-21T23:30:00Z" "bob" "Wait."]
+  pull 8 [] (labels := ["WIP"])
+  -- 9: read long ago, as a proxy refusing `updatedAt` leaves it; 10: seen unmoved lately.
+  pull 9 []
+  pull 10 []
+  let now ← nowIso
+  for n in [9, 10] do
+    if let some t ← Inbox.find "acme" "widgets" n then
+      Inbox.save { t with syncedAt := some night, seenAt := if n == 10 then some now else none }
+  for n in [1:11] do
+    addJob n s!"a{n}" "draft" (at_ := night) (now := "approve")
+      (revisions := [("agent", stored "approve")]) (drafted := "2026-12-22T00:10:00Z")
+      (more := ({ · with ruleId := some rule, pickReason := some "Small." }))
+  let r ← route st (req .get "/api/v1/inbox")
+  let items := ((bodyJson r).getObjValD "items").getArr?.toOption.getD #[]
+  let row (n : Nat) : Json := (items.find? fun i => (i.getObjValAs? Nat "number").toOption ==
+    some n).getD .null
+  let since (n : Nat) : List (String × String) :=
+    (((row n).getObjValD "agentReview").getObjValD "sinceDraft").getArr?.toOption.getD #[]
+      |>.toList.map fun e => ((e.getObjValAs? String "kind").toOption.getD "",
+        (e.getObjValAs? String "actor").toOption.getD "")
+  let approves (n : Nat) : Bool :=
+    ((row n).getObjValD "agentReview").getObjValD "approves" == Json.bool true
+  let leftOut (n : Nat) : Option String :=
+    (((row n).getObjValD "found").getObjValAs? String "noLongerMatches").toOption
+  let job := bodyJson (← route st (req .get "/api/v1/jobs/a1"))
+  let onJob := (job.getObjValD "sinceDraft").getArr?.toOption.map (·.size)
+  let some kept ← Platform.findJob "a1" | return #["the job is gone"]
+  return checkEq (since 1) [("labeled", "snirbroshi"), ("comment", "snirbroshi")]
+      "what happened since the draft"
+    ++ check (!approves 1) "is no plain approval"
+    ++ checkEq (leftOut 1) (some "labelled `awaiting-author`, which rule 'picked' leaves out")
+        "and leaves the rule"
+    ++ checkEq kept.statusRaw "draft" "its job kept"
+    ++ checkEq onJob (some 2) "the job's page says so too"
+    ++ checkEq (since 2) [] "the operator's comment and a bot's are no news"
+    ++ check (approves 2) "and leave the approval"
+    ++ checkEq (leftOut 2) none "and the rule"
+    ++ checkEq (leftOut 3) (some "500 lines changed, more than rule 'picked' takes (100)")
+        "too large for the rule"
+    ++ checkEq (since 4) [("review", "alice")] "a review by somebody else"
+    ++ check (!approves 4) "is news too"
+    ++ checkEq (since 5) [("comment", "talbot")] "a person whose name ends as a bot's"
+    ++ checkEq (since 6) [("review", "mathlib-bors")] "a bot's request for changes"
+    ++ checkEq (since 7) [("comment", "bob")] "from when the review began, not its draft"
+    ++ check (leftOut 8 |>.isSome) "a label the rule leaves out"
+    ++ check (!approves 8) "folded: no plain approval"
+    ++ check (!approves 9) "a found one not read lately"
+    ++ check (approves 10) "and one seen unmoved lately"
+
+/-- The labels a rule's query leaves out, however written. -/
+def excludedLabelsAreRead : Test := do
+  let r (q : String) : Discovery.Rule :=
+    { id := "r", owner := "acme", name := "widgets", label := "x", query := q, createdAt := ""
+    , updatedAt := "" }
+  return checkEq (r "-label:WIP -label:\"awaiting zulip\" label:easy -label:a,b").excludedLabels
+      ["wip", "awaiting zulip", "a", "b"] "excluded, in lower case"
+    ++ checkEq (r "-label:\"a,b\" (-label:x) NOT label:y -label: z label:w").excludedLabels
+      ["a,b", "x", "y", "z"] "a quoted comma, parentheses, NOT and a space"
+    ++ checkEq ((r "-label:WIP").leftOut ["wip"] none none) (some "labelled `wip`, which rule 'x' \
+leaves out") "matched without regard to case"
+    ++ checkEq ((r "label:WIP").leftOut ["WIP"] none none) none
+        "a label it asks for is no exclusion"
+    ++ checkEq ({ r "" with maxFiles := some 2 }.leftOut [] (some 1) (some 3))
+        (some "3 files changed, more than rule 'x' takes (2)") "too many files"
 
 /-- As many verdicts as the inbox may have are asked for in statements SQLite takes. -/
 def manyVerdictsAreRead : Test := withTempDb do
@@ -573,6 +765,9 @@ def all : List (String × Test) :=
    ("noApprovalInDoubt", noApprovalInDoubt),
    ("noApprovalInDoubtStored", noApprovalInDoubtStored),
    ("aDirectRepositoryPosts", aDirectRepositoryPosts),
+   ("foundForYou", foundForYou),
+   ("sinceTheDraft", sinceTheDraft),
+   ("excludedLabelsAreRead", excludedLabelsAreRead),
    ("manyVerdictsAreRead", manyVerdictsAreRead),
    ("aFanoutsVerdictIsTheEditors", aFanoutsVerdictIsTheEditors)]
 

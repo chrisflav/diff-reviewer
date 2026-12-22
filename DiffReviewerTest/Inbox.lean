@@ -442,11 +442,18 @@ structure FakeHub where
   partial_ : IO.Ref (List Nat)
   /-- Whether the search fails, otherwise than by its rate limit. -/
   broken   : IO.Ref Bool
+  /-- The numbers each query of heads and sizes (`Discovery.sizesQuery`) asked for. -/
+  sized    : IO.Ref (Array (Array Nat))
+  /-- Whether the proxy refuses the sizes document with `updatedAt`, as one whose rules predate it
+      does; and the documents of sizes sent. -/
+  oldProxy : IO.Ref Bool
+  sizeDocs : IO.Ref (Array String)
 
 def FakeHub.new : IO FakeHub := do
   return { hits := ← IO.mkRef #[], nodes := ← IO.mkRef #[], queries := ← IO.mkRef #[]
          , searches := ← IO.mkRef 0, limited := ← IO.mkRef false, partial_ := ← IO.mkRef []
-         , broken := ← IO.mkRef false }
+         , broken := ← IO.mkRef false, sized := ← IO.mkRef #[], oldProxy := ← IO.mkRef false
+         , sizeDocs := ← IO.mkRef #[] }
 
 def FakeHub.client (f : FakeHub) : GitHub.Client where
   listOpenPulls _ _ := return .ok #[]
@@ -470,8 +477,14 @@ def FakeHub.client (f : FakeHub) : GitHub.Client where
     if (q.splitOn "organization(").length > 1 then
       return .ok { data := .mkObj [("organization", .mkObj [("teams", nodesOf
         [.mkObj [("combinedSlug", "acme/Reviewers")]])])] }
-    let ns := (List.range 20).filterMap fun i => (vars.getObjValAs? Nat s!"n{i}").toOption
-    f.queries.modify (·.push ns.toArray)
+    let ns := (List.range 60).filterMap fun i => (vars.getObjValAs? Nat s!"n{i}").toOption
+    if (q.splitOn "additions").length > 1 then
+      f.sizeDocs.modify (·.push q)
+      if (← f.oldProxy.get) && (q.splitOn "updatedAt").length > 1 then
+        return .error (.definite
+          "the GitHub proxy refused the request (403): kleis: this query is not allowed")
+      f.sized.modify (·.push ns.toArray)
+    else f.queries.modify (·.push ns.toArray)
     let nodes ← f.nodes.get
     let repo := ns.zipIdx.map fun (n, i) =>
       (s!"p{i}", ((nodes.find? (·.1 == n)).map (·.2)).getD .null)
@@ -627,6 +640,169 @@ def failuresWait : Test := withTempDb do
     ++ check (none_ matches .error (.missing _)) "a number GitHub has no pull request for"
     ++ check kept99.isNone "is not kept"
 
+/-- A review job discovery made of pull request `n` at `head`, by `rule`, in `status`. -/
+def foundJob (n : Nat) (id status : String) (rule : String := "r1") (head := headA)
+    (at_ := tAfter) (decision : Option String := none) : IO Unit :=
+  Store.run <| HasModel.save ({ id, owner := "acme", name := "widgets", prNumber := n
+                              , headSha := some head, statusRaw := status, ruleId := some rule
+                              , createdAt := at_, updatedAt := at_
+                              , reviewRaw := decision.map fun d =>
+                                  s!"\{\"decision\": \"{d}\", \"body\": \"\", \"comments\": []}"
+                              } : Job).toRow
+
+/-- Pull requests discovery found, which no search of the operator's finds: their heads and sizes
+    asked for with each search, in one cheap query; one never read, or whose head or state moved,
+    read in the same batches as the others; one read lately not read again until `foundSeconds`;
+    one merged read once more, and then no more; one whose newest rule-made job was rejected or
+    made stale not asked for at all. -/
+def foundPullsAreKept : Test := withTempDb do
+  let f ← FakeHub.new
+  let gh := f.client
+  let log (_ : String) : IO Unit := pure ()
+  let _ ← Platform.putRepo "acme" "widgets" {}
+  f.hits.set #[("reviewed-by", 10, tAfter)]
+  setNode f 10 (prNode 10 (timeline := [reviewNode 1 tReview me]))
+  setNode f 20 (prNode 20 (author := "bob"))
+  setNode f 21 (prNode 21)
+  setNode f 22 (prNode 22)
+  foundJob 10 "j10" "draft"
+  foundJob 20 "j20" "draft"
+  foundJob 21 "j21" "rejected"
+  foundJob 22 "old22" "draft" (at_ := tBefore)
+  foundJob 22 "j22" "stale"
+  InboxSync.step gh log settings
+  let sized1 ← f.sized.get
+  let read1 ← f.queries.get
+  let t20 ← Inbox.find "acme" "widgets" 20
+  -- Nothing moved: asked of, not read.
+  InboxSync.step gh log settings
+  let sized2 ← f.sized.get
+  let read2 ← f.queries.get
+  -- Its head moved.
+  setNode f 20 (prNode 20 (author := "bob") (head := headB))
+  InboxSync.step gh log settings
+  let read3 ← f.queries.get
+  -- Merged.
+  setNode f 20 (prNode 20 (author := "bob") (head := headB) (state := "MERGED"))
+  InboxSync.step gh log settings
+  let read4 ← f.queries.get
+  let merged ← Inbox.find "acme" "widgets" 20
+  InboxSync.step gh log settings
+  let sized5 ← f.sized.get
+  let read5 ← f.queries.get
+  -- Read again for its checks and labels once `foundSeconds` have gone by.
+  foundJob 23 "j23" "draft"
+  setNode f 23 (prNode 23)
+  InboxSync.step gh log settings
+  let before ← f.queries.get
+  -- A second later: one read in the same second is not due again.
+  IO.sleep 1100
+  InboxSync.step gh log { settings with foundSeconds := 0 }
+  let after ← f.queries.get
+  let some repo ← Platform.findRepo "acme" "widgets" | return #["the repository is gone"]
+  let rows ← Inbox.ofRepo "acme" "widgets"
+  return checkEq sized1 #[#[10, 20]] "one query of heads and sizes, of those found"
+    ++ checkEq (read1.map (·.qsort (· < ·))) #[#[10, 20]] "read with the operator's, at once"
+    ++ checkEq (t20.map fun t => (t.involvement, t.author, t.state)) (some ([], "bob", "open"))
+        "kept with no involvement"
+    ++ checkEq (t20.bind (·.additions)) (some 0) "and its size"
+    ++ checkEq sized2.size 2 "asked of again with the next search"
+    ++ checkEq read2.size read1.size "nothing moved, nothing read"
+    ++ checkEq read3.back? (some #[20]) "its head moved: read"
+    ++ checkEq read4.back? (some #[20]) "merged: read once more"
+    ++ checkEq (merged.map (·.state)) (some "merged") "and kept, merged"
+    ++ checkEq sized5.back? (some #[10]) "and no longer asked of"
+    ++ checkEq read5.size read4.size "nor read"
+    ++ checkEq (after.size - before.size) 1 "a found one read again once due"
+    ++ checkEq ((← InboxSync.foundNumbers repo rows).map (·.1)) [10, 23]
+        "neither a rejected nor a stale one"
+
+/-- Found pull requests asked for with their `updatedAt`: one GitHub changed without a push — a
+    label, a comment — is read at the next search, and the others are seen unmoved. Behind a proxy
+    whose rules predate that document, it is asked without, and one with an approving draft is read
+    each search's interval instead; one answered in part keeps why. -/
+def foundPullsAreFollowed : Test := withTempDb do
+  let f ← FakeHub.new
+  let gh := f.client
+  let log (_ : String) : IO Unit := pure ()
+  let _ ← Platform.putRepo "acme" "widgets" {}
+  for n in [30, 31] do setNode f n (prNode n)
+  foundJob 30 "j30" "draft" (decision := some "approve")
+  foundJob 31 "j31" "draft" (decision := some "request_changes")
+  InboxSync.updatedRefusedUntil.set 0
+  InboxSync.step gh log settings
+  let docs1 ← f.sizeDocs.get
+  let read1 ← f.queries.get
+  let seen1 ← Inbox.find "acme" "widgets" 30
+  -- Somebody commented: GitHub's `updatedAt` moved, the head did not.
+  setNode f 30 (prNode 30 (updatedAt := tLater))
+  InboxSync.step gh log settings
+  let read2 ← f.queries.get
+  -- A proxy that refuses the new document.
+  f.oldProxy.set true
+  IO.sleep 1100
+  InboxSync.step gh log settings
+  let docs3 ← f.sizeDocs.get
+  let read3 ← f.queries.get
+  let refused ← InboxSync.updatedRefusedUntil.get
+  -- A search's interval later, nothing moved: the approving one is read, the other is not.
+  -- Instants are whole seconds: two of them, for an interval of one.
+  IO.sleep 2100
+  InboxSync.step gh log { settings with searchSeconds := 1 }
+  let read4 ← f.queries.get
+  -- Answered in part.
+  f.partial_.set [31]
+  setNode f 31 (prNode 31 (head := headB))
+  InboxSync.step gh log settings
+  let t31 ← Inbox.find "acme" "widgets" 31
+  InboxSync.updatedRefusedUntil.set 0
+  let updated (q : String) : Bool := (q.splitOn "updatedAt").length > 1
+  return checkEq (docs1.map updated) #[true] "asked with updatedAt"
+    ++ check (seen1.any (·.seenAt.isSome)) "and seen unmoved"
+    ++ checkEq read2.back? (some #[30]) "one GitHub changed is read at the next search"
+    ++ checkEq (read2.size - read1.size) 1 "and only it"
+    ++ checkEq ((docs3.extract docs1.size docs3.size).map updated) #[true, true, false]
+        "refused, asked without it"
+    ++ check (refused > 0) "and not with it again for a while"
+    ++ checkEq (read3.extract read2.size read3.size) #[#[30]]
+        "without it, the approving one read with each search, though nothing moved"
+    ++ checkEq (read4.extract read3.size read4.size) #[#[30]] "and only it"
+    ++ check (t31.any fun t => t.dirty && t.error.any fun e => (e.splitOn "in part").length > 1)
+        "answered in part: kept with why, to be read"
+
+/-- The tokens of a GraphQL document, as kleis's pattern of it takes them (`graphqlPattern` in the
+    deployment's `castor/diff-reviewer.nix`): names, and one-character punctuators; spaces, tabs,
+    line breaks and commas between them ignored. -/
+def graphqlTokens (doc : String) : List String := Id.run do
+  let mut out : List String := []
+  let mut name := ""
+  for c in doc.toList do
+    if c.isAlphanum || c == '_' then name := name.push c
+    else
+      unless name.isEmpty do out := out ++ [name]
+      name := ""
+      if "[]{}():!$.".toList.contains c then out := out ++ [c.toString]
+  unless name.isEmpty do out := out ++ [name]
+  return out
+
+/-- The document with `updatedAt` is token for token the pattern the deployment's rules need for it
+    (`foundSizesQuery`, as the pull request describes it): `$n` and `p` followed by one or two
+    digits, the rest as written. -/
+def theFoundSizesDocumentMatchesItsPattern : Test := do
+  let words (s : String) : List String := graphqlTokens s
+  let pattern (count : Nat) : List String :=
+    words "query($owner: String!, $name: String!" ++
+    (List.range count).flatMap (fun i => ["$", s!"n{i}"] ++ words ": Int!") ++
+    words ") { rateLimit { cost remaining resetAt } repository(owner: $owner, name: $name) {" ++
+    (List.range count).flatMap (fun i => [s!"p{i}"] ++ words ": pullRequest(number: $" ++
+      [s!"n{i}"] ++ words ") { number headRefOid baseRefOid additions deletions changedFiles \
+isDraft state updatedAt }") ++
+    words "} }"
+  return checkEq (words (Discovery.sizesQuery 3 (updated := true))) (pattern 3) "three"
+    ++ checkEq (words (Discovery.sizesQuery 50 (updated := true))) (pattern 50) "fifty"
+    ++ checkEq (words (Discovery.sizesQuery 2)).length ((pattern 2).length - 2)
+        "the old one lacks only updatedAt"
+
 /-! ## The API, and the agent's report -/
 
 /-- The inbox and a pull request's page through the API, a repository's triggers set through its
@@ -751,6 +927,9 @@ def all : List (String × Test) :=
    ("graphqlIsReadOnly", graphqlIsReadOnly),
    ("theSyncKeepsTheInbox", theSyncKeepsTheInbox),
    ("failuresWait", failuresWait),
+   ("foundPullsAreKept", foundPullsAreKept),
+   ("foundPullsAreFollowed", foundPullsAreFollowed),
+   ("theFoundSizesDocumentMatchesItsPattern", theFoundSizesDocumentMatchesItsPattern),
    ("theInboxThroughTheApi", theInboxThroughTheApi),
    ("anInboxlessDatabaseIsMigrated", anInboxlessDatabaseIsMigrated)]
 
