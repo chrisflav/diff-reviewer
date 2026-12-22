@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { DiscoveryRule } from "./api";
-import { blankRule, formOfRule, ruleChoices, ruleLabel, ruleSummary, ruleWrite } from "./rules";
+import {
+  blankRule,
+  formOfRule,
+  poolText,
+  readyTargetOf,
+  ruleChoices,
+  ruleLabel,
+  ruleSummary,
+  ruleWrite,
+} from "./rules";
 
 const rule: DiscoveryRule = {
   id: "r1",
@@ -37,7 +46,19 @@ describe("ruleWrite", () => {
       pickN: null,
       criteria: "",
       pickEveryHours: 24,
+      priority: null,
     });
+  });
+
+  it("sends a priority, but none with a picker", () => {
+    expect(ruleWrite({ ...blankRule, name: "R", priority: " 2 " })).toMatchObject({ priority: 2 });
+    expect(formOfRule({ ...rule, priority: 3 }).priority).toBe("3");
+    expect(ruleWrite(formOfRule(rule))).toMatchObject({ priority: null });
+    expect(
+      ruleWrite({ ...blankRule, name: "P", pick: true, priority: "2", criteria: "Any." }),
+    ).toMatchObject({ priority: null });
+    expect(ruleWrite({ ...blankRule, name: "R", priority: "0" })).toMatch(/Priority.*1 to 1000/);
+    expect(ruleSummary({ ...rule, priority: 2 })).toMatch(/priority 2 in the ready target/);
   });
 
   it("round-trips a rule", () => {
@@ -60,6 +81,22 @@ describe("ruleWrite", () => {
     expect(ruleWrite({ ...blankRule, name: "a", maxJobsPerDay: "" })).toMatch(/required/);
     expect(ruleWrite({ ...blankRule, name: "a", pick: true, pickN: "51" })).toMatch(/1 to 50/);
     expect(ruleWrite({ ...blankRule, name: "a", query: "x".repeat(201) })).toMatch(/200/);
+  });
+});
+
+describe("the ready target", () => {
+  it("reads a target as typed", () => {
+    expect(readyTargetOf(" 20 ")).toBe(20);
+    expect(readyTargetOf("")).toBeNull();
+    expect(readyTargetOf("0")).toMatch(/1 to 500/);
+    expect(readyTargetOf("501")).toMatch(/1 to 500/);
+  });
+
+  it("says where it stands", () => {
+    expect(poolText({ target: 20, ready: 18, underWay: 2, gap: 0 })).toBe(
+      "18 of 20 ready, 2 under way",
+    );
+    expect(poolText({ target: 20, ready: 5, underWay: 0, gap: 15 })).toBe("5 of 20 ready");
   });
 });
 

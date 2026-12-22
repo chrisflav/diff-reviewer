@@ -83,6 +83,8 @@ export interface Repo {
   postActions?: PostAction[];
   /** Stored actions this build does not read: kept, never offered (API 1.8.0). */
   invalidPostActions?: InvalidPostAction[];
+  /** How many pull requests discovery keeps ready for the operator; null for none (1.29.0). */
+  readyTarget?: number | null;
   /** Incremented by every write of the settings; sent back to have a stale write refused (409). */
   version: number;
   createdAt: string;
@@ -519,6 +521,8 @@ export interface DiscoveryRule {
   pickN: number | null;
   criteria: string;
   pickEveryHours: number;
+  /** Its place in the ready target, a lower number first; null, outside it (API 1.29.0). */
+  priority?: number | null;
   version: number;
   createdAt: string;
   updatedAt: string;
@@ -539,7 +543,27 @@ export interface RuleWrite {
   pickN?: number | null;
   criteria?: string;
   pickEveryHours?: number;
+  /** 1 to 1000, or null for none (API 1.29.0). */
+  priority?: number | null;
   version?: number;
+}
+
+/**
+ * Where a repository's ready target stands (API 1.29.0): the pull requests ready for the
+ * operator, those on their way, and the places free.
+ */
+export interface ReadyPool {
+  target: number;
+  ready: number;
+  underWay: number;
+  gap: number;
+}
+
+/** A repository's ready target, where it stands, and its settings' version. */
+export interface ReadyTarget {
+  readyTarget: number | null;
+  pool: ReadyPool | null;
+  version: number;
 }
 
 /** What a rule matches now, and what a run would make of it. */
@@ -553,6 +577,10 @@ export interface RulePreview {
   new: number;
   wouldMake: number;
   wouldPick: number;
+  /** Of a rule of the ready target, where it stands; `wouldMake` is within its gap (1.29.0). */
+  target?: ReadyPool | null;
+  /** Why the rule would make nothing of its new matches: the target reached. */
+  targetNote?: string | null;
   ruleJobsToday: number;
   repoJobsToday: number;
   items: {
@@ -1034,6 +1062,8 @@ export interface InboxRepo {
   error: string | null;
   resetAt: string | null;
   reReviewTriggers: string[];
+  /** Where its ready target stands; null without one (API 1.29.0). */
+  pool?: ReadyPool | null;
 }
 
 /** A reviewer's place in a window (API 1.19.0): ties share a rank, and the next is skipped. */
@@ -2108,9 +2138,23 @@ export const api = {
       "GET",
       `/api/v1/jobs?kind=${kind}${rule === null ? "" : `&rule=${encodeURIComponent(rule)}`}`,
     ).then((r) => r.items),
-  /** A repository's discovery rules, and whether its autoReview is on (API 1.15.0). */
+  /**
+   * A repository's discovery rules, whether its autoReview is on (API 1.15.0), and its ready
+   * target and where it stands (API 1.29.0).
+   */
   rules: (owner: string, name: string) =>
-    request<{ items: DiscoveryRule[]; autoReview: boolean }>("GET", rulesPath(owner, name)),
+    request<{
+      items: DiscoveryRule[];
+      autoReview: boolean;
+      readyTarget?: number | null;
+      pool?: ReadyPool | null;
+    }>("GET", rulesPath(owner, name)),
+  /** Set the ready target alone (null clears it); `version` makes a write over a newer a 409. */
+  setReadyTarget: (owner: string, name: string, readyTarget: number | null, version?: number) =>
+    request<ReadyTarget>("PUT", `/api/v1/repos/${seg(owner)}/${seg(name)}/ready-target`, {
+      readyTarget,
+      ...(version === undefined ? {} : { version }),
+    }),
   createRule: (owner: string, name: string, rule: RuleWrite) =>
     request<DiscoveryRule>("POST", rulesPath(owner, name), rule),
   /** Change a rule; `version` makes a write over a newer one a 409. */
