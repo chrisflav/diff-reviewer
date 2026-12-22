@@ -10,8 +10,9 @@ open Lean (Json)
 Every review posted under the operator's name (`DIFF_REVIEWER_GITHUB_LOGIN`) is a round of a
 conversation: the author answers, pushes, asks again, and the pull request is the operator's to
 look at once more. The inbox keeps, for each registered repository, the open pull requests the
-operator is involved in — reviewed, assigned, asked to review, directly or through a team, or
-mentioned — with their lifecycle as GitHub tells it, and says of each whose move it is.
+operator is involved in — reviewed, assigned, asked to review, directly or through a team,
+mentioned, or the author — with their lifecycle as GitHub tells it, and says of each whose move
+it is.
 
   * **What is kept** (`Tracked`). The pull request's title, author, state, labels, heads,
     assignees and the reviews requested; its timeline (`Event`: commits and force-pushes, reviews
@@ -23,6 +24,9 @@ mentioned — with their lifecycle as GitHub tells it, and says of each whose mo
   * **Whose move** (`status`), computed when read, under the repository's re-review triggers as
     they are then (`Repo.reReviewTriggers`):
       - *merged* or *closed*;
+      - the operator's own, open: *mine*, with what it waits on (`ownWaits`) — changes requested,
+        CI failing, a merge conflict, comments since their last push or comment, which are theirs
+        to answer; else the reviews requested, the approvals, the merge labels;
       - never reviewed by the operator: *requested*, when their review is requested now, of them
         or of a team of theirs; else *assigned*; else *mentioned*; else nothing to show;
       - reviewed: *waiting for me* when a trigger fired after their last review — each fires on
@@ -92,6 +96,9 @@ structure Event where
   /-- A review that is only replies in threads, without a body, a decision or a thread of its
       own: GitHub makes one of each reply. Not a review for the inbox's purposes. -/
   reply   : Bool := false
+  /-- A review with comments in threads, as the threads read say: what it wrote is there, and
+      not in its body. -/
+  threaded : Bool := false
   deriving Repr, BEq, Inhabited
 
 private def optJson {α : Type} (f : α → Json) : Option α → Json
@@ -105,7 +112,7 @@ def Event.toJson (e : Event) : Json :=
           ("subject", optJson Json.str e.subject), ("team", e.team),
           ("body", optJson Json.str e.body), ("url", optJson Json.str e.url),
           ("place", optJson Json.str e.place), ("jobId", optJson Json.str e.jobId),
-          ("reply", e.reply)]
+          ("reply", e.reply), ("threaded", e.threaded)]
 
 private def str? (j : Json) (k : String) : Option String := (j.getObjValAs? String k).toOption
 
@@ -122,7 +129,8 @@ def Event.ofJson? (j : Json) : Option Event := do
          , state := str? j "state", commit := str? j "commit", label := str? j "label"
          , subject := str? j "subject", team := (j.getObjValAs? Bool "team").toOption.getD false
          , body := str? j "body", url := str? j "url", place := str? j "place"
-         , jobId := str? j "jobId", reply := (j.getObjValAs? Bool "reply").toOption.getD false }
+         , jobId := str? j "jobId", reply := (j.getObjValAs? Bool "reply").toOption.getD false
+         , threaded := (j.getObjValAs? Bool "threaded").toOption.getD false }
 
 /-- A review of a person's or a team's that is requested. -/
 structure Requested where
@@ -221,7 +229,7 @@ structure Tracked where
   /-- When the timeline was read in part: the time of the oldest of its events that was read.
       What happened before it is not known, but for the operator's own reviews. -/
   timelineFrom : Option String := none
-  /-- `reviewed`, `assigned`, `requested`, `mentioned`: what the last searches found. -/
+  /-- `reviewed`, `assigned`, `requested`, `mentioned`, `authored`: what the last searches found. -/
   involvement : List String := []
   searchUpdatedAt  : Option String := none
   seenAt           : Option String := none
@@ -239,6 +247,9 @@ structure Tracked where
   additions    : Option Nat := none
   deletions    : Option Nat := none
   changedFiles : Option Nat := none
+  /-- Of one of the operator's own, whether it merges without conflicts, as GitHub's REST read of
+      it last said (`InboxSync.readMergeable`); none when it did not say, and of the others. -/
+  mergeable    : Option Bool := none
   deriving Repr, Inhabited
 
 def Tracked.slug (t : Tracked) : String := s!"{t.owner}/{t.name}#{t.number}"
@@ -270,7 +281,8 @@ def Tracked.ofRow (r : Store.InboxPullRow) (threads := true) : Tracked :=
   , fetchedUpdatedAt := r.fetched_updated_at, syncedAt := r.synced_at, dirty := r.dirty
   , error := r.error, countsRaw := r.thread_counts, failures := (r.failures.getD 0).toNat
   , retryAt := r.retry_at, additions := r.additions.map (·.toNat)
-  , deletions := r.deletions.map (·.toNat), changedFiles := r.changed_files.map (·.toNat) }
+  , deletions := r.deletions.map (·.toNat), changedFiles := r.changed_files.map (·.toNat)
+  , mergeable := r.mergeable }
 
 def Tracked.toRow (t : Tracked) : Store.InboxPullRow :=
   { owner := t.owner, name := t.name, number := t.number, title := t.title, author := t.author
@@ -287,7 +299,7 @@ def Tracked.toRow (t : Tracked) : Store.InboxPullRow :=
   , dirty := t.dirty, error := t.error, thread_counts := t.countsRaw
   , failures := some t.failures, retry_at := t.retryAt
   , additions := t.additions.map Int.ofNat, deletions := t.deletions.map Int.ofNat
-  , changed_files := t.changedFiles.map Int.ofNat }
+  , changed_files := t.changedFiles.map Int.ofNat, mergeable := t.mergeable }
 
 /-! ## Reading GitHub's answer -/
 
@@ -581,6 +593,10 @@ def Tracked.withLifecycle (t : Tracked) (login : String) (j : Json) : Except Str
     (fun a b => a.time ≤ b.time) |>.toArray
   let events := events.map fun e =>
     if e.kind == "review" && e.id.any replies.contains then { e with reply := true } else e
+  -- Which reviews have comments in the threads read.
+  let events := events.map fun e =>
+    if e.kind == "review" && e.id.any (fun id => threads.any (·.comments.any (·.reviewId == id)))
+    then { e with threaded := true } else e
   let total (x : Json) := (nat? x "totalCount").getD 0
   let timelineCut := (nat? timeline "filteredCount").getD 0 > (nodes j "timelineItems").size
   let ci := (nodes j "commits")[0]?.bind fun n =>
@@ -624,8 +640,9 @@ def Reason.toJson (r : Reason) : Json :=
           ("url", optJson Json.str r.url)]
 
 /-- Whose move a pull request is, for the operator. `state` is `waitingForMe`, `requested`,
-    `assigned`, `mentioned`, `waitingOnAuthor`, `approved`, `merged`, `closed`, or `none` when
-    none of them holds (a review request was withdrawn before they reviewed). -/
+    `assigned`, `mentioned`, `waitingOnAuthor`, `approved`, `mine` (the operator's own, open:
+    `ownWaits` its reasons), `merged`, `closed`, or `none` when none of them holds (a review
+    request was withdrawn before they reviewed). -/
 structure Status where
   state     : String
   /-- When it became so: what fired first, the request, the review. -/
@@ -719,6 +736,134 @@ def fired (me : String) (teams : List String) (t : Tracked) (last : Event) (trig
         , text := s!"label {name} removed{by_ e.actor}" }]
     | none => #[]
 
+/-- The accounts known to do a bot's work, whose comments say nothing a person said: GitHub
+    Actions, and mathlib's. -/
+def knownBots : List String :=
+  ["github-actions", "mathlib-bors", "leanprover-community-mathlib4-bot",
+   "mathlib4-merge-conflict-bot"]
+
+/-- Whether `login` is a bot's: one of `knownBots`, or a GitHub app's (`…[bot]`). A guess by any
+    other part of the name would take a person for one. -/
+def isBot (login : String) : Bool :=
+  let l := login.toLower
+  l.endsWith "[bot]" || knownBots.contains l
+
+/-! ## The operator's own pull requests -/
+
+/-- The labels that say one of the operator's own pull requests waits on a maintainer to merge it:
+    mathlib's, which any repository may use. -/
+def mergeLabels : List String := ["maintainer-merge", "ready-to-merge"]
+
+/-- The label a bot puts on a pull request whose branch conflicts with its base: mathlib's. -/
+def conflictLabel : String := "merge-conflict"
+
+/-- The latest decisive review of each reviewer of `t` but `me`, oldest first: approving or
+    requesting changes. A review of comments leaves the decision before it standing; one
+    dismissed takes it back. -/
+def decisions (me : String) (t : Tracked) : Array Event := Id.run do
+  let mut out : Array Event := #[]
+  for e in t.events do
+    unless e.kind == "review" && !e.reply && !e.actor.isEmpty && e.actor != me do continue
+    match e.state with
+    | some "APPROVED" | some "CHANGES_REQUESTED" =>
+      out := (out.filter (·.actor != e.actor)).push e
+    | some "DISMISSED" => out := out.filter (·.actor != e.actor)
+    | _ => pure ()
+  return out
+
+/-- When `me` last pushed to `t` or wrote on it, as its timeline read it: a commit or force-push of
+    theirs, a comment, a review or a reply in a thread. -/
+def lastOwnMove (me : String) (t : Tracked) : Option String :=
+  (t.events.reverse.find? fun e => e.actor == me &&
+    ["commit", "forcePush", "comment", "review"].contains e.kind).map (·.time)
+
+/-- Whether review `e` wrote anything: a body, or comments in threads (`Event.threaded`). An
+    approval, a request for changes or a dismissal with neither is a decision, no comment. -/
+def Event.wrote (e : Event) : Bool :=
+  e.threaded || e.body.any (!·.trimAscii.isEmpty)
+
+/-- What others wrote on `t` after `me`'s last push or comment (`lastOwnMove`; all that was read,
+    when the timeline has none of theirs), not in the same second, which they had seen: comments,
+    and reviews that wrote anything (`Event.wrote`) — replies in threads too —, by anyone but `me`
+    and the bots (`isBot`). -/
+def newComments (me : String) (t : Tracked) : Array Event :=
+  let since := lastOwnMove me t
+  t.events.filter fun e => (e.kind == "comment" || (e.kind == "review" && e.wrote)) &&
+    !e.actor.isEmpty && e.actor != me && !isBot e.actor && since.all (· < e.time)
+
+/-- How request for changes `e` of `t` was answered since, if it was: its reviewer's review asked
+    for again (`re-review requested`), or commits pushed after it (`new commits`), as far as the
+    timeline tells — a commit by the time it was committed, a force-push by the time it was
+    pushed: the GraphQL document reads no push time of a commit. -/
+def answerOf (t : Tracked) (e : Event) : Option String :=
+  if t.events.any fun x => x.kind == "reviewRequested" && x.subject == some e.actor &&
+      e.time < x.time then some "re-review requested"
+  else if t.events.any fun x => (x.kind == "commit" || x.kind == "forcePush") && e.time < x.time
+  then some "new commits"
+  else none
+
+/-- `xs` without repeats, in order. -/
+private def distinct (xs : Array String) : Array String :=
+  xs.foldl (init := #[]) fun acc x => if acc.contains x then acc else acc.push x
+
+/-- The kinds of `ownWaits` that are the operator's move, in the order the tab sorts by. -/
+def ownMoves : List String := ["changesRequested", "ciFailing", "conflict", "newComments"]
+
+/-- What one of the operator's own pull requests waits on, the operator's move first, in the order
+    of `ownMoves` — a request for changes only while it is not answered (`answerOf`) —; then what
+    others are to do: requests for changes answered (`changesAnswered`), reviews requested,
+    approvals, the labels of `mergeLabels`. Each a `Reason`, its `kind` one of those named. With
+    none, it waits on nothing the inbox can tell (`open`). -/
+def ownWaits (me : String) (t : Tracked) : Array Reason := Id.run do
+  let me := me.toLower
+  let list (xs : Array String) : String := ", ".intercalate (distinct xs).toList
+  let decided := decisions me t
+  let requested := decided.filter (·.state == some "CHANGES_REQUESTED")
+  let changes := requested.filter (answerOf t · |>.isNone)
+  let answered := requested.filterMap fun e => (answerOf t e).map (e, ·)
+  let approvals := decided.filter (·.state == some "APPROVED")
+  let labels := t.labels.map (·.name.toLower)
+  let mut out : Array Reason := #[]
+  if let some e := changes.back? then
+    out := out.push { kind := "changesRequested", time := some e.time, actor := e.actor
+                    , url := e.url
+                    , text := s!"changes requested by {list (changes.map (·.actor))}" }
+  if t.ci == some "FAILURE" || t.ci == some "ERROR" then
+    out := out.push { kind := "ciFailing", text := "CI failing" }
+  if t.mergeable == some false || labels.contains conflictLabel then
+    out := out.push { kind := "conflict", text := "merge conflict" }
+  let fresh := newComments me t
+  if let some e := fresh[0]? then
+    let n := fresh.size
+    out := out.push { kind := "newComments", time := some e.time, actor := e.actor, url := e.url
+                    , text := s!"{n} new comment{if n == 1 then "" else "s"} by \
+{list (fresh.map (·.actor))} since your last push or comment" }
+  if let some (e, _) := answered.back? then
+    out := out.push { kind := "changesAnswered", time := some e.time, actor := e.actor
+                    , url := e.url
+                    , text := s!"changes requested by {list (answered.map (·.1.actor))}, \
+answered: {list (answered.map (·.2))}" }
+  unless t.requests.isEmpty do
+    let ev := t.events.reverse.find? (·.kind == "reviewRequested")
+    out := out.push { kind := "reviewRequested", time := ev.map (·.time)
+                    , text := s!"review requested from {list (t.requests.map (·.who))}" }
+  if let some e := approvals.back? then
+    out := out.push { kind := "approved", time := some e.time, actor := e.actor, url := e.url
+                    , text := s!"approved by {list (approvals.map (·.actor))}" }
+  for l in mergeLabels do
+    if labels.contains l then
+      let ev := t.events.reverse.find? fun e => e.kind == "labeled" && e.label.any (·.toLower == l)
+      out := out.push { kind := l, time := ev.map (·.time), actor := (ev.map (·.actor)).getD ""
+                      , text := l }
+  if out.isEmpty then
+    out := out.push { kind := "open", time := t.openedAt, text := "nothing requested yet" }
+  return out
+
+/-- Where one of the operator's own pull requests goes in its tab: the first of `ownMoves` among
+    its waits (`ownWaits`), or after them all when it waits on others. -/
+def ownRank (waits : Array Reason) : Nat :=
+  (ownMoves.findIdx? fun k => waits.any (·.kind == k)).getD ownMoves.length
+
 /-- Whose move `t` is, for the operator `me`, who is a member of `teams`, under `triggers`. -/
 def status (me : String) (teams : List String) (triggers : List Trigger) (t : Tracked) : Status :=
   let me := me.toLower
@@ -732,6 +877,10 @@ def status (me : String) (teams : List String) (triggers : List Trigger) (t : Tr
                 reasons := #[{ kind := t.state, time := t.closedAt <|> ev.map (·.time)
                              , actor := (ev.map (·.actor)).getD ""
                              , text := s!"{t.state}{by_ ((ev.map (·.actor)).getD "")}" }] }
+  else if !me.isEmpty && t.author == me then
+    let waits := ownWaits me t
+    let first := if ownRank waits < ownMoves.length then waits[0]?.bind (·.time) else none
+    { base with state := "mine", since := first <|> t.openedAt, reasons := waits }
   else match last with
   | none =>
     if let some r := requested then
@@ -1046,18 +1195,6 @@ structure Shown where
 def Shown.approves (s : Shown) : Bool :=
   s.verdict.decision == .approve && s.others.isEmpty && !s.newestRejected && !s.mayBeOutdated &&
     s.job.incrementalSince.isNone && !s.partial_ && !s.anotherUnderWay && s.since.isEmpty
-
-/-- The accounts known to do a bot's work, whose comments say nothing a person said: GitHub
-    Actions, and mathlib's. -/
-def knownBots : List String :=
-  ["github-actions", "mathlib-bors", "leanprover-community-mathlib4-bot",
-   "mathlib4-merge-conflict-bot"]
-
-/-- Whether `login` is a bot's: one of `knownBots`, or a GitHub app's (`…[bot]`). A guess by any
-    other part of the name would take a person for one. -/
-def isBot (login : String) : Bool :=
-  let l := login.toLower
-  l.endsWith "[bot]" || knownBots.contains l
 
 /-- What happened on pull request `t` from `since` on, the time the agent's review began, as its
     timeline read it: a label added or removed, by anyone; a review — one requesting changes, or of
@@ -1418,7 +1555,8 @@ def isFound (state : String) (t : Tracked) (jobs : Array Job) : Option Job :=
 /-- A pull request as a row of the inbox: what it is, whose move, why, and how many of the
     operator's threads are open. `jobs` are its review jobs, newest first, and `agent` its agent's
     review (`agentReviews`). One discovery `found` for the operator, with its rule's name, is
-    `found`, and says by which job, rule and reason. -/
+    `found`, and says by which job, rule and reason. One of the operator's own says where it goes
+    in its tab (`own`: `ownRank`, and whether that is their move). -/
 def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs : Array Job)
     (agent : Json) (t : Tracked) (found : Option (Job × Option String) := none)
     (leftOut : Option String := none) : Json :=
@@ -1458,6 +1596,10 @@ def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs 
           ("involvement", .arr (t.involvement.map Json.str).toArray),
           ("latestJob", optJson jobJson jobs[0]?), ("agentReview", agent),
           ("found", foundJson), ("size", size),
+          ("own", if st.state == "mine" then
+            let rank := ownRank st.reasons
+            .mkObj [("rank", rank), ("needsMe", decide (rank < ownMoves.length))]
+            else .null),
           ("syncedAt", optJson Json.str t.syncedAt), ("dirty", t.dirty),
           ("error", optJson Json.str t.error)]
 

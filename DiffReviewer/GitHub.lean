@@ -98,6 +98,9 @@ structure Pull where
   headRepo : String := ""
   /-- Its labels, cut down as `labelsOfJson` does. -/
   labels  : Array Label := #[]
+  /-- Whether it merges without conflicts, as a read of it alone gives it (a listing does not):
+      none while GitHub is still computing it, which the read starts. -/
+  mergeable : Option Bool := none
   deriving Repr, BEq
 
 def Pull.ofJson (j : Json) : Except String Pull := do
@@ -118,9 +121,10 @@ def Pull.ofJson (j : Json) : Except String Pull := do
   let headRepo := (((j.getObjVal? "head").bind (·.getObjVal? "repo")).bind
     (·.getObjValAs? String "full_name")).toOption.getD ""
   let labels := ((j.getObjVal? "labels").toOption.map labelsOfJson).getD #[]
+  let mergeable := (j.getObjValAs? Bool "mergeable").toOption
   return { number, title, body, headSha := headSha.toLower, baseSha := baseSha.toLower, draft
          , author, state, merged, mergeCommitSha, htmlUrl, headRepo := headRepo.toLower
-         , labels }
+         , labels, mergeable }
 
 /-- A commit, as the git data API gives it (`GET /repos/{o}/{n}/git/commits/{sha}`) — or as a
     listing of commits does (`GET /repos/{o}/{n}/commits`), which nests it. -/

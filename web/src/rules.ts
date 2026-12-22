@@ -181,6 +181,8 @@ export function outcomeText(o: NonNullable<PickerPick["outcome"]> | string): str
       return "Not made: closed since.";
     case "draft":
       return "Not made: a draft since.";
+    case "own":
+      return "Not made: your own pull request, which discovery never reviews.";
     case "ruleOff":
       return "Not made: its rule was disabled or deleted since.";
     case "failed":

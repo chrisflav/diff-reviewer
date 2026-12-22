@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, githubLink, type InboxFound, type InboxItem } from "../api";
+import { api, githubLink, type InboxFound, type InboxItem, type InboxReason } from "../api";
 import { AgentVerdict } from "../components/AgentVerdict";
 import { LabelChips } from "../components/PullRef";
 import { RuleFilter, useRuleChoices } from "../components/RuleFilter";
@@ -13,6 +13,7 @@ import {
   ciOf,
   inboxTabs,
   itemsOf,
+  ownMoves,
   tabCounts,
   underAgentFilter,
   type InboxTab,
@@ -164,8 +165,8 @@ function PullTable({ items, tab, now }: { items: InboxItem[]; tab: InboxTab; now
             <thead>
               <tr>
                 <th>Pull request</th>
-                <th>Author</th>
-                <th>Why</th>
+                {tab !== "mine" && <th>Author</th>}
+                <th>{tab === "mine" ? "Waits on" : "Why"}</th>
                 <th>Age</th>
                 <th>CI</th>
                 <th>
@@ -202,7 +203,11 @@ function Row({
   const reason = i.reasons[0];
   const ci = ciOf(i.ci);
   const when =
-    tab === "waiting" || tab === "found" ? i.since : tab === "closed" ? i.closedAt : i.updatedAt;
+    tab === "waiting" || tab === "found"
+      ? i.since
+      : tab === "closed"
+        ? i.closedAt
+        : i.updatedAt;
   const lines = linesOf(i);
   return (
     <tr className={i.draft ? "draft-pr" : undefined}>
@@ -235,9 +240,11 @@ function Row({
         )}
         {i.found != null && <FoundBy found={i.found} lines={lines} />}
       </td>
-      <td className="data">{i.author}</td>
+      {tab !== "mine" && <td className="data">{i.author}</td>}
       <td>
-        {reason === undefined ? (
+        {tab === "mine" ? (
+          <OwnWaits reasons={i.reasons} />
+        ) : reason === undefined ? (
           <span className="mute">—</span>
         ) : githubLink(reason.url) !== null ? (
           <a
@@ -250,7 +257,7 @@ function Row({
         ) : (
           reason.text
         )}
-        {i.reasons.length > 1 && (
+        {tab !== "mine" && i.reasons.length > 1 && (
           <span className="mute"> (+{i.reasons.length - 1})</span>
         )}
       </td>
@@ -262,6 +269,32 @@ function Row({
       </td>
       <td className="data">{i.threads.open + i.threads.replied || "—"}</td>
     </tr>
+  );
+}
+
+/**
+ * What one of the operator's own pull requests waits on, each apart: what is their move marked,
+ * linked to GitHub where it says where.
+ */
+function OwnWaits({ reasons }: { reasons: InboxReason[] }) {
+  return (
+    <ul className="own-waits">
+      {reasons.map((r) => {
+        const link = githubLink(r.url);
+        const move = ownMoves.includes(r.kind);
+        return (
+          <li key={r.kind} className={move ? "tag own-move" : "tag"}>
+            {link === null ? (
+              r.text
+            ) : (
+              <a href={link} target="_blank" rel="noopener noreferrer">
+                {r.text}
+              </a>
+            )}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -292,6 +325,7 @@ function FoundBy({ found, lines }: { found: InboxFound; lines: number | null }) 
 
 const emptyText: Record<InboxTab, string> = {
   waiting: "Nothing is waiting for you.",
+  mine: "You have no open pull request in the registered repositories.",
   found: "No discovery rule or picker found a pull request for you that you are not in already.",
   requested: "No review is requested of you.",
   assigned: "Nothing is assigned to you.",

@@ -354,6 +354,9 @@ function PreviewView({
         {p.matched >= 100 && " (the first 100 shown)"}; {p.fit} open, ready and within the size
         limit, {p.new} of them{" "}
         {p.rule.pickN === null ? "without a review of their head" : "not under review"}.{" "}
+        {(p.mine ?? 0) > 0 &&
+          `${p.mine} ${p.mine === 1 ? "is" : "are"} your own, left out: discovery never reviews \
+those by itself. `}
         {p.rule.pickN === null
           ? `A run now would make ${p.wouldMake} review job${p.wouldMake === 1 ? "" : "s"}`
           : `A picker would pick at most ${p.wouldPick}`}{" "}
@@ -377,7 +380,11 @@ function PreviewView({
               {p.items.map((i) => (
                 <tr
                   key={i.number}
-                  className={i.fits && i.ready !== false ? undefined : "dimmed"}
+                  className={
+                    i.fits && i.ready !== false && (i.leftOut ?? null) === null
+                      ? undefined
+                      : "dimmed"
+                  }
                 >
                   <td>
                     <a
@@ -398,7 +405,9 @@ function PreviewView({
                     {i.ready === false ? "no (closed or a draft now)" : i.fits ? "yes" : "no"}
                   </td>
                   <td>
-                    {i.reviewJob === null ? (
+                    {(i.leftOut ?? null) !== null && i.reviewJob === null ? (
+                      <span className="mute">left out: {i.leftOut}</span>
+                    ) : i.reviewJob === null ? (
                       <span className="mute">—</span>
                     ) : (
                       <Link to={`/jobs/${encodeURIComponent(i.reviewJob)}`}>its job</Link>

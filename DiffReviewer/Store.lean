@@ -613,7 +613,8 @@ structure InboxPullRow where
   /-- When the timeline was read in part, the time of the oldest of its events read. -/
   timeline_from : Option String
   /-- What the searches last found the operator involved as, a JSON array of `reviewed`,
-      `assigned`, `requested` and `mentioned`; empty once none finds the pull request. -/
+      `assigned`, `requested`, `mentioned` and `authored`; empty once none finds the pull
+      request. -/
   involvement : String
   /-- The `updated_at` the last search that found it gave, and when that search was. -/
   search_updated_at : Option String
@@ -637,6 +638,9 @@ structure InboxPullRow where
   additions : Option Int
   deletions : Option Int
   changed_files : Option Int
+  /-- Of one of the operator's own pull requests, whether it merges without conflicts, as GitHub's
+      REST read of it last said (`0026`); none when it did not say, and of the others. -/
+  mergeable : Option Bool
   deriving Repr
 
 /-- How far the inbox's sync has got with one registered repository (`0013`): when its searches
@@ -1825,13 +1829,19 @@ def migration0025 : Db.Migration.Migration where
     .addColumn "inbox_pull" "deletions" { type := .int, nullable := true },
     .addColumn "inbox_pull" "changed_files" { type := .int, nullable := true }]
 
+/-- `0026_inbox_mergeable`: whether one of the operator's own pull requests merges without
+    conflicts. -/
+def migration0026 : Db.Migration.Migration where
+  name := "0026_inbox_mergeable"
+  steps := [.addColumn "inbox_pull" "mergeable" { type := .bool, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
    migration0018, migration0019, migration0020, migration0021, migration0022,
-   migration0023, migration0024, migration0025]
+   migration0023, migration0024, migration0025, migration0026]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

@@ -18,10 +18,11 @@ import type {
 } from "./api";
 
 export type InboxTab =
-  "waiting" | "found" | "requested" | "assigned" | "author" | "closed";
+  "waiting" | "mine" | "found" | "requested" | "assigned" | "author" | "closed";
 
 export const inboxTabs: { id: InboxTab; label: string }[] = [
   { id: "waiting", label: "Waiting for me" },
+  { id: "mine", label: "My pull requests" },
   { id: "found", label: "Found for you" },
   { id: "requested", label: "Requested" },
   { id: "assigned", label: "Assigned" },
@@ -51,6 +52,8 @@ export function tabOf(state: string): InboxTab | null {
       return "closed";
     case "found":
       return "found";
+    case "mine":
+      return "mine";
     default:
       return null;
   }
@@ -58,12 +61,13 @@ export function tabOf(state: string): InboxTab | null {
 
 /**
  * The pull requests under `tab`, in the order to work through them: those waiting for the
- * operator longest waiting first, those closed most recently closed first, the rest most recently
- * updated first.
+ * operator longest waiting first; the operator's own what is their move first (`ownFirst`); those
+ * closed most recently closed first; the rest most recently updated first.
  */
 export function itemsOf(items: InboxItem[], tab: InboxTab): InboxItem[] {
   const under = items.filter((i) => tabOf(i.state) === tab && !noLongerMatches(i));
   if (tab === "found") return [...under].sort(quickestFirst);
+  if (tab === "mine") return [...under].sort(ownFirst);
   const key = (i: InboxItem): string =>
     (tab === "waiting"
       ? i.since
@@ -75,6 +79,22 @@ export function itemsOf(items: InboxItem[], tab: InboxTab): InboxItem[] {
     return tab === "waiting" ? c : -c;
   });
 }
+
+/**
+ * The operator's own pull requests in the order of what needs them: changes requested, CI
+ * failing, a merge conflict, new comments, then what waits on others; each most recently updated
+ * first.
+ */
+export function ownFirst(a: InboxItem, b: InboxItem): number {
+  const rank = (i: InboxItem): number => i.own?.rank ?? 4;
+  if (rank(a) !== rank(b)) return rank(a) - rank(b);
+  const ua = a.updatedAt ?? "";
+  const ub = b.updatedAt ?? "";
+  return ua < ub ? 1 : ua > ub ? -1 : 0;
+}
+
+/** The kinds of what one of the operator's own waits on that are the operator's move. */
+export const ownMoves = ["changesRequested", "ciFailing", "conflict", "newComments"];
 
 /** Whether a pull request discovery found no longer matches the rule that found it. */
 export function noLongerMatches(i: InboxItem): boolean {
@@ -176,6 +196,7 @@ export function shortReason(reason: string, max = 120): { short: string; cut: bo
 export function tabCounts(items: InboxItem[]): Record<InboxTab, number> {
   const out: Record<InboxTab, number> = {
     waiting: 0,
+    mine: 0,
     found: 0,
     requested: 0,
     assigned: 0,

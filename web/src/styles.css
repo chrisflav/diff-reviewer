@@ -2036,6 +2036,25 @@ details.left-out > summary {
   color: var(--mute);
 }
 
+/* What one of the operator's own pull requests waits on: one tag each, their move in colour. */
+ul.own-waits {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+ul.own-waits .tag {
+  border-radius: 6px;
+}
+
+ul.own-waits .tag.own-move {
+  color: var(--warn);
+  border-color: currentColor;
+}
+
 .found-by .warn-text {
   color: var(--warn);
 }

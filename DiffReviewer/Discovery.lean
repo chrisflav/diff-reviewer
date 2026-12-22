@@ -32,7 +32,8 @@ Which open pull requests of a repository the platform reviews by itself. A repos
 
 Every review job discovery makes records the rule that found it (`Job.ruleId`): a rule's id, or
 `autoReview` for the repository's own unfiltered discovery, which goes on as it was — an unfiltered
-rule with no picker, bounded by `--max-jobs-per-day` alone.
+rule with no picker, bounded by `--max-jobs-per-day` alone. None of them reviews the operator's own
+pull requests (`byOperator`), whatever its query: a picker is not shown them either.
 
 What is here is the record and the checks: the rules and picker jobs as stored, what a picker
 agent reads and submits, and the GraphQL query of the hits' sizes. The searches and the jobs they
@@ -115,6 +116,17 @@ def autoReviewId : String := "autoReview"
 /-- Whether a rule made `job`: a rule's id, not autoReview's and not none (by hand). Only such
     jobs does a rule's pass make `stale`. -/
 def ruleMade (job : Job) : Bool := job.ruleId.any (· != autoReviewId)
+
+/-- Whether a pull request by `author` is the operator's own (`login`,
+    `DIFF_REVIEWER_GITHUB_LOGIN`), the logins compared without case. Nothing discovery does —
+    autoReview, a rule, a picker — makes a review job of one, whatever a rule's query says: a
+    person may still ask for one by hand. -/
+def byOperator (login : Option String) (author : String) : Bool :=
+  !author.isEmpty && login.any (·.toLower == author.toLower)
+
+/-- Why a rule's preview leaves out a pull request of `byOperator`'s. -/
+def operatorsOwnText : String :=
+  "your own pull request: discovery never reviews one by itself"
 
 /-! ## The query -/
 
@@ -635,9 +647,9 @@ def Candidate.ofJson? (j : Json) : Option Candidate := do
 
 /-- One pick of a picker's, and what became of it: `made` (`jobId` its review job), `exists` (its
     head had a review job, `jobId`), `capped` (the rule's or the repository's cap was spent),
-    `closed`, `draft`, `ruleOff` (its rule was disabled or deleted since), or `failed` (GitHub has
-    no such pull request, or the repository is no longer registered); `none` until the workers
-    settle it. -/
+    `closed`, `draft`, `own` (the operator's own, `byOperator`), `ruleOff` (its rule was disabled or
+    deleted since), or `failed` (GitHub has no such pull request, or the repository is no longer
+    registered); `none` until the workers settle it. -/
 structure Pick where
   number  : Nat
   reason  : String

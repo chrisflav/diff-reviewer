@@ -618,6 +618,83 @@ def theInboxByRule : Test := withTempDb do
     ++ checkEq (numbers byRule) [some 7] "the pull requests the rule found"
     ++ checkEq (numbers byAuto) [] "autoReview found none"
 
+/-- Pull requests 7 and 9 by `alice`, 8 by the operator (`DIFF_REVIEWER_GITHUB_LOGIN`
+    `operator`), written in another case. -/
+def withOwn : IO FakeSearch :=
+  FakeSearch.new #[pull 7 (head 7), { pull 8 (head 8) with author := "OpErator" }, pull 9 (head 9)]
+
+def operatorLimits : Workers.Limits := { githubLogin := some "operator" }
+
+/-- The operator's own pull requests are never reviewed by discovery, whatever it is: autoReview
+    and a rule make no job of one, a preview counts it apart with why, and it is no new match; a
+    person still asks for one by hand. -/
+def ownPullsAreNotDiscovered : Test := withTempDb do
+  let f ← withOwn
+  let svc ← f.services (limits := operatorLimits)
+  let st ← State.new cfg svc
+  register st "{\"mode\": \"staged\", \"autoReview\": true}"
+  Workers.discover svc
+  let auto ← reviewJobs
+  let id ← newRule st "{\"name\": \"All\"}"
+  let preview ← route st (req .post s!"{rulesPath}/{id}/preview" "{}")
+  -- New heads, so that the rule has something to make.
+  f.gh.pulls.set #[pull 7 (head 17), { pull 8 (head 18) with author := "OpErator" },
+    pull 9 (head 19)]
+  f.updated.set #[(7, "2026-12-02T00:00:00Z"), (8, "2026-12-02T00:00:00Z"),
+    (9, "2026-12-02T00:00:00Z")]
+  let ran ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let byRule ← reviewJobs
+  let byHand ← route st (req .post "/api/v1/jobs"
+    "{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 8}")
+  let shown := ((bodyJson preview).getObjValD "items").getArr?.toOption.getD #[]
+  let leftOut := shown.toList.map fun i => (num i ["number"], str i ["leftOut"])
+  let numbers (js : Array Job) : List Nat := (js.map (·.prNumber)).toList.mergeSort
+  return checkEq (numbers auto) [7, 9] "autoReview: not the operator's"
+    ++ checkEq (num (bodyJson preview) ["mine"]) (some 1) "the preview counts it apart"
+    ++ checkEq (num (bodyJson preview) ["fit"], num (bodyJson preview) ["new"]) (some 2, some 0)
+      "and not as fitting, nor new"
+    ++ checkEq leftOut [(some 7, none), (some 8, some Discovery.operatorsOwnText), (some 9, none)]
+      "saying why"
+    ++ checkEq (num (bodyJson ran) ["fit"]) (some 2) "the rule's run: not as fitting"
+    ++ checkEq (numbers (byRule.filter (·.ruleId == some id))) [7, 9] "nor reviewed"
+    ++ checkStatus byHand 201 "by hand"
+
+/-- A picker is not shown the operator's own pull requests. -/
+def pickersLeaveOwnOut : Test := withTempDb do
+  let f ← withOwn
+  let orch ← FakeOrchestra.new
+  let svc ← f.services orch (limits := operatorLimits)
+  let st ← State.new cfg svc
+  register st
+  let id ← newRule st "{\"name\": \"Pick\", \"pickN\": 2, \"criteria\": \"Any.\"}"
+  let ran ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let jobId := (str (bodyJson ran) ["pickerJob"]).getD ""
+  Workers.queuePending svc
+  let shown ← route st (req .get s!"/api/agent/v1/repos/acme/widgets/proposals/{jobId}"
+    (token := proposerAgentToken))
+  let cands := ((bodyJson shown).getObjValD "candidates").getArr?.toOption.getD #[]
+  return checkStatus ran 200 "the picker"
+    ++ checkEq (cands.toList.map (num · ["number"])) [some 7, some 9] "its candidates"
+
+/-- A picker shown the operator's own pull requests — made by a service with no login — has its
+    pick of one settled as `own` by one with it, with no job made. -/
+def oldPicksOfOwnAreLeft : Test := withTempDb do
+  let f ← withOwn
+  let orch ← FakeOrchestra.new
+  let blind ← f.services orch
+  let st ← State.new cfg blind
+  register st
+  let id ← newRule st "{\"name\": \"Pick\", \"pickN\": 2, \"criteria\": \"Any.\"}"
+  let (jobId, r) ← pickNow st blind id
+    "{\"number\": 8, \"reason\": \"A.\"}, {\"number\": 9, \"reason\": \"B.\"}"
+  Workers.settlePicks (← f.services orch (limits := operatorLimits))
+  let settled ← outcomes st jobId
+  let made := (← reviewJobs).map (·.prNumber)
+  return checkStatus r 200 "picks of a picker shown them"
+    ++ checkEq (settled.map fun (n, o, _) => (n, o)) [(some 8, some "own"), (some 9, some "made")]
+      "settled: the operator's left"
+    ++ checkEq made #[9] "made: not the operator's"
+
 def all : List (String × Test) :=
   [("queriesAreScoped", queriesAreScoped),
    ("aRuleReviewsWhatFits", aRuleReviewsWhatFits),
@@ -632,6 +709,9 @@ def all : List (String × Test) :=
    ("picksKeepToTheCaps", picksKeepToTheCaps),
    ("submissionsAreBound", submissionsAreBound),
    ("thePeriodHolds", thePeriodHolds),
-   ("theInboxByRule", theInboxByRule)]
+   ("theInboxByRule", theInboxByRule),
+   ("ownPullsAreNotDiscovered", ownPullsAreNotDiscovered),
+   ("pickersLeaveOwnOut", pickersLeaveOwnOut),
+   ("oldPicksOfOwnAreLeft", oldPicksOfOwnAreLeft)]
 
 end DiffReviewerTest.Discovery

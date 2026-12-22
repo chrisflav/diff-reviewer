@@ -1239,6 +1239,49 @@ const inboxItems = [
     closedAt: hoursAgo(30),
     reasons: [{ kind: "merged", at: hoursAgo(30), actor: "bob", text: "merged by bob", url: null }],
   }),
+  // The operator's own (API 1.28.0): what each waits on, their move first.
+  ...[
+    [70, "Inbox: a tab of my own pull requests", 0, 5, [
+      ["changesRequested", "changes requested by alice", "alice"],
+      ["newComments", "2 new comments by alice, bob since your last push or comment", "alice"],
+      ["reviewRequested", "review requested from bob", ""],
+    ], []],
+    [71, "Discovery: leave out the operator's own", 1, 2, [
+      ["ciFailing", "CI failing", ""],
+      ["approved", "approved by carol", "carol"],
+      ["maintainer-merge", "maintainer-merge", "carol"],
+    ], ["maintainer-merge"]],
+    [72, "Store: keep whether a pull request merges", 2, 30, [
+      ["conflict", "merge conflict", ""],
+      ["reviewRequested", "review requested from chrisflav/reviewers", ""],
+    ], ["merge-conflict"]],
+    [73, "Docs: the inbox's tabs", 4, 8, [
+      ["approved", "approved by alice, bob", "bob"],
+      ["ready-to-merge", "ready-to-merge", "bob"],
+    ], ["ready-to-merge"]],
+    [74, "Web: sort the rules by name", 4, 20, [
+      ["reviewRequested", "review requested from alice", ""],
+    ], []],
+  ].map(([n, title, rank, h, waits, labels]) =>
+    inboxPull(n, {
+      title,
+      author: "chrisflav",
+      state: "mine",
+      since: hoursAgo(h),
+      updatedAt: hoursAgo(h),
+      ci: rank === 1 ? "FAILURE" : "SUCCESS",
+      labels: labels.map((name) => ({ name, color: "ededed" })),
+      involvement: ["authored"],
+      reasons: waits.map(([kind, text, actor]) => ({
+        kind,
+        at: hoursAgo(h),
+        actor,
+        text,
+        url: null,
+      })),
+      own: { rank, needsMe: rank < 4 },
+    }),
+  ),
 ];
 function thread(id, status, comments, extra = {}) {
   return {

@@ -1478,8 +1478,8 @@ private def foundFreshness (st : State) : IO (Inbox.Tracked → Bool) := do
   return fun t => t.syncedAt.any (since ≤ ·) || t.seenAt.any (since ≤ ·)
 
 /-- `GET /api/v1/inbox`: every pull request of a registered repository the operator is involved
-    in that is open, or was merged or closed in the last `Inbox.recentDays` days, as a row
-    (`Inbox.rowJson`), with how far the sync has got with each repository. Without
+    in — their own too (`mine`) — that is open, or was merged or closed in the last
+    `Inbox.recentDays` days, as a row (`Inbox.rowJson`), with how far the sync has got with each repository. Without
     `DIFF_REVIEWER_GITHUB_LOGIN` it is empty, and says why. -/
 private def inboxReply (st : State) (rule : Option String := none) : IO Reply := do
   let some me := operator st
