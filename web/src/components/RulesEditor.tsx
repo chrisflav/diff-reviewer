@@ -315,8 +315,8 @@ export function RulesEditor({
                 checked={form.noLimit}
                 onChange={(e) => setForm({ ...form, noLimit: e.target.checked })}
               />
-              No daily limit of its own: the ready target stops it (the platform's daily cap
-              still bounds the repository)
+              No daily limit of its own while the repository has a ready target, which stops it;
+              10 a day otherwise (the platform's daily cap still bounds the repository)
             </label>
           )}
           <label className="check">

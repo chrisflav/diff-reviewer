@@ -155,7 +155,7 @@ export function ruleSummary(r: DiscoveryRule): string {
     ...size,
     ...(r.priority == null ? [] : [`priority ${r.priority} in the ready target`]),
     r.maxJobsPerDay === null
-      ? "no daily limit of its own"
+      ? "no daily limit of its own while there is a ready target, 10 a day otherwise"
       : `up to ${r.maxJobsPerDay} reviews a day`,
     ...(r.fanout ? [] : ["one run each"]),
   ].join(", ");

@@ -216,7 +216,7 @@ structure Rule where
   maxFiles      : Option Nat := none
   /-- The review jobs it makes in 24 hours; none, no limit of its own, which only a rule with a
       priority may have: the ready target stops it, and `--max-jobs-per-day` bounds the
-      repository. Stored as 0. -/
+      repository. Apart from a target (`Rule.apart`), it has the default. Stored as 0. -/
   maxJobsPerDay : Option Nat := some defaultJobsPerDay
   enabled       : Bool := true
   fanout        : Bool := true
@@ -442,6 +442,12 @@ daily limit) only for a rule with a 'priority', which the ready target stops"
                   priority
                   enabled := (← boolAt j "enabled").getD r.enabled
                   fanout := (← boolAt j "fanout").getD r.fanout }
+
+/-- `r` as it runs apart from a ready target — a repository without one, or a rule without a
+    priority: a rule with no daily limit of its own has the default then, since no target stops
+    it. -/
+def Rule.apart (r : Rule) : Rule :=
+  { r with maxJobsPerDay := some (r.maxJobsPerDay.getD defaultJobsPerDay) }
 
 private def fetchRules (owner name : String) : Sqlite.M (Array Rule) := do
   let rows ← HasModel.fetch <| query% do

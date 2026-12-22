@@ -2194,7 +2194,8 @@ has up to 20, each named, each enabled or not, each a GitHub search of its open 
   hours, so that one busy rule cannot starve the others. `--max-jobs-per-day` still bounds the
   repository, every rule and autoReview together, each sub-run of a fan-out counting as one. A
   rule with a priority may have none (`null`, API 1.30.0), and a new one has none unless it says
-  one: the ready target stops it. A priority given to a rule keeps the cap it has; a rule whose
+  one: the ready target stops it. Where no target stops it — a repository without one — it has
+  the default, 10 a day. A priority given to a rule keeps the cap it has; a rule whose
   priority is cleared gets the default back.
 - **Fan-out**, `fanout` (`true` by default): `false` runs the rule's reviews as one run each,
   whatever the rubric says of fan-out — a quick review should not cost eleven runs. The agent is

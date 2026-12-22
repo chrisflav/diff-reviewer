@@ -2374,7 +2374,8 @@ def previewRule (s : Services) (repo : Repo) (rule : Discovery.Rule) :
       ("leftOut", (leftOut.map Json.str).getD .null),
       ("reviewJob", (reviewed.map fun j => Json.str j.id).getD .null)])
   let repoRoom := s.limits.maxJobsPerDay - repoToday
-  let room := match rule.maxJobsPerDay with
+  -- Apart from a target, a rule with no limit of its own has the default.
+  let room := match (if target.isSome then rule else rule.apart).maxJobsPerDay with
     | some cap => min (cap - ruleToday) repoRoom
     | none => repoRoom
   -- One of the ready target's makes no more than the target has room for, and none while it
@@ -2502,7 +2503,8 @@ a moment")
     | some (some (.ok r)) => return .ok (answer r)
     | some (some (.error why)) => return .error (.failed why)
     | some none => pure ()
-  match ← runRule s gh repo rule with
+  -- Apart from a target, a rule with no limit of its own has the default.
+  match ← runRule s gh repo rule.apart with
   | .ok r =>
     Discovery.markRan rule.id now r.note
     return .ok (answer r)

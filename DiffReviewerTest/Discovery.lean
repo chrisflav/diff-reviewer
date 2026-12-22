@@ -949,6 +949,27 @@ def aTargetRuleNeedsNoDailyLimit : Test := withTempDb do
     ++ check ((str (bodyJson capped) ["note"]).any (has · "--max-jobs-per-day"))
       "saying so"
 
+/-- A rule with no daily limit of its own has the default where no ready target stops it: in a
+    repository without one, its run and its preview keep to 10, and its note says so. -/
+def noLimitIsTheDefaultApartFromATarget : Test := withTempDb do
+  let f ← FakeSearch.new ((List.range 14).toArray.map fun i => pull (7 + i) (head (7 + i)))
+  let svc ← f.services (limits := operatorLimits)
+  let st ← State.new cfg svc
+  register st
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets/ready-target" "{\"readyTarget\": 12}")
+  let made ← route st (req .post rulesPath "{\"name\": \"All\", \"priority\": 1}")
+  let id := (field made "id").getD ""
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets/ready-target" "{\"readyTarget\": null}")
+  let previewed ← route st (req .post s!"{rulesPath}/{id}/preview" "{}")
+  let ran ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let jobs ← reviewJobs
+  return check ((bodyJson made).getObjValD "maxJobsPerDay" == .null) "a rule with no limit"
+    ++ checkEq (num (bodyJson previewed) ["wouldMake"]) (some Discovery.defaultJobsPerDay)
+      "the preview, without a target: the default"
+    ++ checkEq jobs.size Discovery.defaultJobsPerDay "the run: the default"
+    ++ check ((str (bodyJson ran) ["note"]).any (has · s!"made {Discovery.defaultJobsPerDay}"))
+      "saying so"
+
 /-- Migration 0028 takes the verdicts of the jobs approved, posted or rejected before it to be of
     their last write, and gives the rest none. -/
 def theMigrationFrom0027 : Test := withTempDb do
@@ -992,6 +1013,7 @@ def all : List (String × Test) :=
    ("theTargetHoldsItsGap", theTargetHoldsItsGap),
    ("verdictsHoldForTheTarget", verdictsHoldForTheTarget),
    ("aTargetRuleNeedsNoDailyLimit", aTargetRuleNeedsNoDailyLimit),
-   ("theMigrationFrom0027", theMigrationFrom0027)]
+   ("theMigrationFrom0027", theMigrationFrom0027),
+   ("noLimitIsTheDefaultApartFromATarget", noLimitIsTheDefaultApartFromATarget)]
 
 end DiffReviewerTest.Discovery

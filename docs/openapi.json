@@ -5902,7 +5902,7 @@
             "minimum": 1,
             "maximum": 1000,
             "default": 10,
-            "description": "Review jobs the rule makes in 24 hours. Null (API 1.30.0): no limit of its own, only for a rule with a `priority`, which the ready target stops; `--max-jobs-per-day` still bounds the repository. A new rule with a priority has none unless it says one; a priority given to a rule keeps its limit; a rule whose priority is cleared gets the default back."
+            "description": "Review jobs the rule makes in 24 hours. Null (API 1.30.0): no limit of its own, only for a rule with a `priority`, which the ready target stops (in a repository without a target, it has the default, 10); `--max-jobs-per-day` still bounds the repository. A new rule with a priority has none unless it says one; a priority given to a rule keeps its limit; a rule whose priority is cleared gets the default back."
           },
           "enabled": {
             "type": "boolean",
@@ -5991,7 +5991,7 @@
             "minimum": 1,
             "maximum": 1000,
             "default": 10,
-            "description": "Review jobs the rule makes in 24 hours. Null (API 1.30.0): no limit of its own, only for a rule with a `priority`, which the ready target stops; `--max-jobs-per-day` still bounds the repository. A new rule with a priority has none unless it says one; a priority given to a rule keeps its limit; a rule whose priority is cleared gets the default back."
+            "description": "Review jobs the rule makes in 24 hours. Null (API 1.30.0): no limit of its own, only for a rule with a `priority`, which the ready target stops (in a repository without a target, it has the default, 10); `--max-jobs-per-day` still bounds the repository. A new rule with a priority has none unless it says one; a priority given to a rule keeps its limit; a rule whose priority is cleared gets the default back."
           },
           "enabled": {
             "type": "boolean",
