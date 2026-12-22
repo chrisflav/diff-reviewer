@@ -2078,8 +2078,8 @@ def runRule (s : Services) (gh : GitHub.Client) (repo : Repo) (rule : Discovery.
 '{rule.label}')"
       | .error (.exists_ _) => pure ()
       | .error .ruleCap =>
-        out := { out with note := some s!"the rule has made {rule.maxJobsPerDay} review jobs in \
-24 hours, the most it allows (maxJobsPerDay); its other matches wait" }
+        out := { out with note := some s!"the rule has made {rule.maxJobsPerDay.getD 0} review \
+jobs in 24 hours, the most it allows (maxJobsPerDay); its other matches wait" }
       | .error .repoCap =>
         out := { out with note := some s!"{repo.slug} has spent its {s.limits.maxJobsPerDay} \
 review jobs in 24 hours (--max-jobs-per-day); the rule's other matches wait" }
@@ -2107,6 +2107,9 @@ def targetRejectedDays : Nat := 14
 inductive TargetStanding where
   /-- The operator approved or posted a review discovery made of it: done, whatever is pushed. -/
   | done
+  /-- A review the operator asked for by hand is on its way: of no head the target can compare, so
+      taking it would review the same head twice. -/
+  | byHand
   /-- The operator rejected one at `at_`, within `targetRejectedDays`, and asked for none by hand
       since: left alone. -/
   | rejected (at_ : String)
@@ -2124,6 +2127,8 @@ def targetStanding (jobs : Array Job) (rejectedSince : String) : TargetStanding 
   let found := jobs.filter fun j => j.isReview && !j.isRun && j.ruleId.isSome
   if found.any fun j => j.approvedAt.isSome || j.status? == some .posted then return .done
   let byHand := jobs.filter fun j => j.isReview && !j.isRun && j.ruleId.isNone
+  if byHand.any (·.status?.any ([JobStatus.pending, .queued, .running].contains ·)) then
+    return .byHand
   let rejections := found.filterMap fun j => j.rejectedAt.filter (rejectedSince ≤ ·)
   if let some last := rejections.foldl (init := none) fun (m : Option String) t =>
       if m.any (t ≤ ·) then m else some t then
@@ -2141,6 +2146,7 @@ def targetLeftOut (me : String) (inputs : Discovery.PoolInputs) (repo : Repo)
     (rule : Discovery.Rule) (number : Nat) (standing : TargetStanding) : Option String :=
   match standing with
   | .done => some "you approved or posted its review: done for the ready target"
+  | .byHand => some "a review you asked for is on its way"
   | .rejected at_ => some s!"you rejected its review at {at_}: the ready target leaves it \
 {targetRejectedDays} days"
   | _ =>
@@ -2261,7 +2267,7 @@ def runTarget (s : Services) (gh : GitHub.Client) (repo : Repo) (rules : Array D
     let note :=
       if !left then none
       else if capped.contains rule.id then
-        some s!"the rule has made {rule.maxJobsPerDay} review jobs in 24 hours, the most it \
+        some s!"the rule has made {rule.maxJobsPerDay.getD 0} review jobs in 24 hours, the most it \
 allows (maxJobsPerDay); its other matches wait"
       else if repoCapped then
         some s!"{repo.slug} has spent its {s.limits.maxJobsPerDay} review jobs in 24 hours \
@@ -2367,7 +2373,10 @@ def previewRule (s : Services) (repo : Repo) (rule : Discovery.Rule) :
       ("fits", fits),
       ("leftOut", (leftOut.map Json.str).getD .null),
       ("reviewJob", (reviewed.map fun j => Json.str j.id).getD .null)])
-  let room := min (rule.maxJobsPerDay - ruleToday) (s.limits.maxJobsPerDay - repoToday)
+  let repoRoom := s.limits.maxJobsPerDay - repoToday
+  let room := match rule.maxJobsPerDay with
+    | some cap => min (cap - ruleToday) repoRoom
+    | none => repoRoom
   -- One of the ready target's makes no more than the target has room for, and none while it
   -- waits after a failure.
   let pool := target.map (·.2.1)
@@ -2609,8 +2618,8 @@ def settlePicks (s : Services) : IO Unit := do
             | .error (.exists_ j) => pure { p with outcome := some "exists", jobId := some j.id }
             | .error .ruleCap =>
               pure { p with outcome := some "capped"
-                            note := some s!"rule '{rule.label}' has made {rule.maxJobsPerDay} \
-review jobs in 24 hours (maxJobsPerDay)" }
+                            note := some s!"rule '{rule.label}' has made \
+{rule.maxJobsPerDay.getD 0} review jobs in 24 hours (maxJobsPerDay)" }
             | .error .repoCap =>
               pure { p with outcome := some "capped"
                             note := some s!"{repo.slug} has spent its {s.limits.maxJobsPerDay} \

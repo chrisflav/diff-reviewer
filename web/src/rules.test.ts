@@ -50,6 +50,25 @@ describe("ruleWrite", () => {
     });
   });
 
+  it("has no daily limit with a priority, when asked", () => {
+    expect(ruleWrite({ ...blankRule, name: "R", priority: "1" })).toMatchObject({
+      priority: 1,
+      maxJobsPerDay: null,
+    });
+    expect(
+      ruleWrite({ ...blankRule, name: "R", priority: "1", noLimit: false, maxJobsPerDay: "7" }),
+    ).toMatchObject({ maxJobsPerDay: 7 });
+    expect(ruleWrite({ ...blankRule, name: "R", noLimit: true })).toMatchObject({
+      priority: null,
+      maxJobsPerDay: 10,
+    });
+    expect(ruleWrite({ ...blankRule, name: "R", maxJobsPerDay: "" })).toMatch(/required/);
+    const unlimited = { ...rule, priority: 2, maxJobsPerDay: null };
+    expect(formOfRule(unlimited)).toMatchObject({ noLimit: true, maxJobsPerDay: "10" });
+    expect(formOfRule(rule).noLimit).toBe(false);
+    expect(ruleSummary(unlimited)).toMatch(/no daily limit of its own/);
+  });
+
   it("sends a priority, but none with a picker", () => {
     expect(ruleWrite({ ...blankRule, name: "R", priority: " 2 " })).toMatchObject({ priority: 2 });
     expect(formOfRule({ ...rule, priority: 3 }).priority).toBe("3");

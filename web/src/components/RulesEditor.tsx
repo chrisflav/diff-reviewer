@@ -179,9 +179,10 @@ export function RulesEditor({
             updated matches. A ready pull request pushed to since is reviewed again before any new
             one. One whose review you approved or posted is done, whatever is pushed; one whose
             review you rejected is left alone for 14 days, unless you ask for a review by hand.
-            After a review job of theirs fails, they make none for an hour. Every rule keeps its
-            reviews-a-day cap. Pull requests other rules found count toward the target; rules
-            without a priority, and pickers, run on their own.
+            After a review job of theirs fails, they make none for an hour. A rule with a priority
+            may have no daily limit of its own; the platform's daily cap for the repository
+            (--max-jobs-per-day) still bounds them all. Pull requests other rules found count
+            toward the target; rules without a priority, and pickers, run on their own.
           </p>
         </div>
       )}
@@ -288,10 +289,12 @@ export function RulesEditor({
               Most changed files
               <input {...field("maxFiles")} inputMode="numeric" className="narrow" />
             </label>
-            <label className="field">
-              Reviews a day
-              <input {...field("maxJobsPerDay")} inputMode="numeric" className="narrow" />
-            </label>
+            {!(form.priority.trim() !== "" && !form.pick && form.noLimit) && (
+              <label className="field">
+                Reviews a day
+                <input {...field("maxJobsPerDay")} inputMode="numeric" className="narrow" />
+              </label>
+            )}
             {!form.pick && (
               <label className="field">
                 Priority
@@ -305,6 +308,17 @@ export function RulesEditor({
               </label>
             )}
           </div>
+          {form.priority.trim() !== "" && !form.pick && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={form.noLimit}
+                onChange={(e) => setForm({ ...form, noLimit: e.target.checked })}
+              />
+              No daily limit of its own: the ready target stops it (the platform's daily cap
+              still bounds the repository)
+            </label>
+          )}
           <label className="check">
             <input
               type="checkbox"

@@ -214,7 +214,10 @@ structure Rule where
   query         : String := ""
   maxLines      : Option Nat := none
   maxFiles      : Option Nat := none
-  maxJobsPerDay : Nat := defaultJobsPerDay
+  /-- The review jobs it makes in 24 hours; none, no limit of its own, which only a rule with a
+      priority may have: the ready target stops it, and `--max-jobs-per-day` bounds the
+      repository. Stored as 0. -/
+  maxJobsPerDay : Option Nat := some defaultJobsPerDay
   enabled       : Bool := true
   fanout        : Bool := true
   pickN         : Option Nat := none
@@ -323,7 +326,8 @@ def Rule.leftOut (r : Rule) (labels : List String) (lines files : Option Nat) : 
 def Rule.ofRow (row : Store.RuleRow) : Rule :=
   { id := row.id, owner := row.owner, name := row.name, label := row.label, query := row.query
   , maxLines := row.max_lines.map (·.toNat), maxFiles := row.max_files.map (·.toNat)
-  , maxJobsPerDay := row.max_jobs_per_day.toNat, enabled := row.enabled, fanout := row.fanout
+  , maxJobsPerDay := if row.max_jobs_per_day ≤ 0 then none else some row.max_jobs_per_day.toNat
+  , enabled := row.enabled, fanout := row.fanout
   , pickN := row.pick_n.map (·.toNat), criteria := row.criteria
   , pickEveryHours := row.pick_every_hours.toNat, version := row.version.toNat
   , createdAt := row.created_at, updatedAt := row.updated_at, ranAt := row.ran_at
@@ -332,7 +336,7 @@ def Rule.ofRow (row : Store.RuleRow) : Rule :=
 def Rule.toRow (r : Rule) : Store.RuleRow :=
   { id := r.id, owner := r.owner, name := r.name, label := r.label, query := r.query
   , max_lines := r.maxLines.map Int.ofNat, max_files := r.maxFiles.map Int.ofNat
-  , max_jobs_per_day := r.maxJobsPerDay, enabled := r.enabled, fanout := r.fanout
+  , max_jobs_per_day := r.maxJobsPerDay.getD 0, enabled := r.enabled, fanout := r.fanout
   , pick_n := r.pickN.map Int.ofNat, criteria := r.criteria
   , pick_every_hours := r.pickEveryHours, version := r.version, created_at := r.createdAt
   , updated_at := r.updatedAt, ran_at := r.ranAt, error := r.error
@@ -344,7 +348,7 @@ def Rule.toJson (r : Rule) (jobsToday : Option Nat := none) : Json :=
   .mkObj [("id", r.id), ("repository", r.slug), ("name", r.label), ("query", r.query),
           ("search", scopedQuery r.owner r.name r.query),
           ("maxLines", optNat r.maxLines), ("maxFiles", optNat r.maxFiles),
-          ("maxJobsPerDay", r.maxJobsPerDay), ("enabled", r.enabled), ("fanout", r.fanout),
+          ("maxJobsPerDay", optNat r.maxJobsPerDay), ("enabled", r.enabled), ("fanout", r.fanout),
           ("pickN", optNat r.pickN), ("criteria", r.criteria),
           ("pickEveryHours", r.pickEveryHours), ("version", r.version),
           ("createdAt", r.createdAt), ("updatedAt", r.updatedAt), ("ranAt", optStr r.ranAt),
@@ -406,10 +410,8 @@ def Rule.update (r : Rule) (j : Json) : Except String Rule := do
     | none => pure r.query
   let maxLines := ((← optNatIn j "maxLines" 1 maxSizeLimit).getD r.maxLines)
   let maxFiles := ((← optNatIn j "maxFiles" 1 maxSizeLimit).getD r.maxFiles)
-  let maxJobsPerDay ← match ← optNatIn j "maxJobsPerDay" 1 maxJobsPerDayLimit with
-    | some (some n) => pure n
-    | some none => throw s!"'maxJobsPerDay' must be a whole number from 1 to {maxJobsPerDayLimit}"
-    | none => pure r.maxJobsPerDay
+  let limitGiven ← optNatIn j "maxJobsPerDay" 1 maxJobsPerDayLimit
+  let maxJobsPerDay := limitGiven.getD r.maxJobsPerDay
   let pickN := ((← optNatIn j "pickN" 1 maxPicks).getD r.pickN)
   let criteria ← match ← strAt j "criteria" with
     | some c =>
@@ -426,6 +428,16 @@ def Rule.update (r : Rule) (j : Json) : Except String Rule := do
   if pickN.isSome && priority.isSome then
     throw "a rule with a picker has no 'priority': its picker chooses what to review, apart from \
 the ready target"
+  -- No limit of its own: only with a priority, the ready target stopping it. A rule that loses its
+  -- priority gets the default back.
+  let maxJobsPerDay ← match maxJobsPerDay, priority with
+    | some n, _ => pure (some n)
+    | none, some _ => pure none
+    | none, none =>
+      if limitGiven == some none then
+        throw s!"'maxJobsPerDay' must be a whole number from 1 to {maxJobsPerDayLimit}; null (no \
+daily limit) only for a rule with a 'priority', which the ready target stops"
+      pure (some defaultJobsPerDay)
   return { r with label, query, maxLines, maxFiles, maxJobsPerDay, pickN, criteria, pickEveryHours
                   priority
                   enabled := (← boolAt j "enabled").getD r.enabled
@@ -458,8 +470,13 @@ def findRule (id : String) : IO (Option Rule) := Store.run (fetchRule id)
 def createRule (repo : Repo) (j : Json) : IO (Except Error Rule) := do
   let now ← nowIso
   let id ← randomHex 8
+  -- A new rule with a priority has no daily limit of its own unless it says one.
+  let withPriority := match j.getObjVal? "priority" with
+    | .ok .null | .error _ => false
+    | .ok _ => true
   let blank : Rule := { id, owner := repo.owner, name := repo.name, label := ""
-                      , createdAt := now, updatedAt := now }
+                      , createdAt := now, updatedAt := now
+                      , maxJobsPerDay := if withPriority then none else some defaultJobsPerDay }
   let rule ← match blank.update j with
     | .ok r => pure r
     | .error e => return .error (.invalid e)
@@ -554,8 +571,9 @@ def createRuleJob (repo : Repo) (rule : Rule) (cap : Nat) (number : Nat) (head :
       select j
     if let some r := rows.find? fun r => r.head_sha == some head && (Job.ofRow r).isReview then
       return .error (.exists_ (Job.ofRow r))
-    if (← ruleJobsSinceIn repo.owner repo.name rule.id since) ≥ rule.maxJobsPerDay then
-      return .error .ruleCap
+    if let some cap := rule.maxJobsPerDay then
+      if (← ruleJobsSinceIn repo.owner repo.name rule.id since) ≥ cap then
+        return .error .ruleCap
     if (← Fanout.reviewSpendIn repo.owner repo.name since) ≥ cap then
       return .error .repoCap
     HasModel.save job.toRow

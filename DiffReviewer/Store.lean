@@ -1853,11 +1853,16 @@ def migration0027 : Db.Migration.Migration where
             .addColumn "discovery_rule" "priority" { type := .int, nullable := true }]
 
 /-- `0028_job_verdicts`: when a person approved or rejected a job's review, which outlives the
-    status: a push makes an approved job `stale`. -/
+    status: a push makes an approved job `stale`. The verdicts of the jobs approved, posted or
+    rejected now are taken to be of their last write: a posted review was approved first. -/
 def migration0028 : Db.Migration.Migration where
   name := "0028_job_verdicts"
   steps := [.addColumn "review_job" "approved_at" { type := .text, nullable := true },
-            .addColumn "review_job" "rejected_at" { type := .text, nullable := true }]
+            .addColumn "review_job" "rejected_at" { type := .text, nullable := true },
+            .sql "UPDATE review_job SET approved_at = updated_at \
+WHERE status IN ('approved', 'posted') AND approved_at IS NULL",
+            .sql "UPDATE review_job SET rejected_at = updated_at \
+WHERE status = 'rejected' AND rejected_at IS NULL"]
 
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=

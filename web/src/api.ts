@@ -514,7 +514,8 @@ export interface DiscoveryRule {
   search: string;
   maxLines: number | null;
   maxFiles: number | null;
-  maxJobsPerDay: number;
+  /** Null: no daily limit of its own, only for a rule with a priority (API 1.30.0). */
+  maxJobsPerDay: number | null;
   enabled: boolean;
   fanout: boolean;
   /** With a picker, the most it picks a run; null, no picker. */
@@ -537,7 +538,8 @@ export interface RuleWrite {
   query?: string;
   maxLines?: number | null;
   maxFiles?: number | null;
-  maxJobsPerDay?: number;
+  /** 1 to 1000; null, no daily limit, only with a priority (API 1.30.0). */
+  maxJobsPerDay?: number | null;
   enabled?: boolean;
   fanout?: boolean;
   pickN?: number | null;
