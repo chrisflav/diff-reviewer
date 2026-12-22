@@ -600,7 +600,8 @@
           "404": {
             "$ref": "#/components/responses/Error"
           }
-        }
+        },
+        "description": "`sinceDraft` (API 1.27.0, of `GET` alone): what happened on the pull request since its agent's last draft, as the inbox last read it, as `InboxAgentReview.sinceDraft`."
       }
     },
     "/api/v1/jobs/{id}/review": {
@@ -10184,7 +10185,8 @@
               "ruleId",
               "rule",
               "pickReason",
-              "at"
+              "at",
+              "noLongerMatches"
             ],
             "properties": {
               "jobId": {
@@ -10213,6 +10215,13 @@
               "at": {
                 "type": "string",
                 "format": "date-time"
+              },
+              "noLongerMatches": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Why it no longer matches the rule that found it: a label the rule's query leaves out (`-label:`), or a size past its limit. The page shows it apart from the tab; the job is kept."
               }
             }
           },
@@ -10273,7 +10282,8 @@
           "approves",
           "others",
           "newestRejected",
-          "anotherUnderWay"
+          "anotherUnderWay",
+          "sinceDraft"
         ],
         "properties": {
           "state": {
@@ -10409,7 +10419,7 @@
           },
           "approves": {
             "type": "boolean",
-            "description": "A plain approval of the whole latest version, with nothing in doubt: `current`, `decision` `approve`, no `others`, and none of `newestRejected`, `mayBeOutdated`, `incrementalSince` `partial` and `anotherUnderWay`."
+            "description": "A plain approval of the whole latest version, with nothing in doubt: `current`, `decision` `approve`, no `others`, and none of `newestRejected`, `mayBeOutdated`, `incrementalSince` `partial` `anotherUnderWay` and `sinceDraft`."
           },
           "others": {
             "type": "array",
@@ -10434,6 +10444,53 @@
           "anotherUnderWay": {
             "type": "boolean",
             "description": "Another agent review of the head is under way: pending, queued or running, an agent run on its review, or a job that has no head yet."
+          },
+          "sinceDraft": {
+            "type": "array",
+            "description": "What happened on the pull request after the agent drafted its review (API 1.27.0): labels added or removed by anyone, reviews and comments by others than the operator and bots, the state changed. Any of it costs `approves`.",
+            "items": {
+              "type": "object",
+              "required": [
+                "kind",
+                "actor",
+                "at",
+                "label",
+                "state",
+                "url"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "description": "`labeled`, `unlabeled`, `review`, `comment`, `merged`, `closed`, `reopened`, `convertToDraft`, `readyForReview`."
+                },
+                "actor": {
+                  "type": "string"
+                },
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "A review's state."
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
           }
         }
       },

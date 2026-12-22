@@ -27,6 +27,7 @@ import {
   type Review,
   type RubricView,
   type Side,
+  type SinceDraft,
 } from "../api";
 import {
   accept,
@@ -65,7 +66,9 @@ import { DiffView, type Reveal } from "../components/DiffView";
 import type { FileSource } from "../components/Expand";
 import { History } from "../components/History";
 import { lineKey, parseDiff, type DiffFile } from "../diff";
-import { blobUrl } from "../pull";
+import { blobUrl, pullUrl } from "../pull";
+import { sinceDraftText } from "../inbox";
+import { SinceDraftLine } from "../components/AgentVerdict";
 import { proposalsPath } from "../proposals";
 import {
   canKeepBoth,
@@ -158,6 +161,12 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     setError,
     setData: setJob,
   } = useLoad<Job>(fetchJob, onUnauthorized);
+  // What happened on the pull request since the agent's draft: `GET` alone says, and a write's
+  // answer leaves it as it was.
+  const [sinceDraft, setSinceDraft] = useState<SinceDraft[] | undefined>(undefined);
+  useEffect(() => {
+    if (job?.sinceDraft !== undefined) setSinceDraft(job.sinceDraft);
+  }, [job]);
 
   // Fetched once the job is known, and again when its head moves; a status move leaves it be.
   const loaded = job !== null;
@@ -859,6 +868,11 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
         <dd className="data">{job.updatedAt}</dd>
       </dl>
 
+      {sinceDraftText(sinceDraft) !== null && (
+        <div className="notice warn-notice" role="note">
+          <SinceDraftLine events={sinceDraft} url={pullUrl(job.owner, job.name, job.prNumber)} />
+        </div>
+      )}
       {newReplies > 0 && (
         <p className="notice small-text" role="status">
           <a href="#notes-h">

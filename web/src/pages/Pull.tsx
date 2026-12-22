@@ -202,7 +202,7 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
           <>
             <dt>Agent</dt>
             <dd>
-              <AgentVerdict review={pull.agentReview} />
+              <AgentVerdict review={pull.agentReview} pullUrlOf={pull.url} />
             </dd>
           </>
         )}

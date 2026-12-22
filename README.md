@@ -2296,6 +2296,15 @@ to them or asking for their review, on every registered repository, and whose mo
   labels. So the rules' pull requests cost one point per 50 a search, and their reads, a query per
   10 of them, every 30 minutes and on each push. One closed or merged leaves the tab. Kleis's
   rules allow it as they are: the documents are the inbox's own and discovery's.
+
+  A rule's draft stands until the head moves, whatever happens on the pull request meanwhile. So
+  what happened since the agent drafted its review is said on the row and on the job's page
+  (`sinceDraft`): labels added or removed, by anyone; reviews and comments by others than the
+  operator and bots (a login ending in `bot`, `[bot]` or `bors`, or `github-actions`); the state
+  changed. And a pull request that now carries a label its rule's query leaves out (`-label:`), or
+  has grown past the rule's size limit, moves out of the tab into a folded list, "no longer
+  matches its rule" (`found.noLongerMatches`), its job kept: the operator may still want it, and it
+  comes back once the label goes.
 - **Read through GraphQL.** A pull request found is read with one GraphQL query per 10 of them:
   its title, author, state, labels, heads, assignees and requested reviewers (people and teams),
   the state of its head's checks, its latest 100 review threads (each with its first comment and
@@ -2380,6 +2389,7 @@ to them or asking for their review, on every registered repository, and whose mo
      (`partial`).
   5. No other agent review of the head is under way (`anotherUnderWay`): somebody unsure asked
      for one. The badge then says so, uncoloured.
+  6. Nothing happened on the pull request since the agent drafted it (`sinceDraft`, above).
 
   The page shows it all as a badge that links to the job, and narrows the inbox by it; a row whose
   last read failed says so too. SQLite reads the decisions and counts out of the stored reviews;

@@ -8,7 +8,9 @@ import {
   ciOf,
   eventText,
   itemsOf,
+  leftOutOf,
   shortReason,
+  sinceDraftText,
   tabCounts,
   tabOf,
   threadsByReview,
@@ -176,6 +178,35 @@ describe("found for you", () => {
     expect(tabOf("found")).toBe("found");
     expect(tabCounts(items).found).toBe(5);
     expect(itemsOf(items, "found").map((i) => i.number)).toEqual([4, 2, 5, 1, 3]);
+  });
+
+  it("keeps apart what no longer matches its rule", () => {
+    const left = found(7, true, 5, "2026-12-01");
+    left.found = { ...left.found!, noLongerMatches: "labelled `WIP`" };
+    const items = [found(1, false, 5, "2026-12-01"), left];
+    expect(itemsOf(items, "found").map((i) => i.number)).toEqual([1]);
+    expect(leftOutOf(items).map((i) => i.number)).toEqual([7]);
+    expect(tabCounts(items).found).toBe(1);
+  });
+
+  it("says what happened since the draft", () => {
+    const e = (kind: string, actor: string, label: string | null = null, state: string | null = null) =>
+      ({ kind, actor, at: "", label, state, url: null });
+    expect(
+      sinceDraftText([
+        e("labeled", "snirbroshi", "awaiting-author"),
+        e("comment", "snirbroshi"),
+        e("comment", "snirbroshi"),
+        e("review", "alice", null, "CHANGES_REQUESTED"),
+        e("closed", "bob"),
+      ]),
+    ).toBe(
+      "`awaiting-author` added by snirbroshi; a request for changes by alice; closed by bob; 2 comments by snirbroshi",
+    );
+    expect(sinceDraftText([])).toBeNull();
+    expect(agentVerdict(agent({ approves: false, sinceDraft: [e("comment", "x")] }))?.text).toBe(
+      "agent: approve, not the latest word",
+    );
   });
 
   it("cuts a picker's reason for the row", () => {

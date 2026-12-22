@@ -1039,11 +1039,35 @@ structure Shown where
   mayBeOutdated  : Bool := false
   /-- Whether another agent review of the head is under way: asked for by somebody unsure. -/
   anotherUnderWay : Bool := false
+  /-- What happened on the pull request since the agent drafted it (`sinceDraft`). -/
+  since          : Array Event := #[]
 
 /-- Whether it is a plain approval: see the list at `pick`. -/
 def Shown.approves (s : Shown) : Bool :=
   s.verdict.decision == .approve && s.others.isEmpty && !s.newestRejected && !s.mayBeOutdated &&
-    s.job.incrementalSince.isNone && !s.partial_ && !s.anotherUnderWay
+    s.job.incrementalSince.isNone && !s.partial_ && !s.anotherUnderWay && s.since.isEmpty
+
+/-- Whether `login` is a bot's, as far as its name says: GitHub's apps end in `[bot]`, and most
+    accounts that do a bot's work in `bot` or `bors`; GitHub Actions is `github-actions`. -/
+def isBot (login : String) : Bool :=
+  let l := login.toLower
+  l.endsWith "[bot]" || l.endsWith "bot" || l.endsWith "bors" || l == "github-actions"
+
+/-- What happened on pull request `t` after `since`, the time of an agent's draft, as its timeline
+    read it: a label added or removed, by anyone; a review or a comment by somebody other than the
+    operator `me` and the bots; the state changed — merged, closed, reopened, made a draft or
+    ready. Not a push: a new head retires the draft. -/
+def sinceDraft (me : String) (t : Tracked) (since : String) : Array Event :=
+  t.events.filter fun e => since < e.time && match e.kind with
+    | "labeled" | "unlabeled" | "merged" | "closed" | "reopened" | "convertToDraft"
+    | "readyForReview" => true
+    | "review" | "comment" => e.actor != me.toLower && !isBot e.actor
+    | _ => false
+
+/-- An event of `sinceDraft` as the API answers it. -/
+def sinceJson (e : Event) : Json :=
+  .mkObj [("kind", e.kind), ("actor", e.actor), ("at", e.time), ("label", optJson Json.str e.label),
+          ("state", optJson Json.str e.state), ("url", optJson Json.str e.url)]
 
 /-! ### Found for the operator -/
 
@@ -1140,9 +1164,13 @@ private def weight : Option Decision → Nat
        fan-out failed.
     5. No other agent review of the head is under way: pending, queued or running, an agent run
        on the head's review, or a job not queued yet that has no head yet. Somebody unsure asked
-       for it. -/
+       for it.
+    6. Nothing happened on the pull request since the agent drafted its review (`sinceDraft`): no
+       label added or removed, no review or comment by somebody else, no change of its state. A
+       draft is retired only when the head moves; a reviewer's objection, or a label saying the
+       pull request waits for its author, does not move it. -/
 def pick (t : Tracked) (followed : Bool) (jobs : Array Job) (drafts : String → Option Draft)
-    (parts : String → Bool) : Option Pick :=
+    (parts : String → Bool) (me : String := "") : Option Pick :=
   let head := headOf t jobs
   let ofHead (j : Job) : Bool := head.isSome && j.headSha == head
   let agents := jobs.toList.filter byAgent
@@ -1176,7 +1204,10 @@ def pick (t : Tracked) (followed : Bool) (jobs : Array Job) (drafts : String →
       , mayBeOutdated := mayHaveMoved t jobs || t.syncedAt.isNone || t.dirty ||
           t.error.isSome || !followed ||
           (t.state == "open" && t.involvement.isEmpty && (foundJob jobs).isNone)
-      , anotherUnderWay := !underWayHere.isEmpty }
+      , anotherUnderWay := !underWayHere.isEmpty
+      -- After the first of the drafts: a later one need not have read what came before it.
+      , since := sinceDraft me t ((kept.map (·.2.time)).foldl (fun a b => if b < a then b else a)
+          ((kept.head?.map (·.2.time)).getD "")) }
   let live := underWayHere.head?.map Pick.inProgress
   let older := (finished.find? fun (j, _) => head.isSome && j.headSha.isSome && !ofHead j &&
     !rejected j && !hasStatus j [.failed]).map fun (j, _) => Pick.older j
@@ -1300,7 +1331,8 @@ private def Pick.toJson (jobs : Array Job) (now : Std.HashMap String Now) (p : P
   let none_ : List (String × Json) :=
     [("approves", false), ("decision", .null), ("comments", .null), ("severities", .null),
      ("outcome", .null), ("before", .null), ("others", .arr #[]), ("newestRejected", false),
-     ("partial", false), ("mayBeOutdated", false), ("anotherUnderWay", false)]
+     ("partial", false), ("mayBeOutdated", false), ("anotherUnderWay", false),
+     ("sinceDraft", .arr #[])]
   match p with
   | .inProgress j => of "inProgress" j none_
   | .older j => of "older" j none_
@@ -1328,12 +1360,14 @@ private def Pick.toJson (jobs : Array Job) (now : Std.HashMap String Now) (p : P
           .mkObj [("jobId", p.id), ("decision", decision d)]) before),
        ("others", .arr (s.others.map decision).toArray), ("newestRejected", s.newestRejected),
        ("partial", s.partial_), ("mayBeOutdated", s.mayBeOutdated),
-       ("anotherUnderWay", s.anotherUnderWay)]
+       ("anotherUnderWay", s.anotherUnderWay), ("sinceDraft", .arr (s.since.map sinceJson))]
 
 /-- A pull request to tell the agent's review of: its review jobs with their agent runs, newest
     first, and whether its repository's sync works (`SyncState.follows`). -/
 structure Asked where
   pull     : Tracked
+  /-- The operator, whose own comments are no news to them. -/
+  me       : String := ""
   jobs     : Array Job
   followed : Bool
 
@@ -1353,11 +1387,19 @@ def agentReviews (pulls : Array Asked) : IO (Array Json) := Store.run do
   let parts ← partialOf ofHead
   let picks := pulls.map fun a => pick a.pull a.followed a.jobs
     (fun id => (drafted.get? id).map fun d => { d with verdict := verdicts.get? id }) parts.contains
+    a.me
   let now ← decisionsNow <| (pulls.zip picks).toList.flatMap
     fun ((a, p) : Asked × Option Pick) => match p with
       | some (.current s) => s.job.runFor.getD s.job.id :: (followed a.jobs s.job).map (·.id)
       | _ => []
   return (pulls.zip picks).map fun (a, p) => optJson (Pick.toJson a.jobs now) p
+
+/-- What happened on `job`'s pull request since its agent's last draft (`sinceDraft`), as the API
+    answers it; empty when the inbox does not have the pull request or the job has no draft. -/
+def sinceDraftOf (me : String) (job : Job) : IO Json := do
+  let some t ← find job.owner job.name job.prNumber | return .arr #[]
+  let some (_, d) := (← Store.run (draftsOf [job.id]))[0]? | return .arr #[]
+  return .arr ((sinceDraft me t d.time).map sinceJson)
 
 /-- Whether pull request `t` is one the inbox shows as found for the operator: open, found by
     discovery (`foundJob`), and nothing else of theirs — `state`, `status`'s, is `none`. -/
@@ -1369,12 +1411,13 @@ def isFound (state : String) (t : Tracked) (jobs : Array Job) : Option Job :=
     review (`agentReviews`). One discovery `found` for the operator, with its rule's name, is
     `found`, and says by which job, rule and reason. -/
 def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs : Array Job)
-    (agent : Json) (t : Tracked) (found : Option (Job × Option String) := none) : Json :=
+    (agent : Json) (t : Tracked) (found : Option (Job × Option String) := none)
+    (leftOut : Option String := none) : Json :=
   let st := status me teams triggers t
   let foundJson : Json := match found with
     | some (j, rule) => .mkObj [("jobId", j.id), ("ruleId", optJson Json.str j.ruleId),
         ("rule", optJson Json.str rule), ("pickReason", optJson Json.str j.pickReason),
-        ("at", j.createdAt)]
+        ("at", j.createdAt), ("noLongerMatches", optJson Json.str leftOut)]
     | none => .null
   let st := match found with
     | some (j, rule) =>
@@ -1410,7 +1453,8 @@ def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs 
     marked, each review the platform posted linked to its job — its review threads with what
     became of each the operator started and what the agent last said of it, and its jobs. -/
 def pullJson (me : String) (teams : List String) (triggers : List Trigger) (jobs : Array Job)
-    (agent : Json) (t : Tracked) (found : Option (Job × Option String) := none) : Json :=
+    (agent : Json) (t : Tracked) (found : Option (Job × Option String) := none)
+    (leftOut : Option String := none) : Json :=
   let me := me.toLower
   let events := t.events.map fun e =>
     let j := e.toJson.setObjVal! "mine" (e.actor == me && e.kind == "review")
@@ -1430,7 +1474,7 @@ def pullJson (me : String) (teams : List String) (triggers : List Trigger) (jobs
     th.toJson.setObjVal! "mine" (first.any (·.author == me))
       |>.setObjVal! "status" st |>.setObjVal! "repliedBy" who
       |>.setObjVal! "assessment" assessment
-  (rowJson me teams triggers jobs agent t found).setObjVal! "events" (.arr events)
+  (rowJson me teams triggers jobs agent t found leftOut).setObjVal! "events" (.arr events)
     |>.setObjVal! "threads" (.arr threads) |>.setObjVal! "truncated" t.truncated
     |>.setObjVal! "jobs" (.arr (jobs.map jobJson))
 

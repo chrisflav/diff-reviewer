@@ -7,6 +7,7 @@ import { RuleFilter, useRuleChoices } from "../components/RuleFilter";
 import {
   age,
   agentFilters,
+  leftOutOf,
   linesOf,
   shortReason,
   ciOf,
@@ -36,6 +37,7 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const items = (data?.items ?? []).filter((i) => underAgentFilter(i, agent));
   const counts = tabCounts(items);
   const shown = itemsOf(items, tab);
+  const leftOut = tab === "found" ? leftOutOf(items) : [];
   const troubled = (data?.repos ?? []).filter((r) => r.error !== null);
 
   return (
@@ -127,11 +129,36 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
 
       {data === null ? (
         <p className="mute">Loading…</p>
-      ) : shown.length === 0 ? (
+      ) : shown.length === 0 && leftOut.length === 0 ? (
         <p className="mute">
           {agent === "" ? emptyText[tab] : "Nothing here with that agent review."}
         </p>
       ) : (
+        <>
+          {shown.length === 0 ? (
+            <p className="mute">{emptyText[tab]}</p>
+          ) : (
+            <PullTable items={shown} tab={tab} now={now} />
+          )}
+          {leftOut.length > 0 && (
+            <details className="left-out">
+              <summary>
+                {leftOut.length === 1
+                  ? "1 no longer matches its rule"
+                  : `${leftOut.length} no longer match their rule`}
+              </summary>
+              <PullTable items={leftOut} tab={tab} now={now} />
+            </details>
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
+/** Pull requests as rows of the inbox. */
+function PullTable({ items, tab, now }: { items: InboxItem[]; tab: InboxTab; now: number }) {
+  return (
         <div className="table-scroll">
           <table className="inbox">
             <thead>
@@ -149,7 +176,7 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
               </tr>
             </thead>
             <tbody>
-              {shown.map((i) => (
+              {items.map((i) => (
                 <Row
                   key={`${i.owner}/${i.name}#${i.number}`}
                   item={i}
@@ -160,8 +187,6 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
             </tbody>
           </table>
         </div>
-      )}
-    </>
   );
 }
 
@@ -205,7 +230,7 @@ function Row({
         )}
         {i.agentReview != null && (
           <div className="verdict-line">
-            <AgentVerdict review={i.agentReview} />
+            <AgentVerdict review={i.agentReview} pullUrlOf={i.url} />
           </div>
         )}
         {i.found != null && <FoundBy found={i.found} lines={lines} />}
@@ -245,6 +270,9 @@ function FoundBy({ found, lines }: { found: InboxFound; lines: number | null }) 
   const reason = found.pickReason === null ? null : shortReason(found.pickReason);
   return (
     <div className="found-by small-text">
+      {(found.noLongerMatches ?? null) !== null && (
+        <p className="warn-text">No longer matches: {found.noLongerMatches}</p>
+      )}
       <span className="mute">
         {found.rule === null ? "a rule since deleted" : found.rule}
         {lines !== null && ` · ${lines} line${lines === 1 ? "" : "s"} changed`}

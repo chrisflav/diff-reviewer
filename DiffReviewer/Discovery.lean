@@ -221,6 +221,48 @@ def Rule.picks (r : Rule) : Bool := r.pickN.isSome
 def Rule.fits (r : Rule) (lines files : Option Nat) : Bool :=
   (r.maxLines.all fun m => lines.any (· ≤ m)) && (r.maxFiles.all fun m => files.any (· ≤ m))
 
+/-- The words of a search, as GitHub splits them: at spaces outside double quotes. -/
+def searchWords (q : String) : List String := Id.run do
+  let mut words : List String := []
+  let mut word := ""
+  let mut quoted := false
+  for c in q.toList do
+    if c == '"' then quoted := !quoted
+    else if c == ' ' && !quoted then
+      unless word.isEmpty do words := words ++ [word]
+      word := ""
+    else word := word.push c
+  unless word.isEmpty do words := words ++ [word]
+  return words
+
+/-- The labels `r`'s query leaves out (`-label:x`, `-label:"x y"`, `-label:x,y`), in lower case. -/
+def Rule.excludedLabels (r : Rule) : List String :=
+  (searchWords r.query).flatMap fun w =>
+    if w.toLower.startsWith "-label:" then
+      ((w.drop 7).toString.splitOn ",").filterMap fun l =>
+        let l := l.trimAscii.toString.toLower
+        if l.isEmpty then none else some l
+    else []
+
+/-- Why a pull request labelled `labels`, of `lines` changed in `files`, no longer matches `r`, as
+    far as the inbox can tell without searching again: a label its query leaves out, or a size past
+    its limit. None when it may still match. -/
+def Rule.leftOut (r : Rule) (labels : List String) (lines files : Option Nat) : Option String :=
+  let excluded := r.excludedLabels
+  match labels.find? (excluded.contains ·.toLower) with
+  | some l => some s!"labelled `{l}`, which rule '{r.label}' leaves out"
+  | none =>
+    match r.maxLines, lines, r.maxFiles, files with
+    | some m, some n, _, _ =>
+      if n > m then some s!"{n} lines changed, more than rule '{r.label}' takes ({m})" else
+        match r.maxFiles, files with
+        | some m, some n => if n > m then some s!"{n} files changed, more than rule \
+'{r.label}' takes ({m})" else none
+        | _, _ => none
+    | _, _, some m, some n =>
+      if n > m then some s!"{n} files changed, more than rule '{r.label}' takes ({m})" else none
+    | _, _, _, _ => none
+
 def Rule.ofRow (row : Store.RuleRow) : Rule :=
   { id := row.id, owner := row.owner, name := row.name, label := row.label, query := row.query
   , maxLines := row.max_lines.map (·.toNat), maxFiles := row.max_files.map (·.toNat)

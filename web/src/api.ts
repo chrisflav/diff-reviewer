@@ -367,6 +367,8 @@ export interface PullLabel {
 }
 
 export interface Job {
+  /** What happened on its pull request since its agent's draft; `GET` alone says (API 1.27.0). */
+  sinceDraft?: SinceDraft[];
   id: string;
   owner: string;
   name: string;
@@ -912,6 +914,18 @@ export interface InboxItem {
   error: string | null;
 }
 
+/** What happened on a pull request since an agent drafted its review (API 1.27.0). */
+export interface SinceDraft {
+  /** `labeled`, `unlabeled`, `review`, `comment`, `merged`, `closed`, `reopened`, … */
+  kind: string;
+  actor: string;
+  at: string;
+  label: string | null;
+  /** A review's: `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`. */
+  state: string | null;
+  url: string | null;
+}
+
 /** How discovery found a pull request for the operator (API 1.27.0). */
 export interface InboxFound {
   jobId: string;
@@ -920,6 +934,8 @@ export interface InboxFound {
   rule: string | null;
   /** Why a picker chose it. */
   pickReason: string | null;
+  /** Why it no longer matches its rule: a label the rule leaves out, or a size past its limit. */
+  noLongerMatches?: string | null;
   at: string;
 }
 
@@ -958,6 +974,8 @@ export interface AgentReview {
   partial: boolean;
   /** Another agent review of this version is under way: somebody asked for one, unsure. */
   anotherUnderWay?: boolean;
+  /** What happened on the pull request since the agent drafted it (API 1.27.0). */
+  sinceDraft?: SinceDraft[];
   /** The pull request may have a newer version than the one reviewed. */
   mayBeOutdated: boolean;
 }

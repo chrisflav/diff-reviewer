@@ -8,6 +8,7 @@
 
 import type {
   AgentReview,
+  SinceDraft,
   CommentAssessment,
   Decision,
   InboxItem,
@@ -61,7 +62,7 @@ export function tabOf(state: string): InboxTab | null {
  * updated first.
  */
 export function itemsOf(items: InboxItem[], tab: InboxTab): InboxItem[] {
-  const under = items.filter((i) => tabOf(i.state) === tab);
+  const under = items.filter((i) => tabOf(i.state) === tab && !noLongerMatches(i));
   if (tab === "found") return [...under].sort(quickestFirst);
   const key = (i: InboxItem): string =>
     (tab === "waiting"
@@ -74,6 +75,61 @@ export function itemsOf(items: InboxItem[], tab: InboxTab): InboxItem[] {
     return tab === "waiting" ? c : -c;
   });
 }
+
+/** Whether a pull request discovery found no longer matches the rule that found it. */
+export function noLongerMatches(i: InboxItem): boolean {
+  return i.state === "found" && i.found != null && (i.found.noLongerMatches ?? null) !== null;
+}
+
+/** The found pull requests that no longer match their rule: kept apart, not in the tab. */
+export function leftOutOf(items: InboxItem[]): InboxItem[] {
+  return items.filter(noLongerMatches).sort(quickestFirst);
+}
+
+const reviewStateText: Record<string, string> = {
+  APPROVED: "an approval",
+  CHANGES_REQUESTED: "a request for changes",
+  COMMENTED: "a review",
+};
+
+/**
+ * What happened since the agent's draft, in a sentence: "`awaiting-author` added by alice;
+ * 1 comment by alice". Null when nothing did.
+ */
+export function sinceDraftText(events: SinceDraft[] | undefined): string | null {
+  if (events === undefined || events.length === 0) return null;
+  const parts: string[] = [];
+  const counted = new Map<string, number>();
+  for (const e of events) {
+    switch (e.kind) {
+      case "labeled":
+        parts.push(`\`${e.label ?? "?"}\` added by ${e.actor || "someone"}`);
+        break;
+      case "unlabeled":
+        parts.push(`\`${e.label ?? "?"}\` removed by ${e.actor || "someone"}`);
+        break;
+      case "comment":
+        counted.set(e.actor, (counted.get(e.actor) ?? 0) + 1);
+        break;
+      case "review":
+        parts.push(`${reviewStateText[e.state ?? ""] ?? "a review"} by ${e.actor || "someone"}`);
+        break;
+      default:
+        parts.push(`${stateChangeText[e.kind] ?? e.kind} by ${e.actor || "someone"}`);
+    }
+  }
+  for (const [actor, n] of counted)
+    parts.push(`${n} comment${n === 1 ? "" : "s"} by ${actor || "someone"}`);
+  return parts.join("; ");
+}
+
+const stateChangeText: Record<string, string> = {
+  merged: "merged",
+  closed: "closed",
+  reopened: "reopened",
+  convertToDraft: "made a draft",
+  readyForReview: "marked ready for review",
+};
 
 /** Its size in lines changed; null when not read. */
 export function linesOf(i: InboxItem): number | null {
@@ -114,6 +170,7 @@ export function tabCounts(items: InboxItem[]): Record<InboxTab, number> {
     closed: 0,
   };
   for (const i of items) {
+    if (noLongerMatches(i)) continue;
     const t = tabOf(i.state);
     if (t !== null) out[t]++;
   }
@@ -197,6 +254,7 @@ export function agentVerdict(r: AgentReview): {
       if (r.mayBeOutdated) out.push("of a version that may be out of date");
       if (r.anotherUnderWay === true)
         out.push("another agent review of this version is under way");
+      if ((r.sinceDraft ?? []).length > 0) out.push("not the latest word");
       const what = r.outcome === null ? undefined : outcomeText[r.outcome.status];
       if (what !== undefined) {
         const now = r.outcome?.decision ?? null;
