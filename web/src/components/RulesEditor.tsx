@@ -177,10 +177,12 @@ export function RulesEditor({
             or under way than the target, they review their matches, the lower priority number
             first and the longest open first within a rule, among each rule's 500 most recently
             updated matches. A ready pull request pushed to since is reviewed again before any new
-            one, unless you rejected its review; one whose review you approved or posted is done.
-            After a review job of theirs fails, they make none for an hour. Every rule keeps its
-            reviews-a-day cap. Pull requests other rules found count toward the target; rules
-            without a priority, and pickers, run on their own.
+            one. One whose review you approved or posted is done, whatever is pushed; one whose
+            review you rejected is left alone for 14 days, unless you ask for a review by hand.
+            After a review job of theirs fails, they make none for an hour. A rule with a priority
+            may have no daily limit of its own; the platform's daily cap for the repository
+            (--max-jobs-per-day) still bounds them all. Pull requests other rules found count
+            toward the target; rules without a priority, and pickers, run on their own.
           </p>
         </div>
       )}
@@ -287,10 +289,12 @@ export function RulesEditor({
               Most changed files
               <input {...field("maxFiles")} inputMode="numeric" className="narrow" />
             </label>
-            <label className="field">
-              Reviews a day
-              <input {...field("maxJobsPerDay")} inputMode="numeric" className="narrow" />
-            </label>
+            {!(form.priority.trim() !== "" && !form.pick && form.noLimit) && (
+              <label className="field">
+                Reviews a day
+                <input {...field("maxJobsPerDay")} inputMode="numeric" className="narrow" />
+              </label>
+            )}
             {!form.pick && (
               <label className="field">
                 Priority
@@ -304,6 +308,17 @@ export function RulesEditor({
               </label>
             )}
           </div>
+          {form.priority.trim() !== "" && !form.pick && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={form.noLimit}
+                onChange={(e) => setForm({ ...form, noLimit: e.target.checked })}
+              />
+              No daily limit of its own while the repository has a ready target, which stops it;
+              10 a day otherwise (the platform's daily cap still bounds the repository)
+            </label>
+          )}
           <label className="check">
             <input
               type="checkbox"

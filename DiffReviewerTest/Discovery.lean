@@ -792,16 +792,16 @@ def aMovedReadyPullComesFirst : Test := withTempDb do
 
 /-- The target's gap holds across runs: a pull request the operator is in is not taken, since it
     would never count as ready; a run makes nothing more while the pool is full; after a failed
-    review job none is made for an hour; a pull request whose review was posted is done, and a
-    push to it, or to one whose review was rejected, is no re-review; and a run while another is
-    under way is refused. -/
+    review job none is made for an hour; a pull request whose review was posted is done, and one
+    whose review was rejected is left alone, whatever is pushed; and a run while another is under
+    way is refused. -/
 def theTargetHoldsItsGap : Test := withTempDb do
   -- Jobs of one pull request with `statuses`, oldest first, found by a rule.
-  let reReview (statuses : List String) : Option Bool :=
-    Workers.targetReReview (statuses.toArray.zipIdx.map fun (st, i) =>
+  let reReview (statuses : List String) : Workers.TargetStanding :=
+    Workers.targetStanding (statuses.toArray.zipIdx.map fun (st, i) =>
       ({ id := s!"j{i}", owner := "acme", name := "widgets", prNumber := 7, statusRaw := st
        , ruleId := some "r", createdAt := s!"2026-12-0{i + 1}T00:00:00Z"
-       , updatedAt := "2026-12-01T00:00:00Z" } : Job))
+       , updatedAt := "2026-12-01T00:00:00Z" } : Job)) "2026-11-01T00:00:00Z"
   let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8), pull 9 (head 9), pull 10 (head 10),
     pull 11 (head 11)]
   f.only.set #[("label:ag", #[7, 8, 9]), ("label:ring", #[10, 11])]
@@ -844,13 +844,151 @@ def theTargetHoldsItsGap : Test := withTempDb do
     ++ checkEq third.size first.size "nothing after a failure"
     ++ check ((str (bodyJson afterFail) ["note"]).any (has · "failed at")) "saying why"
     ++ checkEq ((fourth.toList.map fun j => (j.prNumber, j.ruleId)).mergeSort (·.1 ≤ ·.1))
-      [(8, some ag), (10, some ring)]
-      "#9 posted is done; #8 rejected, a new match, not a re-review ahead of the rest"
+      [(10, some ring), (11, some ring)] "#9 posted is done, #8 rejected is left alone"
     ++ checkStatus busy 409 "a run while another is under way"
     ++ checkEq (reReview ["draft"], reReview ["stale"], reReview ["running", "rejected"],
         reReview ["draft", "failed"], reReview ["posted", "draft"], reReview [])
-      (some true, some true, some false, some false, none, some false)
+      (.reReview, .reReview, .fresh, .fresh, .done, .fresh)
       "re-reviews: decided by the newest, none of a posted review"
+
+/-- A verdict holds for the target whatever is pushed: an approved review, though the push makes
+    its job `stale`, leaves the pull request done; a rejected one leaves it alone for
+    `targetRejectedDays`, until the operator asks for a review by hand; and the preview leaves
+    both out as the run does, saying why. -/
+def verdictsHoldForTheTarget : Test := withTempDb do
+  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8)]
+  f.only.set #[("label:ag", #[7, 8])]
+  let svc ← f.services (limits := operatorLimits)
+  let st ← State.new cfg svc
+  register st
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets/ready-target" "{\"readyTarget\": 1}")
+  let ag ← newRule st "{\"name\": \"AG\", \"query\": \"label:ag\", \"priority\": 1}"
+  let run : IO Reply := route st (req .post s!"{rulesPath}/{ag}/run" "{}")
+  let push (heads : List (Nat × Nat)) (at_ : String) : IO Unit := do
+    f.gh.pulls.modify fun ps => ps.map fun p =>
+      match heads.find? (·.1 == p.number) with
+      | some (_, h) => pull p.number (head h)
+      | none => p
+    f.updated.modify fun us => (us.filter fun (n, _) => !heads.any (·.1 == n)) ++
+      (heads.map fun (n, _) => (n, at_)).toArray
+  let _ ← run
+  let some j7 := (← reviewJobs).find? (·.prNumber == 7) | return #["no job of #7"]
+  let _ ← Platform.updateJob j7.id fun j => .ok { j with statusRaw := "draft" }
+  let _ ← Platform.updateJob j7.id fun j => .ok { j with statusRaw := "approved" }
+  -- A push makes #7's approved job stale; #8 is reviewed in its place.
+  push [(7, 17)] "2026-12-02T00:00:00Z"
+  let _ ← run
+  let some j7' ← Platform.findJob j7.id | return #["#7's job is gone"]
+  let some j8 := (← reviewJobs).find? (·.prNumber == 8) | return #["no job of #8"]
+  let _ ← Platform.updateJob j8.id fun j => .ok { j with statusRaw := "draft" }
+  let _ ← Platform.updateJob j8.id fun j => .ok { j with statusRaw := "rejected" }
+  -- Pushed to again, both: neither comes back.
+  push [(7, 27), (8, 18)] "2026-12-03T00:00:00Z"
+  let before ← reviewJobs
+  let _ ← run
+  let after ← reviewJobs
+  let preview ← route st (req .post s!"{rulesPath}/{ag}/preview" "{}")
+  let shown := ((bodyJson preview).getObjValD "items").getArr?.toOption.getD #[]
+  let leftOut := shown.toList.map fun i => (num i ["number"], (str i ["leftOut"]).isSome)
+  -- The operator asks for #8 by hand: the target leaves it while that review is on its way, and
+  -- may take it again once it is done, at its next push.
+  let hand ← route st (req .post "/api/v1/jobs"
+    s!"\{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 8, \"headSha\": \"{head 18}\"}")
+  push [(8, 28)] "2026-12-04T00:00:00Z"
+  let _ ← run
+  let whileHand := (← reviewJobs).filter fun j => j.ruleId == some ag && j.prNumber == 8
+  let _ ← Platform.updateJob ((field hand "id").getD "") fun j =>
+    .ok { j with statusRaw := "draft" }
+  push [(8, 38)] "2026-12-05T00:00:00Z"
+  let _ ← run
+  let last := (← reviewJobs).filter fun j => j.ruleId == some ag && j.headSha == some (head 38)
+  return checkEq (j7'.statusRaw, j7'.approvedAt.isSome) ("stale", true)
+      "#7's approved job, stale, keeps its approval"
+    ++ checkEq (j8.prNumber, j8.headSha) (8, some (head 8)) "#8 in #7's place"
+    ++ checkEq after.size before.size "neither the approved nor the rejected comes back"
+    ++ checkEq leftOut [(some 7, true), (some 8, true)] "the preview leaves both out"
+    ++ checkEq (num (bodyJson preview) ["new"], num (bodyJson preview) ["wouldMake"])
+      (some 0, some 0) "and would make none"
+    ++ checkEq whileHand.size 1 "none while the review asked for by hand is on its way"
+    ++ checkEq last.size 1 "#8 again, once asked for by hand"
+
+/-- A rule with a priority may have no daily limit of its own — a new one has none unless it says
+    one — and the target alone stops it, `--max-jobs-per-day` still bounding the repository; one
+    without a priority must have one, and gets the default back when its priority is cleared; a
+    priority given to a rule keeps the limit it has. -/
+def aTargetRuleNeedsNoDailyLimit : Test := withTempDb do
+  let f ← FakeSearch.new ((List.range 14).toArray.map fun i => pull (7 + i) (head (7 + i)))
+  let svc ← f.services (limits := { operatorLimits with maxJobsPerDay := 13 })
+  let st ← State.new cfg svc
+  register st
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets/ready-target" "{\"readyTarget\": 12}")
+  let made ← route st (req .post rulesPath "{\"name\": \"All\", \"priority\": 1}")
+  let id := (field made "id").getD ""
+  let previewed ← route st (req .post s!"{rulesPath}/{id}/preview" "{}")
+  let ran ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let jobs ← reviewJobs
+  let refused ← route st (req .post rulesPath "{\"name\": \"B\", \"maxJobsPerDay\": null}")
+  let other ← newRule st "{\"name\": \"C\", \"maxJobsPerDay\": 5, \"enabled\": false}"
+  let given ← route st (req .put s!"{rulesPath}/{other}" "{\"priority\": 2}")
+  let cleared ← route st (req .put s!"{rulesPath}/{id}" "{\"priority\": null}")
+  -- The repository's cap: 13 a day, one left after the target's 12.
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets/ready-target" "{\"readyTarget\": 20}")
+  let _ ← route st (req .put s!"{rulesPath}/{other}" "{\"maxJobsPerDay\": null}")
+  let capped ← route st (req .post s!"{rulesPath}/{other}/run" "{}")
+  return checkStatus made 201 "a rule with a priority"
+    ++ check ((bodyJson made).getObjValD "maxJobsPerDay" == .null) "has no daily limit"
+    ++ checkEq (num (bodyJson previewed) ["wouldMake"]) (some 12) "the preview: the target's 12"
+    ++ checkEq jobs.size 12 "the run: past the default 10, to the target"
+    ++ check ((str (bodyJson ran) ["note"]).any (has · "target reached")) "then stops"
+    ++ checkStatus refused 400 "none without a priority"
+    ++ checkEq (num (bodyJson given) ["maxJobsPerDay"]) (some 5) "a priority keeps the limit"
+    ++ checkEq (num (bodyJson cleared) ["maxJobsPerDay"]) (some Discovery.defaultJobsPerDay)
+      "no priority: the default back"
+    ++ checkEq (((bodyJson capped).getObjValD "made").getArr?.toOption.getD #[]).size 1
+      "the repository's cap still holds"
+    ++ check ((str (bodyJson capped) ["note"]).any (has · "--max-jobs-per-day"))
+      "saying so"
+
+/-- A rule with no daily limit of its own has the default where no ready target stops it: in a
+    repository without one, its run and its preview keep to 10, and its note says so. -/
+def noLimitIsTheDefaultApartFromATarget : Test := withTempDb do
+  let f ← FakeSearch.new ((List.range 14).toArray.map fun i => pull (7 + i) (head (7 + i)))
+  let svc ← f.services (limits := operatorLimits)
+  let st ← State.new cfg svc
+  register st
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets/ready-target" "{\"readyTarget\": 12}")
+  let made ← route st (req .post rulesPath "{\"name\": \"All\", \"priority\": 1}")
+  let id := (field made "id").getD ""
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets/ready-target" "{\"readyTarget\": null}")
+  let previewed ← route st (req .post s!"{rulesPath}/{id}/preview" "{}")
+  let ran ← route st (req .post s!"{rulesPath}/{id}/run" "{}")
+  let jobs ← reviewJobs
+  return check ((bodyJson made).getObjValD "maxJobsPerDay" == .null) "a rule with no limit"
+    ++ checkEq (num (bodyJson previewed) ["wouldMake"]) (some Discovery.defaultJobsPerDay)
+      "the preview, without a target: the default"
+    ++ checkEq jobs.size Discovery.defaultJobsPerDay "the run: the default"
+    ++ check ((str (bodyJson ran) ["note"]).any (has · s!"made {Discovery.defaultJobsPerDay}"))
+      "saying so"
+
+/-- Migration 0028 takes the verdicts of the jobs approved, posted or rejected before it to be of
+    their last write, and gives the rest none. -/
+def theMigrationFrom0027 : Test := withTempDb do
+  let path ← Store.pathRef.get
+  Sqlite.runDB path do
+    let _ ← Db.Migration.migrate (Store.migrations.take 27) 0
+    let db ← read
+    for (id, status) in [("a", "approved"), ("p", "posted"), ("r", "rejected"), ("d", "draft"),
+        ("s", "stale")] do
+      SQLite.exec db s!"INSERT INTO review_job (id, owner, name, pr_number, status, version, \
+created_at, updated_at) VALUES ('{id}', 'acme', 'widgets', 7, '{status}', 1, \
+'2026-12-01T00:00:00Z', '2026-12-0{id.length + 1}T10:00:00Z')"
+  let _ ← State.new cfg
+  let verdicts ← ["a", "p", "r", "d", "s"].mapM fun id => do
+    let j ← Platform.findJob id
+    return (j.bind (·.approvedAt), j.bind (·.rejectedAt))
+  let at_ := some "2026-12-02T10:00:00Z"
+  return checkEq verdicts [(at_, none), (at_, none), (none, at_), (none, none), (none, none)]
+    "approved and posted: approved then; rejected: rejected then; the rest: none"
 
 def all : List (String × Test) :=
   [("queriesAreScoped", queriesAreScoped),
@@ -872,6 +1010,10 @@ def all : List (String × Test) :=
    ("oldPicksOfOwnAreLeft", oldPicksOfOwnAreLeft),
    ("aReadyTargetFillsByPriority", aReadyTargetFillsByPriority),
    ("aMovedReadyPullComesFirst", aMovedReadyPullComesFirst),
-   ("theTargetHoldsItsGap", theTargetHoldsItsGap)]
+   ("theTargetHoldsItsGap", theTargetHoldsItsGap),
+   ("verdictsHoldForTheTarget", verdictsHoldForTheTarget),
+   ("aTargetRuleNeedsNoDailyLimit", aTargetRuleNeedsNoDailyLimit),
+   ("theMigrationFrom0027", theMigrationFrom0027),
+   ("noLimitIsTheDefaultApartFromATarget", noLimitIsTheDefaultApartFromATarget)]
 
 end DiffReviewerTest.Discovery

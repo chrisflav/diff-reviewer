@@ -2078,8 +2078,8 @@ def runRule (s : Services) (gh : GitHub.Client) (repo : Repo) (rule : Discovery.
 '{rule.label}')"
       | .error (.exists_ _) => pure ()
       | .error .ruleCap =>
-        out := { out with note := some s!"the rule has made {rule.maxJobsPerDay} review jobs in \
-24 hours, the most it allows (maxJobsPerDay); its other matches wait" }
+        out := { out with note := some s!"the rule has made {rule.maxJobsPerDay.getD 0} review \
+jobs in 24 hours, the most it allows (maxJobsPerDay); its other matches wait" }
       | .error .repoCap =>
         out := { out with note := some s!"{repo.slug} has spent its {s.limits.maxJobsPerDay} \
 review jobs in 24 hours (--max-jobs-per-day); the rule's other matches wait" }
@@ -2087,7 +2087,7 @@ review jobs in 24 hours (--max-jobs-per-day); the rule's other matches wait" }
 
 /-- A pull request a run of the ready target may review: matched by `rule`, the `index`th of the
     target's rules, and read (`info`). `reReview` when discovery reviewed it before, at another
-    head, and that review was not rejected (`targetReReview`). -/
+    head, and that review was not rejected (`targetStanding`). -/
 structure TargetCandidate where
   rule     : Discovery.Rule
   index    : Nat
@@ -2095,19 +2095,78 @@ structure TargetCandidate where
   info     : Discovery.PullInfo
   reReview : Bool
 
-/-- What became of the review the target last had of a pull request, from `jobs`, its review
-    jobs, as they were before this run retired any: decided by the newest discovery made
-    (`Inbox.foundJob`'s, stale ones too). `some true`, a re-review — it was ready, on its way, or
-    retired as its pull request moved on; `some false`, nothing to say — none, rejected or
-    failed; `none`, done — the operator approved or posted it, so a push does not bring it back. -/
-def targetReReview (jobs : Array Job) : Option Bool :=
+/-- How long the ready target makes nothing after one of its review jobs failed, so that a broken
+    orchestra does not spend the daily caps a run at a time. -/
+def targetBackoffSeconds : Nat := 3600
+
+/-- How long the ready target leaves a pull request alone after the operator rejected a review
+    discovery made of it, unless they ask for one by hand since. -/
+def targetRejectedDays : Nat := 14
+
+/-- Where a pull request stands for the ready target, by its review jobs (`targetStanding`). -/
+inductive TargetStanding where
+  /-- The operator approved or posted a review discovery made of it: done, whatever is pushed. -/
+  | done
+  /-- A review the operator asked for by hand is on its way: of no head the target can compare, so
+      taking it would review the same head twice. -/
+  | byHand
+  /-- The operator rejected one at `at_`, within `targetRejectedDays`, and asked for none by hand
+      since: left alone. -/
+  | rejected (at_ : String)
+  /-- Reviewed again ahead of new matches: the newest review discovery made of it was ready, on
+      its way, or retired as the pull request moved on. -/
+  | reReview
+  /-- A new match: none, or the newest failed or was rejected long ago. -/
+  | fresh
+  deriving BEq, Repr
+
+/-- Where the pull request of `jobs`, its review jobs, stands for the ready target, as they were
+    before a run retired any; `rejectedSince`, `targetRejectedDays` before now. A verdict outlives
+    the status (`Job.approvedAt`, `Job.rejectedAt`): a push makes an approved job `stale`. -/
+def targetStanding (jobs : Array Job) (rejectedSince : String) : TargetStanding := Id.run do
   let found := jobs.filter fun j => j.isReview && !j.isRun && j.ruleId.isSome
+  if found.any fun j => j.approvedAt.isSome || j.status? == some .posted then return .done
+  let byHand := jobs.filter fun j => j.isReview && !j.isRun && j.ruleId.isNone
+  if byHand.any (·.status?.any ([JobStatus.pending, .queued, .running].contains ·)) then
+    return .byHand
+  let rejections := found.filterMap fun j => j.rejectedAt.filter (rejectedSince ≤ ·)
+  if let some last := rejections.foldl (init := none) fun (m : Option String) t =>
+      if m.any (t ≤ ·) then m else some t then
+    unless byHand.any (last ≤ ·.createdAt) do return .rejected last
   let newest := found.foldl (init := none) fun (best : Option Job) j =>
     if best.any fun b => j.createdAt < b.createdAt || (j.createdAt == b.createdAt && j.id ≤ b.id)
     then best else some j
-  if found.any (·.status?.any ([JobStatus.approved, .posted].contains ·)) then none
-  else some (newest.any (·.status?.any
-    ([JobStatus.pending, .queued, .running, .draft, .stale].contains ·)))
+  if newest.any (·.status?.any ([JobStatus.pending, .queued, .running, .draft, .stale].contains ·))
+  then return .reReview
+  return .fresh
+
+/-- Why the ready target leaves a pull request alone whatever it matches: the operator is in it
+    (`tracked`, `Discovery.outsidePool`), or its standing (`targetStanding`) is done or rejected. -/
+def targetLeftOut (me : String) (inputs : Discovery.PoolInputs) (repo : Repo)
+    (rule : Discovery.Rule) (number : Nat) (standing : TargetStanding) : Option String :=
+  match standing with
+  | .done => some "you approved or posted its review: done for the ready target"
+  | .byHand => some "a review you asked for is on its way"
+  | .rejected at_ => some s!"you rejected its review at {at_}: the ready target leaves it \
+{targetRejectedDays} days"
+  | _ =>
+    if (inputs.tracked.find? (·.number == number)).any
+        (Discovery.outsidePool me inputs.teams repo (some rule)) then
+      some "you are in it, or it no longer matches the rule: it would not count as ready"
+    else none
+
+/-- Why the ready target makes nothing now after a review job of `rules` failed within
+    `targetBackoffSeconds` (`found`, discovery's jobs), at `now`. -/
+def targetBackoff (found : Array Job) (rules : Array Discovery.Rule) (now : Int) (pool : String) :
+    Option String := do
+  let failedAfter := isoOfEpoch (now - targetBackoffSeconds)
+  let failed := found.filter fun j =>
+    j.status? == some .failed && failedAfter ≤ j.updatedAt && rules.any (some ·.id == j.ruleId)
+  let last ← failed.foldl (init := none) fun (m : Option String) j =>
+    if m.any (j.updatedAt ≤ ·) then m else some j.updatedAt
+  let resume := ((epochOfIso? last).map (isoOfEpoch <| · + targetBackoffSeconds)).getD last
+  return s!"a review job of the ready target failed at {last}: none is made until {resume} \
+({pool})"
 
 /-- The order a ready target is filled in: re-reviews first, so that a push does not let the pool
     decay while new pull requests take its place; then each rule's new matches, the higher
@@ -2124,10 +2183,6 @@ def targetOrder (a b : TargetCandidate) : Bool :=
     here, as the token's grant allows. -/
 def targetPages : Nat := 5
 
-/-- How long the ready target makes nothing after one of its review jobs failed, so that a broken
-    orchestra does not spend the daily caps a run at a time. -/
-def targetBackoffSeconds : Nat := 3600
-
 /-- The repositories whose ready target is running: one run at a time, so that two (the workers'
     and "Run now") cannot each fill the same gap. -/
 initialize targetRunning : IO.Ref (Array String) ← IO.mkRef #[]
@@ -2137,8 +2192,8 @@ initialize targetRunning : IO.Ref (Array String) ← IO.mkRef #[]
     target (`Discovery.poolOf`), each place free becomes a review job of a match, in
     `targetOrder`, while each rule's cap and the repository's allow. A match is taken only if it
     would count once reviewed: open and ready, within the rule's size limit, not the operator's
-    own nor one they are in (`Discovery.outsidePool`), with no review job of its head, and not
-    one whose review the operator approved or posted (`targetReReview`). Nothing is searched once
+    own nor one they are in, with no review job of its head, and not one whose review the
+    operator approved, posted or lately rejected (`targetLeftOut`). Nothing is searched once
     the target is reached, nor made within `targetBackoffSeconds` of a failed review job of its
     rules. Answers each rule's run, with why it made nothing it could have (`note`). -/
 def runTarget (s : Services) (gh : GitHub.Client) (repo : Repo) (rules : Array Discovery.Rule) :
@@ -2151,15 +2206,10 @@ def runTarget (s : Services) (gh : GitHub.Client) (repo : Repo) (rules : Array D
   let note (text : String) := rules.map fun r => (r, Except.ok ({ note := some text } : RuleRun))
   if pool.gap == 0 then return note s!"target reached: {pool.text}, of {pool.target}"
   let now ← nowEpoch
-  let failedAfter := isoOfEpoch (now - targetBackoffSeconds)
-  let failed := inputs.found.filter fun j =>
-    j.status? == some .failed && failedAfter ≤ j.updatedAt && rules.any (some ·.id == j.ruleId)
-  if let some last := failed.foldl (init := none) fun (m : Option String) j =>
-      if m.any (j.updatedAt ≤ ·) then m else some j.updatedAt then
-    let resume := ((epochOfIso? last).map (isoOfEpoch <| · + targetBackoffSeconds)).getD last
-    return note s!"a review job of the ready target failed at {last}: none is made until {resume} \
-({pool.text}, of {pool.target})"
+  if let some why := targetBackoff inputs.found rules now s!"{pool.text}, of {pool.target}" then
+    return note why
   let since := isoOfEpoch (now - 86400)
+  let rejectedSince := isoOfEpoch (now - targetRejectedDays * 86400)
   let mut runs : Array (Except String RuleRun) := #[]
   let mut cands : Array TargetCandidate := #[]
   for (rule, index) in rules.zipIdx do
@@ -2178,17 +2228,16 @@ def runTarget (s : Services) (gh : GitHub.Client) (repo : Repo) (rules : Array D
       let some p := infos.find? (·.number == h.number) | continue
       if p.draft || p.state != "open" then continue
       let jobs := (← Platform.jobsOfPull repo.owner repo.name h.number).filter (·.isReview)
-      let again := targetReReview jobs
+      let standing := targetStanding jobs rejectedSince
       retireOlder s (jobs.filter Discovery.ruleMade) p.headSha
       if Discovery.byOperator s.limits.githubLogin h.author then continue
       unless rule.fits (some p.lines) (some p.changedFiles) do continue
       run := { run with fit := run.fit + 1 }
       if jobs.any (·.headSha == some p.headSha) then continue
-      let some reReview := again | continue
-      if (inputs.tracked.find? (·.number == h.number)).any
-          (Discovery.outsidePool me inputs.teams repo (some rule)) then continue
+      if (targetLeftOut me inputs repo rule h.number standing).isSome then continue
       if cands.any (·.hit.number == h.number) then continue
-      cands := cands.push { rule, index, hit := h, info := p, reReview }
+      cands := cands.push { rule, index, hit := h, info := p
+                          , reReview := standing == .reReview }
     runs := runs.push (.ok run)
   let ordered := cands.toList.mergeSort targetOrder
   let mut gap := pool.gap
@@ -2218,7 +2267,7 @@ def runTarget (s : Services) (gh : GitHub.Client) (repo : Repo) (rules : Array D
     let note :=
       if !left then none
       else if capped.contains rule.id then
-        some s!"the rule has made {rule.maxJobsPerDay} review jobs in 24 hours, the most it \
+        some s!"the rule has made {rule.maxJobsPerDay.getD 0} review jobs in 24 hours, the most it \
 allows (maxJobsPerDay); its other matches wait"
       else if repoCapped then
         some s!"{repo.slug} has spent its {s.limits.maxJobsPerDay} review jobs in 24 hours \
@@ -2280,10 +2329,22 @@ def previewRule (s : Services) (repo : Repo) (rule : Discovery.Rule) :
   let infos ← match ← pullInfos s gh repo.owner repo.name hits with
     | .ok i => pure i
     | .error e => return .error e
-  let since := isoOfEpoch ((← nowEpoch) - 86400)
+  let now ← nowEpoch
+  let since := isoOfEpoch (now - 86400)
+  let rejectedSince := isoOfEpoch (now - targetRejectedDays * 86400)
   let ruleToday ← Discovery.ruleJobsSince repo.owner repo.name rule.id since
   let repoToday ← Fanout.reviewSpend repo.owner repo.name since
   let reviewing ← if rule.picks then reviewingOf repo else pure #[]
+  -- One of the ready target's, previewed as the target's run takes its matches.
+  let me := (s.limits.githubLogin.getD "").toLower
+  let target : Option (Discovery.PoolInputs × Discovery.Pool × Array Discovery.Rule) ←
+    match repo.readyTarget, rule.priority.isSome && !rule.picks with
+    | some t, true => do
+      let inputs ← Discovery.PoolInputs.read repo
+      let rules ← Discovery.rulesOf repo.owner repo.name
+      pure (some (inputs, Discovery.poolOf me inputs.teams repo rules inputs.tracked inputs.found t,
+        (Discovery.targetRules repo rules).push rule))
+    | _, _ => pure none
   let mut items := #[]
   let mut fresh : Nat := 0
   let mut fit : Nat := 0
@@ -2295,10 +2356,13 @@ def previewRule (s : Services) (repo : Repo) (rule : Discovery.Rule) :
     let own := Discovery.byOperator s.limits.githubLogin h.author
     if own then mine := mine + 1
     if ready && fits && !own then fit := fit + 1
-    let reviewed := (← Platform.jobsOfPull repo.owner repo.name h.number).find? fun j =>
-      j.isReview && info.any (some ·.headSha == j.headSha)
+    let jobs := (← Platform.jobsOfPull repo.owner repo.name h.number).filter (·.isReview)
+    let reviewed := jobs.find? fun j => info.any (some ·.headSha == j.headSha)
     let taken := if rule.picks then reviewing.any (·.prNumber == h.number) else reviewed.isSome
-    if ready && fits && !own && !taken then fresh := fresh + 1
+    let targetOut := if own || taken then none else target.bind fun (inputs, _) =>
+      targetLeftOut me inputs repo rule h.number (targetStanding jobs rejectedSince)
+    if ready && fits && !own && !taken && targetOut.isNone then fresh := fresh + 1
+    let leftOut := if own then some Discovery.operatorsOwnText else targetOut
     let num (f : Discovery.PullInfo → Nat) : Json := (info.map fun i => (f i : Json)).getD .null
     items := items.push (Json.mkObj [("number", h.number), ("title", h.title),
       ("author", h.author), ("labels", .arr (h.labels.map (·.toJson))),
@@ -2307,17 +2371,23 @@ def previewRule (s : Services) (repo : Repo) (rule : Discovery.Rule) :
       ("updatedAt", h.updatedAt),
       ("headSha", (info.map fun i => Json.str i.headSha).getD .null), ("ready", ready),
       ("fits", fits),
-      ("leftOut", if own then Json.str Discovery.operatorsOwnText else .null),
+      ("leftOut", (leftOut.map Json.str).getD .null),
       ("reviewJob", (reviewed.map fun j => Json.str j.id).getD .null)])
-  let room := min (rule.maxJobsPerDay - ruleToday) (s.limits.maxJobsPerDay - repoToday)
-  -- One of the ready target's makes no more than the target has room for.
-  let pool ← if rule.priority.isSome && !rule.picks then
-      Discovery.poolNow repo (s.limits.githubLogin.getD "") else pure none
+  let repoRoom := s.limits.maxJobsPerDay - repoToday
+  -- Apart from a target, a rule with no limit of its own has the default.
+  let room := match (if target.isSome then rule else rule.apart).maxJobsPerDay with
+    | some cap => min (cap - ruleToday) repoRoom
+    | none => repoRoom
+  -- One of the ready target's makes no more than the target has room for, and none while it
+  -- waits after a failure.
+  let pool := target.map (·.2.1)
+  let backoff := target.bind fun (inputs, p, rules) =>
+    targetBackoff inputs.found rules now s!"{p.text}, of {p.target}"
   let room := match pool with
-    | some p => min room p.gap
+    | some p => if backoff.isSome then 0 else min room p.gap
     | none => room
-  let targetNote := pool.bind fun p =>
-    if p.gap == 0 && fresh > 0 then some s!"target reached: {p.text}, of {p.target}" else none
+  let targetNote := if fresh == 0 then none else backoff <|> pool.bind fun p =>
+    if p.gap == 0 then some s!"target reached: {p.text}, of {p.target}" else none
   return .ok (.mkObj [("rule", rule.toJson (some ruleToday)),
     ("target", (pool.map (·.toJson)).getD .null),
     ("targetNote", (targetNote.map Json.str).getD .null),
@@ -2433,7 +2503,8 @@ a moment")
     | some (some (.ok r)) => return .ok (answer r)
     | some (some (.error why)) => return .error (.failed why)
     | some none => pure ()
-  match ← runRule s gh repo rule with
+  -- Apart from a target, a rule with no limit of its own has the default.
+  match ← runRule s gh repo rule.apart with
   | .ok r =>
     Discovery.markRan rule.id now r.note
     return .ok (answer r)
@@ -2549,8 +2620,8 @@ def settlePicks (s : Services) : IO Unit := do
             | .error (.exists_ j) => pure { p with outcome := some "exists", jobId := some j.id }
             | .error .ruleCap =>
               pure { p with outcome := some "capped"
-                            note := some s!"rule '{rule.label}' has made {rule.maxJobsPerDay} \
-review jobs in 24 hours (maxJobsPerDay)" }
+                            note := some s!"rule '{rule.label}' has made \
+{rule.maxJobsPerDay.getD 0} review jobs in 24 hours (maxJobsPerDay)" }
             | .error .repoCap =>
               pure { p with outcome := some "capped"
                             note := some s!"{repo.slug} has spent its {s.limits.maxJobsPerDay} \

@@ -520,6 +520,10 @@ structure Job where
   /-- Whether the review is run as one run whatever its rubric says of fan-out, as the rule that
       found it asks. -/
   fanoutOff : Bool := false
+  /-- When a person last approved or rejected the review: kept when the job is made `stale`,
+      cleared when the verdict is taken back (back to `draft`). Set by `updateJob`. -/
+  approvedAt : Option String := none
+  rejectedAt : Option String := none
 
 /-- The post-review actions of `j`, in the order they run. -/
 def Job.postActions (j : Job) : Array PostActions.Run := PostActions.runsOfRaw j.postActionsRaw
@@ -658,7 +662,8 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , previousCommentsRaw := row.previous_comments, previousOfferedRaw := row.previous_offered
   , runFor := row.run_for, startedBy := row.started_by, postActionsRaw := row.post_actions
   , headRepo := row.head_repo, ruleId := row.rule_id, pickReason := row.pick_reason
-  , pickerJob := row.picker_job, fanoutOff := row.fanout_off.getD false }
+  , pickerJob := row.picker_job, fanoutOff := row.fanout_off.getD false
+  , approvedAt := row.approved_at, rejectedAt := row.rejected_at }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -680,7 +685,8 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , previous_comments := j.previousCommentsRaw, previous_offered := j.previousOfferedRaw
   , run_for := j.runFor, started_by := j.startedBy, post_actions := j.postActionsRaw
   , head_repo := j.headRepo, rule_id := j.ruleId, pick_reason := j.pickReason
-  , picker_job := j.pickerJob, fanout_off := if j.fanoutOff then some true else none }
+  , picker_job := j.pickerJob, fanout_off := if j.fanoutOff then some true else none
+  , approved_at := j.approvedAt, rejected_at := j.rejectedAt }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -1205,6 +1211,18 @@ private def pruneRevisions (id : String) : Sqlite.M Unit := do
     (.and (.eq (.var Store.RevisionRowIndex.job_id .text) (.text id))
           (.inList (.var Store.RevisionRowIndex.version .int) (drop.map (·.version)).toList))
 
+/-- `next`, a write of `job` at `now`, with when its review was approved or rejected: set as it
+    moves to `approved` or `rejected`, cleared as it moves from one back to `draft`, kept
+    otherwise — a job made `stale` keeps its verdict. -/
+def withVerdicts (job next : Job) (now : String) : Job :=
+  let moved (to : String) := next.statusRaw == to && job.statusRaw != to
+  let undone (from_ : String) := job.statusRaw == from_ && next.statusRaw == "draft"
+  { next with
+    approvedAt := if moved "approved" then some now else if undone "approved" then none
+      else next.approvedAt
+    rejectedAt := if moved "rejected" then some now else if undone "rejected" then none
+      else next.rejectedAt }
+
 /-- Change job `id` with `f`, reading and writing it under one hold of the store's lock and in one
     transaction, so no other write — from this process or another — can land between the check `f`
     makes and the write that follows it. Bumps the version and the time on every write.
@@ -1221,7 +1239,7 @@ def updateJob (id : String) (f : Job → Except UpdateError Job)
     match f job with
     | .error e => return .error e
     | .ok next =>
-      let next := { next with version := job.version + 1, updatedAt := now }
+      let next := { withVerdicts job next now with version := job.version + 1, updatedAt := now }
       HasModel.save next.toRow
       if let some (author, review) := revision next then
         HasModel.save ({ job_id := id, version := next.version, author := author.toString
@@ -1244,10 +1262,10 @@ def updateJobs (first second : String) (f : Job → Job → Except UpdateError (
     match f a b with
     | .error e => return .error e
     | .ok (a', b') =>
-      let b' := { b' with version := b.version + 1, updatedAt := now }
+      let b' := { withVerdicts b b' now with version := b.version + 1, updatedAt := now }
       HasModel.save b'.toRow
       let some a' := a' | return .ok (none, b')
-      let a' := { a' with version := a.version + 1, updatedAt := now }
+      let a' := { withVerdicts a a' now with version := a.version + 1, updatedAt := now }
       HasModel.save a'.toRow
       if let some (author, review) := revision a' then
         HasModel.save ({ job_id := first, version := a'.version, author := author.toString

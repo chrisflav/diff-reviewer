@@ -21,6 +21,8 @@ export interface RuleForm {
   maxLines: string;
   maxFiles: string;
   maxJobsPerDay: string;
+  /** No daily limit of its own: taken only with a priority, which the ready target stops. */
+  noLimit: boolean;
   enabled: boolean;
   fanout: boolean;
   pick: boolean;
@@ -37,6 +39,7 @@ export const blankRule: RuleForm = {
   maxLines: "",
   maxFiles: "",
   maxJobsPerDay: "10",
+  noLimit: true,
   enabled: true,
   fanout: true,
   pick: false,
@@ -52,7 +55,8 @@ export function formOfRule(r: DiscoveryRule): RuleForm {
     query: r.query,
     maxLines: r.maxLines === null ? "" : String(r.maxLines),
     maxFiles: r.maxFiles === null ? "" : String(r.maxFiles),
-    maxJobsPerDay: String(r.maxJobsPerDay),
+    maxJobsPerDay: r.maxJobsPerDay === null ? "10" : String(r.maxJobsPerDay),
+    noLimit: r.maxJobsPerDay === null,
     enabled: r.enabled,
     fanout: r.fanout,
     pick: r.pickN !== null,
@@ -96,8 +100,13 @@ export function ruleWrite(f: RuleForm): RuleWrite | string {
   if (typeof maxLines === "string") return maxLines;
   const maxFiles = wholeIn(f.maxFiles, "Most files", 1, 1_000_000, true);
   if (typeof maxFiles === "string") return maxFiles;
-  const perDay = wholeIn(f.maxJobsPerDay, "Reviews a day", 1, 1000, false);
-  if (typeof perDay === "string" || perDay === null) return perDay ?? "";
+  const priority = f.pick ? null : wholeIn(f.priority, "Priority", 1, MAX_PRIORITY, true);
+  if (typeof priority === "string") return priority;
+  // A rule with a priority may have no daily limit of its own; one without needs one.
+  const unlimited = priority !== null && f.noLimit;
+  const perDay = unlimited ? null : wholeIn(f.maxJobsPerDay, "Reviews a day", 1, 1000, false);
+  if (typeof perDay === "string") return perDay;
+  if (perDay === null && !unlimited) return "Reviews a day is required.";
   let pickN: number | null = null;
   if (f.pick) {
     const n = wholeIn(f.pickN, "Picks a run", 1, MAX_PICKS, false);
@@ -106,8 +115,6 @@ export function ruleWrite(f: RuleForm): RuleWrite | string {
   }
   const every = wholeIn(f.pickEveryHours, "Hours between pickers", 1, 720, false);
   if (typeof every === "string" || every === null) return every ?? "";
-  const priority = f.pick ? null : wholeIn(f.priority, "Priority", 1, MAX_PRIORITY, true);
-  if (typeof priority === "string") return priority;
   return {
     name,
     query,
@@ -147,7 +154,9 @@ export function ruleSummary(r: DiscoveryRule): string {
     what,
     ...size,
     ...(r.priority == null ? [] : [`priority ${r.priority} in the ready target`]),
-    `up to ${r.maxJobsPerDay} reviews a day`,
+    r.maxJobsPerDay === null
+      ? "no daily limit of its own while there is a ready target, 10 a day otherwise"
+      : `up to ${r.maxJobsPerDay} reviews a day`,
     ...(r.fanout ? [] : ["one run each"]),
   ].join(", ");
 }
