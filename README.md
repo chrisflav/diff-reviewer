@@ -2252,10 +2252,12 @@ found by rules without a priority, by pickers or by autoReview count toward it t
   while fewer pull requests are ready or under way than the target, each place free becomes a
   review job of a match, and nothing is searched once the target is reached. A match is taken
   only if it would count once reviewed: open and ready, within the rule's size limit, not the
-  operator's own nor one they are in otherwise, with no review job of its head, and not one whose
+  operator's own nor one they are in otherwise, with no review job of its head, not one whose
   review the operator approved or posted (that pull request is done; a push does not bring it
-  back). A rule without a priority runs on its own as before, outside the target, and so do
-  pickers.
+  back, though the push makes an approved job `stale`: a job keeps when it was approved), and not
+  one whose review they rejected in the last 14 days, unless they asked for a review of it by hand
+  since (API 1.30.0). A rule's preview leaves out what a run would, each with why (`leftOut`). A
+  rule without a priority runs on its own as before, outside the target, and so do pickers.
 - **Order.** Re-reviews come first: a pull request whose newest discovery review job, of another
   head, was ready, under way or retired as the pull request moved on — not one the operator
   rejected, nor one that failed. A ready pull request that gets a push stops being ready, and

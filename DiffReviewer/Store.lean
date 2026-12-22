@@ -188,6 +188,11 @@ structure JobRow where
   /-- Whether the review is run as one run whatever its rubric says of fan-out, as the rule that
       found it asks (`0019`); none is `false`. -/
   fanout_off : Option Bool
+  /-- When a person last approved the review, kept when the job is made `stale` and cleared when
+      the approval is taken back (`0028`). -/
+  approved_at : Option String
+  /-- When a person last rejected the review, kept and cleared as `approved_at` (`0028`). -/
+  rejected_at : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -1847,13 +1852,20 @@ def migration0027 : Db.Migration.Migration where
   steps := [.addColumn "repo" "ready_target" { type := .int, nullable := true },
             .addColumn "discovery_rule" "priority" { type := .int, nullable := true }]
 
+/-- `0028_job_verdicts`: when a person approved or rejected a job's review, which outlives the
+    status: a push makes an approved job `stale`. -/
+def migration0028 : Db.Migration.Migration where
+  name := "0028_job_verdicts"
+  steps := [.addColumn "review_job" "approved_at" { type := .text, nullable := true },
+            .addColumn "review_job" "rejected_at" { type := .text, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
    migration0018, migration0019, migration0020, migration0021, migration0022,
-   migration0023, migration0024, migration0025, migration0026, migration0027]
+   migration0023, migration0024, migration0025, migration0026, migration0027, migration0028]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

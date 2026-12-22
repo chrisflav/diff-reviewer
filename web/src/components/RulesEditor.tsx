@@ -177,7 +177,8 @@ export function RulesEditor({
             or under way than the target, they review their matches, the lower priority number
             first and the longest open first within a rule, among each rule's 500 most recently
             updated matches. A ready pull request pushed to since is reviewed again before any new
-            one, unless you rejected its review; one whose review you approved or posted is done.
+            one. One whose review you approved or posted is done, whatever is pushed; one whose
+            review you rejected is left alone for 14 days, unless you ask for a review by hand.
             After a review job of theirs fails, they make none for an hour. Every rule keeps its
             reviews-a-day cap. Pull requests other rules found count toward the target; rules
             without a priority, and pickers, run on their own.
