@@ -1,6 +1,6 @@
 import { Link } from "react-router-dom";
 import { githubLink, type AgentReview, type SinceDraft } from "../api";
-import { agentComments, agentVerdict, sinceDraftText } from "../inbox";
+import { agentComments, agentVerdict, sinceDraftParts } from "../inbox";
 
 /**
  * What the agent made of a pull request's latest version, in words, linking to the job to act on:
@@ -32,7 +32,7 @@ export function AgentVerdict({
 }
 
 /**
- * What happened on the pull request since the agent drafted its review, linked to where it
+ * What happened on the pull request since the agent's review began, linked to where it
  * happened: what the agent did not see. Nothing when nothing did.
  */
 export function SinceDraftLine({
@@ -42,12 +42,23 @@ export function SinceDraftLine({
   events: SinceDraft[] | undefined;
   url: string | null;
 }) {
-  const text = sinceDraftText(events);
-  if (text === null) return null;
+  const parts = sinceDraftParts(events);
+  if (parts.length === 0) return null;
   const href = githubLink(events?.find((e) => e.url !== null)?.url ?? url);
   return (
     <p className="since-draft small-text">
-      Since the draft: {text}
+      Since the review began:{" "}
+      {parts.map((p, i) => (
+        <span key={i}>
+          {i > 0 && "; "}
+          {p.label !== null && (
+            <>
+              <code>{p.label}</code>{" "}
+            </>
+          )}
+          {p.text}
+        </span>
+      ))}
       {href !== null && (
         <>
           {" "}

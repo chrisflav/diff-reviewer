@@ -1047,21 +1047,29 @@ def Shown.approves (s : Shown) : Bool :=
   s.verdict.decision == .approve && s.others.isEmpty && !s.newestRejected && !s.mayBeOutdated &&
     s.job.incrementalSince.isNone && !s.partial_ && !s.anotherUnderWay && s.since.isEmpty
 
-/-- Whether `login` is a bot's, as far as its name says: GitHub's apps end in `[bot]`, and most
-    accounts that do a bot's work in `bot` or `bors`; GitHub Actions is `github-actions`. -/
+/-- The accounts known to do a bot's work, whose comments say nothing a person said: GitHub
+    Actions, and mathlib's. -/
+def knownBots : List String :=
+  ["github-actions", "mathlib-bors", "leanprover-community-mathlib4-bot",
+   "mathlib4-merge-conflict-bot"]
+
+/-- Whether `login` is a bot's: one of `knownBots`, or a GitHub app's (`…[bot]`). A guess by any
+    other part of the name would take a person for one. -/
 def isBot (login : String) : Bool :=
   let l := login.toLower
-  l.endsWith "[bot]" || l.endsWith "bot" || l.endsWith "bors" || l == "github-actions"
+  l.endsWith "[bot]" || knownBots.contains l
 
-/-- What happened on pull request `t` after `since`, the time of an agent's draft, as its timeline
-    read it: a label added or removed, by anyone; a review or a comment by somebody other than the
-    operator `me` and the bots; the state changed — merged, closed, reopened, made a draft or
-    ready. Not a push: a new head retires the draft. -/
+/-- What happened on pull request `t` from `since` on, the time the agent's review began, as its
+    timeline read it: a label added or removed, by anyone; a review — one requesting changes, or of
+    comments on the code — by anyone but the operator `me`, bots too; a comment by anyone but the
+    operator and the bots (`isBot`); the state changed — merged, closed, reopened, made a draft or
+    ready. Not a push: a new head retires the review. -/
 def sinceDraft (me : String) (t : Tracked) (since : String) : Array Event :=
-  t.events.filter fun e => since < e.time && match e.kind with
+  t.events.filter fun e => since ≤ e.time && match e.kind with
     | "labeled" | "unlabeled" | "merged" | "closed" | "reopened" | "convertToDraft"
     | "readyForReview" => true
-    | "review" | "comment" => e.actor != me.toLower && !isBot e.actor
+    | "review" => e.actor != me.toLower
+    | "comment" => e.actor != me.toLower && !isBot e.actor
     | _ => false
 
 /-- An event of `sinceDraft` as the API answers it. -/
@@ -1157,20 +1165,20 @@ private def weight : Option Decision → Nat
        be the one that finished last.
     2. The platform knows of no other head the pull request may have (`mayHaveMoved`).
     3. The inbox has read it, and that is good: nothing has changed on GitHub since that it knows of,
-       the read did not fail, the repository's sync works, and it follows the pull request — by a
-       search of the operator's, or as one discovery found for them (`foundJob`), whose heads the
-       sync asks for with each search.
+       the read did not fail, the repository's sync works, and it follows the pull request: by a
+       search of the operator's, or, for one discovery found for them (`foundJob`), by a read or
+       a check of its `updatedAt` younger than two of the searches' intervals (`foundFresh`).
     4. The review shown is of the whole change: no incremental re-review, and no part of its
        fan-out failed.
     5. No other agent review of the head is under way: pending, queued or running, an agent run
        on the head's review, or a job not queued yet that has no head yet. Somebody unsure asked
        for it.
-    6. Nothing happened on the pull request since the agent drafted its review (`sinceDraft`): no
+    6. Nothing happened on the pull request since the agent's review began (`sinceDraft`): no
        label added or removed, no review or comment by somebody else, no change of its state. A
        draft is retired only when the head moves; a reviewer's objection, or a label saying the
        pull request waits for its author, does not move it. -/
 def pick (t : Tracked) (followed : Bool) (jobs : Array Job) (drafts : String → Option Draft)
-    (parts : String → Bool) (me : String := "") : Option Pick :=
+    (parts : String → Bool) (me : String := "") (foundFresh := false) : Option Pick :=
   let head := headOf t jobs
   let ofHead (j : Job) : Bool := head.isSome && j.headSha == head
   let agents := jobs.toList.filter byAgent
@@ -1203,11 +1211,11 @@ def pick (t : Tracked) (followed : Bool) (jobs : Array Job) (drafts : String →
       , newestRejected := gone.any fun (_, r) => kept.all fun (_, d) => d.time ≤ r.time
       , mayBeOutdated := mayHaveMoved t jobs || t.syncedAt.isNone || t.dirty ||
           t.error.isSome || !followed ||
-          (t.state == "open" && t.involvement.isEmpty && (foundJob jobs).isNone)
+          (t.state == "open" && t.involvement.isEmpty && ((foundJob jobs).isNone || !foundFresh))
       , anotherUnderWay := !underWayHere.isEmpty
-      -- After the first of the drafts: a later one need not have read what came before it.
-      , since := sinceDraft me t ((kept.map (·.2.time)).foldl (fun a b => if b < a then b else a)
-          ((kept.head?.map (·.2.time)).getD "")) }
+      -- From the start of the first of them: a later one need not have read what came before it.
+      , since := sinceDraft me t ((kept.map (·.1.createdAt)).foldl
+          (fun a b => if b < a then b else a) ((kept.head?.map (·.1.createdAt)).getD "")) }
   let live := underWayHere.head?.map Pick.inProgress
   let older := (finished.find? fun (j, _) => head.isSome && j.headSha.isSome && !ofHead j &&
     !rejected j && !hasStatus j [.failed]).map fun (j, _) => Pick.older j
@@ -1368,6 +1376,8 @@ structure Asked where
   pull     : Tracked
   /-- The operator, whose own comments are no news to them. -/
   me       : String := ""
+  /-- Of one discovery found, whether it was read, or seen unmoved, lately (`pick`'s line 3). -/
+  foundFresh : Bool := false
   jobs     : Array Job
   followed : Bool
 
@@ -1387,19 +1397,18 @@ def agentReviews (pulls : Array Asked) : IO (Array Json) := Store.run do
   let parts ← partialOf ofHead
   let picks := pulls.map fun a => pick a.pull a.followed a.jobs
     (fun id => (drafted.get? id).map fun d => { d with verdict := verdicts.get? id }) parts.contains
-    a.me
+    a.me a.foundFresh
   let now ← decisionsNow <| (pulls.zip picks).toList.flatMap
     fun ((a, p) : Asked × Option Pick) => match p with
       | some (.current s) => s.job.runFor.getD s.job.id :: (followed a.jobs s.job).map (·.id)
       | _ => []
   return (pulls.zip picks).map fun (a, p) => optJson (Pick.toJson a.jobs now) p
 
-/-- What happened on `job`'s pull request since its agent's last draft (`sinceDraft`), as the API
-    answers it; empty when the inbox does not have the pull request or the job has no draft. -/
+/-- What happened on `job`'s pull request since its review began (`sinceDraft`), as the API answers
+    it; empty when the inbox does not have the pull request. -/
 def sinceDraftOf (me : String) (job : Job) : IO Json := do
   let some t ← find job.owner job.name job.prNumber | return .arr #[]
-  let some (_, d) := (← Store.run (draftsOf [job.id]))[0]? | return .arr #[]
-  return .arr ((sinceDraft me t d.time).map sinceJson)
+  return .arr ((sinceDraft me t job.createdAt).map sinceJson)
 
 /-- Whether pull request `t` is one the inbox shows as found for the operator: open, found by
     discovery (`foundJob`), and nothing else of theirs — `state`, `status`'s, is `none`. -/
@@ -1419,6 +1428,9 @@ def rowJson (me : String) (teams : List String) (triggers : List Trigger) (jobs 
         ("rule", optJson Json.str rule), ("pickReason", optJson Json.str j.pickReason),
         ("at", j.createdAt), ("noLongerMatches", optJson Json.str leftOut)]
     | none => .null
+  -- What no longer matches its rule is never a plain approval.
+  let agent := if leftOut.isSome && agent != .null then agent.setObjVal! "approves" false
+    else agent
   let st := match found with
     | some (j, rule) =>
       let by_ := rule.getD (if j.ruleId == some "autoReview" then "autoReview" else "a rule")

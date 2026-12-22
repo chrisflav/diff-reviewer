@@ -2289,22 +2289,32 @@ to them or asking for their review, on every registered repository, and whose mo
   it: their own tab, *Found for you*, holds every open one whose newest such job was not rejected
   or made stale, and that they are in nothing else of (those are under the other tabs as before).
   Each row says by which rule (`found`), with a picker's reason, and its size; the quickest to act
-  on come first: a plain approval of the whole latest version, then the smallest. With each search
-  the sync asks GitHub for their heads, sizes and states, in `Discovery.sizesQuery`, one query of
-  50 and one GraphQL point; one never read, or whose head, state or draft moved, is read as below,
-  in the same batches as the others, and each is read again every 30 minutes for its checks and
-  labels. So the rules' pull requests cost one point per 50 a search, and their reads, a query per
-  10 of them, every 30 minutes and on each push. One closed or merged leaves the tab. Kleis's
-  rules allow it as they are: the documents are the inbox's own and discovery's.
+  on come first: a plain approval of the whole latest version, then the smallest. One closed or
+  merged leaves the tab, and does not go into "Recently closed", which is for what the operator was
+  in.
+
+  With each search the sync asks GitHub for their heads, sizes, states and `updatedAt`, one query
+  of 50 and one GraphQL point; one never read, or whose head, state, draft or `updatedAt` moved — a
+  label, a comment, a review — is read as below, in the same batches as the others, and the rest
+  are seen unmoved (`seenAt`), as the operator's are by their searches. Each is read again every
+  30 minutes for its checks. A deployment whose proxy pins the documents and does not know this
+  one refuses it: the sync then asks with discovery's own document, without `updatedAt`, for an
+  hour at a time, and reads every found pull request that carries an approving draft once a
+  search's interval instead, before the others. Either way one not read or seen unmoved in two of
+  the searches' intervals is no plain approval (`mayBeOutdated`). The proxy's rule for the new
+  document is in the pull request that brought it; until it is deployed, 20 found pull requests
+  with approving drafts cost about 52 points every 5 minutes, and with it about 1.
 
   A rule's draft stands until the head moves, whatever happens on the pull request meanwhile. So
-  what happened since the agent drafted its review is said on the row and on the job's page
-  (`sinceDraft`): labels added or removed, by anyone; reviews and comments by others than the
-  operator and bots (a login ending in `bot`, `[bot]` or `bors`, or `github-actions`); the state
-  changed. And a pull request that now carries a label its rule's query leaves out (`-label:`), or
-  has grown past the rule's size limit, moves out of the tab into a folded list, "no longer
-  matches its rule" (`found.noLongerMatches`), its job kept: the operator may still want it, and it
-  comes back once the label goes.
+  what happened from the start of the agent's review on is said on the row and on the job's page
+  (`sinceDraft`), and is no plain approval: labels added or removed, by anyone; reviews by anyone
+  but the operator, bots too; comments by others than the operator and the known bots
+  (`github-actions`, `mathlib-bors`, `leanprover-community-mathlib4-bot`,
+  `mathlib4-merge-conflict-bot`, and GitHub's apps, `…[bot]`); the state changed. And a pull
+  request that now carries a label its rule's query leaves out (`-label:`), or has grown past the
+  rule's size limit, moves out of the tab into a folded list, "no longer matches its rule"
+  (`found.noLongerMatches`), its job kept: the operator may still want it, and it comes back once
+  the label goes. No row of that list is a plain approval.
 - **Read through GraphQL.** A pull request found is read with one GraphQL query per 10 of them:
   its title, author, state, labels, heads, assignees and requested reviewers (people and teams),
   the state of its head's checks, its latest 100 review threads (each with its first comment and
@@ -2389,7 +2399,8 @@ to them or asking for their review, on every registered repository, and whose mo
      (`partial`).
   5. No other agent review of the head is under way (`anotherUnderWay`): somebody unsure asked
      for one. The badge then says so, uncoloured.
-  6. Nothing happened on the pull request since the agent drafted it (`sinceDraft`, above).
+  6. Nothing happened on the pull request from the start of the agent's review on (`sinceDraft`,
+     above).
 
   The page shows it all as a badge that links to the job, and narrows the inbox by it; a row whose
   last read failed says so too. SQLite reads the decisions and counts out of the stored reviews;

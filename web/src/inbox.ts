@@ -92,35 +92,48 @@ const reviewStateText: Record<string, string> = {
   COMMENTED: "a review",
 };
 
+/** One thing that happened since the agent's review began: a label it names, and the rest. */
+export interface SincePart {
+  label: string | null;
+  text: string;
+}
+
 /**
- * What happened since the agent's draft, in a sentence: "`awaiting-author` added by alice;
- * 1 comment by alice". Null when nothing did.
+ * What happened since the agent's review began, one part each: "awaiting-author" (a label) "added
+ * by alice", "1 comment by alice". Empty when nothing did.
  */
-export function sinceDraftText(events: SinceDraft[] | undefined): string | null {
-  if (events === undefined || events.length === 0) return null;
-  const parts: string[] = [];
+export function sinceDraftParts(events: SinceDraft[] | undefined): SincePart[] {
+  const parts: SincePart[] = [];
   const counted = new Map<string, number>();
-  for (const e of events) {
+  for (const e of events ?? []) {
+    const by = e.actor || "someone";
     switch (e.kind) {
       case "labeled":
-        parts.push(`\`${e.label ?? "?"}\` added by ${e.actor || "someone"}`);
+        parts.push({ label: e.label ?? "?", text: `added by ${by}` });
         break;
       case "unlabeled":
-        parts.push(`\`${e.label ?? "?"}\` removed by ${e.actor || "someone"}`);
+        parts.push({ label: e.label ?? "?", text: `removed by ${by}` });
         break;
       case "comment":
-        counted.set(e.actor, (counted.get(e.actor) ?? 0) + 1);
+        counted.set(by, (counted.get(by) ?? 0) + 1);
         break;
       case "review":
-        parts.push(`${reviewStateText[e.state ?? ""] ?? "a review"} by ${e.actor || "someone"}`);
+        parts.push({ label: null, text: `${reviewStateText[e.state ?? ""] ?? "a review"} by ${by}` });
         break;
       default:
-        parts.push(`${stateChangeText[e.kind] ?? e.kind} by ${e.actor || "someone"}`);
+        parts.push({ label: null, text: `${stateChangeText[e.kind] ?? e.kind} by ${by}` });
     }
   }
   for (const [actor, n] of counted)
-    parts.push(`${n} comment${n === 1 ? "" : "s"} by ${actor || "someone"}`);
-  return parts.join("; ");
+    parts.push({ label: null, text: `${n} comment${n === 1 ? "" : "s"} by ${actor}` });
+  return parts;
+}
+
+/** The same in a sentence, labels in quotes; null when nothing happened. */
+export function sinceDraftText(events: SinceDraft[] | undefined): string | null {
+  const parts = sinceDraftParts(events);
+  if (parts.length === 0) return null;
+  return parts.map((p) => (p.label === null ? p.text : `“${p.label}” ${p.text}`)).join("; ");
 }
 
 const stateChangeText: Record<string, string> = {

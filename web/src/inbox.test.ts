@@ -201,7 +201,7 @@ describe("found for you", () => {
         e("closed", "bob"),
       ]),
     ).toBe(
-      "`awaiting-author` added by snirbroshi; a request for changes by alice; closed by bob; 2 comments by snirbroshi",
+      "“awaiting-author” added by snirbroshi; a request for changes by alice; closed by bob; 2 comments by snirbroshi",
     );
     expect(sinceDraftText([])).toBeNull();
     expect(agentVerdict(agent({ approves: false, sinceDraft: [e("comment", "x")] }))?.text).toBe(

@@ -221,13 +221,15 @@ def Rule.picks (r : Rule) : Bool := r.pickN.isSome
 def Rule.fits (r : Rule) (lines files : Option Nat) : Bool :=
   (r.maxLines.all fun m => lines.any (· ≤ m)) && (r.maxFiles.all fun m => files.any (· ≤ m))
 
-/-- The words of a search, as GitHub splits them: at spaces outside double quotes. -/
+/-- The words of a search, as GitHub splits them: at spaces outside double quotes, which stay. -/
 def searchWords (q : String) : List String := Id.run do
   let mut words : List String := []
   let mut word := ""
   let mut quoted := false
   for c in q.toList do
-    if c == '"' then quoted := !quoted
+    if c == '"' then
+      quoted := !quoted
+      word := word.push c
     else if c == ' ' && !quoted then
       unless word.isEmpty do words := words ++ [word]
       word := ""
@@ -235,14 +237,51 @@ def searchWords (q : String) : List String := Id.run do
   unless word.isEmpty do words := words ++ [word]
   return words
 
-/-- The labels `r`'s query leaves out (`-label:x`, `-label:"x y"`, `-label:x,y`), in lower case. -/
-def Rule.excludedLabels (r : Rule) : List String :=
-  (searchWords r.query).flatMap fun w =>
-    if w.toLower.startsWith "-label:" then
-      ((w.drop 7).toString.splitOn ",").filterMap fun l =>
-        let l := l.trimAscii.toString.toLower
-        if l.isEmpty then none else some l
-    else []
+/-- The labels a `label:` qualifier's value names: separated by commas outside quotes, each without
+    its quotes, in lower case. `"a,b"` is one label. -/
+def labelsOfValue (v : String) : List String := Id.run do
+  let mut out : List String := []
+  let mut cur := ""
+  let mut quoted := false
+  for c in v.toList do
+    if c == '"' then quoted := !quoted
+    else if c == ',' && !quoted then
+      out := out ++ [cur]
+      cur := ""
+    else cur := cur.push c
+  out := out ++ [cur]
+  return (out.map (·.trimAscii.toString.toLower)).filter (!·.isEmpty)
+
+/-- The labels `r`'s query leaves out, in lower case: `-label:x`, `-label:"x y"`, `-label:x,y`,
+    `-label: x`, and — though `queryError?` refuses them in a rule — `NOT label:x` and
+    `(-label:x)`. -/
+def Rule.excludedLabels (r : Rule) : List String := Id.run do
+  let words := (searchWords r.query).map fun w =>
+    (w.dropWhile (· == '(')).toString.dropRightWhile (· == ')')
+  let mut out : List String := []
+  let mut negate := false
+  let mut i := 0
+  while i < words.length do
+    let w := words[i]!
+    let lw := w.toLower
+    if lw == "not" then
+      negate := true
+      i := i + 1
+      continue
+    let (excluded, rest) :=
+      if lw.startsWith "-label:" then (true, (w.drop 7).toString)
+      else if lw.startsWith "label:" then (negate, (w.drop 6).toString)
+      else (false, "")
+    negate := false
+    if excluded then
+      -- `-label: x`: the value is the next word.
+      if rest.isEmpty && i + 1 < words.length then
+        out := out ++ labelsOfValue words[i + 1]!
+        i := i + 2
+        continue
+      out := out ++ labelsOfValue rest
+    i := i + 1
+  return out
 
 /-- Why a pull request labelled `labels`, of `lines` changed in `files`, no longer matches `r`, as
     far as the inbox can tell without searching again: a label its query leaves out, or a size past
@@ -510,6 +549,8 @@ structure PullInfo where
   changedFiles : Nat
   draft        : Bool
   state        : String
+  /-- GitHub's `updatedAt`, when the query asked for it (`sizesQuery` with `updated`). -/
+  updatedAt    : Option String := none
   deriving Repr, BEq, Inhabited
 
 def PullInfo.lines (p : PullInfo) : Nat := p.additions + p.deletions
@@ -518,12 +559,14 @@ def PullInfo.lines (p : PullInfo) : Nat := p.additions + p.deletions
 def sizesBatch : Nat := 50
 
 /-- The GraphQL query of `count` pull requests' heads and sizes, `$n0`, `$n1`, … by number, as
-    `p0`, `p1`, …. A read, never a mutation. -/
-def sizesQuery (count : Nat) : String :=
+    `p0`, `p1`, …; with `updated`, their `updatedAt` too, which the inbox asks for. A read, never a
+    mutation. The deployment's proxy pins both documents as written. -/
+def sizesQuery (count : Nat) (updated := false) : String :=
   let vars := ", ".intercalate ((List.range count).map (s!"$n{·}: Int!"))
+  let more := if updated then " updatedAt" else ""
   let aliases := "\n".intercalate ((List.range count).map fun i =>
     s!"    p{i}: pullRequest(number: $n{i}) \{ number headRefOid baseRefOid additions deletions \
-changedFiles isDraft state }")
+changedFiles isDraft state{more} }")
   s!"query($owner: String!, $name: String!, {vars}) \{
   rateLimit \{ cost remaining resetAt }
   repository(owner: $owner, name: $name) \{
@@ -544,7 +587,7 @@ def PullInfo.ofAnswer? (data : Json) (i : Nat) : Option PullInfo := do
          , baseSha := ((str "baseRefOid").getD "").toLower, additions := (nat "additions").getD 0
          , deletions := (nat "deletions").getD 0, changedFiles := (nat "changedFiles").getD 0
          , draft := (p.getObjValAs? Bool "isDraft").toOption.getD false
-         , state := ((str "state").getD "OPEN").toLower }
+         , state := ((str "state").getD "OPEN").toLower, updatedAt := str "updatedAt" }
 
 /-! ## Pickers -/
 

@@ -974,7 +974,7 @@ export interface AgentReview {
   partial: boolean;
   /** Another agent review of this version is under way: somebody asked for one, unsure. */
   anotherUnderWay?: boolean;
-  /** What happened on the pull request since the agent drafted it (API 1.27.0). */
+  /** What happened on the pull request since the agent's review began (API 1.27.0). */
   sinceDraft?: SinceDraft[];
   /** The pull request may have a newer version than the one reviewed. */
   mayBeOutdated: boolean;

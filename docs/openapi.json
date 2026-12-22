@@ -601,7 +601,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "description": "`sinceDraft` (API 1.27.0, of `GET` alone): what happened on the pull request since its agent's last draft, as the inbox last read it, as `InboxAgentReview.sinceDraft`."
+        "description": "`sinceDraft` (API 1.27.0, of `GET` alone): what happened on the pull request since the job began, as the inbox last read it, as `InboxAgentReview.sinceDraft`."
       }
     },
     "/api/v1/jobs/{id}/review": {
@@ -10221,7 +10221,7 @@
                   "string",
                   "null"
                 ],
-                "description": "Why it no longer matches the rule that found it: a label the rule's query leaves out (`-label:`), or a size past its limit. The page shows it apart from the tab; the job is kept."
+                "description": "Why it no longer matches the rule that found it: a label the rule's query leaves out (`-label:`), or a size past its limit. The page shows it apart from the tab; the job is kept. Its `agentReview` is never `approves`."
               }
             }
           },
@@ -10447,7 +10447,7 @@
           },
           "sinceDraft": {
             "type": "array",
-            "description": "What happened on the pull request after the agent drafted its review (API 1.27.0): labels added or removed by anyone, reviews and comments by others than the operator and bots, the state changed. Any of it costs `approves`.",
+            "description": "What happened on the pull request from the start of the agent's review on (API 1.27.0): labels added or removed by anyone, reviews by anyone but the operator, comments by others than the operator and the known bots, the state changed. Any of it costs `approves`.",
             "items": {
               "type": "object",
               "required": [

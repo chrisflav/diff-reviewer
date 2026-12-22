@@ -869,7 +869,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       </dl>
 
       {sinceDraftText(sinceDraft) !== null && (
-        <div className="notice warn-notice" role="note">
+        <div className="notice warn-notice">
           <SinceDraftLine events={sinceDraft} url={pullUrl(job.owner, job.name, job.prNumber)} />
         </div>
       )}
