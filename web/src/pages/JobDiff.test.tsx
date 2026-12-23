@@ -3,7 +3,7 @@ import { act } from "react-dom/test-utils";
 import { createRoot, type Root } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { JobPage } from "./Job";
+import { budgetText, JobPage } from "./Job";
 
 const head = "a".repeat(40);
 const lines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
@@ -331,5 +331,14 @@ describe("the job page's diff", () => {
     await click(send as HTMLElement);
     await settle();
     expect(answered).toMatchObject({ body: "It was, in b.txt." });
+  });
+});
+
+describe("a job's budget", () => {
+  it("says the amount, and of what run", () => {
+    expect(budgetText({ runBudget: 12, subagents: true })).toBe("$12, one run by subagents");
+    expect(budgetText({ runBudget: 3, subagents: false })).toBe("$3");
+    expect(budgetText({ runBudget: 2.5, subRuns: [{} as never] })).toBe("$2.50 each run");
+    expect(budgetText({ runBudget: null })).toBe("the orchestra client's default");
   });
 });

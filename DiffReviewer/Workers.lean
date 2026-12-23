@@ -136,6 +136,12 @@ namespace DiffReviewer.Workers
 structure Limits where
   /-- New jobs discovery makes per repository in 24 hours. -/
   maxJobsPerDay : Nat := 50
+  /-- The budget every run is queued with, in cents (`--run-budget`): a review, each sub-run of a
+      fan-out and its editor, a judge, a curator, a picker, a calibration review, a proposal. -/
+  runBudget : Nat := 300
+  /-- The budget of a review by subagents (`--subagent-run-budget`), one run doing the work of a
+      fan-out's. -/
+  subagentRunBudget : Nat := 1200
   /-- The largest diff reviewed, in bytes. -/
   maxDiffBytes : Nat := GitHub.defaultMaxDiffBytes
   /-- The GitHub login reviews are posted as, when known. -/
@@ -1253,6 +1259,88 @@ the other reviews.{others} Submit with `prType` as `prType` names it here.{rubri
     s!"\n\n# This review's scope\n\nThis review is one of several of the change, run side by \
 side and merged by the platform. It is the general review: what matters that no category of the \
 others covers.{others} Submit with `prType` as `prType` names it here."
+
+/-- The parts of a review by subagents of type `prType` under `doc`, beside `general`: each
+    category of the type, and whether it is a concern; with no such type, none. -/
+def subagentParts (doc : Rubric) (prType : Option String) : List (String × Bool) :=
+  match prType.bind doc.findType? with
+  | some t => (doc.allCategories t).map fun c => (c.name, doc.concerns.any (·.name == c.name))
+  | none => []
+
+/-- What the `instructions` of a review by subagents (`Rubric.subagentPlan`) end with: how to run
+    one subagent per part — each of `parts`, the fixed type's categories (with whether each is a
+    concern, whose rubric is in the instructions above), or of the type the agent picks when none
+    is fixed — and one for the rest, side by side, with the build done once before; then how to
+    compose their findings into the review. `notes` says whether the review writes notes for the
+    operator (not an eval review's). -/
+def subagentInstructions (parts : Option (List (String × Bool))) (notes : Bool) : String :=
+  let partsText := match parts with
+    | some ps =>
+      let named := ps.map fun ((n, isConcern) : String × Bool) =>
+        if isConcern then s!"`{n}` (a concern: its rubric is above)" else s!"`{n}`"
+      s!"The parts are the categories of this review's type, one subagent each: \
+{", ".intercalate named}; and one more, `general`, for what none of them covers."
+    | none => "The parts are the categories of the type you pick (its `categories`, its concerns \
+among them, whose rubrics are above), one subagent each; and one more, `general`, for what none of \
+them covers. With no type, or one of no categories, review as one agent: there is nothing to \
+split."
+  let notesShape := if notes then ",
+  \"notes\": [{\"body\": \"…\", \"anchor\": null}]" else ""
+  let notesText := if notes then "
+- Put what a subagent said that fits no line — what it \
+could not check, an idea beyond the pull request, a question — into `notes` beside `review`, each \
+with `\"part\"`: the part it came from (a category, or `general`), as the notes section says."
+    else ""
+  s!"\n\n# Reviewing by subagents\n\nThis review is one run that reviews by parts, a subagent \
+each, side by side, and composes their findings into one review. {partsText}
+
+## Before the subagents
+
+1. Read the job (`agent show`) and the diff (`agent diff`), and pick the type.
+2. When the build is there to fetch (above), run `agent fetch-build` and wait for it to exit,
+   before any subagent starts. It is done once, by you: no subagent runs `agent fetch-build`,
+   `agent cleanup` or `agent submit`, so nothing is built twice or at once. The subagents use the
+   build read-only, through `agent try-lean` and `agent try-suggestion`, which run each check in
+   a scratch directory of its own; each writes its scratch files under `/tmp/<part>/`.
+
+## The subagents
+
+Start them all at once, with the Agent tool, one a part, each briefed with:
+
+- its part: the category's name and description, and for a concern its whole rubric with what the
+  type adds to it, and the references it names (`agent reference`); the general part, the type's
+  rubric and the default rubric, for what no other part covers;
+- the pull request: its title and description, the diff, the checkout's path (the current
+  directory) and the head commit;
+- the checking commands: `agent try-lean` and, when the build was fetched, `agent try-suggestion`,
+  as described above, and that the build is not to be fetched or cleaned;
+- what to answer, and nothing else: one JSON object,
+
+```json
+\{
+  \"part\": \"<its category, or general>\",
+  \"comments\": [\{\"file\": \"…\", \"start_line\": 1, \"end_line\": 1, \"side\": \"RIGHT\",
+                 \"body\": \"…\", \"suggestion\": null, \"severity\": \"minor\",
+                 \"checked\": \"what it ran to confirm it, or not checked\"}]{notesShape}
+}
+```
+
+  each comment as a comment of the review is, on lines of the diff, and only what it confirmed.
+
+## The review
+
+Once every subagent has answered, compose the one review:
+
+- Merge comments that say the same thing on the same lines, keeping the clearer.
+- Check every claim you keep, as the instructions above ask — in Lean when the build is there;
+  drop what does not hold. A subagent's `checked` is where to start, not proof.
+- Keep each comment's part as its `category`; a comment of the general part takes the category it
+  is about.{notesText}
+- Write the summary and the decision yourself, of the whole change.
+- You may ask a subagent a follow-up, to resolve a doubt or a conflict between parts, before you
+  submit; keep the parts apart otherwise.
+
+Then `agent submit` once, and `agent cleanup` last, as above."
 
 /-- The category named `name` of `doc`, for a review of type `prType`: the type's, or any of the
     document's for a review of none. -/
@@ -2756,6 +2844,7 @@ def queueSubRuns (s : Services) (job : Job) (full : Option String := none) :
   let subs ← Fanout.current job.id
   let hidden ← Eval.isEvalJob job
   let mut narrowing : Option (List String) := none
+  let mut noted := false
   for scope in ← scopesOf s job subs do
     let sub := scope.sub
     unless sub.status == "pending" do continue
@@ -2774,8 +2863,17 @@ def queueSubRuns (s : Services) (job : Job) (full : Option String := none) :
       { prompt := prompt job (some scope) hidden, goal := goal job hidden scope.isEditor
       , upstream := s!"{job.owner}/{job.name}"
       , issueNumber := some (shownPr job hidden), externalId := sub.externalId
-      , kleisNarrow := narrow, checkout := checkoutFor job }
-    match ← orch.queue req with
+      , kleisNarrow := narrow, checkout := checkoutFor job, budget := some s.limits.runBudget }
+    let (queued, budgetNote) ← Orchestra.queueBudgeted orch.queue req
+    -- The job said each sub-run's budget when it fanned out (`learnt`); a refusal of it, once.
+    if let (true, some note) := (queued.isOk, budgetNote) then
+      unless noted || job.budgetNote == some note do
+        noted := true
+        let _ ← Platform.updateJob job.id fun j => do
+          unless j.status? == some .queued || j.status? == some .running do
+            throw (.conflict "moved on")
+          return { j with runBudget := none, budgetNote := some note }
+    match queued with
     | .error (.refused why) =>
       if Orchestra.refusesCheckout why then
         if sub.isEditor then
@@ -3017,7 +3115,9 @@ more than {repo.slug}'s maxFanout, \
                    prBody := job.prBody, headRepo := job.headRepo, previousJob := job.previousJob
                    incrementalSince := job.incrementalSince
                    incrementalCommitsRaw := job.incrementalCommitsRaw
-                   fullReviewReason := job.fullReviewReason }
+                   fullReviewReason := job.fullReviewReason
+                   subagents := false, runBudget := some s.limits.runBudget
+                   budgetNote := none }
         match ← Fanout.begin job learnt plan job.rubricSha (externalId job.id job.attempts)
             charge with
         | .error .moved => s.log s!"job {job.id} changed while it was fanned out"
@@ -3026,6 +3126,15 @@ more than {repo.slug}'s maxFanout, \
           s.log s!"fanned job {job.id} out to {subs.size} sub-runs"
           if let some why ← queueSubRuns s j then full := (group, why) :: full
         continue
+    -- A review by subagents is one run, with a budget of its own; not one a rule runs as one
+    -- plain run (`fanoutOff`), nor a calibration review.
+    let bySubagents ← if job.isReview && !job.fanoutOff then do
+        let doc := match ← Rubrics.ofJob s.rubricsAt job with
+          | .ok r => r.rubric
+          | .error _ => none
+        pure (doc.bind repo.subagentPlan).isSome
+      else pure false
+    let budget := if bySubagents then s.limits.subagentRunBudget else s.limits.runBudget
     -- An eval review's task names its pull request by `hiddenPr` alone (`prompt`).
     let hidden ← Eval.isEvalJob job
     -- A calibration review's token reaches what `agent fetch-build` fetches, by its manifest.
@@ -3035,8 +3144,12 @@ more than {repo.slug}'s maxFanout, \
       , upstream := s!"{job.owner}/{job.name}"
       , issueNumber := if ofRepo then none else some (shownPr job hidden)
       , externalId := externalId job.id job.attempts
-      , kleisNarrow := narrow, checkout := checkoutFor job }
-    match ← orch.queue req with
+      , kleisNarrow := narrow, checkout := checkoutFor job, budget := some budget }
+    let (queued, budgetNote) ← Orchestra.queueBudgeted orch.queue req
+    -- Refused its budget, a review by subagents runs at the client's default: as one agent.
+    let budgetNote := budgetNote.map fun n => if bySubagents then n ++ ", so it reviews as one \
+agent, not by subagents" else n
+    match queued with
     -- A checkout the backend does not make: asked again, it would be refused again, so the job
     -- fails with why, for a person to run again once that is fixed. Any other refusal is of the
     -- client file, which the job waits on, as it does on everything else.
@@ -3059,9 +3172,15 @@ more than {repo.slug}'s maxFanout, \
                         rubricVersion := job.rubricVersion
                         previousJob := job.previousJob, incrementalSince := job.incrementalSince
                         incrementalCommitsRaw := job.incrementalCommitsRaw
-                        fullReviewReason := job.fullReviewReason }
+                        fullReviewReason := job.fullReviewReason
+                        subagents := bySubagents && budgetNote.isNone
+                        runBudget := if budgetNote.isSome then none else some budget
+                        budgetNote }
       match r with
-      | .ok _ => s.log s!"queued job {job.id} as orchestra entry {entry.id}"
+      | .ok _ =>
+        s.log s!"queued job {job.id} as orchestra entry {entry.id}\
+{if bySubagents && budgetNote.isNone then ", to review by subagents" else ""}"
+        if let some n := budgetNote then s.log s!"job {job.id}: {n}"
       | .error _ =>
         -- Retired meanwhile: the run is not wanted — unless another process recorded this entry.
         let now ← Platform.findJob job.id

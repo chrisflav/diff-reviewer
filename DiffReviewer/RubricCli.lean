@@ -97,10 +97,12 @@ def sizeLines (dir : String) (doc : Rubric) (rs : List RunSize) : List String :=
 {bytesText r.referenceBytes}"
       let concerns := if r.concerns == 0 then "" else
         s!" with {r.concerns} concern{if r.concerns == 1 then "" else "s"}"
-      let fan := match doc.fanoutPlan r.prType with
-        | some p => if r.prType.isNone then "" else
+      let fan := match doc.fanoutPlan r.prType, doc.subagentPlan r.prType with
+        | some p, _ => if r.prType.isNone then "" else
             s!"; fans out to {p.reviews} runs{if p.edit then ", then 1 editor" else ""}"
-        | none => ""
+        | none, some p => if r.prType.isNone then "" else
+            s!"; one run by {p.categories.length + 1} subagents"
+        | none, none => ""
       some s!"{dir}: {name}: {bytesText (r.rubricBytes + r.referenceBytes)} a run \
 (rubric {bytesText r.rubricBytes}{concerns}{refs}){fan}"
 

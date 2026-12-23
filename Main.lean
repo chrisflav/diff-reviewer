@@ -24,6 +24,7 @@ USAGE:
                       [--max-eval-jobs-per-day <n>] [--max-picker-jobs-per-day <n>]
                       [--stats-sync-minutes <n>] [--stats-pages-per-pass <n>]
                       [--orchestra-node <name>] [--editor-queue-minutes <n>]
+                      [--run-budget <usd>] [--subagent-run-budget <usd>]
       Run the review platform: the HTTP API, the front-end built into <dir>
       (web/dist), and the workers that find pull requests, queue reviews on
       orchestra and follow them, every --interval seconds. Configured by the
@@ -43,6 +44,11 @@ USAGE:
       every review task is queued on; without it, none is named.
       --editor-queue-minutes 30 is how long the editor of a fan-out may wait
       to be queued before the unedited merge becomes the draft.
+      --run-budget 3 (or $DIFF_REVIEWER_RUN_BUDGET) is the budget in USD
+      every run is queued on orchestra with, and --subagent-run-budget 12
+      (or $DIFF_REVIEWER_SUBAGENT_RUN_BUDGET) that of a review by subagents;
+      orchestra refuses one over its client's max_budget, and the run is then
+      queued with the client's default, which the job says.
 
   diff-reviewer agent show   <owner/repo> <pr-number> --job <id>
   diff-reviewer agent diff   <owner/repo> <pr-number> [--since <sha>] --job <id>
@@ -249,6 +255,15 @@ private def serveFlags : List String → Except String (Server.Config → Server
     let some n := v.toNat? | .error s!"--editor-queue-minutes: '{v}' is not a number of minutes"
     let f ← serveFlags rest
     return fun c => f { c with limits.editorQueueMinutes := n }
+  | "--run-budget" :: v :: rest => do
+    let some c := Orchestra.centsOf? v | .error s!"--run-budget: '{v}' is not a number of USD"
+    let f ← serveFlags rest
+    return fun c' => f { c' with limits.runBudget := c }
+  | "--subagent-run-budget" :: v :: rest => do
+    let some c := Orchestra.centsOf? v
+      | .error s!"--subagent-run-budget: '{v}' is not a number of USD"
+    let f ← serveFlags rest
+    return fun c' => f { c' with limits.subagentRunBudget := c }
   | "--orchestra-node" :: v :: rest => do
     if v.isEmpty then .error "--orchestra-node: the node's name is empty"
     let f ← serveFlags rest
@@ -279,8 +294,20 @@ private def cmdServe (flags : List String) : IO Unit := do
     | .error e =>
       IO.eprintln s!"error: {e}"
       IO.Process.exit 1
+  -- The budgets of the environment, which a flag overrides.
+  let budgetEnv (var : String) (dflt : Nat) : IO Nat := do
+    match (← IO.getEnv var).filter (!·.trimAscii.isEmpty) with
+    | none => return dflt
+    | some v => match Orchestra.centsOf? v with
+      | some c => return c
+      | none =>
+        IO.eprintln s!"error: {var}: '{v}' is not a number of USD"
+        IO.Process.exit 1
+  let limits : Workers.Limits :=
+    { runBudget := ← budgetEnv "DIFF_REVIEWER_RUN_BUDGET" 300
+      subagentRunBudget := ← budgetEnv "DIFF_REVIEWER_SUBAGENT_RUN_BUDGET" 1200 }
   let cfg ← match serveFlags flags with
-    | .ok f => pure (f { password, oidc, apiToken, agentToken, proposerAgentToken })
+    | .ok f => pure (f { password, oidc, apiToken, agentToken, proposerAgentToken, limits })
     | .error e =>
       IO.eprintln s!"error: {e}"
       IO.Process.exit 1

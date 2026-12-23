@@ -26,4 +26,5 @@ import DiffReviewerTest.Discovery
 import DiffReviewerTest.Stats
 import DiffReviewerTest.NoteReplies
 import DiffReviewerTest.AgentNotes
+import DiffReviewerTest.Subagents
 import DiffReviewerTest.AgentVerdict

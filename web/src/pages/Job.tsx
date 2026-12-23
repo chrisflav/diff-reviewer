@@ -884,6 +884,17 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
         <dd className="data">{job.attempts}</dd>
         <dt>Queue entry</dt>
         <dd className="data">{job.queueEntry ?? "—"}</dd>
+        {(job.runBudget != null || (job.budgetNote ?? null) !== null) && (
+          <>
+            <dt>Budget</dt>
+            <dd>
+              <span className="data">{budgetText(job)}</span>
+              {(job.budgetNote ?? null) !== null && (
+                <p className="warn small-text">{job.budgetNote}</p>
+              )}
+            </dd>
+          </>
+        )}
         <SubRunsFact subRuns={job.subRuns ?? []} />
         {job.checks != null && <ChecksFacts checks={job.checks} />}
         <dt>Updated</dt>
@@ -1364,6 +1375,19 @@ function CalibrationNotice({ job }: { job: Job }) {
       </p>
     </div>
   );
+}
+
+/** A job's run budget as its facts say it: the amount, and of what kind of run. */
+export function budgetText(job: {
+  runBudget?: number | null;
+  subagents?: boolean;
+  subRuns?: unknown[];
+}): string {
+  const b = job.runBudget ?? null;
+  if (b === null) return "the orchestra client's default";
+  const usd = Number.isInteger(b) ? `$${b}` : `$${b.toFixed(2)}`;
+  if (job.subagents === true) return `${usd}, one run by subagents`;
+  return (job.subRuns ?? []).length > 0 ? `${usd} each run` : usd;
 }
 
 /** Why the review cannot be posted as it stands, if it cannot; empty when it can. */

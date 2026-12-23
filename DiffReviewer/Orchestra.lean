@@ -10,7 +10,16 @@ The platform is one of orchestra's API clients: it queues a review with `POST /a
 follows the entry with `GET /api/v1/queue/{id}`. The client file on orchestra's side
 (`<config>/clients/diff-reviewer.json`) decides everything the platform does not ask for — the
 backend, the budget, that the task is read-only and which kleis spec its credentials derive from —
-so a request here names only the prompt, the pull request and the platform's own id for the work.
+so a request here names only the prompt, the pull request, the platform's own id for the work and
+the run's budget.
+
+**Budgets.** Every request names its budget (`budget`, in USD): `Limits.runBudget` for a run, and
+`Limits.subagentRunBudget` for a review by subagents, which is one run doing the work of several.
+Orchestra checks it against the client file's `queue_policy.max_budget`, which is also the budget
+of a request that names none: a budget over it is refused (`400`, "budget … is over the … client
+'…' may queue"), as is any budget when the file sets no `max_budget` ("may not choose the budget").
+Such a refusal is not of the run (`budgetRefusal`): the platform asks again with no budget, so that
+the run has the client's, and says so on the job.
 
 A rubric proposal is of a repository, not of a pull request: its request names no
 `issue_number`, which orchestra takes (a task with an upstream and no issue), and its task's
@@ -66,7 +75,41 @@ structure QueueRequest where
   /-- The cluster node to run the task on (`node`), which the client's `queue_policy.nodes` must
       list; `none` sends nothing, and the task runs where orchestra's configuration puts it. -/
   node        : Option String := none
+  /-- The run's budget in cents of a dollar (`budget`, sent in USD); `none` sends nothing, and the
+      run has the client file's `queue_policy.max_budget`. -/
+  budget      : Option Nat := none
   deriving Repr
+
+/-- `cents` in dollars, as JSON: `1200` is `12.00`. -/
+def dollars (cents : Nat) : Json := .num ⟨(cents : Int), 2⟩
+
+/-- `cents` as a reader is told it: `$12`, `$2.50`. -/
+def dollarsText (cents : Nat) : String :=
+  let c := cents % 100
+  if c == 0 then s!"${cents / 100}" else s!"${cents / 100}.{if c < 10 then "0" else ""}{c}"
+
+/-- `s`, a budget in dollars (`3`, `2.50`, `12.5`), in cents; `none` unless it is one of at least
+    a cent, with at most two decimals. -/
+def centsOf? (s : String) : Option Nat := do
+  let s := (s.trimAscii.toString.dropWhile (· == '$')).toString
+  let (whole, frac) ← match s.splitOn "." with
+    | [w] => some (w, "")
+    | [w, f] => some (w, f)
+    | _ => none
+  guard (!whole.isEmpty && frac.length ≤ 2 && frac.all Char.isDigit)
+  let w ← whole.toNat?
+  let f := if frac.isEmpty then 0 else (frac ++ "".pushn '0' (2 - frac.length)).toNat!
+  let c := w * 100 + f
+  guard (c ≥ 1)
+  return c
+
+/-- Whether `why`, orchestra's refusal of a request, is of its budget alone: over the client's
+    `max_budget`, or any budget when the client sets none (`SpawnPolicy.resolve` in orchestra's
+    `Spawn.lean`, word for word). -/
+def budgetRefusal (why : String) : Bool :=
+  ["may not choose the budget", "' must be at least 0.01 USD"].any
+      (fun w => (why.splitOn w).length > 1)
+    || ((why.splitOn "budget ").length > 1 && (why.splitOn " is over the ").length > 1)
 
 /-- `r` pinned to `node`, unless it names a node itself. -/
 def QueueRequest.onNode (r : QueueRequest) (node : Option String) : QueueRequest :=
@@ -82,7 +125,8 @@ def QueueRequest.toJson (r : QueueRequest) : Json :=
   let fields := match r.checkout with
     | some c => fields ++ [("checkout", c.toJson)]
     | none => fields
-  .mkObj (fields ++ (r.node.map fun n => [("node", (n : Json))]).getD [])
+  let fields := fields ++ (r.node.map fun n => [("node", (n : Json))]).getD []
+  .mkObj (fields ++ (r.budget.map fun c => [("budget", dollars c)]).getD [])
 
 /-- What the platform reads of a queue entry. -/
 structure Entry where
@@ -135,6 +179,20 @@ def refusesCheckout (why : String) : Bool :=
 instance : ToString QueueError where
   toString
     | .refused why | .full why | .failed why => why
+
+/-- Queue `req` with `queue`, and when orchestra refuses its budget (`budgetRefusal`), again with
+    none, which the client's `max_budget` then sets: the entry, and what became of the budget when
+    it was not as asked, for the job to say. -/
+def queueBudgeted (queue : QueueRequest → IO (Except QueueError Entry)) (req : QueueRequest) :
+    IO (Except QueueError Entry × Option String) := do
+  match ← queue req, req.budget with
+  | .error (.refused why), some c =>
+    if budgetRefusal why then
+      let note := s!"orchestra refused the budget of {dollarsText c} ({why}); queued with the \
+client's default budget, its queue_policy.max_budget"
+      return (← queue { req with budget := none }, some note)
+    return (.error (.refused why), none)
+  | r, _ => return (r, none)
 
 structure Client where
   /-- Queue a task; an `Entry` answers it, or the one an `externalId` seen before made. -/

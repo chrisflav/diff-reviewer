@@ -493,6 +493,16 @@ export interface Job {
   pickerJob?: string | null;
   /** Whether it is run as one run whatever its rubric says of fan-out, as its rule asks. */
   fanoutOff?: boolean;
+  /** Whether its run reviews by subagents, as it was queued (API 1.32.0). */
+  subagents?: boolean;
+  /**
+   * The budget in USD its runs were queued with on orchestra, each sub-run's in a fan-out; null
+   * before it was queued, or when orchestra refused it and the run has the client's default
+   * (API 1.32.0).
+   */
+  runBudget?: number | null;
+  /** What orchestra did with the budget asked for, when not that (API 1.32.0). */
+  budgetNote?: string | null;
   /** On `GET /jobs/{id}` of a `picker` job: its candidates and picks (API 1.15.0). */
   picker?: PickerJob;
 }

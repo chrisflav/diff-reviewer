@@ -25,6 +25,14 @@ whole rubric, not a one-line description. **References** are longer documents a 
 by name — a naming convention, a style guide — which the agent is given beside the rubric
 (`Rubric.referencesFor`), bounded in size one by one and together.
 
+A type, and the document for its default rubric, may ask to be **reviewed by subagents**
+(`subagents: true`): its review is one run, whose agent starts one subagent per category of the
+type — a concern's with its whole rubric — and one for the rest, side by side, and composes their
+findings into the review (`subagentPlan`, `Workers.subagentInstructions`). As a fan-out does, it
+is decided before anything is queued — its run is given a larger budget — so it is the
+repository's fixed type's, or the document's. With `fanout` too, `subagents` wins: the review is
+not fanned out.
+
 A type, and the document for its default rubric, may ask for **fan-out** (`fanout: true`): its
 reviews are run as one sub-run per category plus one by the default rubric, side by side, and
 merged (`DiffReviewer.Fanout`). The agent picks a pull request's type while it reviews, so a
@@ -69,6 +77,9 @@ structure PrType where
   /-- Whether the merge of a review of this type that fans out is gone over by an editor
       (`DiffReviewer.Edit`). -/
   edit        : Bool := false
+  /-- Whether a review of this type is one run that reviews by subagents, one per category and
+      one for the rest; over `fanout`. -/
+  subagents   : Bool := false
   /-- The concerns of the document it uses, in order: categories with a rubric of their own. -/
   concerns    : List ConcernUse := []
   /-- The references its rubric points to. -/
@@ -106,6 +117,8 @@ structure Rubric where
   fanout        : Bool := false
   /-- Whether the merge of every review that fans out is gone over by an editor. -/
   edit          : Bool := false
+  /-- Whether every review of the repository is one run that reviews by subagents. -/
+  subagents     : Bool := false
   /-- The concerns the types may use, in the order they are listed in. -/
   concerns      : List Concern := []
   /-- The references, by name. -/
@@ -126,6 +139,10 @@ private def fanoutField (on : Bool) : List (String × Json) :=
 /-- `[("edit", true)]` when `on`, and nothing otherwise. -/
 private def editField (on : Bool) : List (String × Json) :=
   if on then [("edit", true)] else []
+
+/-- `[("subagents", true)]` when `on`, and nothing otherwise. -/
+private def subagentsField (on : Bool) : List (String × Json) :=
+  if on then [("subagents", true)] else []
 
 def Category.toJson (c : Category) : Json :=
   let known : List (String × Json) := [("name", c.name), ("description", c.description)]
@@ -157,13 +174,14 @@ def PrType.toJson (t : PrType) : Json :=
     [("name", t.name), ("description", t.description), ("rubric", t.rubric),
      ("categories", .arr (t.categories.map Category.toJson).toArray)]
   .mkObj (t.extra ++ known ++ fanoutField t.fanout ++ editField t.edit ++
-    listField "concerns" (t.concerns.map ConcernUse.toJson) ++ namesField "references" t.references)
+    subagentsField t.subagents ++ listField "concerns" (t.concerns.map ConcernUse.toJson) ++
+    namesField "references" t.references)
 
 def Rubric.toJson (r : Rubric) : Json :=
   let known : List (String × Json) :=
     [("defaultRubric", r.defaultRubric), ("prTypes", .arr (r.prTypes.map PrType.toJson).toArray)]
   .mkObj (r.extra ++ known ++ fanoutField r.fanout ++ editField r.edit ++
-    listField "concerns" (r.concerns.map Concern.toJson) ++
+    subagentsField r.subagents ++ listField "concerns" (r.concerns.map Concern.toJson) ++
     listField "references" (r.references.map Reference.toJson) ++
     namesField "defaultReferences" r.defaultReferences)
 
@@ -233,10 +251,10 @@ def PrType.ofJson (j : Json) (what : String) : Except String PrType := do
     ConcernUse.ofJson u s!"{what}, concern {i + 1}"
   return { name, description := ← strField j "description" what
          , rubric := ← strField j "rubric" what, categories, fanout := ← boolField j "fanout" what
-         , edit := ← boolField j "edit" what
+         , edit := ← boolField j "edit" what, subagents := ← boolField j "subagents" what
          , concerns, references := ← namesFieldOf j "references" what
          , extra := unknownFields j ["name", "description", "rubric", "categories", "fanout",
-                                     "edit", "concerns", "references"] }
+                                     "edit", "subagents", "concerns", "references"] }
 
 /-- The document in `j`. `ignore` names fields that are not the document's — the `version` a write
     carries beside it — and are neither read nor kept. -/
@@ -250,10 +268,11 @@ def Rubric.ofJson (j : Json) (ignore : List String := []) : Except String Rubric
     Reference.ofJson r s!"reference {i + 1}"
   return { defaultRubric := ← strField j "defaultRubric" "the document", prTypes
          , fanout := ← boolField j "fanout" "the document"
-         , edit := ← boolField j "edit" "the document", concerns, references
+         , edit := ← boolField j "edit" "the document"
+         , subagents := ← boolField j "subagents" "the document", concerns, references
          , defaultReferences := ← namesFieldOf j "defaultReferences" "the document"
-         , extra := unknownFields j (["defaultRubric", "prTypes", "fanout", "edit", "concerns",
-                                      "references", "defaultReferences"] ++ ignore) }
+         , extra := unknownFields j (["defaultRubric", "prTypes", "fanout", "edit", "subagents",
+                                      "concerns", "references", "defaultReferences"] ++ ignore) }
 
 /-- `j` without the fields `ks`, and those fields: what is not an object has none. -/
 private def splitFields (j : Json) (ks : List String) : Json × List (String × Json) :=
@@ -497,12 +516,31 @@ def FanoutPlan.size (p : FanoutPlan) : Nat := p.reviews + if p.edit then 1 else 
     is edited when either asks for that (`edit`), which by itself fans nothing out. -/
 def Rubric.fanoutPlan (r : Rubric) (fixed : Option String) : Option FanoutPlan :=
   let t := fixed.bind r.findType?
-  if !(r.fanout || t.any (·.fanout)) then none
+  -- Reviewed by subagents instead: one run (`subagentPlan`).
+  if r.subagents || t.any (·.subagents) then none
+  else if !(r.fanout || t.any (·.fanout)) then none
   else
     let categories := match t with
       | some t => r.allCategories t
       | none => r.everyCategory
     some { prType := t.map (·.name), categories, edit := r.edit || t.any (·.edit) }
+
+/-- What a review by subagents is run as: the type its parts are of — the repository's fixed type,
+    or `none`, for the agent to pick — and, of a fixed type, its categories, one subagent each
+    beside the one for the rest (`general`). -/
+structure SubagentPlan where
+  prType     : Option String
+  categories : List Category
+  deriving Repr, BEq
+
+/-- Whether a review under `r` is one run that reviews by subagents, and how: when the fixed type
+    asks for it (`subagents`), or the document does, as for `fanoutPlan` — over `fanout`, which
+    then makes no fan-out. With no type fixed, or one the document no longer names, the agent
+    picks the type and reviews by its categories. -/
+def Rubric.subagentPlan (r : Rubric) (fixed : Option String) : Option SubagentPlan :=
+  let t := fixed.bind r.findType?
+  if !(r.subagents || t.any (·.subagents)) then none
+  else some { prType := t.map (·.name), categories := (t.map r.allCategories).getD [] }
 
 /-- Why `prType` is not a type a submission under `r` may name, if it is not: one of the
     document's types, or `null` when it names none. -/
@@ -527,7 +565,8 @@ def Rubric.checkPrType (r : Rubric) (prType : Option String) : Except String Uni
 def Rubric.agentTypeJson (r : Rubric) (t : PrType) : Json :=
   .mkObj ([("name", (t.name : Json)), ("description", t.description), ("rubric", t.rubric),
            ("categories", .arr ((r.allCategories t).map Category.toJson).toArray)] ++
-    fanoutField t.fanout ++ namesField "concerns" (t.concerns.map (·.name)) ++
+    fanoutField t.fanout ++ subagentsField t.subagents ++
+    namesField "concerns" (t.concerns.map (·.name)) ++
     namesField "references" t.references)
 
 /-- One concern as a section of a run's instructions: its rubric, with what the types it is given

@@ -651,7 +651,7 @@ def viewJson (src : Option Source) (owner name : String) (snap : Option Snapshot
   let notes := (parsed.map (·.styleNotes)).getD ""
   let known : List (String × Json) := [
     ("defaultRubric", doc.defaultRubric), ("prTypes", .arr (doc.prTypes.map PrType.toJson).toArray),
-    ("fanout", doc.fanout), ("edit", doc.edit),
+    ("fanout", doc.fanout), ("edit", doc.edit), ("subagents", doc.subagents),
     ("concerns", .arr (doc.concerns.map Concern.toJson).toArray),
     ("references", .arr (doc.references.map Reference.toJson).toArray),
     ("defaultReferences", .arr (doc.defaultReferences.map Json.str).toArray),
