@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import { noteFree, unreadReplies } from "../agentRuns";
+import { noteFree, reviewed, unreadNotes, unreadReplies } from "../agentRuns";
 import type { AgentNote, Job, NoteReply } from "../api";
 import { NoteCard, NoteForm, RunPanel } from "./AgentPanel";
 
@@ -197,6 +197,54 @@ describe("NoteCard", () => {
     expect(other).toContain("couldn&#x27;t check");
     expect(other).not.toContain(">outdated<");
     expect(renderToStaticMarkup(<NoteCard note={unread} />)).not.toContain("check");
+  });
+
+  const agents: AgentNote = {
+    ...note,
+    anchor: { ...note.anchor!, outdated: false },
+    author: "agent",
+    authorRun: "r1",
+    part: "correctness",
+    unread: true,
+  };
+  const agentCard = (n: AgentNote) =>
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <NoteCard
+          note={n}
+          jobId="j"
+          onDelete={() => {}}
+          onPromote={() => {}}
+          onAnswer={() => Promise.resolve(null)}
+        />
+      </MemoryRouter>,
+    );
+
+  it("marks an agent's note, its part and its run, new until seen", () => {
+    const html = agentCard(agents);
+    expect(html).toContain("note from the agent on correctness");
+    expect(html).toContain(">new<");
+    expect(html).toContain('href="/jobs/r1"');
+    expect(html).toContain("&lt;b&gt;Look&lt;/b&gt;");
+    expect(unreadNotes([agents, note])).toEqual(["n1"]);
+    expect(agentCard({ ...agents, unread: false })).not.toContain(">new<");
+  });
+
+  it("an agent's note is answered, resolved, or made part of the draft", () => {
+    const html = agentCard(agents);
+    expect(html).toContain(">Answer<");
+    expect(html).toContain(">Resolve<");
+    expect(html).toContain(">Make it a comment<");
+    expect(html).toContain(">Add to the summary<");
+    const moved = agentCard({ ...agents, anchor: { ...agents.anchor!, outdated: true } });
+    expect(moved).not.toContain(">Make it a comment<");
+    expect(moved).toContain(">Add to the summary<");
+    expect(agentCard({ ...agents, anchor: null })).not.toContain(">Make it a comment<");
+  });
+
+  it("is made part of a review only once there is one", () => {
+    expect(["draft", "approved", "rejected"].every(reviewed)).toBe(true);
+    expect(["pending", "queued", "running", "posted", "stale"].some(reviewed)).toBe(false);
   });
 });
 

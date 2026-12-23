@@ -256,6 +256,7 @@ function Row({
           </div>
         )}
         {i.found != null && <FoundBy found={i.found} lines={lines} />}
+        {(i.unreadNotes ?? 0) > 0 && <UnreadNotes item={i} />}
       </td>
       {tab !== "mine" && <td className="data">{i.author}</td>}
       <td>
@@ -286,6 +287,28 @@ function Row({
       </td>
       <td className="data">{i.threads.open + i.threads.replied || "—"}</td>
     </tr>
+  );
+}
+
+/** Agents' notes, and replies to the operator's, on the pull request's reviews not seen yet. */
+function UnreadNotes({ item }: { item: InboxItem }) {
+  const n = item.unreadNotes ?? 0;
+  const text = n === 1 ? "1 new from the agent" : `${n} new from the agent`;
+  const what = "Notes the agent wrote you, and its replies under yours, you have not seen";
+  const r = item.agentReview ?? null;
+  const job = r === null ? null : (r.runFor ?? r.jobId);
+  return (
+    <p className="small-text unread-notes">
+      {job === null ? (
+        <span className="tag note-new" title={what}>
+          {text}
+        </span>
+      ) : (
+        <Link className="tag note-new" title={what} to={`/jobs/${encodeURIComponent(job)}`}>
+          {text}
+        </Link>
+      )}
+    </p>
   );
 }
 

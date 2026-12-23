@@ -130,13 +130,37 @@ export function noteProblem(body: string): string | null {
 
 /** What became, or becomes, of a note. */
 export function noteFate(n: AgentNote): string {
-  if (n.deletedAt !== null) return `deleted ${n.deletedAt}`;
+  if (n.deletedAt !== null) return byAgent(n) ? `resolved ${n.deletedAt}` : `deleted ${n.deletedAt}`;
+  if (byAgent(n)) return "";
   if (n.scope === "all") return "for every agent run of the pull request";
   if (n.scope !== "run") return `scope ${n.scope}`;
   if (n.runJob === null) return "for the next agent run you start";
   return n.reopened === true
     ? "answered: for the next agent run you start"
     : `given to run ${n.runJob}`;
+}
+
+/** The ids of the agents' notes in `notes` the operator has not been shown. */
+export function unreadNotes(notes: AgentNote[]): string[] {
+  return notes.filter((n) => n.unread === true).map((n) => n.id);
+}
+
+/** Whether a job has a review a note may be made part of: not one waiting for its agent review. */
+export function reviewed(status: string): boolean {
+  return status === "draft" || status === "approved" || status === "rejected";
+}
+
+/** Whether an agent wrote it, for the operator. */
+export function byAgent(n: AgentNote): boolean {
+  return n.author === "agent";
+}
+
+/** Who wrote a note, as its card names it. */
+export function noteAuthor(n: AgentNote): string {
+  if (!byAgent(n)) return "note to the agent";
+  const part = n.part ?? null;
+  if (part === null) return "note from the agent";
+  return part === "general" ? "note from the agent, general review" : `note from the agent on ${part}`;
 }
 
 /** The ids of the replies in `notes` the operator has not been shown. */
@@ -189,5 +213,5 @@ export function notesByLine(notes: AgentNote[]): Map<string, Map<number, AgentNo
 
 /** How many notes of `notes` are open: not deleted, and not given to a run already. */
 export function openNoteCount(notes: AgentNote[]): number {
-  return notes.filter((n) => n.deletedAt === null && n.runJob === null).length;
+  return notes.filter((n) => n.deletedAt === null && n.runJob === null && !byAgent(n)).length;
 }

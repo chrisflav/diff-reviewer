@@ -11,6 +11,7 @@ def main : IO UInt32 := do
     DiffReviewerTest.Oidc.all ++ DiffReviewerTest.Inbox.all ++
     DiffReviewerTest.AgentVerdict.all ++ DiffReviewerTest.Interdiff.all ++
     DiffReviewerTest.Runs.all ++ DiffReviewerTest.NoteReplies.all ++
+    DiffReviewerTest.AgentNotes.all ++
     DiffReviewerTest.PostActions.all ++
     DiffReviewerTest.Concerns.all ++ DiffReviewerTest.Eval.all ++ DiffReviewerTest.Build.all ++
     DiffReviewerTest.Discovery.all ++ DiffReviewerTest.Stats.all)

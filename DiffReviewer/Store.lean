@@ -672,12 +672,12 @@ structure InboxSyncRow where
   retry_at : Option String
   deriving Repr
 
-/-- A note the operator leaves for the agent reviewing a pull request (`0014`): guidance on where
-    to look, never posted. It is written on a job, at that job's head, and is for the next agent
-    run started on that job (`scope` `run`) or for every agent run of the pull request from then on
-    (`all`). It may be anchored to lines of the diff: a file, a side and a range, with the code
-    there when it was written. Deleting it sets `deleted_at`; the row stays, as the job's history
-    shows it. -/
+/-- A note on a pull request's review (`0014`), never posted: the operator's for the agent reviewing
+    it — guidance on where to look — or, since `0029`, an agent's for the operator. It is written
+    on a job, at that job's head, and is for the next agent run started on that job (`scope`
+    `run`) or for every agent run of the pull request from then on (`all`). It may be anchored
+    to lines of the diff: a file, a side and a range, with the code there when it was written.
+    Deleting it sets `deleted_at`; the row stays, as the job's history shows it. -/
 @[model (dbName := "agent_note") (primaryKey := ["id"]) reviewdb]
 structure NoteRow where
   id : String
@@ -704,6 +704,13 @@ structure NoteRow where
   /-- Whether the operator answered in the thread of a `run` note after a run was given it (`0024`):
       it is then for the next run again. None is not. -/
   reopened : Option Bool
+  /-- Who wrote it (`0029`): `agent`, or none for the operator. An agent's names its run (the job
+      it reviewed as) and, in a fan-out, the part of the review it is of. -/
+  author : Option String
+  author_run : Option String
+  part : Option String
+  /-- An agent's: when the operator was shown it (`0029`); none while it is unread. -/
+  seen_at : Option String
   deriving Repr
 
 /-- What was said under a note for the agent (`0024`, `DiffReviewer.Notes`): by an agent run that
@@ -1864,13 +1871,23 @@ WHERE status IN ('approved', 'posted') AND approved_at IS NULL",
             .sql "UPDATE review_job SET rejected_at = updated_at \
 WHERE status = 'rejected' AND rejected_at IS NULL"]
 
+/-- `0029_agent_notes`: a note's author — an agent may write notes for the operator — with its run,
+    its part of a fan-out, and whether the operator has seen it. -/
+def migration0029 : Db.Migration.Migration where
+  name := "0029_agent_notes"
+  steps := [.addColumn "agent_note" "author" { type := .text, nullable := true },
+            .addColumn "agent_note" "author_run" { type := .text, nullable := true },
+            .addColumn "agent_note" "part" { type := .text, nullable := true },
+            .addColumn "agent_note" "seen_at" { type := .text, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
    migration0007, migration0008, migration0009, migration0010, migration0011, migration0012,
    migration0013, migration0014, migration0015, migration0016, migration0017,
    migration0018, migration0019, migration0020, migration0021, migration0022,
-   migration0023, migration0024, migration0025, migration0026, migration0027, migration0028]
+   migration0023, migration0024, migration0025, migration0026, migration0027, migration0028,
+   migration0029]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")
