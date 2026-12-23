@@ -234,6 +234,11 @@ def Repo.slug (r : Repo) : String := s!"{r.owner}/{r.name}"
 def Repo.fanoutPlan (r : Repo) (doc : Rubric) : Option FanoutPlan :=
   (doc.fanoutPlan r.prType).map fun p => { p with edit := p.edit && r.mode != .direct }
 
+/-- How a review of the repository under `doc` reviews by subagents (`Rubric.subagentPlan`), for
+    the type it fixes, if it does. -/
+def Repo.subagentPlan (r : Repo) (doc : Rubric) : Option SubagentPlan :=
+  doc.subagentPlan r.prType
+
 def Repo.toJson (r : Repo) : Json :=
   .mkObj [("owner", r.owner), ("name", r.name), ("mode", r.mode.toString),
           ("autoReview", r.autoReview),
@@ -524,6 +529,15 @@ structure Job where
       cleared when the verdict is taken back (back to `draft`). Set by `updateJob`. -/
   approvedAt : Option String := none
   rejectedAt : Option String := none
+  /-- Whether its run reviews by subagents (`Rubric.subagentPlan`), as decided when it was queued:
+      one run, given `Limits.subagentRunBudget`. -/
+  subagents : Bool := false
+  /-- The budget, in cents of a dollar, its runs were queued with (each sub-run's, in a fan-out);
+      `none` before it was queued, or when orchestra was asked for none. -/
+  runBudget : Option Nat := none
+  /-- What orchestra did with the budget asked for, when it was not that: refused over its
+      ceiling, and the run queued with the client's default instead. -/
+  budgetNote : Option String := none
 
 /-- The post-review actions of `j`, in the order they run. -/
 def Job.postActions (j : Job) : Array PostActions.Run := PostActions.runsOfRaw j.postActionsRaw
@@ -639,6 +653,9 @@ def Job.toJson (j : Job) : Json :=
     ("runFor", optStr j.runFor), ("startedBy", optStr j.startedBy), ("headRepo", optStr j.headRepo),
     ("ruleId", optStr j.ruleId), ("pickReason", optStr j.pickReason),
     ("pickerJob", optStr j.pickerJob), ("fanoutOff", j.fanoutOff),
+    ("subagents", j.subagents),
+    ("runBudget", (j.runBudget.map fun c => Json.num ⟨c, 2⟩).getD .null),
+    ("budgetNote", optStr j.budgetNote),
     ("postActions", .arr (j.postActions.map (·.toJson))),
     ("invalidPostActions", .arr (PostActions.invalidOf j.postActionEntries |>.map (·.toJson)))])
 
@@ -663,7 +680,9 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , runFor := row.run_for, startedBy := row.started_by, postActionsRaw := row.post_actions
   , headRepo := row.head_repo, ruleId := row.rule_id, pickReason := row.pick_reason
   , pickerJob := row.picker_job, fanoutOff := row.fanout_off.getD false
-  , approvedAt := row.approved_at, rejectedAt := row.rejected_at }
+  , approvedAt := row.approved_at, rejectedAt := row.rejected_at
+  , subagents := row.subagents.getD false, runBudget := row.run_budget.map (·.toNat)
+  , budgetNote := row.budget_note }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -686,7 +705,9 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , run_for := j.runFor, started_by := j.startedBy, post_actions := j.postActionsRaw
   , head_repo := j.headRepo, rule_id := j.ruleId, pick_reason := j.pickReason
   , picker_job := j.pickerJob, fanout_off := if j.fanoutOff then some true else none
-  , approved_at := j.approvedAt, rejected_at := j.rejectedAt }
+  , approved_at := j.approvedAt, rejected_at := j.rejectedAt
+  , subagents := if j.subagents then some true else none
+  , run_budget := j.runBudget.map Int.ofNat, budget_note := j.budgetNote }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -725,7 +746,7 @@ def RubricVersion.toJson (r : RubricVersion) : Json :=
   | .ok doc =>
     let known : List (String × Json) := [("defaultRubric", doc.defaultRubric),
       ("prTypes", .arr (doc.prTypes.map PrType.toJson).toArray), ("fanout", doc.fanout),
-      ("documentError", .null)]
+      ("subagents", doc.subagents), ("documentError", .null)]
     .mkObj (doc.extra ++ fields ++ known)
   | .error e =>
     let known : List (String × Json) :=

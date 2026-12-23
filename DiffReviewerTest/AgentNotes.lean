@@ -149,12 +149,12 @@ def theShareIsCheckedAsWritten : Test := withTempDb do
   let id := (field opened "id").getD ""
   let some job ← Platform.findJob id | return #["the job is gone"]
   let fill : Sqlite.M Unit := Notes.keepNotes job none
-    ((List.range 19).map fun i => (s!"Note {i}.", none))
+    ((List.range 19).map fun i => (s!"Note {i}.", none, none))
   Store.run fill
-  let one ← try Store.transact (Notes.keepNotes job none [("One more.", none)]); pure none
+  let one ← try Store.transact (Notes.keepNotes job none [("One more.", none, none)]); pure none
     catch e => pure (some (toString e))
   let two ← try Store.transact (Notes.keepNotes job (some "naming")
-      [("Two.", none), ("Three.", none)]); pure none
+      [("Two.", none, none), ("Three.", none, none)]); pure none
     catch e => pure (Notes.roomError? e)
   let notes ← Store.run (Notes.ofPullIn job.owner job.name job.prNumber)
   return checkEq one none "the twentieth fits"

@@ -391,13 +391,14 @@ def delete (id noteId : String) : IO (Except WriteError Note) := do
 /-- The notes `notes` of an agent's submission asks to write, each its text and, for an anchored
     one, its anchor as sent (`{"file", "side", "startLine", "endLine"}`), for the caller to check
     against the diff: each saying something, in at most `maxNoteChars`, and no more than `room`. -/
-def notesOfJson (j : Json) (room : Nat) : Except String (List (String × Option Json)) := do
+def notesOfJson (j : Json) (room : Nat) (parts : Option (List String) := none) :
+    Except String (List (String × Option Json × Option String)) := do
   let some xs := j.getArr?.toOption
     | throw "'notes' must be an array of {\"body\", \"anchor\"}"
   if xs.size > room then
     throw s!"'notes' has {xs.size} notes; agents have at most {maxOpenAgentNotes} open on a pull \
 request, and there is room for {room} more: keep the ones that matter"
-  let mut out : List (String × Option Json) := []
+  let mut out : List (String × Option Json × Option String) := []
   for (x, i) in xs.toList.zipIdx do
     let at_ := s!"'notes' entry {i + 1}"
     let some body := (x.getObjValAs? String "body").toOption
@@ -408,8 +409,19 @@ request, and there is room for {room} more: keep the ones that matter"
       | .error _ | .ok .null => pure none
       | .ok a@(.obj _) => pure (some a)
       | .ok _ => throw s!"{at_}: 'anchor' must be an object or null"
-    if out.any (· == (body, anchor)) then throw s!"{at_}: the same note twice; write it once"
-    out := out ++ [(body, anchor)]
+    if out.any fun (b, a, _) => b == body && a == anchor then
+      throw s!"{at_}: the same note twice; write it once"
+    -- The part of a review by subagents it came from: one of `parts`, or none.
+    let part ← match x.getObjVal? "part", parts with
+      | .error _, _ | .ok .null, _ => pure none
+      | .ok (.str p), some ps =>
+        if ps.contains p then pure (some p)
+        else throw s!"{at_}: 'part' is '{p}', not a part of this review; it is one of \
+{", ".intercalate ps}"
+      | .ok (.str _), none =>
+        throw s!"{at_}: 'part' is for a review by subagents, which this is not; leave it out"
+      | .ok _, _ => throw s!"{at_}: 'part' must be the name of a part, or null"
+    out := out ++ [(body, anchor, part)]
   return out
 
 /-- What `keepNotes` throws with when agents' share of notes is full: the submission is refused. -/
@@ -427,24 +439,26 @@ def agentRoom (notes : Array Note) : Nat :=
 /-- Keep `drafts`, the notes of an agent reviewing `job`, or `part` of it in a fan-out, each its
     text and anchor: of scope `all`, on the job the run was started on, at the run's head. One
     that repeats exactly an open note an agent wrote on that job is not written again. -/
-def keepNotes (job : Job) (part : Option String) (drafts : List (String × Option Anchor)) :
+def keepNotes (job : Job) (part : Option String)
+    (drafts : List (String × Option Anchor × Option String)) :
     Sqlite.M Unit := do
   if drafts.isEmpty then return
   let now ← nowIso
   let on := job.runFor.getD job.id
   let notes ← ofPullIn job.owner job.name job.prNumber
-  let fresh := drafts.filter fun (body, anchor) => !notes.any fun n =>
+  let fresh := drafts.filter fun (body, anchor, _) => !notes.any fun n =>
     n.byAgent && n.isOpen && n.jobId == on && n.body == body && n.anchor == anchor
   -- Checked again here, in the submission's transaction: the parts of a fan-out submit apart.
   if fresh.length > agentRoom notes then
     throw (IO.userError (roomPrefix ++ s!"'notes': agents have {maxOpenAgentNotes} notes open on \
 the pull request at most, and there is room for {agentRoom notes} more now, not \
 {fresh.length}: keep the ones that matter"))
-  for (body, anchor) in fresh do
+  for (body, anchor, own) in fresh do
     let note : Note :=
       { id := ← randomHex 8, owner := job.owner, name := job.name, prNumber := job.prNumber
       , jobId := on, headSha := job.headSha, scope := "all", body, anchor, runJob := none
-      , createdAt := now, deletedAt := none, byAgent := true, authorRun := some job.id, part }
+      , createdAt := now, deletedAt := none, byAgent := true, authorRun := some job.id
+      , part := own <|> part }
     HasModel.save note.toRow
 
 /-! ## Replies -/

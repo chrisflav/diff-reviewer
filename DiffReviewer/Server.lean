@@ -2642,15 +2642,24 @@ it edits do; leave it out"
   unless job.isReview do return .error s!"'notes': a {job.kindRaw.getD "review"} job takes no notes"
   if ← Eval.isEvalJob job then return .error "'notes': an eval review takes no notes"
   let notes ← Store.run (Notes.ofPullIn job.owner job.name job.prNumber)
-  let drafts ← match Notes.notesOfJson raw (Notes.agentRoom notes) with
+  -- A review by subagents names the part each note came from: a category of the type it names,
+  -- or `general`.
+  let parts ← if !job.subagents || sub.isSome then pure none else do
+    let doc := match ← Rubrics.ofJob st.services.rubricsAt job with
+      | .ok r => r.rubric
+      | .error _ => none
+    let prType := (j.getObjValAs? String "prType").toOption
+    pure (some ((doc.map fun d => (Workers.subagentParts d prType).map (·.1)).getD [] ++
+      ["general"]))
+  let drafts ← match Notes.notesOfJson raw (Notes.agentRoom notes) parts with
     | .ok d => pure d
     | .error e => return .error e
-  let mut checked : List (String × Option Notes.Anchor) := []
-  for ((body, anchor), i) in drafts.zipIdx do
+  let mut checked : List (String × Option Notes.Anchor × Option String) := []
+  for ((body, anchor, part), i) in drafts.zipIdx do
     match anchor with
-    | none => checked := checked ++ [(body, none)]
+    | none => checked := checked ++ [(body, none, part)]
     | some a => match ← anchorOf st job a with
-      | .ok a => checked := checked ++ [(body, some a)]
+      | .ok a => checked := checked ++ [(body, some a, part)]
       | .error r =>
         let why := ((Json.parse (String.fromUTF8! r.body)).toOption.bind fun j =>
           (j.getObjValAs? String "error").toOption).getD "its anchor could not be checked"
@@ -2739,8 +2748,17 @@ submit with `prType` `{t}`.")
     let instructions := (a.getObjValAs? String "instructions").toOption.getD ""
     let instructions := if notes.isEmpty then instructions
       else instructions ++ Notes.instructions reader
-    a.setObjVal! "instructions"
-      (if writes then instructions ++ Notes.writingInstructions reader else instructions)
+    let instructions :=
+      if writes then instructions ++ Notes.writingInstructions reader else instructions
+    -- A review by subagents, as it was queued: how to run them and compose their findings.
+    let bySubagents := job.subagents && job.isReview && scope.isNone
+    let parts := match rubric.rubric, fixed with
+      | some d, some t => some (Workers.subagentParts d (some t))
+      | _, _ => none
+    let instructions := if bySubagents then
+        instructions ++ Workers.subagentInstructions parts writes
+      else instructions
+    a.setObjVal! "instructions" instructions |>.setObjVal! "subagents" bySubagents
   -- Built once a reply, and weighed for the log.
   let respond (j : Job) : IO Reply := do
     let a := answer j

@@ -137,7 +137,10 @@ calibration's, `--max-picker-jobs-per-day` (default 4) the [picker](#pickers) jo
 `--stats-sync-minutes` (default 30) the minutes between the [review statistics](#review-statistics)'
 reads of what changed, `--stats-pages-per-pass` (default 2; `0` keeps no statistics) the pages of
 50 pull requests they read a pass, `--editor-queue-minutes` (default 30) how long the
-[editor](#fan-out) of a fan-out may wait to be queued before its review goes on without it, and
+[editor](#fan-out) of a fan-out may wait to be queued before its review goes on without it,
+`--run-budget` (default 3, or `DIFF_REVIEWER_RUN_BUDGET`) and `--subagent-run-budget` (default 12,
+or `DIFF_REVIEWER_SUBAGENT_RUN_BUDGET`) the [budgets in USD](#run-budgets) of a run and of a
+[review by subagents](#reviews-by-subagents), and
 `--max-diff-bytes`
 (default 5242880) the largest diff the platform reads: the diff a job reviews, and each of the
 pull request diffs the inbox compares for "Changes since your last review".
@@ -1923,6 +1926,72 @@ categories:
   drops what a person set.
 - **Calibration** jobs fan out as review jobs do — each sub-run narrowed and told it is not
   posted — and are scored on the merged draft.
+
+## Reviews by subagents
+
+A fan-out pays for every part as a run of its own, each reading the whole change and fetching the
+build. A pull request type that sets `subagents: true` in its front matter — or `rubric.md`, for
+every review — is reviewed instead by **one run whose agent uses subagents** (Claude Code's Agent
+tool, which orchestra's review tasks have):
+
+```markdown
+---
+description: Adds new definitions or theorems.
+subagents: true
+concerns: [correctness, naming]
+---
+```
+
+- **One run.** One orchestra task, one queue entry, one charge against `--max-jobs-per-day` (and
+  `--max-eval-jobs-per-day` for an eval review), queued with the budget of a review by subagents
+  (`--subagent-run-budget`, $12 by default; [Run budgets](#run-budgets)). Its job says
+  `subagents: true` and its budget.
+- **What the run is told** (`agent show` gives `subagents: true`, and its instructions end with
+  *Reviewing by subagents*): fetch the build once, itself, and wait for it, before any subagent
+  starts; then start one subagent per category of the type — a concern's briefed with its whole
+  rubric, what the type adds to it, and its references — and one, `general`, for what none
+  covers, all at once. Each is briefed with the pull request's title, description and diff, the
+  checkout and the head, and the checking commands (`agent try-lean`, `agent try-suggestion`),
+  and answers one JSON object of a fixed shape: its `part`, its `comments` (each with what it
+  `checked` to confirm it) and its `notes`. The main agent then merges duplicates, checks every
+  claim it keeps (in Lean when the build is there), keeps each comment's part as its `category`,
+  puts what fits no line into [notes for the operator](#reviews-by-a-person) with the part as
+  `part`, writes the summary and decision, may ask a subagent a follow-up, and submits once.
+- **The build is shared.** Only the main agent runs `agent fetch-build` (and `agent cleanup`, last):
+  the subagents are told never to, so nothing is built twice or at once. They use the build
+  read-only: `agent try-lean` and `agent try-suggestion` elaborate each check in a scratch
+  directory of their own, in the sandbox, so checks run side by side do not touch each other.
+- **Which type.** As for fan-out, the budget is decided when the run is queued, so it is the
+  repository's fixed type (`prType`) that decides it, or `rubric.md` for every review; with no
+  type fixed, the agent picks the type and reviews by its categories (a type of none is reviewed by
+  one agent). A type the agent picks in an ordinary run is reviewed as one agent, whatever it
+  says.
+- **With `fanout` too**, `subagents` wins: the review is one run, not a fan-out. A review its rule
+  runs as one run (`fanoutOff`) is an ordinary run, by neither.
+- **Notes** of a review by subagents may name their `part`: a category of the submitted type, or
+  `general` (a `400` otherwise, and in any other review). An eval review writes no notes.
+- **Evals** review the same way: an eval run under a rubric whose type has `subagents` queues each
+  review as one run by subagents, at their budget, charged one.
+- **Calibration and proposals** are unchanged: a calibration review of such a type is one ordinary
+  run (and no longer a fan-out, with `fanout` too).
+- *The key on an older platform* is front matter it does not know: kept, and the type reviewed as
+  before (fanned out with `fanout`). Deploy the platform before switching a rubric to `subagents`.
+
+## Run budgets
+
+Every run is queued on orchestra with a budget (`budget`, in USD): `--run-budget` ($3 by default)
+for a review, each sub-run and editor of a fan-out, a judge, a curator, a picker, a calibration
+review and a rubric proposal; `--subagent-run-budget` ($12) for a review by subagents. The job
+says what its runs were queued with (`runBudget`; each sub-run's, in a fan-out).
+
+Orchestra checks a budget against the client file's `queue_policy.max_budget`, which is also the
+budget of a request that names none: one over it is refused (`400`, "budget 12.000000 is over the
+3.000000 client … may queue"), and so is any budget when the file sets no `max_budget`. Before this
+release the platform named none, so every run had the client's `max_budget`. A refused budget is
+asked again without one, so the run has the client's default; the job's `budgetNote` says so, and a
+review by subagents is then reviewed as one agent, since that budget is an ordinary run's. So raise
+the client's `max_budget` to the subagent budget (12) once this is deployed; until then reviews by
+subagents run as one agent at the client's budget, saying why.
 
 ## Incremental re-review
 

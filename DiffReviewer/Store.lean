@@ -193,6 +193,13 @@ structure JobRow where
   approved_at : Option String
   /-- When a person last rejected the review, kept and cleared as `approved_at` (`0028`). -/
   rejected_at : Option String
+  /-- Whether its run reviews by subagents, as decided when it was queued (`0030`); none is
+      `false`. -/
+  subagents : Option Bool
+  /-- The budget its runs were queued with, in cents of a dollar, and what orchestra did with it
+      when not as asked (`0030`). -/
+  run_budget : Option Int
+  budget_note : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -1880,6 +1887,14 @@ def migration0029 : Db.Migration.Migration where
             .addColumn "agent_note" "part" { type := .text, nullable := true },
             .addColumn "agent_note" "seen_at" { type := .text, nullable := true }]
 
+/-- `0030_run_budgets`: whether a job's run reviews by subagents, the budget its runs were queued
+    with, and what orchestra did with it. -/
+def migration0030 : Db.Migration.Migration where
+  name := "0030_run_budgets"
+  steps := [.addColumn "review_job" "subagents" { type := .bool, nullable := true },
+            .addColumn "review_job" "run_budget" { type := .int, nullable := true },
+            .addColumn "review_job" "budget_note" { type := .text, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
@@ -1887,7 +1902,7 @@ def migrations : List Db.Migration.Migration :=
    migration0013, migration0014, migration0015, migration0016, migration0017,
    migration0018, migration0019, migration0020, migration0021, migration0022,
    migration0023, migration0024, migration0025, migration0026, migration0027, migration0028,
-   migration0029]
+   migration0029, migration0030]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")
