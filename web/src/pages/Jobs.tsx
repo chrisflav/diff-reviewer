@@ -163,7 +163,7 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
                         className="tag note-new"
                         title="What agents wrote you have not seen: notes, and replies to yours"
                       >
-                        {j.unreadReplies === 1 ? "1 new note" : `${j.unreadReplies} new notes`}
+                        {`${j.unreadReplies} new from the agent`}
                       </span>
                     )}
                     <LabelChips labels={j.labels} />

@@ -412,6 +412,14 @@ request, and there is room for {room} more: keep the ones that matter"
     out := out ++ [(body, anchor)]
   return out
 
+/-- What `keepNotes` throws with when agents' share of notes is full: the submission is refused. -/
+def roomPrefix : String := "diff-reviewer: agents' notes: "
+
+/-- The refusal `keepNotes` threw, if `e` is one. -/
+def roomError? (e : IO.Error) : Option String :=
+  let s := toString e
+  if s.startsWith roomPrefix then some (s.drop roomPrefix.length).toString else none
+
 /-- How many more notes agents may open on the pull request of `notes`. -/
 def agentRoom (notes : Array Note) : Nat :=
   maxOpenAgentNotes - (notes.filter fun n => n.byAgent && n.isOpen).size
@@ -425,9 +433,14 @@ def keepNotes (job : Job) (part : Option String) (drafts : List (String × Optio
   let now ← nowIso
   let on := job.runFor.getD job.id
   let notes ← ofPullIn job.owner job.name job.prNumber
-  for (body, anchor) in drafts do
-    if notes.any fun n => n.byAgent && n.isOpen && n.jobId == on && n.body == body &&
-        n.anchor == anchor then continue
+  let fresh := drafts.filter fun (body, anchor) => !notes.any fun n =>
+    n.byAgent && n.isOpen && n.jobId == on && n.body == body && n.anchor == anchor
+  -- Checked again here, in the submission's transaction: the parts of a fan-out submit apart.
+  if fresh.length > agentRoom notes then
+    throw (IO.userError (roomPrefix ++ s!"'notes': agents have {maxOpenAgentNotes} notes open on \
+the pull request at most, and there is room for {agentRoom notes} more now, not \
+{fresh.length}: keep the ones that matter"))
+  for (body, anchor) in fresh do
     let note : Note :=
       { id := ← randomHex 8, owner := job.owner, name := job.name, prNumber := job.prNumber
       , jobId := on, headSha := job.headSha, scope := "all", body, anchor, runJob := none

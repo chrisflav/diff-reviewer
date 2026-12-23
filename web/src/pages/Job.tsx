@@ -36,6 +36,7 @@ import {
   liveRun,
   notesByLine,
   proposalCount,
+  reviewed,
   unreadNotes,
   unreadReplies,
   withoutSummary,
@@ -716,7 +717,8 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     .flatMap((n) => n.replies ?? [])
     .filter((r) => fresh.has(r.id)).length;
 
-  // A person's edit of the draft, made on the server: none while the page holds edits of its own.
+  // A person's edit of the draft, made on the server: none while the page holds edits of its own,
+  // nor before the job has a review, which would then never be run (`reviewed`).
   const promoteNote = (n: { id: string }, to: "comment" | "summary") => {
     if (dirty) {
       setError("Save or discard the edits first: the note is added to the draft as it is saved.");
@@ -1214,7 +1216,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           busy={busy}
           onCreate={createNote}
           onDelete={deleteNote}
-          onPromote={editable ? promoteNote : undefined}
+          onPromote={editable && reviewed(job.status) ? promoteNote : undefined}
           endedRuns={endedRuns}
           head={job.headSha}
           runScope={takesRuns}

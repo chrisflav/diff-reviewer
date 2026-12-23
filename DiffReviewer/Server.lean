@@ -1241,7 +1241,13 @@ private def promoteNote (st : State) (id noteId body : String) : IO Reply := do
     | .ok (.str "summary") => pure (some false)
     | .ok _ => return .error "'to' must be comment or summary" .badRequest
   let some job ← Platform.findJob id | return .error "not found" .notFound
-  if let .error e := reviewEditable version job then return updateReply (.error e)
+  -- A job not reviewed yet would become a person's draft, and its review never run.
+  let promotable (job : Job) : Except Platform.UpdateError Unit := do
+    reviewEditable version job
+    unless [JobStatus.draft, .approved, .rejected].any (job.status? == some ·) do
+      throw (.conflict s!"job {id} is {job.statusRaw}: a note is made part of a review once \
+there is one (draft, approved or rejected)")
+  if let .error e := promotable job then return updateReply (.error e)
   let some note := (← Notes.ofJob job).find? (·.id == noteId) | return .error "not found" .notFound
   if note.deletedAt.isSome then return .error s!"note {noteId} was deleted" .conflict
   let stored := match job.review? with
@@ -1277,7 +1283,7 @@ checked; promote it to the summary (\"to\": \"summary\")" .conflict
                                else r.seen_at }
   wholeReply <| ← Platform.updateJob id (revision := Job.revisionBy .person) (within := resolve)
     fun job => do
-      reviewEditable version job
+      promotable job
       return { job.setReview review with statusRaw := JobStatus.draft.toString, postDirect := false
                                          postActionsRaw := none }
 
@@ -2597,8 +2603,20 @@ private def noteRepliesOf (job : Job) (sub : Option Fanout.SubRun) (j : Json) :
     return .error "'noteReplies': the editor does not reply to the operator's notes, the agents \
 whose reviews it edits do; leave it out"
   let notes ← Store.run (Notes.ofPullIn job.owner job.name job.prNumber)
+  let thread ← Notes.repliesOf job
   let given := (notes.filter (·.givenTo job)).toList.map (·.id)
-  return (Notes.repliesOfJson replies given).map (Notes.keepReplies job reader.part)
+  match Notes.repliesOfJson replies given with
+  | .error e => return .error e
+  | .ok rs =>
+    -- An agent's note is answered by an agent only once the operator has spoken under it last.
+    for ((note, _), i) in rs.zipIdx do
+      if (notes.find? (·.id == note)).any (·.byAgent) then
+        let last := (thread.filter (·.noteId == note)).back?
+        unless last.any (!·.byAgent) do
+          return .error s!"'noteReplies' entry {i + 1}: note '{note}' is an agent's, and the \
+operator has not answered under it since; an agent replies to an agent's note only to answer \
+the operator — leave the entry out"
+    return .ok (Notes.keepReplies job reader.part rs)
 
 /-- The notes for the operator in submission `j` of `job`, or of sub-run `sub` of it
     (`Notes.notesOfJson`), each anchored one checked against the job's diff as the operator's are
@@ -2964,9 +2982,13 @@ give every comment the category '{c}'" .badRequest
   let before : IO Unit := do
     if let some raw := assessments then
       let _ ← Platform.setPreviousComments job.id raw
-  keepSubmission st job sub attempt headSha review.toJson.compress
-    s!"Accepted sub-run {sub.key}'s review: the platform merges it with the other sub-runs' into \
-the job's review once they are all in." before keepReplies
+  try
+    keepSubmission st job sub attempt headSha review.toJson.compress
+      s!"Accepted sub-run {sub.key}'s review: the platform merges it with the other sub-runs' \
+into the job's review once they are all in." before keepReplies
+  catch e => match Notes.roomError? e with
+    | some why => return .error why .badRequest
+    | none => throw e
 
 /-- An eval judge's submission (`Eval.submitJudgement`): checked against what it was shown, its
     review's comments looked over for leaks against the diff, and kept with its eval run. -/
@@ -3038,7 +3060,7 @@ private def agentSubmit (st : State) (job : Job) (sub : Option (Fanout.SubRun ×
   -- An incremental re-review's draft names the review it follows up, for a person to read.
   let review ← Workers.followUp job (← review.assignIds)
   let headSha := headSha.toLower
-  let drafted ← Platform.updateJob job.id (revision := Job.revisionBy .agent)
+  let draft := Platform.updateJob job.id (revision := Job.revisionBy .agent)
       (within := keepReplies) fun j => do
     unless j.status? == some .running do
       throw (.conflict s!"job {j.id} is {j.statusRaw}, not running; run `diff-reviewer agent \
@@ -3048,6 +3070,9 @@ show` first")
 {j.headSha.getD "no commit"}")
     return { j.setReview review with statusRaw := JobStatus.draft.toString, prType, error := none
                                      previousCommentsRaw := assessments <|> j.previousCommentsRaw }
+  let drafted ← try draft catch e => match Notes.roomError? e with
+    | some why => return .error why .badRequest
+    | none => throw e
   let job ← match drafted with
     | .ok j => pure j
     | .error e => return updateReply (.error e)

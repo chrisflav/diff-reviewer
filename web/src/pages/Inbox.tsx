@@ -293,15 +293,18 @@ function Row({
 /** Agents' notes, and replies to the operator's, on the pull request's reviews not seen yet. */
 function UnreadNotes({ item }: { item: InboxItem }) {
   const n = item.unreadNotes ?? 0;
-  const text = n === 1 ? "1 new note from the agent" : `${n} new notes from the agent`;
+  const text = n === 1 ? "1 new from the agent" : `${n} new from the agent`;
+  const what = "Notes the agent wrote you, and its replies under yours, you have not seen";
   const r = item.agentReview ?? null;
   const job = r === null ? null : (r.runFor ?? r.jobId);
   return (
     <p className="small-text unread-notes">
       {job === null ? (
-        <span className="tag note-new">{text}</span>
+        <span className="tag note-new" title={what}>
+          {text}
+        </span>
       ) : (
-        <Link className="tag note-new" to={`/jobs/${encodeURIComponent(job)}`}>
+        <Link className="tag note-new" title={what} to={`/jobs/${encodeURIComponent(job)}`}>
           {text}
         </Link>
       )}

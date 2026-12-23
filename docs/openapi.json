@@ -1239,7 +1239,7 @@
                       "array",
                       "null"
                     ],
-                    "description": "Replies to the operator's notes this run was given (`operatorNotes`), one a note, for the operator alone (API 1.24.0). Written with the submission or not at all; `noteReplies` inside `review` or `edit` is a `400`. The editor of a fan-out sends none.",
+                    "description": "Replies to the operator's notes this run was given (`operatorNotes`), one a note, for the operator alone (API 1.24.0). Written with the submission or not at all; `noteReplies` inside `review` or `edit` is a `400`. The editor of a fan-out sends none. A reply under an agent's note (API 1.31.0) is taken only when the operator wrote the last entry of its thread; otherwise a `400` naming the note.",
                     "items": {
                       "type": "object",
                       "required": [
@@ -1265,7 +1265,7 @@
                       "null"
                     ],
                     "maxItems": 20,
-                    "description": "Notes for the operator, never posted (API 1.31.0): what was built or checked in Lean and what could not be, remarks no line holds, ideas beyond the pull request, questions for the operator; not findings. Each checked as the operator's notes are, its anchor against the job's diff; a wrong one, the same note twice, more than agents' share of open notes on the pull request (20) allows, or `notes` inside `review` or `edit` is a `400` naming the entry, and nothing of the submission is kept. Written with the submission, of scope `all`, with the run and, in a fan-out, its part. Refused from the editor of a fan-out, a calibration or proposal job, and an eval review. An exact repeat of an open note an agent wrote on the job is not written again.",
+                    "description": "Notes for the operator, never posted (API 1.31.0): what was built or checked in Lean and what could not be, remarks no line holds, ideas beyond the pull request, questions for the operator; not findings. Each checked as the operator's notes are, its anchor against the job's diff; a wrong one, the same note twice, more than agents' share of open notes on the pull request (20) allows — checked again as they are written, with notes other parts of a fan-out wrote meanwhile — or `notes` inside `review` or `edit` is a `400` naming the entry, and nothing of the submission is kept. Written with the submission, of scope `all`, with the run and, in a fan-out, its part. Refused from the editor of a fan-out, a calibration or proposal job, and an eval review. An exact repeat of an open note an agent wrote on the job is not written again.",
                     "items": {
                       "type": "object",
                       "required": [
@@ -5909,7 +5909,7 @@
       ],
       "post": {
         "summary": "Make a note part of the draft",
-        "description": "A note, the operator's or an agent's, made part of the job's draft as a person's edit of it (`PUT /api/v1/jobs/{id}/review`), and resolved (API 1.31.0). An anchored note becomes an inline comment of the person's on its lines, which must not have changed since it was written (`409`, also when that cannot be checked: send it `to` the summary); a general one, or one sent `to` `summary`, a paragraph at the end of the summary. The job must be one whose review a person may edit.",
+        "description": "A note, the operator's or an agent's, made part of the job's draft as a person's edit of it (`PUT /api/v1/jobs/{id}/review`), and resolved (API 1.31.0). An anchored note becomes an inline comment of the person's on its lines, which must not have changed since it was written (`409`, also when that cannot be checked: send it `to` the summary); a general one, or one sent `to` `summary`, a paragraph at the end of the summary. The job must have a review — `draft`, `approved` or `rejected`; a job waiting for its agent review is a `409` — that a person may edit.",
         "operationId": "promoteNote",
         "requestBody": {
           "required": true,

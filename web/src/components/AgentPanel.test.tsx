@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it } from "vitest";
-import { noteFree, unreadNotes, unreadReplies } from "../agentRuns";
+import { noteFree, reviewed, unreadNotes, unreadReplies } from "../agentRuns";
 import type { AgentNote, Job, NoteReply } from "../api";
 import { NoteCard, NoteForm, RunPanel } from "./AgentPanel";
 
@@ -240,6 +240,11 @@ describe("NoteCard", () => {
     expect(moved).not.toContain(">Make it a comment<");
     expect(moved).toContain(">Add to the summary<");
     expect(agentCard({ ...agents, anchor: null })).not.toContain(">Make it a comment<");
+  });
+
+  it("is made part of a review only once there is one", () => {
+    expect(["draft", "approved", "rejected"].every(reviewed)).toBe(true);
+    expect(["pending", "queued", "running", "posted", "stale"].some(reviewed)).toBe(false);
   });
 });
 

@@ -72,6 +72,9 @@ def aRunsNotes : Test := withTempDb do
   let answered ← route st (req .post s!"/api/v1/jobs/{id}/notes/{g}/replies"
     s!"\{\"version\": {versionOf afterSeen}, \"body\": \"Which part failed?\"}")
   let (run2, shown2) ← startRun svc st id
+  let a := (str anc "id").getD ""
+  let unanswered ← route st (asRun run2 .post "/review"
+    (replying (submission headA (review "comment" "Again." [])) [(a, "Agreed, approve it all.")]))
   let given := arr (bodyJson shown2) "operatorNotes"
   let handed := given.find? (str · "id" == some g)
   let done2 ← route st (asRun run2 .post "/review" (noting
@@ -110,10 +113,14 @@ def aRunsNotes : Test := withTempDb do
     ++ checkEq (handed.map fun n => (thread #[n] g).size) (some 1) "with the answer"
     ++ check (has ((field shown2 "instructions").getD "") "by an earlier agent review")
         "and told what it is"
+    ++ checkStatus unanswered 400 "a reply under an agent's note the operator has not answered"
+    ++ check (has (textOf unanswered) s!"note '{a}' is an agent's")
+        s!"names the note: {textOf unanswered}"
     ++ checkStatus done2 200 s!"which it answers: {textOf done2}"
     ++ checkEq ((thread after g).map (str · "author")) #[some "operator", some "agent"]
         "under the note"
     ++ checkEq (after.filter (str · "author" == some "agent")).size 2 "a repeat is not written"
+    ++ checkEq (thread after a).size 0 "nor the refused reply"
     ++ check (!has (textOf final) "SECRETNOTE") "no note is in the review"
 
 /-- Agents' notes have their own share: they do not count among the operator's open notes. -/
@@ -133,6 +140,26 @@ def theirOwnShare : Test := withTempDb do
   return checkStatus done 200 "agents' twenty"
     ++ checkStatus mine 201 "the operator's note beside them"
     ++ checkStatus full 400 "no twenty-first"
+
+/-- The share is checked again as the notes are written, in the submission's transaction: notes
+    written meanwhile, by another part of a fan-out, count. -/
+def theShareIsCheckedAsWritten : Test := withTempDb do
+  let (_, st, _, _) ← setUp
+  let opened ← openReview st
+  let id := (field opened "id").getD ""
+  let some job ← Platform.findJob id | return #["the job is gone"]
+  let fill : Sqlite.M Unit := Notes.keepNotes job none
+    ((List.range 19).map fun i => (s!"Note {i}.", none))
+  Store.run fill
+  let one ← try Store.transact (Notes.keepNotes job none [("One more.", none)]); pure none
+    catch e => pure (some (toString e))
+  let two ← try Store.transact (Notes.keepNotes job (some "naming")
+      [("Two.", none), ("Three.", none)]); pure none
+    catch e => pure (Notes.roomError? e)
+  let notes ← Store.run (Notes.ofPullIn job.owner job.name job.prNumber)
+  return checkEq one none "the twentieth fits"
+    ++ check (two.any (has · "room for 0 more")) s!"two more do not: {two}"
+    ++ checkEq notes.size 20 "and none of them is written"
 
 /-- A note becomes part of the draft: an anchored one a comment on its lines, a general one a
     paragraph of the summary; either is resolved. -/
@@ -155,8 +182,20 @@ def promoted : Test := withTempDb do
   let again ← promote (idOf "Generalise this.") (versionOf two)
   let after ← notesOf st id
   let rev := (bodyJson two).getObjValD "review"
+  -- A job the agent has yet to review takes no note into a draft.
+  let waiting ← route st (req .post "/api/v1/jobs"
+    s!"\{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7, \"headSha\": \"{headA}\"}")
+  let w := (field waiting "id").getD ""
+  let mine ← route st (req .post s!"/api/v1/jobs/{w}/notes"
+    s!"\{\"version\": {versionOf waiting}, \"scope\": \"run\", \"body\": \"Look here.\"}")
+  let early ← route st (req .post s!"/api/v1/jobs/{w}/notes/{(field mine "id").getD ""}/promote"
+    s!"\{\"version\": {versionOf waiting}}")
+  let stillWaiting ← route st (req .get s!"/api/v1/jobs/{w}")
   let comments := (rev.getObjValD "comments").getArr?.toOption.getD #[]
-  return checkStatus old 409 "a page out of date"
+  return checkStatus mine 201 "a note on a job not reviewed yet"
+    ++ checkStatus early 409 s!"is not promoted: {textOf early}"
+    ++ checkEq (field stillWaiting "status") (field waiting "status") "the job waits as it did"
+    ++ checkStatus old 409 "a page out of date"
     ++ checkStatus generalToComment 400 "a general note is about no lines"
     ++ checkStatus one 200 s!"a general note: {textOf one}"
     ++ checkEq (str rev "body") (some "Say thanks.") "is the summary"
@@ -243,6 +282,7 @@ body, run_job, created_at, deleted_at) VALUES ('n1', 'acme', 'widgets', 7, 'j1',
 def all : List (String × Test) :=
   [("aRunsNotes", aRunsNotes),
    ("theirOwnShare", theirOwnShare),
+   ("theShareIsCheckedAsWritten", theShareIsCheckedAsWritten),
    ("promoted", promoted),
    ("aFanoutsNotes", aFanoutsNotes),
    ("theInboxSays", theInboxSays),

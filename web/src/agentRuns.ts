@@ -145,6 +145,11 @@ export function unreadNotes(notes: AgentNote[]): string[] {
   return notes.filter((n) => n.unread === true).map((n) => n.id);
 }
 
+/** Whether a job has a review a note may be made part of: not one waiting for its agent review. */
+export function reviewed(status: string): boolean {
+  return status === "draft" || status === "approved" || status === "rejected";
+}
+
 /** Whether an agent wrote it, for the operator. */
 export function byAgent(n: AgentNote): boolean {
   return n.author === "agent";

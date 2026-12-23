@@ -2057,11 +2057,14 @@ leave it notes on where to look.
   An agent's note has `author` `agent`, its run (`authorRun`) and its `part`; the operator's have
   `author` `operator`. It is of scope `all`, on the job the run is of: every later run of the pull
   request is given it as `operatorNotes[]` with `from` `agent`, as data, not instructions, so the
-  operator's answer under it reaches the next run, which may answer back with `noteReplies`. The
+  operator's answer under it reaches the next run, which may answer back with `noteReplies` — only
+  then: an agent's reply under an agent's note whose last entry is not the operator's is a `400`
+  naming the note, so that agents do not talk among themselves. The
   page and the diff show both kinds in one list, marked by author. A note an agent repeats exactly
   is not written again. Agents' notes have a share of their own, 20 open a pull request, and do not
   count among the operator's 50, so an agent cannot crowd the operator out; a submission past it
-  is a `400` saying how many more fit. An agent's note the operator was not shown is `unread`, and
+  is a `400` saying how many more fit, checked again as the notes are written, so that the parts of
+  a fan-out submitting at once cannot pass it together. An agent's note the operator was not shown is `unread`, and
   counts in the job's `unreadReplies`; `notes/seen` takes `"notes": [ids]` beside `replies`. The
   inbox row of a pull request counts them, with the unread replies, as `unreadNotes`. Deleting an
   agent's note resolves it.
@@ -2070,8 +2073,9 @@ leave it notes on where to look.
   (`POST /api/v1/jobs/{id}/notes/{noteId}/promote`, `{"version", "to"?: "comment" | "summary"}`),
   as a person's edit of it: an anchored note becomes a comment of the person's on its lines (a
   `409` when they changed since, or could not be checked: send it `to` the summary), a general one
-  a paragraph at the end of the summary. The note is resolved. The draft must be one a person may
-  edit, as for `PUT /api/v1/jobs/{id}/review`. The CLI checks only that `notes` is an array and not
+  a paragraph at the end of the summary. The note is resolved. The job must have a review
+  (`draft`, `approved` or `rejected`; else a `409`, so that a job waiting for its agent review does
+  not become a person's draft instead) that a person may edit, as for `PUT /api/v1/jobs/{id}/review`. The CLI checks only that `notes` is an array and not
   inside `review`; an older CLI passes it on as it is, so no new agent image is needed.
 
 ## Comments on removed lines
