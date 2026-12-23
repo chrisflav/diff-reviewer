@@ -159,8 +159,11 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
                       <GitHubMark job={j} />
                     )}
                     {(j.unreadReplies ?? 0) > 0 && (
-                      <span className="tag note-new" title="Unread replies to your notes">
-                        {j.unreadReplies === 1 ? "1 reply" : `${j.unreadReplies} replies`}
+                      <span
+                        className="tag note-new"
+                        title="What agents wrote you have not seen: notes, and replies to yours"
+                      >
+                        {j.unreadReplies === 1 ? "1 new note" : `${j.unreadReplies} new notes`}
                       </span>
                     )}
                     <LabelChips labels={j.labels} />

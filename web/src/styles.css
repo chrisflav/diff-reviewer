@@ -2344,6 +2344,17 @@ tr.anchor > td.thread > .comment.proposed {
   border-color: currentColor;
 }
 
+/* An agent's note, for the operator: the accent of the agent's replies, so that who wrote it shows. */
+.agent-note.from-agent {
+  border-color: var(--accent);
+  border-left-style: solid;
+  border-left-width: 3px;
+}
+
+.tag.note-tag.agent-tag {
+  color: var(--accent);
+}
+
 .tag.note-new {
   margin-left: 6px;
   color: var(--accent);

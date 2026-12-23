@@ -2,8 +2,10 @@ import { useContext, useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   anchorLabel,
+  byAgent,
   liveRun,
   MAX_NOTE_CHARS,
+  noteAuthor,
   noteFate,
   noteFree,
   noteProblem,
@@ -341,6 +343,7 @@ const nothingFresh: ReadonlySet<string> = new Set();
 export function NoteCard({
   note,
   onDelete,
+  onPromote,
   showAnchor = true,
   endedRuns = [],
   ownHead = true,
@@ -351,6 +354,8 @@ export function NoteCard({
 }: {
   note: AgentNote;
   onDelete?: ((n: AgentNote) => void) | undefined;
+  /** Make it part of the draft: a comment on its lines, or a paragraph of the summary. */
+  onPromote?: ((n: AgentNote, to: "comment" | "summary") => void) | undefined;
   showAnchor?: boolean;
   /** The runs that ended without a review (`failed`, `stale`): their notes wait for the next. */
   endedRuns?: string[];
@@ -372,10 +377,31 @@ export function NoteCard({
   const deletable =
     !gone && onDelete !== undefined && (note.scope !== "run" || noteFree(note, endedRuns));
   const unchecked = !ownHead && note.anchor !== null && note.anchor.outdated === null;
+  const agents = byAgent(note);
+  // On its lines only where they are known not to have changed; the summary takes any.
+  const asComment =
+    note.anchor !== null &&
+    note.anchor.outdated !== true &&
+    (ownHead || note.anchor.outdated === false);
+  const author = noteAuthor(note);
   return (
-    <article className={`agent-note${gone ? " gone" : ""}`} aria-label="Note to the agent">
+    <article
+      className={`agent-note${gone ? " gone" : ""}${agents ? " from-agent" : ""}`}
+      aria-label={author.charAt(0).toUpperCase() + author.slice(1)}
+    >
       <header>
-        <span className="tag note-tag">note to the agent</span>
+        <span className={`tag note-tag${agents ? " agent-tag" : ""}`}>{author}</span>
+        {agents && (note.unread === true || fresh.has(note.id)) && (
+          <span className="tag note-new">new</span>
+        )}
+        {agents && note.authorRun != null && note.authorRun !== jobId && (
+          <span className="mute small-text">
+            run{" "}
+            <Link className="data" to={`/jobs/${encodeURIComponent(note.authorRun)}`}>
+              {note.authorRun}
+            </Link>
+          </span>
+        )}
         {showAnchor && where !== null && <span className="where data">{where}</span>}
         {note.anchor?.outdated === true && (
           <span className="tag warn" title="Its lines changed since; the note is not moved.">
@@ -390,12 +416,34 @@ export function NoteCard({
             couldn't check
           </span>
         )}
-        <span className="mute small-text">{noteFate(note)}</span>
-        {deletable && (
+        {noteFate(note) !== "" && <span className="mute small-text">{noteFate(note)}</span>}
+        {(deletable || (!gone && onPromote !== undefined)) && (
           <span className="tools">
-            <button type="button" className="ghost small danger" onClick={() => onDelete(note)}>
-              Delete
-            </button>
+            {!gone && onPromote !== undefined && asComment && (
+              <button
+                type="button"
+                className="ghost small"
+                title="A comment of yours on its lines, in the draft; the note is resolved."
+                onClick={() => onPromote(note, "comment")}
+              >
+                Make it a comment
+              </button>
+            )}
+            {!gone && onPromote !== undefined && (
+              <button
+                type="button"
+                className="ghost small"
+                title="A paragraph at the end of the summary, in the draft; the note is resolved."
+                onClick={() => onPromote(note, "summary")}
+              >
+                Add to the summary
+              </button>
+            )}
+            {deletable && (
+              <button type="button" className="ghost small danger" onClick={() => onDelete(note)}>
+                {agents ? "Resolve" : "Delete"}
+              </button>
+            )}
           </span>
         )}
       </header>
@@ -404,7 +452,7 @@ export function NoteCard({
         <pre className="data note-code">{note.anchor.code}</pre>
       )}
       <NoteThread replies={note.replies ?? []} fresh={fresh} jobId={jobId} />
-      {!gone && onAnswer !== undefined && (note.replies ?? []).length > 0 && (
+      {!gone && onAnswer !== undefined && (agents || (note.replies ?? []).length > 0) && (
         <AnswerForm note={note} onAnswer={onAnswer} runScope={runScope} />
       )}
     </article>
@@ -422,6 +470,7 @@ export function NotesPanel({
   busy,
   onCreate,
   onDelete,
+  onPromote,
   endedRuns = [],
   head = null,
   runScope = true,
@@ -435,6 +484,7 @@ export function NotesPanel({
   busy: boolean;
   onCreate: (n: NoteInput) => Promise<boolean>;
   onDelete: (n: AgentNote) => void;
+  onPromote?: ((n: AgentNote, to: "comment" | "summary") => void) | undefined;
   endedRuns?: string[];
   /** The head the page shows. */
   head?: string | null;
@@ -445,10 +495,11 @@ export function NotesPanel({
 }) {
   return (
     <section className="agent-notes" aria-labelledby="notes-h">
-      <h2 id="notes-h">Notes to the agent</h2>
+      <h2 id="notes-h">Notes</h2>
       <p className="mute small-text">
-        Where to look, for the agent, which may reply under a note: never posted. A note about particular lines is left from the
-        diff: pick the lines, as for a comment.
+        Yours, for the agent: where to look; and the agent's, for you: what it could not check, ideas, questions. Never posted;
+        each side may answer under the other's. A note about particular lines is left from the diff: pick the lines, as for a
+        comment.
       </p>
       {error !== null && <p className="error">The notes could not be loaded: {error}</p>}
       {notes !== null && notes.length === 0 && <p className="mute">No notes.</p>}
@@ -457,6 +508,7 @@ export function NotesPanel({
           key={n.id}
           note={n}
           onDelete={canWrite ? onDelete : undefined}
+          onPromote={onPromote}
           endedRuns={endedRuns}
           ownHead={n.headSha === head}
           onAnswer={onAnswer}

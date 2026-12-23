@@ -80,10 +80,15 @@ def parseSubmission (contents : String) : Except String Json := do
   match j.getObjVal? "noteReplies" with
   | .error _ | .ok .null | .ok (.arr _) => pure ()
   | .ok _ => throw "\"noteReplies\" must be an array of {\"note\", \"body\"}"
+  -- Its notes for the operator: the platform checks each, anchors against the diff.
+  match j.getObjVal? "notes" with
+  | .error _ | .ok .null | .ok (.arr _) => pure ()
+  | .ok _ => throw "\"notes\" must be an array of {\"body\", \"anchor\"}"
   for k in ["review", "edit"] do
     if let .ok inner := j.getObjVal? k then
-      if (inner.getObjVal? "noteReplies").isOk then
-        throw s!"\"noteReplies\" is inside \"{k}\": put `noteReplies` beside `{k}`"
+      for f in ["noteReplies", "notes"] do
+        if (inner.getObjVal? f).isOk then
+          throw s!"\"{f}\" is inside \"{k}\": put `{f}` beside `{k}`"
   -- The editor of a fan-out submits an edit in place of a review; the platform, which has the
   -- merged review, checks it against that.
   let edit := ((j.getObjVal? "edit").toOption).filter (!· matches .null)

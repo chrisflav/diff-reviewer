@@ -473,6 +473,7 @@ export interface Job {
   /** `person` for a review a person started without the agent: never made stale by a push. */
   startedBy?: string | null;
   /** Replies of agents to the operator's notes, news on this job, not shown yet (API 1.24.0). */
+  /** Agents' replies to notes, and their notes (API 1.31.0), the operator has not been shown. */
   unreadReplies?: number;
   /** The agent runs a person started on the job, newest first, at most 20 (API 1.7.0). */
   agentRuns?: AgentRun[];
@@ -856,6 +857,15 @@ export interface AgentNote {
   reopened?: boolean;
   /** What was said under it, oldest first (API 1.24.0). Never posted. */
   replies?: NoteReply[];
+  /**
+   * Who wrote it (API 1.31.0): the operator, or an agent with its review, for the operator. An
+   * agent's names its run and, in a fan-out, its part; its body is untrusted, shown as text.
+   */
+  author?: "agent" | "operator" | string;
+  authorRun?: string | null;
+  part?: string | null;
+  /** An agent's the operator has not been shown (API 1.31.0). */
+  unread?: boolean;
 }
 
 /** An agent's reply to a note, or the operator's answer in its thread (API 1.24.0). */
@@ -959,6 +969,8 @@ export interface InboxItem {
    * operator's move (API 1.28.0). Its reasons say what it waits on.
    */
   own?: { rank: number; needsMe: boolean } | null;
+  /** What agents wrote on its reviews the operator has not been shown: notes and replies (API 1.31.0). */
+  unreadNotes?: number;
   syncedAt: string | null;
   dirty: boolean;
   error: string | null;
@@ -2215,9 +2227,21 @@ export const api = {
       body,
       ...(widen ? { scope: "all" } : {}),
     }),
-  /** The operator was shown these replies: they are no news any more (API 1.24.0). */
-  notesSeen: (id: string, replies: string[]) =>
-    request<{ seen: number }>("POST", `/api/v1/jobs/${seg(id)}/notes/seen`, { replies }),
+  /** The operator was shown these replies, and agents' notes: no news any more (API 1.24.0). */
+  notesSeen: (id: string, replies: string[], notes: string[] = []) =>
+    request<{ seen: number }>("POST", `/api/v1/jobs/${seg(id)}/notes/seen`, {
+      replies,
+      ...(notes.length === 0 ? {} : { notes }),
+    }),
+  /**
+   * Make a note part of the draft, and resolve it (API 1.31.0): an anchored one a comment on its
+   * lines, a general one, or one sent `to` the summary, a paragraph of the summary.
+   */
+  promoteNote: (id: string, version: number, noteId: string, to?: "comment" | "summary") =>
+    request<Job>("POST", `/api/v1/jobs/${seg(id)}/notes/${seg(noteId)}/promote`, {
+      version,
+      ...(to === undefined ? {} : { to }),
+    }),
   deleteNote: (id: string, noteId: string) =>
     request<AgentNote>(
       "DELETE",

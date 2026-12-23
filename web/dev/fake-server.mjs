@@ -523,9 +523,34 @@ const notes = [
       }),
     ],
   }),
+  // The agent's own notes for the operator (API 1.31.0): unread at first.
+  noteOf("n3", "Not built: Mathlib's cache was not reachable from the sandbox, so the new `Decision.dismiss` arm is checked by reading only. `lake build DiffReviewer.Types` would settle it.", {
+    scope: "all",
+    author: "agent",
+    authorRun: "r-notes-2",
+    part: "general",
+    unread: true,
+  }),
+  noteOf("n4", "An idea beyond this pull request, unsure: `Decision` could derive `ToJson` and drop the hand-written arms; a follow-up could do it for `Side` too.", {
+    scope: "all",
+    author: "agent",
+    authorRun: "r-notes-2",
+    part: "correctness",
+    unread: true,
+    anchor: {
+      file: "DiffReviewer/Types.lean",
+      side: "RIGHT",
+      startLine: 8,
+      endLine: 9,
+      code: "  | requestChanges\n  | dismiss",
+      outdated: false,
+    },
+  }),
 ];
 const countReplies = () => {
-  jobs.get("j-draft").unreadReplies = notes.flatMap((n) => n.replies).filter((r) => r.unread).length;
+  jobs.get("j-draft").unreadReplies =
+    notes.flatMap((n) => n.replies).filter((r) => r.unread).length +
+    notes.filter((n) => n.unread === true).length;
 };
 countReplies();
 
@@ -539,8 +564,28 @@ function notesRoute(req, res, job, noteId, noteAction, body) {
   }
   if (noteId === "seen") {
     for (const r of items.flatMap((n) => n.replies)) if (body.replies.includes(r.id)) r.unread = false;
+    for (const n of items) if ((body.notes ?? []).includes(n.id)) n.unread = false;
     countReplies();
-    return send(res, 200, { seen: body.replies.length });
+    return send(res, 200, { seen: body.replies.length + (body.notes ?? []).length });
+  }
+  if (noteAction === "promote") {
+    // As a person's edit of the draft: a comment on its lines, or a paragraph of the summary.
+    if (body.version !== job.version) return send(res, 409, { error: `job ${job.id} has changed since it was read; reload it` });
+    const r = job.review;
+    const a = note.anchor;
+    const toComment = body.to === undefined ? a !== null : body.to === "comment";
+    if (toComment && a !== null)
+      r.comments = [
+        ...r.comments,
+        { id: randomBytes(4).toString("hex"), file: a.file, start_line: a.startLine, end_line: a.endLine, side: a.side, body: note.body, suggestion: null },
+      ];
+    else r.body = r.body.trim() === "" ? note.body : `${r.body}\n\n${note.body}`;
+    note.deletedAt = now();
+    note.unread = false;
+    countReplies();
+    job.version += 1;
+    job.updatedAt = now();
+    return send(res, 200, job);
   }
   if (noteAction === "replies") {
     note.replies.push(reply(randomBytes(4).toString("hex"), "operator", body.body, { createdAt: now() }));
@@ -1130,6 +1175,7 @@ const inboxItems = [
     }),
   }),
   inboxPull(61, {
+    unreadNotes: 2,
     reasons: [{ kind: "found", at: hoursAgo(8), actor: "", text: "found by small fixes, picked", url: null }],
     title: "Count a picker's candidates once",
     author: "erin",

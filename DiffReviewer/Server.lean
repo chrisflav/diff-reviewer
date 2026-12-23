@@ -760,6 +760,23 @@ private def rubricOfJob (st : State) (job : Job) : IO (Except String (Option Rub
     return .ok (← Rubrics.current job.owner job.name)
   return (← Rubrics.ofJob st.services.rubricsAt job).map (·.rubric)
 
+/-- Whether a person may edit `job`'s review now, read at `version`. -/
+private def reviewEditable (version : Nat) (job : Job) : Except Platform.UpdateError Unit := do
+  let id := job.id
+  let st ← current job version
+  if let some why := job.claimBlocks then throw (.conflict why)
+  -- A calibration job's review is what the agent submitted, scored as it was; an agent run's
+  -- goes into its job's draft, which is edited instead.
+  unless job.isReview do
+    throw (.conflict s!"job {id} is a {job.kindRaw.getD "review"} job; its review is not edited")
+  if let some p := job.runFor then
+    throw (.conflict s!"job {id} is an agent run of job {p}; edit that job's review")
+  unless st.personCanEdit do
+    throw (.conflict s!"job {id} is {st.toString}; its review is not edited now")
+  if let some (.error e) := job.review? then
+    throw (.conflict s!"job {id}'s stored review cannot be read by this build ({e}); it is \
+left as it is")
+
 /-- Replace a job's review. The body is `{"version": n, "review": {...}}`. Editing makes the job a
     draft again — an approval was of the review as it was. The categories are checked against the
     rubric the job was reviewed against, comments without an id are given one, and the review is
@@ -775,20 +792,7 @@ private def putReview (st : State) (id body : String) : IO Reply := do
     | .ok r => pure r
     | .error e => return .error s!"'review' is not a review: {e}" .badRequest
   if let .error e := review.validate then return .error s!"'review': {e}" .badRequest
-  let editable (job : Job) : Except Platform.UpdateError Unit := do
-    let st ← current job version
-    if let some why := job.claimBlocks then throw (.conflict why)
-    -- A calibration job's review is what the agent submitted, scored as it was; an agent run's
-    -- goes into its job's draft, which is edited instead.
-    unless job.isReview do
-      throw (.conflict s!"job {id} is a {job.kindRaw.getD "review"} job; its review is not edited")
-    if let some p := job.runFor then
-      throw (.conflict s!"job {id} is an agent run of job {p}; edit that job's review")
-    unless st.personCanEdit do
-      throw (.conflict s!"job {id} is {st.toString}; its review is not edited now")
-    if let some (.error e) := job.review? then
-      throw (.conflict s!"job {id}'s stored review cannot be read by this build ({e}); it is \
-left as it is")
+  let editable := reviewEditable version
   let some job ← Platform.findJob id | return .error "not found" .notFound
   -- The checks of the job first: a stale page is told to reload before anything else.
   if let .error e := editable job then return updateReply (.error e)
@@ -1195,16 +1199,22 @@ private def answerNote (id noteId body : String) : IO Reply := do
     return .json (n.toJson job.headSha none (← Notes.repliesOf job)) .created
   | .error e => return noteReply (.error e) job
 
-/-- `POST /api/v1/jobs/{id}/notes/seen`: the operator was shown the replies `{"replies": [ids]}` on
-    the job's page (`Notes.seen`). -/
+/-- `POST /api/v1/jobs/{id}/notes/seen`: the operator was shown the replies `{"replies": [ids]}`,
+    and the agents' notes `"notes": [ids]` (optional), on the job's page (`Notes.seen`). -/
 private def notesSeen (id body : String) : IO Reply := do
   let j ← match parseBody body with
     | .ok j => pure j
     | .error e => return .error e .badRequest
   let some ids := (j.getObjValAs? (Array String) "replies").toOption
     | return .error "'replies' must be an array of the ids of the replies shown" .badRequest
+  let notes ← match j.getObjVal? "notes" with
+    | .error _ | .ok .null => pure #[]
+    | .ok v => match (Lean.FromJson.fromJson? v : Except String (Array String)) with
+      | .ok ns => pure ns
+      | .error _ =>
+        return .error "'notes' must be an array of the ids of the notes shown" .badRequest
   let some job ← Platform.findJob id | return .error "not found" .notFound
-  return .json (.mkObj [("seen", ← Notes.seen job ids.toList)])
+  return .json (.mkObj [("seen", ← Notes.seen job ids.toList notes.toList)])
 
 /-- `DELETE /api/v1/jobs/{id}/notes/{noteId}` (`Notes.delete`). -/
 private def deleteNote (id noteId : String) : IO Reply := do
@@ -1212,6 +1222,64 @@ private def deleteNote (id noteId : String) : IO Reply := do
   match ← Notes.delete id noteId with
   | .ok n => return .json (n.toJson job.headSha none)
   | .error e => return noteReply (.error e) job
+
+/-- `POST /api/v1/jobs/{id}/notes/{noteId}/promote`: make a note, the operator's or an agent's, part
+    of the job's draft, as a person's edit of it is (`putReview`), and resolve it. The body is
+    `{"version": n, "to"?: "comment" | "summary"}`: an anchored note becomes an inline comment on
+    its lines, which must not be outdated; a general one, or one sent `to` `summary`, a paragraph
+    appended to the summary. -/
+private def promoteNote (st : State) (id noteId body : String) : IO Reply := do
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let version ← match versionOf j with
+    | .ok v => pure v
+    | .error e => return .error e .badRequest
+  let to ← match j.getObjVal? "to" with
+    | .error _ | .ok .null => pure none
+    | .ok (.str "comment") => pure (some true)
+    | .ok (.str "summary") => pure (some false)
+    | .ok _ => return .error "'to' must be comment or summary" .badRequest
+  let some job ← Platform.findJob id | return .error "not found" .notFound
+  if let .error e := reviewEditable version job then return updateReply (.error e)
+  let some note := (← Notes.ofJob job).find? (·.id == noteId) | return .error "not found" .notFound
+  if note.deletedAt.isSome then return .error s!"note {noteId} was deleted" .conflict
+  let stored := match job.review? with
+    | some (.ok r) => r
+    | _ => { decision := .comment, body := "", comments := [] }
+  let review ← match note.anchor, to.getD note.anchor.isSome with
+    | some a, true =>
+      let outdated ← if note.headSha == job.headSha then pure (some false) else
+        pure (Notes.outdated a note.headSha job.headSha (← diffText st job))
+      if outdated != some false then
+        return .error s!"note {noteId}'s lines changed since it was written, or could not be \
+checked; promote it to the summary (\"to\": \"summary\")" .conflict
+      let c : InlineComment := { file := a.file, range := ⟨a.startLine, a.endLine⟩, side := a.side
+                                 body := note.body, suggestion := none }
+      pure { stored with comments := stored.comments ++ [c] }
+    | none, true =>
+      return .error s!"note {noteId} is about no lines; promote it to the summary" .badRequest
+    | _, false =>
+      let body := if stored.body.trimAscii.isEmpty then note.body
+        else stored.body ++ "\n\n" ++ note.body
+      pure { stored with body }
+  if let .error e := review.validate then return .error s!"the draft it would make: {e}" .conflict
+  let review ← review.assignIds
+  let now ← nowIso
+  let resolve : Sqlite.M Unit := do
+    let rows ← HasModel.fetch <| query% do
+      let n ← from Store.NoteRow
+      guard n.id = noteId
+      select n
+    for r in rows do
+      HasModel.save { r with deleted_at := r.deleted_at <|> some now
+                             seen_at := if r.author == some "agent" then r.seen_at <|> some now
+                               else r.seen_at }
+  wholeReply <| ← Platform.updateJob id (revision := Job.revisionBy .person) (within := resolve)
+    fun job => do
+      reviewEditable version job
+      return { job.setReview review with statusRaw := JobStatus.draft.toString, postDirect := false
+                                         postActionsRaw := none }
 
 /-! ## Calibration -/
 
@@ -1534,6 +1602,7 @@ private def inboxReply (st : State) (rule : Option String := none) : IO Reply :=
 follow")])
   let cutoff := isoOfEpoch ((← nowEpoch) - Inbox.recentDays * 86400)
   let jobs ← Platform.listJobs
+  let unread ← Notes.unreadByJob
   let mut pulls := #[]
   let mut rows := #[]
   let mut repos := #[]
@@ -1563,9 +1632,11 @@ follow")])
         unless (jobsOf jobs t).any (·.ruleId == some id) do continue
       let reviews := reviewsOf jobs t
       pulls := pulls.push { pull := t, me, jobs := reviews, followed, foundFresh := foundFresh t }
+      -- What agents said on its reviews the operator has not seen: notes and replies.
+      let news := (reviews.filter (!·.isRun)).foldl (fun n j => n + unread.getD j.id 0) 0
       rows := rows.push fun agent =>
-        Inbox.rowJson me sync.teams repo.reReviewTriggers (reviews.filter (!·.isRun)) agent t found
-          (found.bind fun (j, _) => leftOutOf rules j t)
+        (Inbox.rowJson me sync.teams repo.reReviewTriggers (reviews.filter (!·.isRun)) agent t found
+          (found.bind fun (j, _) => leftOutOf rules j t)).setObjVal! "unreadNotes" news
   let (agents, failed) ← agentReviewsOf st pulls
   let items := (rows.zip agents).map fun (row, agent) => row agent
   return .json (.mkObj ([("login", (me : Json)), ("items", .arr items), ("repos", .arr repos)] ++
@@ -1903,6 +1974,7 @@ def apiRoutes : Array (String × Array String) :=
     ("jobs/{id}/notes/seen",     #["post"]),
     ("jobs/{id}/notes/{noteId}", #["delete"]),
     ("jobs/{id}/notes/{noteId}/replies", #["post"]),
+    ("jobs/{id}/notes/{noteId}/promote", #["post"]),
     ("repos/{owner}/{name}/rubrics",         #["get"]),
     ("repos/{owner}/{name}/rubrics/history", #["get"]),
     ("repos/{owner}/{name}/rubrics/commits/{sha}", #["get"]),
@@ -1994,6 +2066,7 @@ all, not '{k}'" .badRequest
   | ["jobs", id, "notes"], .post => createNote st id r.body
   | ["jobs", id, "notes", "seen"], .post => notesSeen id r.body
   | ["jobs", id, "notes", noteId], .delete => deleteNote id noteId
+  | ["jobs", id, "notes", noteId, "promote"], .post => promoteNote st id noteId r.body
   | ["jobs", id, "notes", noteId, "replies"], .post => answerNote id noteId r.body
   | ["jobs", id, "review"], .put => putReview st id r.body
   | ["jobs", id, "status"], .post => setStatus st id r.body
@@ -2527,6 +2600,45 @@ whose reviews it edits do; leave it out"
   let given := (notes.filter (·.givenTo job)).toList.map (·.id)
   return (Notes.repliesOfJson replies given).map (Notes.keepReplies job reader.part)
 
+/-- The notes for the operator in submission `j` of `job`, or of sub-run `sub` of it
+    (`Notes.notesOfJson`), each anchored one checked against the job's diff as the operator's are
+    (`anchorOf`), and kept once the submission is accepted (`Notes.keepNotes`), with its replies
+    (`noteRepliesOf`). Only a review writes notes, and not the editor of a fan-out. -/
+private def agentNotesOf (st : State) (job : Job) (sub : Option Fanout.SubRun) (j : Json) :
+    IO (Except String (Sqlite.M Unit)) := do
+  let replies ← match ← noteRepliesOf job sub j with
+    | .ok k => pure k
+    | .error e => return .error e
+  for k in ["review", "edit"] do
+    if let .ok inner := j.getObjVal? k then
+      if (inner.getObjVal? "notes").isOk then
+        return .error s!"'notes' is inside '{k}': put `notes` beside `{k}`"
+  let raw := match j.getObjVal? "notes" with
+    | .error _ | .ok .null => Json.arr #[]
+    | .ok v => v
+  if raw matches .arr #[] then return .ok replies
+  let reader := readerOf sub
+  if reader matches .editor then
+    return .error "'notes': the editor writes no notes for the operator, the agents whose reviews \
+it edits do; leave it out"
+  unless job.isReview do return .error s!"'notes': a {job.kindRaw.getD "review"} job takes no notes"
+  if ← Eval.isEvalJob job then return .error "'notes': an eval review takes no notes"
+  let notes ← Store.run (Notes.ofPullIn job.owner job.name job.prNumber)
+  let drafts ← match Notes.notesOfJson raw (Notes.agentRoom notes) with
+    | .ok d => pure d
+    | .error e => return .error e
+  let mut checked : List (String × Option Notes.Anchor) := []
+  for ((body, anchor), i) in drafts.zipIdx do
+    match anchor with
+    | none => checked := checked ++ [(body, none)]
+    | some a => match ← anchorOf st job a with
+      | .ok a => checked := checked ++ [(body, some a)]
+      | .error r =>
+        let why := ((Json.parse (String.fromUTF8! r.body)).toOption.bind fun j =>
+          (j.getObjValAs? String "error").toOption).getD "its anchor could not be checked"
+        return .error s!"'notes' entry {i + 1}: {why}"
+  return .ok (do replies; Notes.keepNotes job reader.part checked)
+
 /-- The first read of a queued job is the run starting: it moves to `running`; so does a sub-run,
     and its job with it. The examples of the repository's review style leave out every sample of
     the job's pull request (`Style.examplesFor`). A sub-run is shown the rubric its job fanned out
@@ -2600,11 +2712,17 @@ submit with `prType` `{t}`.")
   let replies ← if notes.isEmpty then pure #[] else Notes.repliesOf job
   if job.isRun && scope.isNone then Notes.readBy job replies
   let given := Notes.agentJson notes job.headSha diff replies job.id
+  let reader := readerOf (scope.map (·.sub))
+  -- What notes for the operator are for: every review of a pull request may write some, but not
+  -- an eval review, which is told nothing of its pull request.
+  let writes := job.isReview && !hidden && !(reader matches .editor)
   let answer (j : Job) : Json :=
     let a := (answer j).setObjVal! "operatorNotes" given
-    if notes.isEmpty then a else
     let instructions := (a.getObjValAs? String "instructions").toOption.getD ""
-    a.setObjVal! "instructions" (instructions ++ Notes.instructions (readerOf (scope.map (·.sub))))
+    let instructions := if notes.isEmpty then instructions
+      else instructions ++ Notes.instructions reader
+    a.setObjVal! "instructions"
+      (if writes then instructions ++ Notes.writingInstructions reader else instructions)
   -- Built once a reply, and weighed for the log.
   let respond (j : Job) : IO Reply := do
     let a := answer j
@@ -2790,7 +2908,7 @@ private def editorSubmit (st : State) (job : Job) (sub : Fanout.SubRun) (attempt
     | .ok e => pure e
     | .error e => return .error s!"'edit': {e}" .badRequest
   if let .error e := state.check edit then return .error s!"'edit': {e}" .badRequest
-  if let .error e ← noteRepliesOf job sub j then return .error e .badRequest
+  if let .error e ← agentNotesOf st job sub j then return .error e .badRequest
   keepSubmission st job sub attempt headSha
     { state with submission := some edit }.toJson.compress
     "Accepted the edit: the platform makes the comments it keeps the job's review."
@@ -2838,7 +2956,7 @@ give every comment the category '{c}'" .badRequest
   let assessments ← match ← assessmentsOf st job sub.category j with
     | .ok a => pure a
     | .error e => return .error e .badRequest
-  let keepReplies ← match ← noteRepliesOf job sub j with
+  let keepReplies ← match ← agentNotesOf st job sub j with
     | .ok k => pure k
     | .error e => return .error e .badRequest
   let review ← review.assignIds
@@ -2914,7 +3032,7 @@ private def agentSubmit (st : State) (job : Job) (sub : Option (Fanout.SubRun ×
   let assessments ← match ← assessmentsOf st job none j with
     | .ok a => pure a
     | .error e => return .error e .badRequest
-  let keepReplies ← match ← noteRepliesOf job none j with
+  let keepReplies ← match ← agentNotesOf st job none j with
     | .ok k => pure k
     | .error e => return .error e .badRequest
   -- An incremental re-review's draft names the review it follows up, for a person to read.

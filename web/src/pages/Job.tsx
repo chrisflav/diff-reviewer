@@ -36,6 +36,7 @@ import {
   liveRun,
   notesByLine,
   proposalCount,
+  unreadNotes,
   unreadReplies,
   withoutSummary,
 } from "../agentRuns";
@@ -214,19 +215,20 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     reload: reloadNotes,
   } = useLoad(fetchNotes, onUnauthorized);
 
-  // The agents' replies to them that were unread: marked for this visit, and told to the server as
-  // seen once the page shows them in a tab that is looked at.
+  // The agents' replies to them, and their notes, that were unread: marked for this visit, and told
+  // to the server as seen once the page shows them in a tab that is looked at.
   const [fresh, setFresh] = useState<ReadonlySet<string>>(() => new Set());
   const showsNotes = job !== null && isReviewJob(job) && typeof job.runFor !== "string";
   useEffect(() => {
     const ids = unreadReplies(notes ?? []);
-    if (!showsNotes || ids.length === 0) return;
-    setFresh((f) => new Set([...f, ...ids]));
+    const noteIds = unreadNotes(notes ?? []);
+    if (!showsNotes || ids.length + noteIds.length === 0) return;
+    setFresh((f) => new Set([...f, ...ids, ...noteIds]));
     const tell = () => {
       if (document.visibilityState !== "visible") return;
       document.removeEventListener("visibilitychange", tell);
       // Not told, they are news on the next visit too.
-      api.notesSeen(id, ids).catch(() => {});
+      api.notesSeen(id, ids, noteIds).catch(() => {});
     };
     document.addEventListener("visibilitychange", tell);
     tell();
@@ -714,6 +716,24 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     .flatMap((n) => n.replies ?? [])
     .filter((r) => fresh.has(r.id)).length;
 
+  // A person's edit of the draft, made on the server: none while the page holds edits of its own.
+  const promoteNote = (n: { id: string }, to: "comment" | "summary") => {
+    if (dirty) {
+      setError("Save or discard the edits first: the note is added to the draft as it is saved.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    api
+      .promoteNote(job.id, job.version, n.id, to)
+      .then((j) => {
+        setJob(j);
+        reloadNotes();
+      })
+      .catch(fail)
+      .finally(() => setBusy(false));
+  };
+
   const deleteNote = (n: { id: string }) => {
     setError(null);
     api
@@ -1194,6 +1214,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           busy={busy}
           onCreate={createNote}
           onDelete={deleteNote}
+          onPromote={editable ? promoteNote : undefined}
           endedRuns={endedRuns}
           head={job.headSha}
           runScope={takesRuns}

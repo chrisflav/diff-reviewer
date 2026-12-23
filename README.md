@@ -2043,6 +2043,36 @@ leave it notes on where to look.
   yet, which the page and the jobs list mark; the page reports those it showed
   (`POST /api/v1/jobs/{id}/notes/seen`). Any CLI passes `noteReplies` on, so no new agent image is
   needed; a server before 1.24.0 ignores the field.
+- **Notes from the agent** (API 1.31.0). Notes are one system with two authors: an agent may open
+  notes of its own for the operator, with its review: `"notes": [{"body": "…", "anchor": null}]`
+  beside `review`, an anchor as the operator's (`{"file", "side", "startLine", "endLine"}`, within
+  one hunk of the job's diff, its text kept). Each is checked as the operator's are; a wrong one, the
+  same note twice, or `notes` inside `review` is a `400` naming the entry, and the review is not
+  kept either. A note says what was built or checked in Lean and what could not be, a remark no
+  line holds, an idea beyond the pull request (a generalisation, a missing ingredient, a follow-up),
+  or a question for the operator; a finding stays in the review. Every review is told so, but an
+  eval review, which is told nothing of its pull request, and the editor of a fan-out, which writes
+  none (`400`); in a fan-out each part writes on what it covers, and its notes carry the part.
+
+  An agent's note has `author` `agent`, its run (`authorRun`) and its `part`; the operator's have
+  `author` `operator`. It is of scope `all`, on the job the run is of: every later run of the pull
+  request is given it as `operatorNotes[]` with `from` `agent`, as data, not instructions, so the
+  operator's answer under it reaches the next run, which may answer back with `noteReplies`. The
+  page and the diff show both kinds in one list, marked by author. A note an agent repeats exactly
+  is not written again. Agents' notes have a share of their own, 20 open a pull request, and do not
+  count among the operator's 50, so an agent cannot crowd the operator out; a submission past it
+  is a `400` saying how many more fit. An agent's note the operator was not shown is `unread`, and
+  counts in the job's `unreadReplies`; `notes/seen` takes `"notes": [ids]` beside `replies`. The
+  inbox row of a pull request counts them, with the unread replies, as `unreadNotes`. Deleting an
+  agent's note resolves it.
+
+  Either kind of note may be made part of the draft
+  (`POST /api/v1/jobs/{id}/notes/{noteId}/promote`, `{"version", "to"?: "comment" | "summary"}`),
+  as a person's edit of it: an anchored note becomes a comment of the person's on its lines (a
+  `409` when they changed since, or could not be checked: send it `to` the summary), a general one
+  a paragraph at the end of the summary. The note is resolved. The draft must be one a person may
+  edit, as for `PUT /api/v1/jobs/{id}/review`. The CLI checks only that `notes` is an array and not
+  inside `review`; an older CLI passes it on as it is, so no new agent image is needed.
 
 ## Comments on removed lines
 
