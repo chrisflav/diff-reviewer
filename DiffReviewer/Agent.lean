@@ -674,7 +674,7 @@ def cacheRoots : IO (List System.FilePath) := do
     | none => ["/lean-cache"]
   let mut out := []
   for r in roots do
-    let p : System.FilePath := r
+    let p := System.FilePath.mk r
     -- Absolute only, and as it really is: a relative root would be the checkout's.
     if p.isAbsolute && (← p.pathExists) then out := out ++ [← IO.FS.realPath p]
   return out
