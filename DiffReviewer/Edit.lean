@@ -215,15 +215,15 @@ def State.check (s : State) (e : Submission) : Except String Review := do
   if e.entries.length > ids.length then
     throw s!"'comments' has {e.entries.length} entries, and the merged review {ids.length} \
 comments; give each exactly one"
-  let given := e.entries.map (·.id)
-  let unknown := (given.filter (!ids.contains ·)).eraseDups
+  let given' := e.entries.map (·.id)
+  let unknown := (given'.filter (!ids.contains ·)).eraseDups
   unless unknown.isEmpty do
     throw s!"the merged review has no comment {quoted unknown}; name its comments by the ids \
 `agent show` gives them"
-  let twice := (given.filter fun i => (given.filter (· == i)).length > 1).eraseDups
+  let twice := (given'.filter fun i => (given'.filter (· == i)).length > 1).eraseDups
   unless twice.isEmpty do
     throw s!"{quoted twice}: more than one entry; give every comment exactly one"
-  let missing := ids.filter (!given.contains ·)
+  let missing := ids.filter (!given'.contains ·)
   unless missing.isEmpty do
     throw s!"no entry for {quoted missing}; give every comment of the merged review one, 'keep' \
 for those that stay"

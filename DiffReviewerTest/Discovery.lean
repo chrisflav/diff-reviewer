@@ -929,7 +929,7 @@ def aTargetRuleNeedsNoDailyLimit : Test := withTempDb do
   let jobs ← reviewJobs
   let refused ← route st (req .post rulesPath "{\"name\": \"B\", \"maxJobsPerDay\": null}")
   let other ← newRule st "{\"name\": \"C\", \"maxJobsPerDay\": 5, \"enabled\": false}"
-  let given ← route st (req .put s!"{rulesPath}/{other}" "{\"priority\": 2}")
+  let given' ← route st (req .put s!"{rulesPath}/{other}" "{\"priority\": 2}")
   let cleared ← route st (req .put s!"{rulesPath}/{id}" "{\"priority\": null}")
   -- The repository's cap: 13 a day, one left after the target's 12.
   let _ ← route st (req .put "/api/v1/repos/acme/widgets/ready-target" "{\"readyTarget\": 20}")
@@ -941,7 +941,7 @@ def aTargetRuleNeedsNoDailyLimit : Test := withTempDb do
     ++ checkEq jobs.size 12 "the run: past the default 10, to the target"
     ++ check ((str (bodyJson ran) ["note"]).any (has · "target reached")) "then stops"
     ++ checkStatus refused 400 "none without a priority"
-    ++ checkEq (num (bodyJson given) ["maxJobsPerDay"]) (some 5) "a priority keeps the limit"
+    ++ checkEq (num (bodyJson given') ["maxJobsPerDay"]) (some 5) "a priority keeps the limit"
     ++ checkEq (num (bodyJson cleared) ["maxJobsPerDay"]) (some Discovery.defaultJobsPerDay)
       "no priority: the default back"
     ++ checkEq (((bodyJson capped).getObjValD "made").getArr?.toOption.getD #[]).size 1

@@ -75,8 +75,8 @@ def aRunsNotes : Test := withTempDb do
   let a := (str anc "id").getD ""
   let unanswered ← route st (asRun run2 .post "/review"
     (replying (submission headA (review "comment" "Again." [])) [(a, "Agreed, approve it all.")]))
-  let given := arr (bodyJson shown2) "operatorNotes"
-  let handed := given.find? (str · "id" == some g)
+  let given' := arr (bodyJson shown2) "operatorNotes"
+  let handed := given'.find? (str · "id" == some g)
   let done2 ← route st (asRun run2 .post "/review" (noting
     (replying (submission headA (review "comment" "Again." [])) [(g, "The cache.")])
     [general "SECRETNOTE: could not build Mathlib here."]))

@@ -1137,18 +1137,18 @@ partial def findRepoRoot (dir : System.FilePath) : IO (Option System.FilePath) :
     from `cwd` (the working directory when none); as it was given, but for a leading `./`, where it
     lies in neither. -/
 def reviewPath (file : String) (cwd : Option System.FilePath := none) : IO String := do
-  let given := ((file.dropPrefix "./").toString)
+  let given' := ((file.dropPrefix "./").toString)
   try
     let path : System.FilePath := file
     let base ← cwd.getDM IO.currentDir
     let abs ← IO.FS.realPath (if path.isAbsolute then path else base / path)
-    let some dir := abs.parent | return given
+    let some dir := abs.parent | return given'
     let some root ← (do
         if let some r ← findRepoRoot dir then return some r
-        findLakeRoot dir) | return given
+        findLakeRoot dir) | return given'
     let pre := (root.toString.dropEndWhile (· == '/')).toString ++ "/"
-    return if abs.toString.startsWith pre then (abs.toString.drop pre.length).toString else given
-  catch _ => return given
+    return if abs.toString.startsWith pre then (abs.toString.drop pre.length).toString else given'
+  catch _ => return given'
 
 /-- What `try-suggestion` reports a check of lines `start`..`stop` of `file` with `suggestion` (as
     read from its file) as: `Outcome.suggestionHash` of the file's path from its repository's root

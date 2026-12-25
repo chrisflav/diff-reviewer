@@ -2604,8 +2604,8 @@ private def noteRepliesOf (job : Job) (sub : Option Fanout.SubRun) (j : Json) :
 whose reviews it edits do; leave it out"
   let notes ← Store.run (Notes.ofPullIn job.owner job.name job.prNumber)
   let thread ← Notes.repliesOf job
-  let given := (notes.filter (·.givenTo job)).toList.map (·.id)
-  match Notes.repliesOfJson replies given with
+  let given' := (notes.filter (·.givenTo job)).toList.map (·.id)
+  match Notes.repliesOfJson replies given' with
   | .error e => return .error e
   | .ok rs =>
     -- An agent's note is answered by an agent only once the operator has spoken under it last.
@@ -2738,13 +2738,13 @@ submit with `prType` `{t}`.")
       diffText st job else pure none
   let replies ← if notes.isEmpty then pure #[] else Notes.repliesOf job
   if job.isRun && scope.isNone then Notes.readBy job replies
-  let given := Notes.agentJson notes job.headSha diff replies job.id
+  let given' := Notes.agentJson notes job.headSha diff replies job.id
   let reader := readerOf (scope.map (·.sub))
   -- What notes for the operator are for: every review of a pull request may write some, but not
   -- an eval review, which is told nothing of its pull request.
   let writes := job.isReview && !hidden && !(reader matches .editor)
   let answer (j : Job) : Json :=
-    let a := (answer j).setObjVal! "operatorNotes" given
+    let a := (answer j).setObjVal! "operatorNotes" given'
     let instructions := (a.getObjValAs? String "instructions").toOption.getD ""
     let instructions := if notes.isEmpty then instructions
       else instructions ++ Notes.instructions reader
@@ -2895,9 +2895,9 @@ private def keepSubmission (st : State) (job : Job) (sub : Fanout.SubRun) (attem
   let headSha := headSha.toLower
   let check (j : Job) (cur : Fanout.SubRun) : Except String Fanout.SubRun := do
     -- Its latest run once it has started; a run given up on whenever it is still unsettled.
-    let given := attempt < cur.attempts || cur.status == "pending"
+    let given' := attempt < cur.attempts || cur.status == "pending"
     unless cur.status == "running" ||
-        (given && ["pending", "queued", "running"].contains cur.status) do
+        (given' && ["pending", "queued", "running"].contains cur.status) do
       throw s!"sub-run {cur.agentIdFor attempt} is {cur.status}, not running; run \
 `diff-reviewer agent show` first"
     unless j.status? == some .queued || j.status? == some .running do

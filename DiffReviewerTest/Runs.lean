@@ -254,8 +254,8 @@ def notesAreGivenToTheAgent : Test := withTempDb do
   let badScope ← note s!"\{\"version\": {v}, \"scope\": \"ever\", \"body\": \"x\"}"
   let staleNote ← note s!"\{\"version\": {v + 1}, \"scope\": \"all\", \"body\": \"x\"}"
   let (_, shown, _) ← runAgent svc st id v (review "comment" "Theirs." [comment 4 "Hm."])
-  let given := (bodyJson shown).getObjValD "operatorNotes"
-  let givenNotes := given.getArr?.toOption.getD #[]
+  let given' := (bodyJson shown).getObjValD "operatorNotes"
+  let givenNotes := given'.getArr?.toOption.getD #[]
   let bodies := givenNotes.filterMap (·.getObjValAs? String "body" |>.toOption)
   let anchorOf (b : String) : Json :=
     ((givenNotes.find? fun n => (n.getObjValAs? String "body").toOption == some b).map
@@ -325,7 +325,7 @@ def notesCarryToALaterHead : Test := withTempDb do
     s!"\{\"version\": {versionOf later}}")
   Workers.queuePending svc
   let shown ← route st (asRun ((field started "id").getD "") .get "")
-  let given := ((bodyJson shown).getObjValD "operatorNotes").getArr?.toOption.getD #[]
+  let given' := ((bodyJson shown).getObjValD "operatorNotes").getArr?.toOption.getD #[]
   let outdated (j : Json) : Option Bool :=
     (j.getObjValD "anchor").getObjValAs? Bool "outdated" |>.toOption
   let byBody (xs : Array Json) (b : String) : Option Json :=
@@ -338,19 +338,19 @@ def notesCarryToALaterHead : Test := withTempDb do
   let auto := (← Platform.jobsOfPull "acme" "widgets" 7).find? fun j =>
     j.headSha == some headA && !j.isRun && j.status? == some .pending
   return checkStatus later 201 "a person's review of the new head"
-    ++ checkEq ((given.filterMap (·.getObjValAs? String "body" |>.toOption)).qsort (· < ·)).toList
+    ++ checkEq ((given'.filterMap (·.getObjValAs? String "body" |>.toOption)).qsort (· < ·)).toList
         ["Changed lines.", "Kept lines."] "the notes of scope all, not the other job's run note"
-    ++ checkEq ((byBody given "Changed lines.").bind outdated) (some true)
+    ++ checkEq ((byBody given' "Changed lines.").bind outdated) (some true)
         "an anchor whose lines changed is outdated"
-    ++ checkEq ((byBody given "Kept lines.").bind outdated) (some false)
+    ++ checkEq ((byBody given' "Kept lines.").bind outdated) (some false)
         "one whose lines are as they were is not"
-    ++ checkEq (((byBody given "Changed lines.").map (·.getObjValD "anchor")).bind
+    ++ checkEq (((byBody given' "Changed lines.").map (·.getObjValD "anchor")).bind
         (·.getObjValAs? Nat "startLine" |>.toOption)) (some 2) "not moved"
     ++ checkEq ((byBody items "Changed lines.").bind outdated) (some true)
         "the new job's page says so too"
     ++ check ((byBody items "Only for this job.").isNone) "and lists no other job's run note"
     ++ check auto.isNone "discovery makes no job of a head with a person's review"
-    ++ checkEq given.size 2 "both given"
+    ++ checkEq given'.size 2 "both given"
 
 /-- A database `0013` built, with a job in it, takes the new column and table: the job is no
     agent run, and it takes notes. -/
