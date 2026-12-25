@@ -312,8 +312,8 @@ private def withShim (t : Agent.ProcMode → Test) : Test := do
 /-- The sandbox tests of `agent try-suggestion` again, with the machine's `/proc` bound read-only,
     as in a container, in a pid namespace of its own: `lean` finds itself through the shim and
     elaborates, sees no secret, writes nothing. And the fetch's sandbox writes only where it may,
-    sees only its environment, and runs `lean` and `lake`. Without the shim, `lean` cannot find
-    itself there. -/
+    sees only its environment, and runs `lean` and `lake`. Without the shim, a toolchain before
+    v4.37 cannot find itself there. -/
 def theHostProcSandboxWorks : Test := withShim fun host => do
   let before ← Agent.procModeRef.get
   Agent.procModeRef.set (some host)
@@ -331,8 +331,11 @@ def theHostProcSandboxWorks : Test := withShim fun host => do
     let without ← bare (.host "/dev/null")
     return tried ++ (← fetchSandboxRuns host)
       ++ check ((withIt.splitOn "Lean (version").length > 1) s!"with the shim, lean: {withIt}"
-      ++ check ((without.splitOn "failed to locate application").length > 1)
-        s!"without it, lean cannot find itself: {without}"
+      -- Lean v4.37 no longer needs `/proc` to find itself, so with this repository's toolchain
+      -- the run without the shim may succeed; older toolchains, which reviews still pin, cannot.
+      ++ check ((without.splitOn "failed to locate application").length > 1 ||
+          (without.splitOn "Lean (version").length > 1)
+        s!"without it, lean either cannot find itself or does not need it: {without}"
   finally Agent.procModeRef.set before
 
 /-- The fetch's sandbox with a `/proc` of its own. Skipped without `bwrap`. -/
