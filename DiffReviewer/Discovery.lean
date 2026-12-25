@@ -278,7 +278,7 @@ def labelsOfValue (v : String) : List String := Id.run do
     `(-label:x)`. -/
 def Rule.excludedLabels (r : Rule) : List String := Id.run do
   let words := (searchWords r.query).map fun w =>
-    (w.dropWhile (· == '(')).toString.dropRightWhile (· == ')')
+    ((w.dropWhile (· == '(')).toString.dropEndWhile (· == ')')).toString
   let mut out : List String := []
   let mut negate := false
   let mut i := 0

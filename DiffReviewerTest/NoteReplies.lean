@@ -100,8 +100,8 @@ def aConversation : Test := withTempDb do
   let unknown ← answer "nope" version "x"
   let answered ← answer ask version "And in the tests?"
   let (run2, shown2) ← startRun svc st id
-  let given := arr (bodyJson shown2) "operatorNotes"
-  let handed := thread given ask
+  let given' := arr (bodyJson shown2) "operatorNotes"
+  let handed := thread given' ask
   let bound ← notesOf st id
   let done2 ← route st (asRun run2 .post "/review"
     (replying (submission headA (review "comment" "Again." [])) [(ask, "There too.")]))
@@ -222,16 +222,16 @@ def aFanoutReplies : Test := withTempDb do
   let refused ← s.submit (replying edit [(n, "I agree.")])
   let done ← s.submit (replying edit [])
   let notes ← notesOf s.st s.id
-  let given := thread (arr shown "operatorNotes") n
+  let given' := thread (arr shown "operatorNotes") n
   let editor := (str shown "instructions").getD ""
   return checkStatus note 201 "the note"
     ++ checkStatus a 200 "a category's reply" ++ checkStatus b 200 "the general one's"
     ++ checkStatus c 200 "a part with nothing to say"
     ++ check (has naming "Reply only to what your category, `naming`") "a category is told its part"
     ++ check (has general "Reply to the rest") "the general one the rest"
-    ++ checkEq (given.map (str · "part")) #[some "correctness", some "general"]
+    ++ checkEq (given'.map (str · "part")) #[some "correctness", some "general"]
         "the editor is shown both"
-    ++ check (given.all fun r => r.getObjValD "thisReview" == Json.bool true) "as of this review"
+    ++ check (given'.all fun r => r.getObjValD "thisReview" == Json.bool true) "as of this review"
     ++ check (has editor "and the agents' `replies` under the operator's notes")
         "its replies are among the data"
     ++ check (has editor "send no `noteReplies`") "and is told not to reply"

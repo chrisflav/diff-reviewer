@@ -1658,11 +1658,11 @@ def compareJson (a b : Run) (includeSuspect := true) (force := false) :
         EvalJudge.flips x.row.sample_id (ja.counted x.labels) (jb.counted y.labels)
       | _, _ => []
     flips := flips ++ fs.toArray
-    let recall (r : Result) : Json := (r.aggregate.map (·.overall.recall)).getD .null
+    let recallOf (r : Result) : Json := (r.aggregate.map (·.overall.recall)).getD .null
     samples := samples.push (.mkObj [("sampleId", x.row.sample_id),
       ("prNumber", (x.item.map fun i => (i.prNumber : Json)).getD .null),
       ("title", (x.item.map fun i => (i.title : Json)).getD .null),
-      ("recallA", recall x), ("recallB", recall y),
+      ("recallA", recallOf x), ("recallB", recallOf y),
       ("suspect", x.suspect || y.suspect),
       ("split", if [x, y].any (·.item.any (·.split == "test")) then "test" else
         (x.item.map fun i => (i.split : Json)).getD .null),

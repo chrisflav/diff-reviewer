@@ -63,7 +63,7 @@ def byPull {α : Type} (add : α → α → α) (cs : List (Nat × α)) : Array 
   (merged.toArray.qsort (·.1 < ·.1)).map (·.2)
 
 /-- Recall in ten-thousandths; `none` with no comments. -/
-def recall (c : Cluster) : Option Int :=
+def Cluster.recall (c : Cluster) : Option Int :=
   if c.comments == 0 then none
   else some (((c.credit * 20000 + 2 * c.comments) / (4 * c.comments) : Nat) : Int)
 
@@ -100,7 +100,7 @@ def clusters (cs : List (Nat × Cluster)) : Array Cluster :=
 
 /-- The interval of recall over the pull requests of `cs`. -/
 def ofRecall (cs : List (Nat × Cluster)) : Option (Int × Int) :=
-  interval (clusters cs) Cluster.add {} recall
+  interval (clusters cs) Cluster.add {} Cluster.recall
 
 /-- `ofRecall` as the API gives it: `{"low", "high", "pulls", "approximate"}`. -/
 def recallJson (cs : List (Nat × Cluster)) : Json :=
@@ -112,7 +112,7 @@ abbrev Pair := Cluster × Cluster
 def Pair.add (x y : Pair) : Pair := (x.1.add y.1, x.2.add y.2)
 
 /-- Recall of the second less recall of the first; `none` when either has none. -/
-def difference (p : Pair) : Option Int := return (← recall p.2) - (← recall p.1)
+def difference (p : Pair) : Option Int := return (← p.2.recall) - (← p.1.recall)
 
 /-- The difference of two runs' recall over the pull requests of `ps`, both runs' of each, with its
     interval: `{"value", "low", "high", "pulls", "approximate"}`, or `null` with no comment. -/

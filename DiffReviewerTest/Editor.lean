@@ -249,9 +249,9 @@ def anEditIsTheDraft : Test := withTempDb do
   let queued ← s.orch.queued.get
   let some q := queued[3]? | return #["the editor was not queued"]
   let s := { s with st := ← State.new cfg s.svc }
-  let given := ((← Fanout.current s.id).findSome? (·.edit?)).map
+  let given' := ((← Fanout.current s.id).findSome? (·.edit?)).map
     (·.merged.comments.filterMap (·.id)) |>.getD []
-  let before ← s.submit (editBody (given.map (entry · "keep")))
+  let before ← s.submit (editBody (given'.map (entry · "keep")))
   let shown ← s.show
   let reading ← s.job
   let notAReview ← s.submit (submission jobHead (reviewJson "comment" "x" []) "\"feature\"")

@@ -469,9 +469,9 @@ private def replyId (n : Nat) (random : String) : String :=
   "".pushn '0' (6 - digits.length) ++ digits ++ random
 
 /-- The replies `noteReplies` of an agent's submission holds, each a note's id and its text, checked
-    against `given`, the ids of the notes its run was given: one a note, each saying something, in
+    against `given'`, the ids of the notes its run was given: one a note, each saying something, in
     at most `maxReplyChars`. -/
-def repliesOfJson (j : Json) (given : List String) : Except String (List (String × String)) := do
+def repliesOfJson (j : Json) (given' : List String) : Except String (List (String × String)) := do
   let some xs := j.getArr?.toOption
     | throw "'noteReplies' must be an array of {\"note\", \"body\"}"
   let mut out : List (String × String) := []
@@ -479,10 +479,10 @@ def repliesOfJson (j : Json) (given : List String) : Except String (List (String
     let at_ := s!"'noteReplies' entry {i + 1}"
     let some note := (x.getObjValAs? String "note").toOption
       | throw s!"{at_}: 'note' must be the id of a note of `operatorNotes`"
-    unless given.contains note do
+    unless given'.contains note do
       throw s!"{at_}: '{note}' is not a note this run was given; \
-{if given.isEmpty then "it was given none, so leave 'noteReplies' out" else
-  s!"it is one of {", ".intercalate given}"}"
+{if given'.isEmpty then "it was given none, so leave 'noteReplies' out" else
+  s!"it is one of {", ".intercalate given'}"}"
     if out.any (·.1 == note) then
       throw s!"{at_}: note '{note}' has a reply already; say all of it in one"
     let some body := (x.getObjValAs? String "body").toOption
@@ -647,7 +647,7 @@ def agentJson (notes : Array Note) (head : Option String) (diff : Option String)
           ("outdated", ((outdated a n.headSha head diff).map Json.bool).getD .null)]
       | none => .null
     let thread := replies.filter (·.noteId == n.id)
-    let given := thread.extract (thread.size - maxThreadGiven) thread.size
+    let given' := thread.extract (thread.size - maxThreadGiven) thread.size
     let entry (r : Reply) : Json :=
       .mkObj [("from", if r.byAgent then "agent" else "operator"), ("body", r.body),
               ("part", optStr r.part), ("thisReview", r.runJob == some job),
@@ -655,8 +655,8 @@ def agentJson (notes : Array Note) (head : Option String) (diff : Option String)
     .mkObj [("id", n.id), ("from", if n.byAgent then "agent" else "operator"),
             ("part", optStr n.part), ("thisReview", n.authorRun == some job),
             ("scope", n.scope), ("body", n.body), ("anchor", anchor),
-            ("writtenAt", n.createdAt), ("replies", .arr (given.map entry)),
-            ("repliesLeftOut", thread.size - given.size)]
+            ("writtenAt", n.createdAt), ("replies", .arr (given'.map entry)),
+            ("repliesLeftOut", thread.size - given'.size)]
 
 /-- What the `instructions` of a review given notes end with, for `reader`. -/
 def instructions (reader : Reader := .whole) : String :=

@@ -8,7 +8,7 @@ testDriver = "diffReviewerTest"
 [[require]]
 name = "db"
 git = "https://github.com/chrisflav/db"
-rev = "f2c288850706028b79c964b70bf44b3cae15023c"
+rev = "f37cacf9fa57a17aaf7250b80bc5b3f42d693090"
 
 [[lean_lib]]
 name = "DiffReviewer"

@@ -592,9 +592,9 @@ def settle (jobId : String) (finish : Job → Review → IO Review := fun _ r =>
           if merged.comments.isEmpty || (merged.validate matches .error _) then
             unless ← skip e do return .waiting
           else
-            let (given, cut) := splitAtCap combined.comments Edit.maxGiven
+            let (given', cut) := splitAtCap combined.comments Edit.maxGiven
             let state : Edit.State :=
-              { merged := { combined with comments := given }, cut, notes
+              { merged := { combined with comments := given' }, cut, notes
               , pendingSince := some (← nowIso)
               , origins := combined.comments.filterMap fun c =>
                   return (← c.id, ← originOf subs c)

@@ -261,12 +261,12 @@ def aRunIsGivenItsConcerns : Test := withTempDb do
   let textBytes := refs.foldl (fun n x =>
     n + ((x.getObjValAs? String "text").toOption.getD "").utf8ByteSize) 0
   let typeBytes := types.foldl (· + ·.compress.utf8ByteSize) 0
-  let given := pd.rubric.defaultRubric.utf8ByteSize + pd.styleNotes.utf8ByteSize + typeBytes +
+  let given' := pd.rubric.defaultRubric.utf8ByteSize + pd.styleNotes.utf8ByteSize + typeBytes +
     (pd.rubric.concernsMarkdown (some "feature")).utf8ByteSize
   return checkStatus shown 200 "agent show"
     ++ checkEq refs.size rs.references "the size: the references a run is given"
     ++ checkEq textBytes rs.referenceBytes "their text"
-    ++ checkEq given rs.rubricBytes "the types, the rubric and the concerns"
+    ++ checkEq given' rs.rubricBytes "the types, the rubric and the concerns"
     ++ check (has instructions (pd.rubric.concernsMarkdown (some "feature")))
       "the concerns as counted"
     ++ check (has instructions "# The concerns") "the concerns, in the instructions"

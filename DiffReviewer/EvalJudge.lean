@@ -160,9 +160,9 @@ caught none of the person's"
       | .ok (.arr xs) => some (xs.toList.filterMap (fun (x : Json) => x.getStr?.toOption), xs.size)
       | .error _ | .ok .null => some ([], 0)
       | _ => none
-    let some (agentIds, given) := agentIds
+    let some (agentIds, given') := agentIds
       | throw s!"{at_}: 'agentIds' must be an array of agent comment ids"
-    unless agentIds.length == given do throw s!"{at_}: 'agentIds' must be strings"
+    unless agentIds.length == given' do throw s!"{at_}: 'agentIds' must be strings"
     for a in agentIds do
       unless agent.contains a do throw s!"{at_}: '{a}' is not the id of an agent comment"
     unless agentIds.eraseDups.length == agentIds.length do
