@@ -730,6 +730,28 @@ def anEvalSubRunIsToldNoNumber : Test := withTempDb do
       "its instructions say not to look"
     ++ checkStatus whole 409 "the job itself is run by its sub-runs"
 
+/-- An eval review under a rubric that reviews by subagents does so, as a review would: one run,
+    at the budget of subagents, told how to run them, its job saying so. An eval's review is of
+    kind calibration, which by itself is not reviewed by subagents. -/
+def anEvalReviewBySubagents : Test := withTempDb do
+  let (_, orch, svc, _, sid) ← setup
+  let svc ← DiffReviewerTest.FakeGit.withGit svc
+  let st ← State.new cfg svc
+  let _ ← DiffReviewerTest.FakeGit.commitRubric "acme" "widgets"
+    "{\"subagents\": true, \"prTypes\": [{\"name\": \"feature\", \"categories\": [\
+{\"name\": \"naming\"}]}]}"
+  let reviewId ← hiddenRun st svc sid
+  let queued ← orch.queued.get
+  let job ← route st (req .get s!"/api/v1/jobs/{reviewId}")
+  let shown ← route st (named (agentReq .get "" (pr := 0)) reviewId)
+  let has (s t : String) := (s.splitOn t).length > 1
+  return checkEq (queued.map (·.externalId)) #[reviewId] "one run, not a fan-out"
+    ++ checkEq (queued.map (·.budget)) #[some 1200] "at the budget of subagents"
+    ++ checkEq ((bodyJson job).getObjValD "subagents") (Json.bool true) "the job says so"
+    ++ checkEq ((bodyJson shown).getObjValD "subagents") (Json.bool true) "the run is told"
+    ++ check (has ((str (bodyJson shown) ["instructions"]).getD "") "# Reviewing by subagents")
+      "how to review by subagents"
+
 /-- An eval review that is edited: its run reserves the editor with the sub-runs, the editor is told
     no more than they are of which pull request it is, and nothing of the person's review; the
     edited draft is what is judged, and the run says what the editor left out of it. -/
@@ -1203,6 +1225,7 @@ def all : List (String × Test) :=
    ("flipsAndLeaks", flipsAndLeaks),
    ("curationProposesAndAPersonDecides", curationProposesAndAPersonDecides),
    ("anEvalRunIsReviewedThenJudged", anEvalRunIsReviewedThenJudged),
+   ("anEvalReviewBySubagents", anEvalReviewBySubagents),
    ("evalJobsHaveACapOfTheirOwn", evalJobsHaveACapOfTheirOwn),
    ("aJudgeStandsApart", aJudgeStandsApart),
    ("twoJudgesAtOneHeadBothRun", twoJudgesAtOneHeadBothRun),

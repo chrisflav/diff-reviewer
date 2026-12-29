@@ -3127,8 +3127,10 @@ more than {repo.slug}'s maxFanout, \
           if let some why ← queueSubRuns s j then full := (group, why) :: full
         continue
     -- A review by subagents is one run, with a budget of its own; not one a rule runs as one
-    -- plain run (`fanoutOff`), nor a calibration review.
-    let bySubagents ← if job.isReview && !job.fanoutOff then do
+    -- plain run (`fanoutOff`), nor a calibration review — but an eval's review, which is of kind
+    -- calibration (`Eval.isEvalJob`), is, so that an eval measures what reviews would do.
+    let reviewsByParts := (job.isReview && !job.fanoutOff) || (← Eval.isEvalJob job)
+    let bySubagents ← if reviewsByParts then do
         let doc := match ← Rubrics.ofJob s.rubricsAt job with
           | .ok r => r.rubric
           | .error _ => none

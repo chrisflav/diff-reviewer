@@ -2750,8 +2750,10 @@ submit with `prType` `{t}`.")
       else instructions ++ Notes.instructions reader
     let instructions :=
       if writes then instructions ++ Notes.writingInstructions reader else instructions
-    -- A review by subagents, as it was queued: how to run them and compose their findings.
-    let bySubagents := job.subagents && job.isReview && scope.isNone
+    -- A review by subagents, as it was queued: how to run them and compose their findings. Only
+    -- a review, or an eval's review (of kind calibration), is queued so (`Workers`).
+    let bySubagents := job.subagents && (job.isReview || job.kind? == some .calibration) &&
+      scope.isNone
     let parts := match rubric.rubric, fixed with
       | some d, some t => some (Workers.subagentParts d (some t))
       | _, _ => none
