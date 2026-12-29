@@ -128,11 +128,15 @@ export function PresetsEditor({
         the order comment, labels, close. The deployment's GitHub proxy lets through only the labels
         and texts it lists, exactly, per repository:{" "}
         {repo.postAllowlist === true ? (
-          <>a preset it would refuse is marked here, and a review holding one is not posted.</>
+          <>
+            a preset it would refuse is marked here, cannot be added to a review, and a review
+            holding one is not posted.
+          </>
         ) : (
           <>
             this server is not told that list (<code>DIFF_REVIEWER_POST_ALLOWLIST_FILE</code>), so
-            a preset the proxy does not list fails only when it runs, and the job says so.
+            it takes the repository's post-review actions of before for it, which the proxy was set
+            up for: a preset doing anything else is marked here and cannot be added to a review.
           </>
         )}
       </p>

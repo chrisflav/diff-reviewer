@@ -70,6 +70,7 @@ const actionFields = [
   "presets",
   "invalidPresets",
   "postAllowlist",
+  "allowedFrom",
 ];
 
 /**

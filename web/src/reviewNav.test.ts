@@ -63,5 +63,7 @@ describe("the list a review is opened from", () => {
     expect(typing(at("INPUT"))).toBe(true);
     expect(typing(at("BUTTON"))).toBe(false);
     expect(typing({ ...at("BUTTON"), ctrlKey: true })).toBe(true);
+    expect(typing({ ...at("BUTTON"), metaKey: true })).toBe(true);
+    expect(typing({ ...at("BUTTON"), altKey: true })).toBe(true);
   });
 });

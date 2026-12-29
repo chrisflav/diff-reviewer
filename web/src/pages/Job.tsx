@@ -107,7 +107,18 @@ import {
   storedCategories,
 } from "../rubric";
 import { inOneHunk, pickLine, type Selection } from "../selection";
-import { dropStash, reopen, stash, unstash, type Edits, type Stashed } from "../stash";
+import {
+  dropActionsStash,
+  dropStash,
+  reopen,
+  stash,
+  stashActions,
+  unstash,
+  unstashActions,
+  type ActionsEdit,
+  type Edits,
+  type Stashed,
+} from "../stash";
 import { UnsavedContext } from "../unsaved";
 import { sendAnswer, takesRunsAt } from "../answer";
 import { useLoad } from "../useLoad";
@@ -517,19 +528,35 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     [owner, repoName, proposalJob],
   );
   const { data: repo } = useLoad(fetchRepo, onUnauthorized);
-  // The review's actions as changed on the page, until the server has them.
-  const [actionsDraft, setActionsDraft] = useState<PostAction[] | null>(null);
+  // The review's actions as changed on the page, until the server has them, each change numbered
+  // (`seq`) so that the server keeps the newest whatever order the writes arrive in; kept in the
+  // tab's storage meanwhile, so that a failed save, a reload or a 401 loses nothing.
+  const [actionsEdit, setActionsEdit] = useState<ActionsEdit<PostAction> | null>(() =>
+    unstashActions<PostAction>(id),
+  );
+  const actionsDraft = actionsEdit?.actions ?? null;
+  const lastSeq = useRef(0);
+  const setActionsDraft = useCallback((next: PostAction[]) => {
+    // Numbered by the clock, so that a later page's writes come after an earlier page's.
+    const seq = Math.max(Date.now(), lastSeq.current + 1);
+    lastSeq.current = seq;
+    setActionsEdit({ seq, actions: next });
+  }, []);
   const [actionsState, setActionsState] = useState<{ text: string; error: boolean } | null>(null);
   const actionsFailures = useRef(0);
+  const [actionsTry, setActionsTry] = useState(0);
   useEffect(() => {
-    if (actionsDraft === null) return;
+    if (actionsEdit === null) return;
+    lastSeq.current = Math.max(lastSeq.current, actionsEdit.seq);
+    const memoryOnly = !stashActions(id, actionsEdit);
     let live = true;
     setActionsState({ text: "Saving…", error: false });
     api
-      .putActions(id, wantedOf(actionsDraft))
+      .putActions(id, wantedOf(actionsEdit.actions), actionsEdit.seq)
       .then((j) => {
         if (!live) return;
         actionsFailures.current = 0;
+        dropActionsStash(id);
         // Written without a new version: the rest of the job is as the page has it.
         const base = baseJobRef.current;
         setJob(
@@ -541,28 +568,39 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
                 invalidPostActions: j.invalidPostActions ?? [],
               },
         );
-        setActionsDraft(null);
+        setActionsEdit(null);
         setActionsState({ text: "Saved", error: false });
       })
       .catch((e: unknown) => {
         if (!live) return;
         if (e instanceof UnauthorizedError) return onUnauthorized();
         const why = e instanceof Error ? e.message : String(e);
+        if (e instanceof ApiError && e.status === 409) {
+          // A newer write — another page's — is on the server: these are dropped, not forced.
+          dropActionsStash(id);
+          setActionsEdit(null);
+          setActionsState({ text: `Not saved: ${why}. Reload the page to see them.`, error: true });
+          return;
+        }
         if (retryable(e) && actionsFailures.current < 6) {
           const wait = 2 ** ++actionsFailures.current;
           setActionsState({ text: `Not saved: ${why}. Trying again in ${wait} s.`, error: true });
           window.setTimeout(() => {
-            if (live) setActionsDraft((d) => (d === null ? d : [...d]));
+            if (live) setActionsTry((n) => n + 1);
           }, wait * 1000);
           return;
         }
-        setActionsDraft(null);
-        setActionsState({ text: `Not saved: ${why}`, error: true });
+        // Kept, on the page and in the tab, until the next change or a reload sends them again.
+        const kept = memoryOnly ? "Kept on this page only" : "Kept in this tab";
+        setActionsState({
+          text: `Not saved: ${why}. ${kept}; change them again, or reload, to send them again.`,
+          error: true,
+        });
       });
     return () => {
       live = false;
     };
-  }, [actionsDraft, id, onUnauthorized, setJob]);
+  }, [actionsEdit, actionsTry, id, onUnauthorized, setJob]);
   const stored = useMemo(() => storedCategories(job?.review ?? null), [job?.review]);
   // What each suggestion's check came to, against the review as the server has it.
   const suggestionChecks = useMemo(
@@ -626,7 +664,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   useEffect(() => {
     if (nav === null) return;
     const onKey = (e: KeyboardEvent) => {
-      if (typing(e) || e.shiftKey) return;
+      if (typing(e) || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
       const to =
         e.key === "j"
           ? nav.place.next?.to

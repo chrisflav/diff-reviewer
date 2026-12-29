@@ -550,6 +550,11 @@ structure Job where
   /-- What orchestra did with the budget asked for, when it was not that: refused over its
       ceiling, and the run queued with the client's default instead. -/
   budgetNote : Option String := none
+  /-- Whether a person set the review's post-review actions, even to none: an agent run's
+      proposals are then not taken. -/
+  postActionsByPerson : Bool := false
+  /-- The sequence number of the page's last write of the actions, if any. -/
+  postActionsSeq : Option Nat := none
 
 /-- The post-review actions of `j`, in the order they run. -/
 def Job.postActions (j : Job) : Array PostActions.Run := PostActions.runsOfRaw j.postActionsRaw
@@ -694,7 +699,9 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , pickerJob := row.picker_job, fanoutOff := row.fanout_off.getD false
   , approvedAt := row.approved_at, rejectedAt := row.rejected_at
   , subagents := row.subagents.getD false, runBudget := row.run_budget.map (·.toNat)
-  , budgetNote := row.budget_note }
+  , budgetNote := row.budget_note
+  , postActionsByPerson := row.post_actions_by_person.getD false
+  , postActionsSeq := row.post_actions_seq.map (·.toNat) }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -719,7 +726,9 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , picker_job := j.pickerJob, fanout_off := if j.fanoutOff then some true else none
   , approved_at := j.approvedAt, rejected_at := j.rejectedAt
   , subagents := if j.subagents then some true else none
-  , run_budget := j.runBudget.map Int.ofNat, budget_note := j.budgetNote }
+  , run_budget := j.runBudget.map Int.ofNat, budget_note := j.budgetNote
+  , post_actions_by_person := if j.postActionsByPerson then some true else none
+  , post_actions_seq := j.postActionsSeq.map Int.ofNat }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -846,7 +855,13 @@ def findRepo (owner name : String) : IO (Option Repo) := do
     guard r.owner = owner
     guard r.name = name
     select r
-  return rows[0]?.map Repo.ofRow
+  if let some r := rows[0]? then return some (Repo.ofRow r)
+  -- Registered in lower case; one kept from before as GitHub spelled it is found in any case.
+  let (o, n) := (owner.toLower, name.toLower)
+  let all ← Store.run <| HasModel.fetch <| query% do
+    let r ← from Store.RepoRow
+    select r
+  return (all.find? fun r => r.owner.toLower == o && r.name.toLower == n).map Repo.ofRow
 
 /-- Why an update was not made. -/
 inductive UpdateError where
@@ -1052,14 +1067,19 @@ def setHeadRepo (id repo : String) : IO Bool := do
     review's edits under way — saved against the version they were made to — are not refused for
     it. What is posted is what the operator was shown: the post names the actions it shows
     (`POST /api/v1/jobs/{id}/post`). -/
-def setReviewActions (id : String) (f : Job → Except UpdateError (Option String)) :
-    IO (Except UpdateError Job) := do
+def setReviewActions (id : String) (f : Job → Except UpdateError (Option String))
+    (seq : Option Nat := none) : IO (Except UpdateError Job) := do
   Store.transact do
     let some job ← fetchJob id | return .error .notFound
+    if let (some s, some last) := (seq, job.postActionsSeq) then
+      if s ≤ last then
+        return .error (.conflict s!"job {id}'s actions were written by a newer change ({last}) \
+than this one ({s})")
     match f job with
     | .error e => return .error e
     | .ok raw =>
-      let next := { job with postActionsRaw := raw }
+      let next := { job with postActionsRaw := raw, postActionsByPerson := true
+                             postActionsSeq := seq.orElse fun _ => job.postActionsSeq }
       HasModel.save next.toRow
       return .ok next
 

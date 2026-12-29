@@ -296,7 +296,9 @@ review was not merged into it"
     let merged := { job.setReview (merge mine agent r.id) with
       statusRaw := status, postDirect := false, prType := job.prType <|> r.prType
       -- The draft's post-review actions are the person's; the run's proposals when it has none.
-      postActionsRaw := if job.postActions.isEmpty then r.postActionsRaw else job.postActionsRaw
+      -- None kept from the run once a person set them, even to none.
+      postActionsRaw := if job.postActions.isEmpty && !job.postActionsByPerson then
+        r.postActionsRaw else job.postActionsRaw
       rubricSha, rubricVersion, previousCommentsRaw := r.previousCommentsRaw <|>
         job.previousCommentsRaw }
     return (some merged, { r with statusRaw := JobStatus.merged.toString, error := none })

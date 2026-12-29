@@ -567,6 +567,14 @@ def allowlistOfJson (j : Json) : Except String Allowlist := do
                           , removeLabels := ← strs o "removeLabels"
                           , comments := ← strs o "comments", close })
 
+/-- What a repository's post-review actions of before did, as a proxy's list: what the GitHub
+    proxy was set up to let through for it, when the deployment names no list of its own. -/
+def allowedOfActions (as : List Action) : Allowed :=
+  { addLabels := (as.filter (·.kind == .addLabel)).map (·.label)
+    removeLabels := (as.filter (·.kind == .removeLabel)).map (·.label)
+    comments := (as.filter (·.kind == .comment)).map (·.body)
+    close := false }
+
 /-- Why the proxy of `list` would refuse action `a` on repository `slug`, if it would; nothing
     when no list is given. -/
 def refusal (list : Option Allowlist) (slug : String) (a : Action) : Option String := do

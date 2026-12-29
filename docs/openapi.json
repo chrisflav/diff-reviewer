@@ -767,7 +767,7 @@
       ],
       "post": {
         "summary": "Post a review to GitHub, and then its post-review actions",
-        "description": "Posts the job's review to its pull request — submitted, pinned to `headSha` with every comment on its side of the diff (`side`, and for a range the same `start_side`), its body ending in the marker `<!-- diff-reviewer job <id> -->` — and then marks the job `posted`, recording GitHub's id, URL and body of the review in `postedReview`. The event is the review's decision, except on a pull request the operator (`DIFF_REVIEWER_GITHUB_LOGIN`) wrote, where an approval or a request for changes is posted as a comment and `postNote` says so. Posting replaces approving (API 1.33.0): a `draft` becomes `approved` — its post asked for — and is posted at once; an `approved` one, whose post failed, is posted again. The job must be at the `version` named, its review valid, its comments on the diff, no comment or summary the agent proposed left undecided, and none of its actions one the GitHub proxy would refuse (`409` otherwise). With `actions`, the review's actions as the page showed them, other actions on the server are a `409`. Once the review is posted its actions run, in order, as `POST /api/v1/jobs/{id}/actions` runs them. Posting is claimed (`postStartedAt`) immediately before the request to GitHub; a claim less than three times that request's timeout old is a `409`, as a post that may still be under way. An older claim is settled first: the pull request's reviews by the operator are searched for the marker, and a review found is recorded rather than posted again. A `4xx` from GitHub clears the claim and leaves the job `approved` with the reason in `error` (a `502` that carries the job). No answer, a `5xx` or GitHub's rate limit keeps the claim — a rate-limited post is not made again until the claim is settled, after the limit has had time to reset — even when the review is not found yet, so the next attempt looks again before posting. `503` when the platform has no GitHub token. A `calibration` job is never posted: `409`. An incremental re-review's comments are checked against the diff since its earlier review too; when that diff cannot be read, the post is refused (`409`) rather than made unchecked.",
+        "description": "Posts the job's review to its pull request — submitted, pinned to `headSha` with every comment on its side of the diff (`side`, and for a range the same `start_side`), its body ending in the marker `<!-- diff-reviewer job <id> -->` — and then marks the job `posted`, recording GitHub's id, URL and body of the review in `postedReview`. The event is the review's decision, except on a pull request the operator (`DIFF_REVIEWER_GITHUB_LOGIN`) wrote, where an approval or a request for changes is posted as a comment and `postNote` says so. Posting replaces approving (API 1.33.0): a `draft` becomes `approved` — its post asked for — and is posted at once; an `approved` one, whose post failed, is posted again. The job must be at the `version` named, its review valid, its comments on the diff, no comment or summary the agent proposed left undecided, and none of its actions one the GitHub proxy would refuse (`409` otherwise). `actions`, the review's actions as the page showed them, is required when the review holds some (`400` without it); other actions on the server are a `409`, checked again when the post is claimed. Once the review is posted its actions run, in order, as `POST /api/v1/jobs/{id}/actions` runs them. Posting is claimed (`postStartedAt`) immediately before the request to GitHub; a claim less than three times that request's timeout old is a `409`, as a post that may still be under way. An older claim is settled first: the pull request's reviews by the operator are searched for the marker, and a review found is recorded rather than posted again. A `4xx` from GitHub clears the claim and leaves the job `approved` with the reason in `error` (a `502` that carries the job). No answer, a `5xx` or GitHub's rate limit keeps the claim — a rate-limited post is not made again until the claim is settled, after the limit has had time to reset — even when the review is not found yet, so the next attempt looks again before posting. `503` when the platform has no GitHub token. A `calibration` job is never posted: `409`. An incremental re-review's comments are checked against the diff since its earlier review too; when that diff cannot be read, the post is refused (`409`) rather than made unchecked.",
         "operationId": "postJob",
         "requestBody": {
           "required": true,
@@ -4558,7 +4558,7 @@
       ],
       "post": {
         "summary": "Run a posted job's post-review actions that are not done",
-        "description": "What a post does after the review, and the way to retry what failed (API 1.8.0). In order, each not `done`: one whose outcome is not known is looked for on GitHub first — the label there or gone, the comment by its text and marker — and sent only when not found, and not at all while its claim is recent. A failure is recorded on the action, and the rest run on. The job must be `posted` and at `version`: `409` otherwise.",
+        "description": "What a post does after the review, and the way to retry what failed (API 1.8.0). In order, each not `done`: one whose outcome is not known is looked for on GitHub first — the label there or gone, the comment by its text and marker — and sent only when not found, and not at all while its claim is recent. A failure is recorded on the action, and the rest run on, but the close: it runs only once every action before it is `done`, and is held (`failed`, saying so) otherwise. The job must be `posted` and at `version`: `409` otherwise.",
         "operationId": "runPostActions",
         "requestBody": {
           "required": true,
@@ -4611,7 +4611,7 @@
       },
       "put": {
         "summary": "Set what the review does after its post",
-        "description": "The review's post-review actions, from the repository's presets (API 1.33.0): each entry a preset whole or one of its actions (`ActionWanted`), each action once, at most 20, in the order they run. Written without a new version, so that edits of the review under way are not refused for it. The job must be a review a person may edit, not an agent run, and not claimed by a post (`409` otherwise); an entry no preset does is a `400`.",
+        "description": "The review's post-review actions, from the repository's presets (API 1.33.0): each entry a preset whole or one of its actions (`ActionWanted`), each action once, at most 20, in the order they run. Written without a new version, so that edits of the review under way are not refused for it. The job must be a review a person may edit, not an agent run, and not claimed by a post (`409` otherwise); an entry no preset does, or one the GitHub proxy would refuse (`notAllowed`) that the review did not hold already, is a `400`. With `seq`, the page's number for the write: one not above the last written is a `409`, the newer kept. Records that a person set the actions, even to none: an agent run's proposals are not taken after.",
         "operationId": "putReviewActions",
         "requestBody": {
           "required": true,
@@ -4629,6 +4629,11 @@
                     "items": {
                       "$ref": "#/components/schemas/ActionWanted"
                     }
+                  },
+                  "seq": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "The page's sequence number of this write (API 1.33.0): a write not above the last written is refused (`409`)."
                   }
                 }
               }
@@ -6799,7 +6804,15 @@
           },
           "postAllowlist": {
             "type": "boolean",
-            "description": "Whether the server was given the GitHub proxy's list of allowed actions, and so says `notAllowed` of each preset (API 1.33.0)."
+            "description": "Whether the server was given the GitHub proxy's list of allowed actions (`DIFF_REVIEWER_POST_ALLOWLIST_FILE`) (API 1.33.0). Without it, what the repository's post-review actions of before did is taken for what the proxy allows."
+          },
+          "allowedFrom": {
+            "type": "string",
+            "enum": [
+              "file",
+              "legacyActions"
+            ],
+            "description": "Where what the proxy allows, and so each preset's `notAllowed`, is read from: the deployment's file, or the repository's post-review actions of before (API 1.33.0)."
           }
         }
       },

@@ -383,13 +383,13 @@ const seedPresets = [
   },
 ];
 
-// What the GitHub proxy lets through, as castor's list does today: no closing, no awaiting-zulip.
+// What the GitHub proxy lets through, as castor's list does today and as the server reads it
+// without an allowlist file, from the repository's post-review actions of before: the
+// awaiting-author label added and the two maintainer comments.
 const allowlist = {
   addLabels: ["awaiting-author"],
-  removeLabels: ["awaiting-author"],
-  comments: seedPresets
-    .filter((p) => !["zulip", "duplicate", "stale"].includes(p.id))
-    .map((p) => p.message),
+  removeLabels: [],
+  comments: ["Thanks!\nmaintainer merge", "Thanks!\nmaintainer delegate"],
   close: false,
 };
 
@@ -525,9 +525,9 @@ for (const [id, status, prNumber, r] of [
     postedUrl: null,
     postNote: null,
     postedReview: null,
-    // What the draft does after its post: the operator picked "Awaiting author" for it.
+    // What the draft does after its post: the operator picked "Maintainer merge" for it.
     postActions:
-      status === "draft" ? plan(seedPresets, [{ preset: "awaiting-author" }])[0] : [],
+      status === "draft" ? plan(seedPresets, [{ preset: "maintainer-merge" }])[0] : [],
     invalidPostActions: [],
     // The pull request's labels, as the platform keeps them: a pale one, a dark one, one without a
     // colour, and a name that is markup only as text. The failed job's were never read.
@@ -1042,7 +1042,8 @@ const repos = new Map([
       reReviewTriggers: ["mention", "reRequest"],
       presets: withRefusals(seedPresets),
       invalidPresets: [],
-      postAllowlist: true,
+      postAllowlist: false,
+      allowedFrom: "legacyActions",
       version: 3,
       createdAt: now(),
     },
@@ -1147,7 +1148,8 @@ function putRepo(owner, name, body) {
     reReviewTriggers,
     presets: withRefusals(presets),
     invalidPresets: [],
-    postAllowlist: true,
+    postAllowlist: false,
+    allowedFrom: "legacyActions",
     version: current + 1,
     createdAt: old?.createdAt ?? now(),
   };
@@ -3056,6 +3058,18 @@ createServer(async (req, res) => {
       const repo = repos.get(`${job.owner}/${job.name}`);
       const [planned, why] = plan(repo?.presets ?? [], body.actions ?? []);
       if (why !== null) return send(res, 400, { error: why });
+      const held = job.postActions ?? [];
+      const refused = planned
+        .filter((a) => !held.some((b) => b.kind === a.kind && b.label === a.label && b.body === a.body))
+        .map((a) => [a, refusal(a)])
+        .filter(([, w]) => w !== null)
+        .map(([a, w]) => `${a.name}: ${w}`);
+      if (refused.length > 0)
+        return send(res, 400, { error: `not allowed yet — ${refused.join("; ")}` });
+      const last = job.postActionsSeq;
+      if (typeof body.seq === "number" && typeof last === "number" && body.seq <= last)
+        return send(res, 409, { error: `job ${job.id}'s actions were written by a newer change` });
+      if (typeof body.seq === "number") job.postActionsSeq = body.seq;
       job.postActions = planned;
       job.updatedAt = now();
       return send(res, 200, job);
@@ -3124,6 +3138,10 @@ createServer(async (req, res) => {
     if (action === "post" && req.method === "POST") {
       if (job.status !== "draft" && job.status !== "approved")
         return send(res, 409, { error: `job ${job.id} is ${job.status}, not a draft` });
+      if (body.actions === undefined && (job.postActions ?? []).length > 0)
+        return send(res, 400, {
+          error: `job ${job.id}'s review holds post-review actions: name those shown in 'actions'`,
+        });
       const refused = (job.postActions ?? []).map(refusal).filter((x) => x !== null);
       if (refused.length > 0)
         return send(res, 409, {

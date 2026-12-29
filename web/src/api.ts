@@ -86,8 +86,13 @@ export interface Repo {
   presets?: Preset[];
   /** Stored presets this build does not read: kept, never offered (API 1.33.0). */
   invalidPresets?: InvalidPostAction[];
-  /** Whether the server knows what the GitHub proxy lets through, and so `notAllowed`. */
+  /** Whether the server was given the GitHub proxy's list of what it lets through. */
   postAllowlist?: boolean;
+  /**
+   * Where `notAllowed` is read from: that list, or without it the repository's post-review
+   * actions of before, which the proxy was set up for (API 1.33.0).
+   */
+  allowedFrom?: "file" | "legacyActions";
   /** How many pull requests discovery keeps ready for the operator; null for none (1.29.0). */
   readyTarget?: number | null;
   /** Incremented by every write of the settings; sent back to have a stale write refused (409). */
@@ -2296,8 +2301,16 @@ export const api = {
    * Set what the review does after its post, from the repository's presets (API 1.33.0): written
    * without a new version, so that edits of the review under way are not refused for it.
    */
-  putActions: (id: string, actions: ActionWanted[]) =>
-    request<Job>("PUT", `/api/v1/jobs/${seg(id)}/actions`, { actions }),
+  /**
+   * `seq` numbers the page's writes: the server refuses one older than the last it wrote (409),
+   * so that a write arriving late does not undo a newer one.
+   */
+  putActions: (id: string, actions: ActionWanted[], seq?: number) =>
+    request<Job>(
+      "PUT",
+      `/api/v1/jobs/${seg(id)}/actions`,
+      seq === undefined ? { actions } : { actions, seq },
+    ),
   /**
    * The review of a pull request by its GitHub URL or `owner/repo#n` (API 1.33.0): the review of
    * its head, or an empty draft of it with nothing queued (201).

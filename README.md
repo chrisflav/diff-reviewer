@@ -2249,21 +2249,28 @@ shown and edited with it, proposed by its agent, and posted with it.
   labels removed, labels added, the close. Each is shown as it is sent — the label, or the whole
   text — and removed by itself, with an undo. `PUT /api/v1/jobs/{id}/actions` sets them, each entry
   a preset whole (`{"preset": id}`) or one of its actions; an entry no preset of the repository
-  does is a `400`. They are written without a new version, so that edits of the review under way
-  are not refused for it, and kept through every move but another run.
+  does, or one the proxy would refuse that the review did not hold already, is a `400`. They are
+  written without a new version, so that edits of the review under way are not refused for it, and
+  kept through every move but another run. The page numbers its writes (`"seq"`): one older than
+  the last written arrives late and is a `409`, the newer kept; a failed write is kept in the tab
+  and sent again, as the review's edits are.
 - **The agent proposes them.** `agent show` lists the repository's presets to a review's own run,
   or to the composed review of a subagents run, and the submission may carry
-  `"actions": [{"preset": "…"}]` beside the review — from the presets only (`400` otherwise), and
-  taken only when the job holds none yet, so that what the operator set stays. A fan-out's sub-run
+  `"actions": [{"preset": "…"}]` beside the review — from the presets the proxy allows only (`400`
+  otherwise), and taken only when nobody set the job's actions, so that what the operator set
+  stays, none included. A fan-out's sub-run
   or editor, an eval or calibration job, and `actions` inside `review` or `edit`, are refused. The
   operator sees them on the review and removes or changes them before posting.
 - **Posting runs them.** *Post review* (`POST /api/v1/jobs/{id}/post`) names the actions the page
-  showed: others on the server are a `409`, so that nothing runs that the operator did not see.
+  showed (`"actions"`, required — a `400` without it — whenever the review holds some): others on
+  the server are a `409`, checked again in the transaction that claims the post, so that nothing
+  runs that the operator did not see.
   The confirmation lists the decision, the summary, the number of comments, and each action as it
   is sent. A `direct` repository's review, posted without anyone looking at it, runs none.
 - **After the post, in order, once each.** They run only once the review is posted, each recorded
   on the job (`postActions`): `done`, or `failed` with what GitHub said; one that fails does not
-  stop the ones after it. An action is claimed just before its request, as a post is; one whose
+  stop the ones after it, but the close: a pull request is closed only once every action before it
+  is `done`, and is otherwise held (`failed`, saying so) until a retry gets those through. An action is claimed just before its request, as a post is; one whose
   outcome is not known is looked for on GitHub before it is sent again — the label there or gone,
   the pull request closed, or the comment by its text and the job's hidden marker, which follows
   the text after a blank line, among the comments written since ten minutes before its claim — and
@@ -2284,11 +2291,13 @@ shown and edited with it, proposed by its agent, and posted with it.
   chrisflav/nixos-config lists them, and lets a comment's text be followed by the job's marker and
   nothing else. `DIFF_REVIEWER_POST_ALLOWLIST_FILE` names a JSON file of the same list,
   `{"owner/name": {"addLabels": […], "removeLabels": […], "comments": […], "close": false}}`,
-  which the deployment writes from that option, so that one list feeds both. With it, each preset
-  says what the proxy would refuse of it (`notAllowed`), the settings page and the review mark it,
-  its button is off, and a review holding such an action is not posted (`409`). Without it, an
-  action the proxy refuses fails when it runs, with the proxy's own words (`the GitHub proxy
-  refused the request (403): kleis: …`).
+  which the deployment writes from that option, so that one list feeds both. Without it, what the
+  repository's post-review actions of before did is taken for what the proxy allows, as the proxy
+  was set up for them (`allowedFrom` is `legacyActions`, else `file`). Either way each preset says
+  what the proxy would refuse of it (`notAllowed`), the settings page and the review mark it *not
+  allowed yet*, its button is off, it cannot be added, and a review holding such an action is not
+  posted (`409`). An action the proxy refuses all the same fails when it runs, with the proxy's
+  own words (`the GitHub proxy refused the request (403): kleis: …`).
 
 ## Moving between reviews
 
@@ -2296,9 +2305,9 @@ shown and edited with it, proposed by its agent, and posted with it.
   GitHub URL — with `/files`, `/commits/…`, an anchor, a query or a trailing slash — or
   `owner/repo#n`; Enter opens its review (`POST /api/v1/open`): the newest review of its current
   head that stands, or else an empty draft of the head, with nothing queued, that the operator
-  writes or hands to the agent (*Start an agent review*). An unregistered repository, a closed pull
-  request without a review, or a URL that is no pull request is said in the box. `/` puts the
-  cursor in it.
+  writes or hands to the agent (*Start an agent review*). Owner and name are matched in any case.
+  An unregistered repository, a closed pull request without a review, or a URL that is no pull
+  request is said in the box. `/` puts the cursor in it.
 - **From the inbox.** A pull request's title opens its review the same way
   (`/review/{owner}/{name}/{number}`); *history* beside it opens the pull request's page, its
   reviews and timeline. The review page leads back to the inbox tab it came from, its filters

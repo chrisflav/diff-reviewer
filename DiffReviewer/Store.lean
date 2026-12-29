@@ -203,6 +203,12 @@ structure JobRow where
       when not as asked (`0030`). -/
   run_budget : Option Int
   budget_note : Option String
+  /-- Whether a person set the review's post-review actions, even to none (`0031`): an agent
+      run's proposals are then not taken. None is `false`. -/
+  post_actions_by_person : Option Bool
+  /-- The page's sequence number of the last write of the actions (`0031`): an older write,
+      arriving late, is refused rather than undoing a newer one. -/
+  post_actions_seq : Option Int
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -1905,8 +1911,11 @@ def migration0030 : Db.Migration.Migration where
 def migration0031 : Db.Migration.Migration where
   name := "0031_review_actions"
   steps := [.addColumn "repo" "presets" { type := .text, nullable := true },
+            .addColumn "review_job" "post_actions_by_person" { type := .bool, nullable := true },
+            .addColumn "review_job" "post_actions_seq" { type := .int, nullable := true },
             .sql "UPDATE review_job SET status = 'draft' WHERE status = 'approved' \
-AND post_started_at IS NULL AND COALESCE(post_direct, 0) = 0"]
+AND post_started_at IS NULL AND COALESCE(post_direct, 0) = 0",
+            .sql "UPDATE review_job SET post_actions_by_person = 1 WHERE post_actions IS NOT NULL"]
 
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=

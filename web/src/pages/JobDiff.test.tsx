@@ -58,6 +58,18 @@ let notes: unknown[] = [];
 let answered: unknown;
 // Saves the server fails before it takes one.
 let failSaves = 0;
+// The writes of the review's actions, and how many the server refuses before it takes one.
+let actionPuts: { actions: unknown[]; seq?: number }[] = [];
+let refuseActions = 0;
+const thanks = {
+  id: "thanks",
+  name: "Thanks",
+  message: "Thanks!",
+  addLabels: [],
+  removeLabels: [],
+  close: false,
+  notAllowed: [],
+};
 
 const job = {
   id: "j",
@@ -103,6 +115,17 @@ function answer(url: string, init?: RequestInit): Response {
   if (path === "/api/v1/jobs/j/notes/old/replies") {
     answered = JSON.parse(String(init?.body));
     return json(200, notes[0]);
+  }
+  if (path === "/api/v1/repos/o/n") return json(200, { owner: "o", name: "n", presets: [thanks] });
+  if (path === "/api/v1/jobs/j/actions" && init?.method === "PUT") {
+    const b = JSON.parse(String(init.body)) as { actions: unknown[]; seq?: number };
+    actionPuts.push(b);
+    if (refuseActions > 0) {
+      refuseActions--;
+      return json(400, { error: "the preset is not offered" });
+    }
+    const postActions = b.actions.map((a) => ({ ...(a as object), state: "pending" }));
+    return json(200, { ...job, postActions });
   }
   if (path === "/api/v1/jobs/j/review") {
     if (failSaves > 0) {
@@ -165,6 +188,8 @@ beforeEach(async () => {
   notes = [];
   answered = undefined;
   failSaves = 0;
+  actionPuts = [];
+  refuseActions = 0;
   Element.prototype.scrollIntoView = () => {};
   host = document.body.appendChild(document.createElement("div"));
   await open();
@@ -236,6 +261,27 @@ describe("the job page's diff", () => {
     expect(saved).toMatchObject({ review: { comments: [{ body: "Why?" }] } });
     expect(host.querySelector(".save-state")?.textContent).toBe("Saved");
     expect(host.querySelector(".savebar")).toBeNull();
+  });
+
+  it("numbers the writes of the actions, and keeps one that failed in the tab", async () => {
+    refuseActions = 1;
+    await press("Thanks");
+    await settle();
+    expect(actionPuts).toHaveLength(1);
+    const seq = actionPuts[0]?.seq;
+    expect(typeof seq).toBe("number");
+    expect(host.textContent).toContain("Kept in this tab");
+    expect(sessionStorage.getItem("diff-reviewer:actions:j")).not.toBeNull();
+    // A page opened again sends them again, as they were numbered.
+    act(() => root.unmount());
+    await open();
+    expect(actionPuts).toHaveLength(2);
+    expect(actionPuts[1]?.seq).toBe(seq);
+    expect(sessionStorage.getItem("diff-reviewer:actions:j")).toBeNull();
+    // A later change comes after it.
+    await press("Remove");
+    await settle();
+    expect(actionPuts[2]?.seq).toBeGreaterThan(seq ?? 0);
   });
 
   it("follows a range typed into the form, on the selection's side", async () => {

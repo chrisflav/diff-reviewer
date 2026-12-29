@@ -1675,6 +1675,17 @@ its review is posted")
     for i in [0:es.size] do
       let some (.ok r) := es[i]? | continue
       if r.state == .done then continue
+      -- Closing comes last, and only once all before it is done: a pull request is never closed
+      -- without the comment saying why, nor with a label left unset.
+      if r.action.kind == .close then
+        let now := ((← Platform.findJob id).map (·.postActionEntries)).getD es
+        let before := (now.toList.take i)
+        unless before.all (fun e => match e with | .ok b => b.state == .done | .error _ => true) do
+          let why := "not closed: an action before it is not done; it is closed once they are, by \
+running what is not done"
+          s.log s!"post-review action {r.action.id} of job {id} held: {why}"
+          discard <| setAction id i fun r => { r with state := .failed, error := some why }
+          continue
       let done (url : Option String) : IO Unit := do
         let now ← nowIso
         s.log s!"post-review action {r.action.id} of job {id} done"
@@ -1751,8 +1762,8 @@ private def recordPosted (s : Services) (job : Job) (r : GitHub.PostedReview)
     the marker. If GitHub refuses, the job stays `approved` with the reason in its `error`, so that
     it can be posted again. Once GitHub has the review the job is `posted`, with GitHub's record of
     what was posted. -/
-def postJob (s : Services) (id : String) (version : Option Nat := none) (direct := false) :
-    IO (Except PostError Job) := do
+def postJob (s : Services) (id : String) (version : Option Nat := none) (direct := false)
+    (actionsCheck : Job → Option String := fun _ => none) : IO (Except PostError Job) := do
   let claimed ← s.posting.modifyGet fun ids =>
     if ids.contains id then (false, ids) else (true, id :: ids)
   unless claimed do return .error (.conflict s!"job {id} is being posted already")
@@ -1823,6 +1834,8 @@ could not be read to tell ({e.message})" true
         throw (.conflict s!"job {id} is {j.statusRaw}; only an approved review is posted")
       unless j.version == job.version && j.postStartedAt == job.postStartedAt do
         throw (.conflict s!"job {id} changed while it was being posted; reload it")
+      -- The actions are written without a new version: those the page showed are checked here.
+      if let some why := actionsCheck j then throw (.conflict why)
       return { j with postStartedAt := some (isoOfEpoch now), postDirect := direct
                       directPosts := if direct then j.directPosts + 1 else j.directPosts }
     if let .error e := claim then
