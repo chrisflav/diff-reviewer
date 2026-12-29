@@ -86,7 +86,7 @@ function SignedIn({
           { path: "/jobs/:id", element: <JobPage onUnauthorized={onUnauthorized} /> },
           {
             path: "/review/:owner/:name/:number",
-            element: <OpenReviewPage onUnauthorized={onUnauthorized} />,
+            element: <OpenReviewPage />,
           },
           { path: "/repos", element: <ReposPage onUnauthorized={onUnauthorized} /> },
           { path: "/stats", element: <StatsPage onUnauthorized={onUnauthorized} /> },

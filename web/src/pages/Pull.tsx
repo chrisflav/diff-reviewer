@@ -1,16 +1,21 @@
-import { useCallback, useMemo, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   api,
+  ApiError,
   githubLink,
   UnauthorizedError,
+  type InboxJob,
+  type InboxPull,
+  type Job,
   type PullChanges,
   type TimelineEvent,
   statusText,
 } from "../api";
 import { AgentVerdict } from "../components/AgentVerdict";
 import { DiffView } from "../components/DiffView";
-import { LabelChips } from "../components/PullRef";
+import { PullHeader } from "../components/PullHeader";
+import { ReviewNavBar, useReviewNav } from "../components/ReviewNav";
 import {
   baseMovedText,
   changesSummary,
@@ -22,327 +27,409 @@ import { parseDiff } from "../diff";
 import {
   addressedText,
   age,
-  ciOf,
   eventText,
   threadStatusText,
   threadsByReview,
   type ReviewGroup,
 } from "../inbox";
-import { ownReviews, pullUrl } from "../pull";
+import { pullUrl } from "../pull";
+import { pullKey } from "../reviewNav";
+import { JobView } from "./Job";
+import { pullPath } from "./Inbox";
 import { placeComments } from "../review";
 import { useLoad } from "../useLoad";
 
-const stateText: Record<string, string> = {
-  waitingForMe: "Waiting for you",
-  requested: "Your review is requested",
-  assigned: "Assigned to you",
-  mentioned: "You were mentioned",
-  waitingOnAuthor: "Waiting on the author",
-  approved: "You approved it",
-  merged: "Merged",
-  closed: "Closed",
-  none: "Not yours to act on",
-};
+/** A review of the pull request as its page lists it, newest first. */
+type ListedJob = InboxJob;
 
+/** The reviews of the pull request a person posts: its agent runs are part of them. */
+function reviewsOf(jobs: InboxJob[]): ListedJob[] {
+  return jobs
+    .filter((j) => j.kind === "review" && (j.runFor ?? null) === null)
+    .sort((x, y) => y.createdAt.localeCompare(x.createdAt));
+}
+
+/**
+ * `/pulls/:owner/:name/:number`: the pull request's page, and the one page of its review. Its
+ * main content is the current review — the review of its head that stands (`POST /api/v1/open`,
+ * an empty draft when there is none) — edited and posted here; `?job=<id>` shows another of its
+ * reviews in its place, saying so. Below: its other reviews, and what the inbox read of it on
+ * GitHub (the conversation, the changes since the operator's last review, the timeline).
+ */
 export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const { owner = "", name = "", number = "" } = useParams();
   const n = Number(number);
-  const navigate = useNavigate();
-  const fetchPull = useCallback(
-    () => api.pull(owner, name, n),
-    [owner, name, n],
+  const [params, setParams] = useSearchParams();
+  const asked = params.get("job");
+  const fetchPull = useCallback(() => api.pull(owner, name, n), [owner, name, n]);
+  const { data: pull, error: pullError, setError: setPullError, setData: setPull } = useLoad(
+    fetchPull,
+    onUnauthorized,
   );
-  const {
-    data: pull,
-    error,
-    setError,
-    setData,
-  } = useLoad(fetchPull, onUnauthorized);
-  const [busy, setBusy] = useState<"refresh" | "review" | null>(null);
+  // The current review: undefined while it is asked for, null when there is none.
+  const [current, setCurrent] = useState<Job | null | undefined>(undefined);
+  const [currentError, setCurrentError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    setCurrent(undefined);
+    setCurrentError(null);
+    api
+      .open(`${owner}/${name}#${n}`)
+      .then((j) => {
+        if (live) setCurrent(j);
+      })
+      .catch((e: unknown) => {
+        if (!live) return;
+        if (e instanceof UnauthorizedError) return onUnauthorized();
+        setCurrent(null);
+        setCurrentError(e instanceof ApiError ? e.message : String(e));
+      });
+    return () => {
+      live = false;
+    };
+  }, [owner, name, n, onUnauthorized]);
+  // The current review named: the page's own address is the plain one.
+  useEffect(() => {
+    if (asked !== null && current != null && asked === current.id)
+      setParams((p) => {
+        p.delete("job");
+        return p;
+      }, { replace: true });
+  }, [asked, current, setParams]);
+
+  const shownId = asked ?? (current === undefined ? null : (current?.id ?? null));
+  const nav = useReviewNav([pullKey(owner, name, n), ...(shownId === null ? [] : [`job:${shownId}`])]);
+  const crumbs = nav !== null ? <ReviewNavBar nav={nav} /> : <Link to="/">Inbox</Link>;
+  const now = Date.now();
+  const here = pullPath(owner, name, n);
+  const reviews = reviewsOf(pull?.jobs ?? []);
+  const currentId = current?.id ?? null;
+  const isCurrent = shownId !== null && shownId === currentId;
+
+  const refresh = (done: () => void) =>
+    api
+      .refreshPull(owner, name, n)
+      .then(setPull)
+      .catch((e: unknown) => {
+        if (e instanceof UnauthorizedError) onUnauthorized();
+        else setPullError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(done);
+
+  const earlier = (
+    <EarlierReviews
+      reviews={reviews.filter((j) => j.id !== currentId)}
+      shownId={shownId}
+      head={pull?.headSha ?? current?.headSha ?? null}
+      here={here}
+      known={pull !== null}
+      now={now}
+    />
+  );
+  const github = (
+    <PullHistory pull={pull} error={pullError} refresh={refresh} now={now} />
+  );
+
+  if (shownId === null) {
+    // Nothing to show yet, or no review of the head: the pull request, and what else it has.
+    return (
+      <>
+        <PullHeader
+          pull={{
+            owner,
+            name,
+            number: n,
+            title: pull?.title ?? null,
+            labels: pull?.labels ?? null,
+            headSha: pull?.headSha ?? null,
+          }}
+          gh={pull}
+          crumbs={crumbs}
+          review={
+            current === undefined ? (
+              <span className="mute">Opening the review…</span>
+            ) : (
+              <>
+                Current review: <span className="mute">none</span>
+              </>
+            )
+          }
+        />
+        {currentError !== null && <p className="notice warn-notice">{currentError}</p>}
+        {current !== undefined && earlier}
+        {github}
+      </>
+    );
+  }
+
+  return (
+    <JobView
+      key={shownId}
+      id={shownId}
+      onUnauthorized={onUnauthorized}
+      inPull={{
+        gh: pull,
+        crumbs,
+        shownAs: current === undefined || isCurrent ? "Current review" : "This review",
+        top: (job: Job) => (
+          <>
+            {current !== undefined && !isCurrent && (
+              <OtherReviewBanner job={job} current={current} head={pull?.headSha ?? null} here={here} />
+            )}
+            {earlier}
+          </>
+        ),
+        bottom: github,
+      }}
+    />
+  );
+}
+
+/** Says that the review shown is not the pull request's current one, and leads back to it. */
+function OtherReviewBanner({
+  job,
+  current,
+  head,
+  here,
+}: {
+  job: Job;
+  current: Job | null;
+  head: string | null;
+  here: string;
+}) {
+  const now = head ?? current?.headSha ?? null;
+  const ofEarlierHead = now !== null && job.headSha !== null && job.headSha !== now;
+  return (
+    <div className="notice warn-notice other-review" role="note">
+      <p>
+        <strong>Not the current review.</strong>{" "}
+        {ofEarlierHead ? (
+          <>
+            An earlier review, of head{" "}
+            <span className="data">{(job.headSha ?? "").slice(0, 10)}</span>; the pull request is at{" "}
+            <span className="data">{(now ?? "").slice(0, 10)}</span> now.
+          </>
+        ) : (
+          <>Another review of the pull request's head, {statusText(job)}.</>
+        )}{" "}
+        {job.status === "posted"
+          ? "It was posted; it is kept here as it was."
+          : "What it holds is not posted unless you post it from here."}
+      </p>
+      <p>
+        {current !== null ? (
+          <Link to={here}>
+            ← The current review ({statusText(current)}, of head{" "}
+            <span className="data">{(current.headSha ?? "").slice(0, 10)}</span>)
+          </Link>
+        ) : (
+          <Link to={here}>← The pull request</Link>
+        )}
+      </p>
+    </div>
+  );
+}
+
+/** The pull request's reviews but the current one, each opening in its place. */
+function EarlierReviews({
+  reviews,
+  shownId,
+  head,
+  here,
+  known,
+  now,
+}: {
+  reviews: ListedJob[];
+  shownId: string | null;
+  head: string | null;
+  here: string;
+  known: boolean;
+  now: number;
+}) {
+  if (!known) return null;
+  if (reviews.length === 0) return null;
+  return (
+    <section className="earlier-reviews" aria-labelledby="earlier-h">
+      <h2 id="earlier-h" className="small-heading">
+        Earlier reviews <span className="mute">({reviews.length})</span>
+      </h2>
+      <ul className="plain">
+        {reviews.map((j) => {
+          const shown = j.id === shownId;
+          return (
+            <li key={j.id} className={shown ? "shown" : undefined}>
+              <span className={`status s-${j.status}`}>{statusText(j)}</span>{" "}
+              <Link
+                to={`${here}?job=${encodeURIComponent(j.id)}`}
+                aria-current={shown ? "page" : undefined}
+              >
+                {head !== null && j.headSha === head ? "of this head" : "of an earlier head"}{" "}
+                <span className="data">{(j.headSha ?? "?").slice(0, 10)}</span>
+              </Link>{" "}
+              <span className="mute small-text">{age(j.createdAt, now)} ago</span>
+              {shown && <span className="tag">shown</span>}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+/** What the inbox read of the pull request on GitHub, below its review. */
+function PullHistory({
+  pull,
+  error,
+  refresh,
+  now,
+}: {
+  pull: InboxPull | null;
+  error: string | null;
+  refresh: (done: () => void) => void;
+  now: number;
+}) {
+  const [busy, setBusy] = useState(false);
   const [changes, setChanges] = useState<PullChanges | null>(null);
   const [changesError, setChangesError] = useState<string | null>(null);
   const [loadingChanges, setLoadingChanges] = useState(false);
-  const now = Date.now();
-
-  const fail = (err: unknown, set: (m: string) => void) => {
-    if (err instanceof UnauthorizedError) onUnauthorized();
-    else set(err instanceof Error ? err.message : String(err));
-  };
-
-  const refresh = () => {
-    setBusy("refresh");
-    api
-      .refreshPull(owner, name, n)
-      .then(setData)
-      .catch((e: unknown) => fail(e, setError))
-      .finally(() => setBusy(null));
-  };
-
-  const review = () => {
-    if (pull === null) return;
-    setBusy("review");
-    api
-      // A person's review, with nothing queued: the agent is run from the job's page.
-      .createJob(owner, name, n, pull.headSha, false)
-      .then((j) => navigate(`/jobs/${encodeURIComponent(j.id)}`))
-      .catch((e: unknown) => {
-        // The pull request moved on, or was closed: the server says so.
-        fail(e, setError);
-        setBusy(null);
-      });
-  };
-
-  const loadChanges = () => {
-    setLoadingChanges(true);
-    setChangesError(null);
-    api
-      .pullChanges(owner, name, n)
-      .then(setChanges)
-      .catch((e: unknown) => fail(e, setChangesError))
-      .finally(() => setLoadingChanges(false));
-  };
-
   const groups = useMemo(
     () => (pull === null ? [] : threadsByReview(pull.threads, pull.events)),
     [pull],
   );
-
-  if (pull === null)
-    return (
-      <>
-        <p className="crumbs">
-          <Link to="/">Inbox</Link>
-        </p>
-        {error !== null ? (
+  const read = () => {
+    setBusy(true);
+    refresh(() => setBusy(false));
+  };
+  const loadChanges = () => {
+    if (pull === null) return;
+    setLoadingChanges(true);
+    setChangesError(null);
+    api
+      .pullChanges(pull.owner, pull.name, pull.number)
+      .then(setChanges)
+      .catch((e: unknown) => setChangesError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setLoadingChanges(false));
+  };
+  const readButton = (
+    <button type="button" className="ghost" onClick={read} disabled={busy}>
+      {busy ? "Reading…" : "Read from GitHub now"}
+    </button>
+  );
+  return (
+    <section className="pull-github" aria-labelledby="github-h">
+      <h2 id="github-h">On GitHub</h2>
+      {pull === null ? (
+        error !== null ? (
           <>
-            <p className="error">{error}</p>
-            {error.includes("not in the inbox") && (
-              <button type="button" onClick={refresh} disabled={busy !== null}>
-                Read it from GitHub
-              </button>
-            )}
+            <p className="mute">{error}</p>
+            {readButton}
           </>
         ) : (
           <p className="mute">Loading…</p>
-        )}
-      </>
-    );
-
-  const ci = ciOf(pull.ci);
-  const own = ownReviews(pull.jobs, pull.headSha);
-  const liveJob = own.current ?? undefined;
-
-  return (
-    <>
-      <p className="crumbs">
-        <Link to="/">Inbox</Link> / {pull.owner}/{pull.name}#{pull.number}
-      </p>
-      <h1>
-        {pull.title}{" "}
-        {githubLink(pull.url) !== null && (
-          <a
-            className="external-mark"
-            href={githubLink(pull.url) ?? undefined}
-            target="_blank"
-            rel="noopener noreferrer"
-            title="On GitHub"
-            aria-label="On GitHub (opens in a new tab)"
-          >
-            ↗
-          </a>
-        )}
-      </h1>
-      {error !== null && <p className="error">{error}</p>}
-
-      <dl className="facts">
-        <dt>State</dt>
-        <dd>
-          <span className={`inbox-state st-${pull.state}`}>
-            {stateText[pull.state] ?? pull.state}
-          </span>
-          {pull.reasons.length > 0 && (
-            <ul className="reasons">
-              {pull.reasons.map((r, i) => (
-                <li key={i}>
-                  {githubLink(r.url) !== null ? (
-                    <a
-                      href={githubLink(r.url) ?? undefined}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      {r.text}
-                    </a>
-                  ) : (
-                    r.text
-                  )}{" "}
-                  {r.at !== null && (
-                    <span className="mute data" title={r.at}>
-                      {age(r.at, now)} ago
-                    </span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-        </dd>
-        <dt>Author</dt>
-        <dd className="data">{pull.author}</dd>
-        <dt>GitHub</dt>
-        <dd>
-          {pull.prState}
-          {pull.draft && ", draft"} · checks{" "}
-          <span className={`ci ci-${ci.tone}`}>{ci.text}</span>
-          {pull.headSha !== null && (
-            <>
-              {" "}
-              · head <span className="data">{pull.headSha.slice(0, 10)}</span>
-            </>
-          )}
-        </dd>
-        {pull.agentReview != null && (
-          <>
-            <dt>Agent</dt>
+        )
+      ) : (
+        <>
+          <dl className="facts">
+            {pull.reasons.length > 0 && (
+              <>
+                <dt>Why</dt>
+                <dd>
+                  <ul className="reasons">
+                    {pull.reasons.map((r, i) => (
+                      <li key={i}>
+                        {githubLink(r.url) !== null ? (
+                          <a
+                            href={githubLink(r.url) ?? undefined}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {r.text}
+                          </a>
+                        ) : (
+                          r.text
+                        )}{" "}
+                        {r.at !== null && (
+                          <span className="mute data" title={r.at}>
+                            {age(r.at, now)} ago
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </dd>
+              </>
+            )}
+            {pull.agentReview != null && (
+              <>
+                <dt>Agent</dt>
+                <dd>
+                  <AgentVerdict review={pull.agentReview} pullUrlOf={pull.url} />
+                </dd>
+              </>
+            )}
+            <dt>Triggers</dt>
             <dd>
-              <AgentVerdict review={pull.agentReview} pullUrlOf={pull.url} />
-            </dd>
-          </>
-        )}
-        <dt>Labels</dt>
-        <dd>
-          {pull.labels.length === 0 ? <span className="mute">none</span> : null}
-          <LabelChips labels={pull.labels} />
-        </dd>
-        <dt>Triggers</dt>
-        <dd>
-          <span className="data">
-            {pull.reReviewTriggers.join(", ") || "none"}
-          </span>{" "}
-          <Link className="small-text" to={`/repos/${pull.owner}/${pull.name}`}>
-            settings
-          </Link>
-        </dd>
-        <dt>Read</dt>
-        <dd className="mute">
-          <span className="data" title={pull.syncedAt ?? undefined}>
-            {pull.syncedAt === null
-              ? "never"
-              : `${age(pull.syncedAt, now)} ago`}
-          </span>
-          {pull.dirty &&
-            " (changed on GitHub since; read again on the next pass)"}
-          {pull.error !== null && <span className="error"> {pull.error}</span>}
-        </dd>
-      </dl>
-
-      <p className="actions">
-        {liveJob !== undefined ? (
-          <Link
-            className="button"
-            to={`/jobs/${encodeURIComponent(liveJob.id)}`}
-          >
-            Review: {liveJob.status}
-          </Link>
-        ) : (
-          <button
-            type="button"
-            onClick={review}
-            disabled={
-              busy !== null || pull.prState !== "open" || pull.headSha === null
-            }
-          >
-            {busy === "review" ? "Opening…" : "Review"}
-          </button>
-        )}
-        <button
-          type="button"
-          className="ghost"
-          onClick={refresh}
-          disabled={busy !== null}
-        >
-          {busy === "refresh" ? "Reading…" : "Read from GitHub now"}
-        </button>
-      </p>
-      {own.earlier.length > 0 && (
-        <p className="mute small-text">
-          Earlier review{own.earlier.length === 1 ? "" : "s"}, of a head the pull request has
-          left:{" "}
-          {own.earlier.map((j, i) => (
-            <span key={j.id}>
-              {i > 0 && ", "}
-              <Link to={`/jobs/${encodeURIComponent(j.id)}`}>
-                {statusText(j)} at{" "}
-                <span className="data">{(j.headSha ?? "?").slice(0, 10)}</span>
+              <span className="data">{pull.reReviewTriggers.join(", ") || "none"}</span>{" "}
+              <Link className="small-text" to={`/repos/${pull.owner}/${pull.name}`}>
+                settings
               </Link>
-            </span>
-          ))}
-        </p>
-      )}
+            </dd>
+            <dt>Read</dt>
+            <dd className="mute">
+              <span className="data" title={pull.syncedAt ?? undefined}>
+                {pull.syncedAt === null ? "never" : `${age(pull.syncedAt, now)} ago`}
+              </span>
+              {pull.dirty && " (changed on GitHub since; read again on the next pass)"}
+              {pull.error !== null && <span className="error"> {pull.error}</span>}{" "}
+              {readButton}
+            </dd>
+          </dl>
+          {error !== null && <p className="error">{error}</p>}
 
-      <h2 id="threads-h">Your comments</h2>
-      {groups.length === 0 ? (
-        <p className="mute">You started no review thread here.</p>
-      ) : (
-        groups.map((g, i) => (
-          <ThreadGroup key={g.review?.id ?? `loose-${i}`} group={g} now={now} />
-        ))
-      )}
+          <h3 id="threads-h">Your comments</h3>
+          {groups.length === 0 ? (
+            <p className="mute">You started no review thread here.</p>
+          ) : (
+            groups.map((g, i) => (
+              <ThreadGroup key={g.review?.id ?? `loose-${i}`} group={g} now={now} />
+            ))
+          )}
 
-      <h2 id="changes-h">Changes since your last review</h2>
-      {pull.lastReview === null ? (
-        <p className="mute">You have not reviewed it.</p>
-      ) : changes === null ? (
-        <>
-          <p className="mute small-text">
-            Your last review was of{" "}
-            <span className="data">
-              {pull.lastReview.commit?.slice(0, 10) ?? "an unknown commit"}
-            </span>
-            , {age(pull.lastReview.at, now)} ago.
-          </p>
-          <button type="button" onClick={loadChanges} disabled={loadingChanges}>
-            {loadingChanges ? "Loading…" : "Show the diff"}
-          </button>
-          {changesError !== null && <p className="error">{changesError}</p>}
-        </>
-      ) : (
-        <Changes
-          changes={changes}
-          owner={pull.owner}
-          name={pull.name}
-          number={pull.number}
-        />
-      )}
+          <h3 id="changes-h">Changes since your last review</h3>
+          {pull.lastReview === null ? (
+            <p className="mute">You have not reviewed it.</p>
+          ) : changes === null ? (
+            <>
+              <p className="mute small-text">
+                Your last review was of{" "}
+                <span className="data">
+                  {pull.lastReview.commit?.slice(0, 10) ?? "an unknown commit"}
+                </span>
+                , {age(pull.lastReview.at, now)} ago.
+              </p>
+              <button type="button" onClick={loadChanges} disabled={loadingChanges}>
+                {loadingChanges ? "Loading…" : "Show the diff"}
+              </button>
+              {changesError !== null && <p className="error">{changesError}</p>}
+            </>
+          ) : (
+            <Changes changes={changes} owner={pull.owner} name={pull.name} number={pull.number} />
+          )}
 
-      <h2 id="timeline-h">Timeline</h2>
-      {pull.truncated && (
-        <p className="mute small-text">
-          GitHub has more than was read: the timeline shows the last 100 events.
-        </p>
-      )}
-      <ol className="timeline" aria-labelledby="timeline-h">
-        {pull.events.map((e, i) => (
-          <Event key={i} event={e} now={now} />
-        ))}
-      </ol>
-
-      {pull.jobs.length > 0 && (
-        <>
-          <h2>Reviews</h2>
-          <ul className="plain">
-            {pull.jobs.map((j) => (
-              <li key={j.id}>
-                <Link to={`/jobs/${encodeURIComponent(j.id)}`}>{j.id}</Link>{" "}
-                <span className={`status s-${j.status}`}>{statusText(j)}</span>{" "}
-                <span className="data mute">
-                  {j.headSha?.slice(0, 10) ?? ""}
-                </span>{" "}
-                <span className="mute">{age(j.updatedAt, now)} ago</span>
-              </li>
+          <h3 id="timeline-h">Timeline</h3>
+          {pull.truncated && (
+            <p className="mute small-text">
+              GitHub has more than was read: the timeline shows the last 100 events.
+            </p>
+          )}
+          <ol className="timeline" aria-labelledby="timeline-h">
+            {pull.events.map((e, i) => (
+              <Event key={i} event={e} now={now} />
             ))}
-          </ul>
+          </ol>
         </>
       )}
-    </>
+    </section>
   );
 }
 

@@ -2308,11 +2308,20 @@ shown and edited with it, proposed by its agent, and posted with it.
   writes or hands to the agent (*Start an agent review*). Owner and name are matched in any case.
   An unregistered repository, a closed pull request without a review, or a URL that is no pull
   request is said in the box. `/` puts the cursor in it.
-- **From the inbox.** A pull request's title opens its review the same way
-  (`/review/{owner}/{name}/{number}`); *history* beside it opens the pull request's page, its
-  reviews and timeline. The review page leads back to the inbox tab it came from, its filters
-  kept, and on to the previous and next pull request of that tab, as it was listed; the reviews
-  list does the same for its jobs.
+- **One page per pull request.** `/pulls/{owner}/{name}/{number}` is the pull request and its
+  review: one header (its title, `owner/name#n` linked to GitHub, its state there, checks, head
+  and labels, and what the review shown is), then the current review — the review of its head
+  that stands, as the box opens it — with everything a review's page has (the editor, *After
+  posting*, *Post review*, the agent, notes, the diff, its revisions), its earlier reviews (each
+  with its status and head, opening in place at `?job=<id>` under a banner saying it is not the
+  current review, with the way back to it), and at the end what the inbox read of it on GitHub:
+  the operator's threads, the changes since their last review, the timeline. `/jobs/{id}` of a
+  review a person posts, and `/review/{owner}/{name}/{number}`, lead there; an agent run, an
+  eval review and the other kinds of job keep a page of their own. After a post the page stays,
+  the review posted.
+- **From the inbox.** A pull request's title opens its page. The page leads back to the inbox tab
+  it came from, its filters kept, and on to the previous and next pull request of that tab, as it
+  was listed; the reviews list does the same for its jobs, each on its pull request's page.
 - **Keys**, on a review page and never while typing: `j` the next review of the list, `k` the
   previous, `u` back to the list; on every page `/` the box.
 - **Everything saves by itself.** An edit of the review — a comment, the summary, the decision, an
@@ -2655,9 +2664,9 @@ to them or asking for their review, on every registered repository, and whose mo
   last read failed says so too. SQLite reads the decisions and counts out of the stored reviews;
   when that fails, the inbox comes without them and says so in its `note`.
 - **The pages.** The inbox is the front-end's landing page, with a tab for each state; a pull
-  request's page (`/pulls/{owner}/{name}/{number}`) has its lifecycle, the operator's reviews and
-  the platform's set apart and linked to their jobs, their threads with what became of each, what
-  the author changed since their last review, and a button for an agent's review. The routes:
+  request's page (`/pulls/{owner}/{name}/{number}`, *One page per pull request* above) has its
+  current review, its earlier ones, the operator's threads with what became of each, what the
+  author changed since their last review, and its timeline. The routes:
   `GET /api/v1/inbox`, `GET /api/v1/pulls/{owner}/{name}/{number}` (and `…/changes`, what changed
   since the operator's last review), and `POST …/refresh`, which reads the pull request now, whether or
   not the inbox has it yet — not again within 30 seconds of the last read, and a number GitHub has

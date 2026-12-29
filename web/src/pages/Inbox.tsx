@@ -24,7 +24,7 @@ import { pullKey, rememberNav, reviewPath, type NavContext } from "../reviewNav"
 
 /** The path of a pull request's page. */
 export function pullPath(owner: string, name: string, number: number): string {
-  return `/pulls/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${number}`;
+  return reviewPath(owner, name, number);
 }
 
 /**
@@ -268,15 +268,12 @@ function Row({
         <span className="data mute">
           {i.owner}/{i.name}#{i.number}
         </span>{" "}
-        <Link to={reviewPath(i.owner, i.name, i.number)} onClick={onOpen} title="Open the review">
-          {i.title}
-        </Link>{" "}
         <Link
-          className="small-text mute history-link"
-          to={pullPath(i.owner, i.name, i.number)}
-          title="Its reviews and history"
+          to={reviewPath(i.owner, i.name, i.number)}
+          onClick={onOpen}
+          title="Open the pull request and its review"
         >
-          history
+          {i.title}
         </Link>
         {githubLink(i.url) !== null && (
           <a

@@ -7,6 +7,10 @@ import { ruleLabel } from "../rules";
 import { countSeverity } from "../review";
 import { useLoad } from "../useLoad";
 import { rememberNav } from "../reviewNav";
+import { jobOnPullPath, opensOnPull } from "./Job";
+
+/** Where job `j` opens: a review on its pull request's page, any other job on its own. */
+const jobPath = (j: Job): string => (opensOnPull(j) ? jobOnPullPath(j) : `/jobs/${j.id}`);
 
 export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [params, setParams] = useSearchParams();
@@ -41,7 +45,7 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
       label: kind === "review" ? "Reviews" : "Jobs",
       back: `${location.pathname}${location.search}`,
       items: jobs.map((j) => ({
-        to: `/jobs/${j.id}`,
+        to: jobPath(j),
         key: `job:${j.id}`,
         title: `${j.owner}/${j.name}#${j.prNumber}`,
       })),
@@ -165,7 +169,7 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
               {jobs.map((j) => (
                 <tr key={j.id}>
                   <td>
-                    <Link to={`/jobs/${j.id}`} onClick={opening}>
+                    <Link to={jobPath(j)} onClick={opening}>
                       {j.owner}/{j.name}#{j.prNumber}
                     </Link>
                     {j.kind !== "proposal" && j.kind !== "curation" && j.kind !== "picker" && (

@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Link, useBlocker, useNavigate, useParams } from "react-router-dom";
+import { Link, Navigate, useBlocker, useParams } from "react-router-dom";
 import {
   api,
   ApiError,
@@ -55,7 +55,11 @@ import { EditedComments, SubRunsFact } from "../components/Edited";
 import { HeldOutNote } from "../components/EvalLabels";
 import { ActionResults, ReviewActions } from "../components/PostActionsPanel";
 import { refusedOf, wantedOf, whatIsSent } from "../postActions";
-import { placeIn, pullKey, recalledNav, typing, type NavContext } from "../reviewNav";
+import { pullKey } from "../reviewNav";
+import { ReviewNavBar, useReviewNav } from "../components/ReviewNav";
+import { PullHeader } from "../components/PullHeader";
+import { pullPath } from "./Inbox";
+import type { InboxPull } from "../api";
 import { CommentList } from "../components/CommentList";
 import { PickerView } from "../components/Picker";
 import { LabelChips, PullRef } from "../components/PullRef";
@@ -178,13 +182,57 @@ interface Rebased {
 
 type Modify = (f: (r: LocalReview, base: LocalReview) => LocalReview) => void;
 
+/**
+ * Whether job `j` is shown on its pull request's page (`/pulls/…?job=<id>`): a review a person
+ * edits and posts. An agent run, an eval review and the other kinds keep a page of their own.
+ */
+export function opensOnPull(j: Job): boolean {
+  return isReviewJob(j) && typeof j.runFor !== "string" && j.evalRun !== true;
+}
+
+/** Where review job `j` is shown: its pull request's page, the job named. */
+export function jobOnPullPath(j: { id: string; owner: string; name: string; prNumber: number }): string {
+  return `${pullPath(j.owner, j.name, j.prNumber)}?job=${encodeURIComponent(j.id)}`;
+}
+
+/** `/jobs/:id`: a review is shown on its pull request's page; any other job here. */
 export function JobPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const { id = "" } = useParams();
   // Keyed by the job: nothing one job's page holds (edits above all) may reach another's.
-  return <JobView key={id} id={id} onUnauthorized={onUnauthorized} />;
+  return <JobRoute key={id} id={id} onUnauthorized={onUnauthorized} />;
 }
 
-function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => void }) {
+function JobRoute({ id, onUnauthorized }: { id: string; onUnauthorized: () => void }) {
+  const fetchJob = useCallback(() => api.job(id), [id]);
+  const { data: job, error } = useLoad<Job>(fetchJob, onUnauthorized);
+  if (job === null)
+    return error !== null ? <p className="error">{error}</p> : <p className="mute">Loading…</p>;
+  if (opensOnPull(job)) return <Navigate replace to={jobOnPullPath(job)} />;
+  return <JobView id={id} onUnauthorized={onUnauthorized} />;
+}
+
+/**
+ * The job shown on its pull request's page (`PullPage`): the page's header, said by `header`
+ * from the job, takes the place of the job's own, and `top` and `bottom` go around the review.
+ */
+export interface InPull {
+  gh: InboxPull | null;
+  crumbs: ReactNode;
+  /** What the review shown is to the pull request: "Current review", "An earlier review". */
+  shownAs: string;
+  top: (job: Job) => ReactNode;
+  bottom: ReactNode;
+}
+
+export function JobView({
+  id,
+  onUnauthorized,
+  inPull,
+}: {
+  id: string;
+  onUnauthorized: () => void;
+  inPull?: InPull;
+}) {
   const fetchJob = useCallback(() => api.job(id), [id]);
   const {
     data: job,
@@ -417,7 +465,9 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   // Leaving the page saves the edits first; only what cannot be saved asks.
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
-      (dirty || inflight.current !== null) && currentLocation.pathname !== nextLocation.pathname,
+      (dirty || inflight.current !== null) &&
+      (currentLocation.pathname !== nextLocation.pathname ||
+        currentLocation.search !== nextLocation.search),
   );
   const leaving = useRef(false);
   useEffect(() => {
@@ -652,34 +702,13 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     requestAnimationFrame(go);
   }, []);
 
-  // The list the review was opened from, and where it is in it; `j`, `k` and `u` move on.
-  const navigate = useNavigate();
-  const [navCtx] = useState(recalledNav);
-  const nav = useMemo(() => {
-    if (navCtx === null || job === null) return null;
-    // Shown only on a review of the list: one reached otherwise has its usual way back.
-    const place = placeIn(navCtx, [pullKey(job.owner, job.name, job.prNumber), `job:${job.id}`]);
-    return place === null ? null : { ctx: navCtx, place };
-  }, [navCtx, job]);
-  useEffect(() => {
-    if (nav === null) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (typing(e) || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
-      const to =
-        e.key === "j"
-          ? nav.place.next?.to
-          : e.key === "k"
-            ? nav.place.prev?.to
-            : e.key === "u"
-              ? nav.ctx.back
-              : undefined;
-      if (to === undefined) return;
-      e.preventDefault();
-      navigate(to);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [nav, navigate]);
+  // The list the review was opened from, and where it is in it; `j`, `k` and `u` move on. On its
+  // pull request's page, that page has them.
+  const nav = useReviewNav(
+    job === null || inPull !== undefined
+      ? null
+      : [pullKey(job.owner, job.name, job.prNumber), `job:${job.id}`],
+  );
 
   if (job === null)
     return error !== null ? <p className="error">{error}</p> : <p className="mute">Loading…</p>;
@@ -1028,133 +1057,161 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
 
   return (
     <FormsContext.Provider value={reportForm}>
-      <p className="crumbs">
-        {reviewJob && nav !== null ? (
-          <ReviewNavBar nav={nav} />
-        ) : reviewJob ? (
-          <Link to="/jobs">Reviews</Link>
-        ) : job.kind === "proposal" ? (
-          <Link to="/jobs?kind=proposal">Proposal jobs</Link>
-        ) : job.kind === "judge" || job.kind === "curation" ? (
-          <Link to={`/jobs?kind=${job.kind}`}>
-            {job.kind === "judge" ? "Judge jobs" : "Curation jobs"}
-          </Link>
-        ) : (
-          <Link to="/jobs?kind=calibration">Calibration jobs</Link>
-        )}
-      </p>
-      <h1>
-        {job.kind === "proposal" || job.kind === "curation" ? (
-          `${job.owner}/${job.name}#${job.prNumber}`
-        ) : (
-          <PullRef job={job} />
-        )}{" "}
-        <span className={`status s-${job.status}`}>{statusText(job)}</span>
-        {editable && <SaveIndicator state={saveState} dirty={edits !== null} />}
-      </h1>
-      {job.title !== null && <p className="pr-title">{job.title}</p>}
-      <LabelChips labels={job.labels} />
-      {job.prBody !== null && job.prBody.trim() !== "" && (
-        <details className="pr-body">
-          <summary>The pull request's description</summary>
-          <p className="body">{job.prBody}</p>
-        </details>
-      )}
-      <dl className="facts">
-        <dt>Job</dt>
-        <dd className="data">{job.id}</dd>
-        <dt>Head</dt>
-        <dd className="data">{job.headSha ?? "—"}</dd>
-        <dt>Base</dt>
-        <dd className="data">{job.baseSha ?? "—"}</dd>
-        <dt>Type</dt>
-        <dd>{job.prType ?? <span className="mute">—</span>}</dd>
-        <dt>Rubric</dt>
-        <dd>
-          {typeof job.rubricSha === "string" ? (
-            <Link
-              className="data"
-              to={rubricPath(job.owner, job.name, job.rubricSha)}
-              title={job.rubricSha}
-            >
-              {rubricLabel(job)}
-              {job.prType !== null && `, type ${job.prType}`}
-            </Link>
-          ) : job.rubricVersion === null ? (
+      {inPull !== undefined ? (
+        <PullHeader
+          pull={{
+            owner: job.owner,
+            name: job.name,
+            number: job.prNumber,
+            title: job.title,
+            labels: job.labels ?? null,
+            prBody: job.prBody,
+            headSha: job.headSha,
+          }}
+          gh={inPull.gh}
+          crumbs={inPull.crumbs}
+          review={
             <>
-              <span className="mute">none recorded; categories are checked against the </span>
-              <Link to={rubricPath(job.owner, job.name)}>rubric in use</Link>
+              {inPull.shownAs}:{" "}
+              <span className={`status s-${job.status}`}>{statusText(job)}</span>
+              {editable && <SaveIndicator state={saveState} dirty={edits !== null} />}
             </>
-          ) : job.rubricVersion === 0 ? (
-            <span className="mute">none (reviewed with no rubric)</span>
-          ) : (
+          }
+        />
+      ) : (
+        <>
+          <p className="crumbs">
+            {reviewJob && nav !== null ? (
+              <ReviewNavBar nav={nav} />
+            ) : reviewJob ? (
+              <Link to="/jobs">Reviews</Link>
+            ) : job.kind === "proposal" ? (
+              <Link to="/jobs?kind=proposal">Proposal jobs</Link>
+            ) : job.kind === "judge" || job.kind === "curation" ? (
+              <Link to={`/jobs?kind=${job.kind}`}>
+                {job.kind === "judge" ? "Judge jobs" : "Curation jobs"}
+              </Link>
+            ) : (
+              <Link to="/jobs?kind=calibration">Calibration jobs</Link>
+            )}
+          </p>
+          <h1>
+            {job.kind === "proposal" || job.kind === "curation" ? (
+              `${job.owner}/${job.name}#${job.prNumber}`
+            ) : (
+              <PullRef job={job} />
+            )}{" "}
+            <span className={`status s-${job.status}`}>{statusText(job)}</span>
+            {editable && <SaveIndicator state={saveState} dirty={edits !== null} />}
+          </h1>
+          {job.title !== null && <p className="pr-title">{job.title}</p>}
+          <LabelChips labels={job.labels} />
+          {job.prBody !== null && job.prBody.trim() !== "" && (
+            <details className="pr-body">
+              <summary>The pull request's description</summary>
+              <p className="body">{job.prBody}</p>
+            </details>
+          )}
+        </>
+      )}
+      {inPull?.top(job)}
+      <JobFacts open={inPull === undefined} job={job}>
+        <dl className="facts">
+          <dt>Job</dt>
+          <dd className="data">{job.id}</dd>
+          <dt>Head</dt>
+          <dd className="data">{job.headSha ?? "—"}</dd>
+          <dt>Base</dt>
+          <dd className="data">{job.baseSha ?? "—"}</dd>
+          <dt>Type</dt>
+          <dd>{job.prType ?? <span className="mute">—</span>}</dd>
+          <dt>Rubric</dt>
+          <dd>
+            {typeof job.rubricSha === "string" ? (
+              <Link
+                className="data"
+                to={rubricPath(job.owner, job.name, job.rubricSha)}
+                title={job.rubricSha}
+              >
+                {rubricLabel(job)}
+                {job.prType !== null && `, type ${job.prType}`}
+              </Link>
+            ) : job.rubricVersion === null ? (
+              <>
+                <span className="mute">none recorded; categories are checked against the </span>
+                <Link to={rubricPath(job.owner, job.name)}>rubric in use</Link>
+              </>
+            ) : job.rubricVersion === 0 ? (
+              <span className="mute">none (reviewed with no rubric)</span>
+            ) : (
+              <>
+                <span className="data">{rubricLabel(job)}</span>
+                {job.prType !== null && `, type ${job.prType}`}
+                <span className="mute">
+                  {" "}
+                  (from before the rubrics repository; categories are checked against the{" "}
+                </span>
+                <Link to={rubricPath(job.owner, job.name)}>rubric in use</Link>
+                <span className="mute">)</span>
+              </>
+            )}
+          </dd>
+          {typeof job.notesVersion === "number" && job.rubricSha === null && (
             <>
-              <span className="data">{rubricLabel(job)}</span>
-              {job.prType !== null && `, type ${job.prType}`}
-              <span className="mute">
-                {" "}
-                (from before the rubrics repository; categories are checked against the{" "}
-              </span>
-              <Link to={rubricPath(job.owner, job.name)}>rubric in use</Link>
-              <span className="mute">)</span>
+              {/* Style notes come with the rubric now: a version is a legacy job's. */}
+              <dt>Style notes</dt>
+              <dd>
+                {job.notesVersion === 0 ? (
+                  <span className="mute">none (the agent was given no style notes)</span>
+                ) : (
+                  <span className="data">v{job.notesVersion}</span>
+                )}
+              </dd>
             </>
           )}
-        </dd>
-        {typeof job.notesVersion === "number" && job.rubricSha === null && (
-          <>
-            {/* Style notes come with the rubric now: a version is a legacy job's. */}
-            <dt>Style notes</dt>
-            <dd>
-              {job.notesVersion === 0 ? (
-                <span className="mute">none (the agent was given no style notes)</span>
-              ) : (
-                <span className="data">v{job.notesVersion}</span>
-              )}
-            </dd>
-          </>
-        )}
-        {job.ruleId != null && (
-          <>
-            <dt>Found by</dt>
-            <dd>
-              <Link to={`/jobs?kind=all&rule=${encodeURIComponent(job.ruleId)}`} className="data">
-                {job.ruleId === "autoReview" ? "autoReview" : `rule ${job.ruleId}`}
-              </Link>
-              {job.pickerJob != null && (
-                <>
-                  , picked by{" "}
-                  <Link to={`/jobs/${encodeURIComponent(job.pickerJob)}`}>a picker</Link>
-                  {job.pickReason != null && (
-                    <>
-                      : <span className="body">{job.pickReason}</span>
-                    </>
-                  )}
-                </>
-              )}
-              {job.fanoutOff === true && <span className="mute"> (one run, no fan-out)</span>}
-            </dd>
-          </>
-        )}
-        <dt>Attempts</dt>
-        <dd className="data">{job.attempts}</dd>
-        <dt>Queue entry</dt>
-        <dd className="data">{job.queueEntry ?? "—"}</dd>
-        {(job.runBudget != null || (job.budgetNote ?? null) !== null) && (
-          <>
-            <dt>Budget</dt>
-            <dd>
-              <span className="data">{budgetText(job)}</span>
-              {(job.budgetNote ?? null) !== null && (
-                <p className="warn small-text">{job.budgetNote}</p>
-              )}
-            </dd>
-          </>
-        )}
-        <SubRunsFact subRuns={job.subRuns ?? []} />
-        {job.checks != null && <ChecksFacts checks={job.checks} />}
-        <dt>Updated</dt>
-        <dd className="data">{job.updatedAt}</dd>
-      </dl>
+          {job.ruleId != null && (
+            <>
+              <dt>Found by</dt>
+              <dd>
+                <Link to={`/jobs?kind=all&rule=${encodeURIComponent(job.ruleId)}`} className="data">
+                  {job.ruleId === "autoReview" ? "autoReview" : `rule ${job.ruleId}`}
+                </Link>
+                {job.pickerJob != null && (
+                  <>
+                    , picked by{" "}
+                    <Link to={`/jobs/${encodeURIComponent(job.pickerJob)}`}>a picker</Link>
+                    {job.pickReason != null && (
+                      <>
+                        : <span className="body">{job.pickReason}</span>
+                      </>
+                    )}
+                  </>
+                )}
+                {job.fanoutOff === true && <span className="mute"> (one run, no fan-out)</span>}
+              </dd>
+            </>
+          )}
+          <dt>Attempts</dt>
+          <dd className="data">{job.attempts}</dd>
+          <dt>Queue entry</dt>
+          <dd className="data">{job.queueEntry ?? "—"}</dd>
+          {(job.runBudget != null || (job.budgetNote ?? null) !== null) && (
+            <>
+              <dt>Budget</dt>
+              <dd>
+                <span className="data">{budgetText(job)}</span>
+                {(job.budgetNote ?? null) !== null && (
+                  <p className="warn small-text">{job.budgetNote}</p>
+                )}
+              </dd>
+            </>
+          )}
+          <SubRunsFact subRuns={job.subRuns ?? []} />
+          {job.checks != null && <ChecksFacts checks={job.checks} />}
+          <dt>Updated</dt>
+          <dd className="data">{job.updatedAt}</dd>
+        </dl>
+      </JobFacts>
 
       {sinceDraftText(sinceDraft) !== null && (
         <div className="notice warn-notice">
@@ -1363,7 +1420,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
         />
       )}
 
-      {!proposalJob && <h2>Review</h2>}
+      {!proposalJob && <h2 id="review-h">Review</h2>}
       {proposalJob ? null : job.reviewError !== null ? (
         <p className="error">The stored review cannot be read by this version: {job.reviewError}</p>
       ) : job.review === null && !editable && edits === null ? (
@@ -1564,6 +1621,7 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           </span>
         </div>
       )}
+      {inPull?.bottom}
     </FormsContext.Provider>
   );
 }
@@ -1838,37 +1896,21 @@ function SaveIndicator({ state, dirty }: { state: SaveState; dirty: boolean }) {
  * The way back to the list the review was opened from, its filters kept, and on to the previous
  * and next of it: `k` and `j`, and `u` for the list.
  */
-function ReviewNavBar({
-  nav,
-}: {
-  nav: { ctx: NavContext; place: NonNullable<ReturnType<typeof placeIn>> };
-}) {
-  const { ctx, place } = nav;
+/**
+ * The job's own facts: shown as they are on the job's page; on its pull request's page, folded
+ * under one line, the pull request's header saying what matters.
+ */
+function JobFacts({ open, job, children }: { open: boolean; job: Job; children: ReactNode }) {
+  if (open) return <>{children}</>;
   return (
-    <nav className="review-nav" aria-label="Reviews">
-      <Link to={ctx.back} title="Back to the list (u)">
-        ← {ctx.label}
-      </Link>
-      <span className="mute small-text">
-        {place.index + 1} of {ctx.items.length}
-      </span>
-      <span className="review-steps">
-        {place.prev !== null ? (
-          <Link to={place.prev.to} title={`${place.prev.title} (k)`} rel="prev">
-            ‹ Previous
-          </Link>
-        ) : (
-          <span className="mute">‹ Previous</span>
-        )}
-        {place.next !== null ? (
-          <Link to={place.next.to} title={`${place.next.title} (j)`} rel="next">
-            Next ›
-          </Link>
-        ) : (
-          <span className="mute">Next ›</span>
-        )}
-      </span>
-    </nav>
+    <details className="job-about">
+      <summary className="small-text">
+        About this review: job <span className="data">{job.id}</span>, of head{" "}
+        <span className="data">{(job.headSha ?? "—").slice(0, 10)}</span>
+        {job.prType !== null && <>, type {job.prType}</>}
+      </summary>
+      {children}
+    </details>
   );
 }
 

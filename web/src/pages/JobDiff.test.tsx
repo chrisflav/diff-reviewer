@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { budgetText, JobPage } from "./Job";
+import { PullPage } from "./Pull";
 
 const head = "a".repeat(40);
 const lines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
@@ -104,6 +105,10 @@ function answer(url: string, init?: RequestInit): Response {
   const path = url.split("?")[0];
   if (path === "/api/v1/jobs/j")
     return json(200, withComments ? { ...job, review: { ...job.review, comments } } : job);
+  // The pull request's current review is job j; job old is an earlier one, of another head.
+  if (path === "/api/v1/open") return json(200, job);
+  if (path === "/api/v1/jobs/old")
+    return json(200, { ...job, id: "old", headSha: "b".repeat(40), status: "posted" });
   if (path === "/api/v1/jobs/j/diff") return json(200, { headSha: head, diff });
   if (path === "/api/v1/jobs/j/file")
     return json(200, { headSha: fileHead, path: "a.txt", text: `${after.join("\n")}\n` });
@@ -167,11 +172,16 @@ const press = (text: string) => {
   return click(b);
 };
 
-async function open() {
+let router: ReturnType<typeof createMemoryRouter>;
+
+async function open(at = "/jobs/j") {
   root = createRoot(host);
-  const router = createMemoryRouter(
-    [{ path: "/jobs/:id", element: <JobPage onUnauthorized={() => {}} /> }],
-    { initialEntries: ["/jobs/j"] },
+  router = createMemoryRouter(
+    [
+      { path: "/jobs/:id", element: <JobPage onUnauthorized={() => {}} /> },
+      { path: "/pulls/:owner/:name/:number", element: <PullPage onUnauthorized={() => {}} /> },
+    ],
+    { initialEntries: [at] },
   );
   act(() => root.render(<RouterProvider router={router} />));
   await settle();
@@ -261,6 +271,24 @@ describe("the job page's diff", () => {
     expect(saved).toMatchObject({ review: { comments: [{ body: "Why?" }] } });
     expect(host.querySelector(".save-state")?.textContent).toBe("Saved");
     expect(host.querySelector(".savebar")).toBeNull();
+  });
+
+  it("shows a review on its pull request's page, the current one at the page's own address", () => {
+    expect(router.state.location.pathname).toBe("/pulls/o/n/1");
+    expect(router.state.location.search).toBe("");
+    expect(host.querySelector(".pull-review-line")?.textContent).toContain("Current review");
+    expect(host.querySelector(".other-review")).toBeNull();
+  });
+
+  it("says that an earlier review is not the current one, and leads back to it", async () => {
+    act(() => root.unmount());
+    await open("/jobs/old");
+    await settle();
+    expect(router.state.location.search).toBe("?job=old");
+    const banner = host.querySelector(".other-review");
+    expect(banner?.textContent).toContain("Not the current review.");
+    expect(banner?.textContent).toContain("An earlier review, of head bbbbbbbbbb");
+    expect(banner?.querySelector("a")?.getAttribute("href")).toBe("/pulls/o/n/1");
   });
 
   it("numbers the writes of the actions, and keeps one that failed in the tab", async () => {
