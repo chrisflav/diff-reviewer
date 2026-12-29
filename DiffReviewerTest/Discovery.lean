@@ -755,10 +755,10 @@ def aReadyTargetFillsByPriority : Test := withTempDb do
 
 /-- Opening a pull request's page makes an empty draft (`POST /api/v1/open`), which keeps
     neither autoReview nor a rule of the ready target from reviewing it: discovery takes the
-    draft over, by its id, and the target counts it only then. A draft the person wrote to keeps
-    its head. -/
+    draft over, by its id, as a job made now for the daily caps, and the target counts it only
+    then. A draft the person wrote to, or picked an action for, keeps its head. -/
 def anOpenedPageKeepsNothingFromDiscovery : Test := withTempDb do
-  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8), pull 9 (head 9)]
+  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8), pull 9 (head 9), pull 10 (head 10)]
   f.only.set #[("label:ag", #[9])]
   let svc ← f.services (limits := operatorLimits)
   let st ← State.new cfg svc
@@ -769,6 +769,12 @@ def anOpenedPageKeepsNothingFromDiscovery : Test := withTempDb do
   let seven ← openPull 7
   let eight ← openPull 8
   let nine ← openPull 9
+  let ten ← openPull 10
+  -- #7's draft was opened long ago; #10's has an action picked, which makes no version.
+  if let some j ← Platform.findJob seven then
+    Store.run <| HasModel.save { j with createdAt := "2026-11-01T00:00:00Z" }.toRow
+  if let some j ← Platform.findJob ten then
+    Store.run <| HasModel.save { j with postActionsByPerson := true }.toRow
   if let some j ← Platform.findJob eight then
     let written : Job := { j with
       version := 2
@@ -788,8 +794,12 @@ def anOpenedPageKeepsNothingFromDiscovery : Test := withTempDb do
   return checkEq before (some 0) "an opened page is not ready for the target"
     ++ checkEq ((of 7).map fun j => (j.id, j.ruleId, j.byPerson, j.statusRaw))
         #[(seven, some Discovery.autoReviewId, false, "pending")] "autoReview takes the draft over"
+    ++ check ((of 7).all (·.createdAt != "2026-11-01T00:00:00Z"))
+        "made now, so the daily caps count it"
     ++ checkEq ((of 8).map fun j => (j.id, j.byPerson)) #[(eight, true)]
         "a draft written to keeps its head"
+    ++ checkEq ((of 10).map fun j => (j.id, j.byPerson, j.statusRaw)) #[(ten, true, "draft")]
+        "and one with an action picked"
     ++ checkEq ((of 9).map fun j => (j.id, j.byPerson, j.statusRaw)) #[(nine, false, "pending")]
         "and a rule of the target takes one over"
     ++ checkEq (num (bodyJson rules) ["pool", "underWay"]) (some 1) "counted then"

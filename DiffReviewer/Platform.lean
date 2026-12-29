@@ -610,8 +610,11 @@ def Job.untouched (j : Job) (jobs : Array Job) (noted : Array String) : Bool :=
     | none => true
     | some (.ok r) => r.body.isEmpty && r.comments.isEmpty
     | some (.error _) => false
+  -- Actions picked (`PUT …/actions`, which makes no version) are writing too.
+  let acted := j.postActionsByPerson ||
+    j.postActionsRaw.any fun a => !a.isEmpty && a != "[]"
   j.isReview && j.byPerson && !j.isRun && j.status? == some .draft && j.version == 1 && empty &&
-    !jobs.any (·.runFor == some j.id) && !noted.contains j.id
+    !acted && !jobs.any (·.runFor == some j.id) && !noted.contains j.id
 
 /-- Whether `jobs`, a pull request's, have a review job of `head` that discovery leaves the head
     to: any but an untouched draft (`Job.untouched`). -/
@@ -626,7 +629,10 @@ def adoptInto (old job : Job) (now : String) : Job :=
              baseSha := job.baseSha, title := job.title, prBody := job.prBody
              labelsRaw := job.labelsRaw.orElse fun _ => old.labelsRaw
              ruleId := job.ruleId, pickReason := job.pickReason, pickerJob := job.pickerJob
-             fanoutOff := job.fanoutOff, version := old.version + 1, updatedAt := now }
+             fanoutOff := job.fanoutOff, version := old.version + 1, updatedAt := now
+             -- Made now, as far as the daily caps (counted by `createdAt`) and the order of
+             -- jobs go: a draft opened days ago is a run discovery makes today.
+             createdAt := now }
 
 /-- Why job `j` is not one to approve, claim or post, if it is not one: anything but a review, and
     an agent run of another job, whose review is approved and posted with that job's. -/
