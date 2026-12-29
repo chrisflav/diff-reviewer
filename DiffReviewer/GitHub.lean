@@ -722,6 +722,10 @@ structure Client where
   removeLabel : (owner name : String) → (number : Nat) → (label : String) →
       IO (Except Error Unit) :=
     fun _ _ _ _ => return .error (.definite "removing labels is not supported")
+  /-- Close pull request `number` (`PATCH …/pulls/{number}` with `{"state": "closed"}`); one
+      closed already is no change. -/
+  closePull : (owner name : String) → (number : Nat) → IO (Except Error Unit) :=
+    fun _ _ _ => return .error (.definite "closing pull requests is not supported")
   /-- Comment `body` on pull request `number`'s conversation (`POST …/issues/{number}/comments`). -/
   postComment : (owner name : String) → (number : Nat) → (body : String) →
       IO (Except Error IssueComment) :=
@@ -958,6 +962,9 @@ it ({w})")
     removeLabel := fun owner name number label => do
       return (← call "DELETE" s!"/repos/{owner}/{name}/issues/{number}/labels/{label}").map
         fun _ => ()
+    closePull := fun owner name number => do
+      return (← call "PATCH" s!"/repos/{owner}/{name}/pulls/{number}"
+          (body := some (.mkObj [("state", "closed")]))).map fun _ => ()
     postComment := fun owner name number body => do
       return (← call "POST" s!"/repos/{owner}/{name}/issues/{number}/comments"
           (body := some (.mkObj [("body", body)]))).bind (parse IssueComment.ofJson)

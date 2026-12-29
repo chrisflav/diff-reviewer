@@ -60,10 +60,17 @@ export function formOf(r: Repo): RepoForm {
 const retiredFields = ["styleNotes", "styleNotesVersion", "fromProposal"];
 
 /**
- * The post-review actions, written only by their own editor (API 1.8.0): a write of the other
+ * The triage presets, written only by their own editor (API 1.33.0; the post-review actions
+ * before them, which a write never sends: the server refuses them now): a write of the other
  * settings leaves the stored list as it is, the entries the server does not read among them.
  */
-const actionFields = ["postActions", "invalidPostActions"];
+const actionFields = [
+  "postActions",
+  "invalidPostActions",
+  "presets",
+  "invalidPresets",
+  "postAllowlist",
+];
 
 /**
  * The body of a write of `form` over `read`, the settings at the version last read: every field

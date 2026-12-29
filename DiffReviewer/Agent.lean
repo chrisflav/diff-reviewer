@@ -84,9 +84,13 @@ def parseSubmission (contents : String) : Except String Json := do
   match j.getObjVal? "notes" with
   | .error _ | .ok .null | .ok (.arr _) => pure ()
   | .ok _ => throw "\"notes\" must be an array of {\"body\", \"anchor\"}"
+  -- What the review proposes to do after its post, from the presets `agent show` listed.
+  match j.getObjVal? "actions" with
+  | .error _ | .ok .null | .ok (.arr _) => pure ()
+  | .ok _ => throw "\"actions\" must be an array of {\"preset\": id}"
   for k in ["review", "edit"] do
     if let .ok inner := j.getObjVal? k then
-      for f in ["noteReplies", "notes"] do
+      for f in ["noteReplies", "notes", "actions"] do
         if (inner.getObjVal? f).isOk then
           throw s!"\"{f}\" is inside \"{k}\": put `{f}` beside `{k}`"
   -- The editor of a fan-out submits an edit in place of a review; the platform, which has the

@@ -1,14 +1,16 @@
 import { useCallback, useState, type FormEvent } from "react";
-import { Link, useSearchParams } from "react-router-dom";
-import { api, UnauthorizedError, type Job, type JobKind, type Repo } from "../api";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
+import { api, statusText, UnauthorizedError, type Job, type JobKind, type Repo } from "../api";
 import { GitHubMark, LabelChips } from "../components/PullRef";
 import { RuleFilter, useRuleChoices } from "../components/RuleFilter";
 import { ruleLabel } from "../rules";
 import { countSeverity } from "../review";
 import { useLoad } from "../useLoad";
+import { rememberNav } from "../reviewNav";
 
 export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
   const kind = kindOf(params.get("kind"));
   const rule = params.get("rule") ?? "";
   const fetchAll = useCallback(
@@ -33,6 +35,17 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
 
   const jobs: Job[] = data?.[0] ?? [];
   const repos: Repo[] = data?.[1] ?? [];
+  // The list a job opened from here moves on in, and comes back to with its filters.
+  const opening = () =>
+    rememberNav({
+      label: kind === "review" ? "Reviews" : "Jobs",
+      back: `${location.pathname}${location.search}`,
+      items: jobs.map((j) => ({
+        to: `/jobs/${j.id}`,
+        key: `job:${j.id}`,
+        title: `${j.owner}/${j.name}#${j.prNumber}`,
+      })),
+    });
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -152,7 +165,7 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
               {jobs.map((j) => (
                 <tr key={j.id}>
                   <td>
-                    <Link to={`/jobs/${j.id}`}>
+                    <Link to={`/jobs/${j.id}`} onClick={opening}>
                       {j.owner}/{j.name}#{j.prNumber}
                     </Link>
                     {j.kind !== "proposal" && j.kind !== "curation" && j.kind !== "picker" && (
@@ -179,7 +192,7 @@ export function JobsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
                     </td>
                   )}
                   <td>
-                    <span className={`status s-${j.status}`}>{j.status}</span>
+                    <span className={`status s-${j.status}`}>{statusText(j)}</span>
                   </td>
                   <td>{j.prType ?? <span className="mute">—</span>}</td>
                   <td className="data">{j.review?.comments.length ?? "—"}</td>

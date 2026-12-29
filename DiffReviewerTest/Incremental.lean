@@ -92,8 +92,7 @@ def posted (cmp : Compare) (repo : String := "{\"mode\": \"staged\"}") :
   let a := (field (← mk headA) "id").getD ""
   let drafted ← route st (req .put s!"/api/v1/jobs/{a}/review"
     (reviewBody 1 (reviewWith [commentJson 3 "Rename x."])))
-  let approved ← route st (req .post s!"/api/v1/jobs/{a}/status"
-    (statusBody "approved" (versionOf drafted)))
+  let approved ← approve st a (versionOf drafted)
   let _ ← route st (req .post s!"/api/v1/jobs/{a}/post" s!"\{\"version\": {versionOf approved}}")
   gh.pulls.set #[pull7 headB]
   let b := (field (← mk headB) "id").getD ""
@@ -125,8 +124,7 @@ def anIncrementalReReview : Test := withTempDb do
     (submission headB (reviewWith [commentJson 16 "A new problem."])))
   let some drafted ← Platform.findJob b | return #["the job is gone"]
   let draftBody := ((drafted.review?.bind (·.toOption)).map (·.body)).getD ""
-  let approved ← route st (req .post s!"/api/v1/jobs/{b}/status"
-    (statusBody "approved" drafted.version))
+  let approved ← approve st b drafted.version
   -- The diff since cannot be had: the post is refused, not made unchecked.
   Store.run do
     let db ← read
@@ -135,8 +133,10 @@ def anIncrementalReReview : Test := withTempDb do
   let unchecked ← route st (req .post s!"/api/v1/jobs/{b}/post"
     s!"\{\"version\": {versionOf approved}}")
   rangeFails.set false
+  -- The refused post left the job `approved`, its post asked for: posted again from there.
+  let some asked ← Platform.findJob b | return #["the job is gone"]
   let postedB ← route st (req .post s!"/api/v1/jobs/{b}/post"
-    s!"\{\"version\": {versionOf approved}}")
+    s!"\{\"version\": {asked.version}}")
   let bodies := (← gh.posted.get).map (·.2.1.body)
   let url := prev.postedUrl.getD ""
   let str (j : Json) (k : String) := (j.getObjValAs? String k).toOption

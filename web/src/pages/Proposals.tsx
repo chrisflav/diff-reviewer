@@ -7,6 +7,7 @@ import {
   UnauthorizedError,
   type Job,
   type RubricProposal,
+  statusText,
 } from "../api";
 import {
   ProposalDiffView,
@@ -301,7 +302,7 @@ function ProposalsView({
                       </Link>
                     </td>
                     <td>
-                      <span className={`status s-${j.status}`}>{j.status}</span>
+                      <span className={`status s-${j.status}`}>{statusText(j)}</span>
                       {j.error !== null && <div className="warn small-text body">{j.error}</div>}
                     </td>
                     <td className="data mute">{j.createdAt}</td>

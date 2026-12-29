@@ -273,8 +273,7 @@ def everyWriteIsARevision : Test := withTempDb do
 \"id\": \"{agentId}\"}, \{\"file\": \"A.lean\", \"start_line\": 5, \"end_line\": 5, \
 \"body\": \"and this\"}]}"))
   let editedIds := (commentsOf edited).map (strOf · "id")
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf edited)))
+  let approved ← approve st id (versionOf edited)
   let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")
   let revisions ← route st (req .get s!"/api/v1/jobs/{id}/revisions")
@@ -339,8 +338,7 @@ def claimsSettleThemselves : Test := withTempDb do
     let job ← newJob st
     let id := (field job "id").getD ""
     let drafted ← route st (req .put s!"/api/v1/jobs/{id}/review" (reviewBody 1 fine))
-    let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-      (statusBody "approved" (versionOf drafted)))
+    let approved ← approve st id (versionOf drafted)
     return (id, versionOf approved)
   let post (id : String) (v : Nat) : IO Unit := do
     let _ ← route st (req .post s!"/api/v1/jobs/{id}/post" s!"\{\"version\": {v}}")

@@ -1,8 +1,8 @@
 # diff-reviewer
 
 A platform for agentic reviews of GitHub pull requests (taxis #588), grown out of a small review
-tool. Agents draft reviews; you read and edit them against the diff, approve them, and they are
-posted to the pull request under your name.
+tool. Agents draft reviews; you read and edit them against the diff and post them to the pull
+request under your name.
 
 It is built in milestones. The first six are here:
 
@@ -13,7 +13,8 @@ It is built in milestones. The first six are here:
   they are.
 - **The platform server** (`diff-reviewer serve`): a REST API over a SQLite database, holding the
   repositories it reviews and one *job* per review of a pull request at one head commit. A job
-  moves `pending → queued → running → draft → approved → posted`; `rejected` is a discarded draft,
+  moves `pending → queued → running → draft → posted` (`approved` between the last two while its
+  post is under way, or after one that failed); `rejected` is a discarded draft,
   `stale` a draft whose pull request has moved on, `failed` a run that ended without a review.
   `docs/openapi.json` describes the API and is served at `/api/openapi.json`.
 - **Background workers** inside `serve` (`DiffReviewer/Workers.lean`), every `--interval` seconds:
@@ -36,7 +37,7 @@ It is built in milestones. The first six are here:
   it submits. A submission is checked as GitHub would check it — its comments must be on
   lines the diff shows on their side — and becomes a `draft`; in a `direct` repository it is posted at once, always
   as a comment.
-- **Posting** (`POST /api/v1/jobs/{id}/post`): an approved review is posted to the pull request
+- **Posting** (`POST /api/v1/jobs/{id}/post`): a draft is posted to the pull request
   under the operator's GitHub account, pinned to the job's head commit, as its decision. Only this
   route, a person's, ever approves or requests changes. A review is posted once, even with several
   processes on one database: the attempt is claimed in the database just before the post (in a
@@ -84,7 +85,8 @@ It is built in milestones. The first six are here:
   goes in beside theirs, and notes tell the agent where to look. See
   [Reviews by a person](#reviews-by-a-person).
 - **Post-review actions**: what a repository does on a pull request once its review is posted —
-  add or remove a label, comment a fixed text — picked at each approval. See
+  add or remove a label, comment a fixed text, close it — from the repository's triage presets,
+  part of the review and posted with it. See
   [Post-review actions](#post-review-actions).
 - **Discovery rules** (`/api/v1/repos/{owner}/{name}/rules`): which open pull requests the
   platform reviews by itself — GitHub searches scoped to the repository, each with a size limit, a
@@ -99,9 +101,11 @@ It is built in milestones. The first six are here:
   over the last 7, 30 and 365 days, beside everybody's and the first ten reviewers', from GitHub's
   own record. See [Review statistics](#review-statistics).
 - **A web front-end** (`web/`): sign in, register repositories, request a review, read a review,
-  edit it, approve or reject it, with [more of a file than its diff](#more-of-a-file-than-its-diff)
-  where that helps. Every write names the version of the job it was made on, so a
-  stale page is refused rather than overwriting.
+  edit it — every edit saved by itself — and post or reject it, with
+  [more of a file than its diff](#more-of-a-file-than-its-diff) where that helps, and a box in the
+  header that opens a pull request's review by its URL (see
+  [Moving between reviews](#moving-between-reviews)). Every write names the version of the job it
+  was made on, so a stale page is refused rather than overwriting.
 - **The command-line tools** it started as: `diff-reviewer github` posts a review JSON to a pull
   request, and `diff-reviewer from-git` turns a commit range into one.
 
@@ -206,8 +210,8 @@ collapsed; a comment in a fenced code block or in inline code, or an unclosed `<
 job keeps the description as GitHub gave it (`prBody`).
 
 `agent submit` prints the platform's answer as JSON on standard output and says it in a line on
-standard error: whether the review was accepted as a draft, for a person to read, edit and approve
-before it is posted, or — in a `direct` repository — posted. The answer carries the `jobId`, the
+standard error: whether the review was accepted as a draft, for a person to read, edit and post,
+or — in a `direct` repository — posted. The answer carries the `jobId`, the
 job's `version` and `status`, `postedUrl` (the review on GitHub, once posted), that line as
 and that line as `message`. The platform does not know the address its pages are read at, so the
 answer names the job rather than linking its page.
@@ -218,7 +222,7 @@ lines it leaves out, which is right for a tactic proof made a term proof and wro
 forgotten. Every job the API answers carries them as `suggestionWarnings`, computed from the
 review as it stands and never stored — `{"comment": 2, "id": "…", "file": "A.lean", "startLine":
 56, "endLine": 59, "lines": 2, "message": "replaces lines 56–59 with 2 lines"}` — and the draft's
-page shows the `message` beside the comment, for the person approving it.
+page shows the `message` beside the comment, for the person posting it.
 
 **Checking suggestions** is a repository's setting, `checkSuggestions`, off by default (`PUT
 /api/v1/repos/{owner}/{name}` with `"checkSuggestions": true`, or the settings page). Off, the
@@ -871,7 +875,7 @@ The platform holds no real credential of GitHub, and agents hold none of the pla
 - **The platform's side.** Run `serve` with `HTTPS_PROXY` pointing at kleis (and kleis's CA in
   `CURL_CA_BUNDLE`), and `DIFF_REVIEWER_GITHUB_TOKEN_FILE` holding `kleis`. kleis's
   `diff-reviewer-poster` grant injects the operator's PAT for reading pull requests and posting
-  reviews on the repositories it lists, so approved reviews appear under your own name.
+  reviews on the repositories it lists, so posted reviews appear under your own name.
   Calibration's imports read under `/repos/{owner}/{name}/` too — the closed pull requests,
   their reviews and review comments, and a compare of two commits — which the same grant allows.
   An import by reviewer (the default) also asks GitHub's search,
@@ -1830,7 +1834,7 @@ categories:
   (`subRuns`): key, category, status, attempts, error, how many comments.
 - **The merge.** When every sub-run has submitted or failed, their reviews are merged into the
   job's draft — the agent's one revision, which a calibration job is scored on — and it goes on as
-  any draft: edited, approved, posted (at once, as a comment, in a `direct` repository). The
+  any draft: edited and posted (at once, as a comment, in a `direct` repository). The
   comments are the union, the default's first and then each category's in the rubric's order. Two
   are one when they are on the same file, their lines overlap, and their bodies are near-identical
   — of all the words of the two (lower case, letters and digits), at least four fifths are in both
@@ -2027,7 +2031,7 @@ one it follows.
 - **The draft** ends with a line naming the earlier review and linking it on GitHub ("Follow-up
   to [the earlier review](…) of <sha>: this review covers the commits since."), unless the body
   links it already: added when the agent's review — or a fan-out's merge — is drafted, so that a
-  person reads, edits and approves it with the rest. It is left out when it would take the body
+  person reads, edits and posts it with the rest. It is left out when it would take the body
   past what GitHub takes (65536 characters).
 - **Off.** `PUT /api/v1/repos/{owner}/{name}` with `"incremental": false` reviews every head in
   full; it is on by default — repositories registered before it included — and kept by a write
@@ -2036,7 +2040,7 @@ one it follows.
 ## Reviews by a person
 
 A review need not start with the agent. A person opens a review of a pull request's head, writes
-it, approves it and posts it as any draft; they may run the agent on it as often as they like, and
+it and posts it as any draft; they may run the agent on it as often as they like, and
 leave it notes on where to look.
 
 - **Opening one.** `POST /api/v1/jobs` with `"agent": false` (the front-end's **Review**) reads the
@@ -2064,16 +2068,16 @@ leave it notes on where to look.
   lines, near-identical text) and, past the cap of 200, the least severe. The agent's summary and
   decision are never the draft's: they are offered beside the person's (`agentSummary`, with what
   was added, repeated and left out), even when the person wrote neither, and a later run's offer
-  replaces one still standing. A draft approved meanwhile is a draft again; one being posted is
-  merged into once the post is settled. A `rejected` job is merged into as well, and stays
+  replaces one still standing. A review whose post failed meanwhile is a draft again; one being
+  posted is merged into once the post is settled. A `rejected` job is merged into as well, and stays
   `rejected`: the person may take it up again as a draft, the agent's proposals waiting there. One
   posted or stale leaves the run `stale`, with why.
 - **Taking or leaving what the agent proposed.** Editing a proposed comment, or accepting it,
   makes it the person's (the mark is dropped); deleting it leaves it out. The summary and decision
   are used (the person's are replaced by them) or set aside; either removes the offer. A draft
-  holding a comment the agent proposed, or its offered summary, is not approved (`409`), so
+  holding a comment the agent proposed, or its offered summary, is not posted (`409`), so
   nothing the agent wrote reaches GitHub without the person accepting it. Neither the mark,
-  `fromRun` nor `agentSummary` is ever sent to GitHub. A run itself is never edited, approved or
+  `fromRun` nor `agentSummary` is ever sent to GitHub. A run itself is never edited or
   posted. Rubric proposals' `personEdits` follow a person's review through its runs: each run's
   draft against what was posted, by `fromRun`, for the comments the merge offered; the person's
   own comments are not counted as added, since the agent's repeats of them were never offered.
@@ -2220,57 +2224,103 @@ them goes. Above a hunk, lines go in without moving it on the screen.
 
 ## Post-review actions
 
-What follows a review on a pull request, beside the review itself. mathlib4, for instance, adds
-the label `awaiting-author` after a request for changes, and after an approval comments
+What follows a review on a pull request, beside the review itself: a comment of a fixed text,
+labels added or removed, and closing the pull request. They are part of the review: stored on it,
+shown and edited with it, proposed by its agent, and posted with it.
 
-```
-Thanks!
-
-maintainer merge
-```
-
-- **The list** is the repository's (`postActions` on `PUT /api/v1/repos/{owner}/{name}`, the
-  settings page's *After a review is posted*): at most 10, each with an id, a name the operator
-  reads, a kind — `addLabel`, `removeLabel` or `comment` — the label or the whole text, and, for a
-  label's, optionally the decision that preselects it. A comment is never preselected (a
-  `trigger` on one is refused): each is ticked by hand, so that approving without looking never
-  posts text under the operator's name. A label is letters, digits, `-`, `_` and `.`, and not `.`
-  or `..`; a comment at most 8000 characters of printable ASCII and line breaks, so that nothing
-  invisible or reordering — no control, zero-width or bidirectional character — hides in what is
-  approved, and so that the proxy can pin it. Nothing is built in for any repository: mathlib4's
-  two are configured like any other.
-- **Nothing runs unasked.** Approving a review is where they are picked: the approval shows each
-  action as it is sent — the label, or the whole text — a label's checked when its trigger is the
-  review's decision. The approval sends the picked actions as the page showed them (`postActions`
-  on `POST /api/v1/jobs/{id}/status`, whole objects): one the repository changed or removed since
-  is refused (`409`), so that nothing runs that the operator did not see. They are copied onto the
-  job, so that what was approved is what runs, whatever the list says later. Every move of the job
-  but its post drops them: another status, a person's edit of the review (which makes it a draft),
-  an agent run's merge into it. A person's review and the agent's are alike. A `direct`
-  repository's review, posted without anyone approving it, runs none.
-- **After the post, in order, once each.** They run only once the review is posted, in the list's
-  order, each recorded on the job (`postActions`): `done`, or `failed` with what GitHub said; one
-  that fails does not stop the ones after it. An action is claimed just before its request, as a
-  post is; one whose outcome is not known is looked for on GitHub before it is sent again — the
-  label there or gone, or the comment by its text and the job's hidden marker, which follows the
-  text after a blank line, among the comments written since ten minutes before its claim — and
-  left alone while its claim is recent. A `done` action never runs again.
-  `POST /api/v1/jobs/{id}/actions` (the job page's *Run what is not done*) runs what failed.
-  Removing a label the pull request does not have is done.
+- **Triage presets** are the repository's (`presets` on `PUT /api/v1/repos/{owner}/{name}`, the
+  settings page's *Triage presets*): at most 20, each with an id, a name the operator reads, a
+  message (or none), at most five labels to add and five to remove, and whether to close the pull
+  request. A label is letters, digits, `-`, `_` and `.`, and not `.` or `..`; a message at most
+  8000 characters of printable ASCII and line breaks, so that nothing invisible or reordering — no
+  control, zero-width or bidirectional character — hides in what is posted, and so that the proxy
+  can pin it. A preset does something, and no label is both added and removed. `postActions`, the
+  list of before, is refused (`400`).
+- **mathlib4's seed.** While a repository's presets were never written, it has those its
+  post-review actions of before stand for, one each (their triggers dropped); and
+  leanprover-community/mathlib4 has its own beside them, less any that does what one of those
+  does: *Awaiting author* (a short request, and `awaiting-author`), *Please split this PR* (and
+  `awaiting-author`), *Please add a PR description* (and `awaiting-author`), *Needs a Zulip
+  discussion* (and `awaiting-zulip`), *Close as duplicate or superseded* and *Close as stale*
+  (each a comment, and closing), *Maintainer merge* and *Maintainer delegate* (`Thanks!` and the
+  bot's command). The first write of the list stores it; nothing is seeded after.
+- **On the review.** The review page lists what the review does after its post and a button per
+  preset: one click adds the preset's actions, each once, in the order they run — the comment,
+  labels removed, labels added, the close. Each is shown as it is sent — the label, or the whole
+  text — and removed by itself, with an undo. `PUT /api/v1/jobs/{id}/actions` sets them, each entry
+  a preset whole (`{"preset": id}`) or one of its actions; an entry no preset of the repository
+  does is a `400`. They are written without a new version, so that edits of the review under way
+  are not refused for it, and kept through every move but another run.
+- **The agent proposes them.** `agent show` lists the repository's presets to a review's own run,
+  or to the composed review of a subagents run, and the submission may carry
+  `"actions": [{"preset": "…"}]` beside the review — from the presets only (`400` otherwise), and
+  taken only when the job holds none yet, so that what the operator set stays. A fan-out's sub-run
+  or editor, an eval or calibration job, and `actions` inside `review` or `edit`, are refused. The
+  operator sees them on the review and removes or changes them before posting.
+- **Posting runs them.** *Post review* (`POST /api/v1/jobs/{id}/post`) names the actions the page
+  showed: others on the server are a `409`, so that nothing runs that the operator did not see.
+  The confirmation lists the decision, the summary, the number of comments, and each action as it
+  is sent. A `direct` repository's review, posted without anyone looking at it, runs none.
+- **After the post, in order, once each.** They run only once the review is posted, each recorded
+  on the job (`postActions`): `done`, or `failed` with what GitHub said; one that fails does not
+  stop the ones after it. An action is claimed just before its request, as a post is; one whose
+  outcome is not known is looked for on GitHub before it is sent again — the label there or gone,
+  the pull request closed, or the comment by its text and the job's hidden marker, which follows
+  the text after a blank line, among the comments written since ten minutes before its claim — and
+  left alone while its claim is recent. A `done` action never runs again. `POST
+  /api/v1/jobs/{id}/actions` (the job page's *Run what is not done*) runs what failed. Removing a
+  label the pull request does not have is done. Closing is `PATCH /repos/{o}/{r}/pulls/{n}` with
+  `{"state": "closed"}`.
 - **Only the post and the retry run them.** No worker picks them up on its own: an action left
   `pending` by a crash between the post and its run, or claimed when the server stopped, waits
   for the retry, which the job page offers.
-- **What does not read is kept.** A stored action this build does not read — another build's, or
-  one valid under rules since tightened — is neither dropped nor rewritten: on the repository it
-  is listed in `invalidPostActions`, shown on the settings page with why, never offered at
-  approval, and kept through a write of the other settings, until the operator writes a new list;
-  on a job it is shown on the job page and never run, and kept as it was when the actions around
-  it are recorded.
+- **What does not read is kept.** A stored preset this build does not read — another build's, or
+  one valid under rules since tightened — is neither dropped nor rewritten: it is listed in
+  `invalidPresets`, shown on the settings page with why, never offered, and kept through a write of
+  the other settings, until the operator writes a new list. On a job an action that does not read
+  is shown and never run.
 - **The proxy pins them.** Behind kleis, the platform's spec must allow each label and each text,
-  exactly, on each repository: castor's `castor.diffReviewer.postActions` in
+  exactly, on each repository, and closing: castor's `castor.diffReviewer.postActions` in
   chrisflav/nixos-config lists them, and lets a comment's text be followed by the job's marker and
-  nothing else. The platform's list and that one must agree; an action the proxy refuses fails
-  with the proxy's own words (`the GitHub proxy refused the request (403): kleis: …`).
+  nothing else. `DIFF_REVIEWER_POST_ALLOWLIST_FILE` names a JSON file of the same list,
+  `{"owner/name": {"addLabels": […], "removeLabels": […], "comments": […], "close": false}}`,
+  which the deployment writes from that option, so that one list feeds both. With it, each preset
+  says what the proxy would refuse of it (`notAllowed`), the settings page and the review mark it,
+  its button is off, and a review holding such an action is not posted (`409`). Without it, an
+  action the proxy refuses fails when it runs, with the proxy's own words (`the GitHub proxy
+  refused the request (403): kleis: …`).
+
+## Moving between reviews
+
+- **Open a pull request by its URL.** The box in the header, on every page, takes a pull request's
+  GitHub URL — with `/files`, `/commits/…`, an anchor, a query or a trailing slash — or
+  `owner/repo#n`; Enter opens its review (`POST /api/v1/open`): the newest review of its current
+  head that stands, or else an empty draft of the head, with nothing queued, that the operator
+  writes or hands to the agent (*Start an agent review*). An unregistered repository, a closed pull
+  request without a review, or a URL that is no pull request is said in the box. `/` puts the
+  cursor in it.
+- **From the inbox.** A pull request's title opens its review the same way
+  (`/review/{owner}/{name}/{number}`); *history* beside it opens the pull request's page, its
+  reviews and timeline. The review page leads back to the inbox tab it came from, its filters
+  kept, and on to the previous and next pull request of that tab, as it was listed; the reviews
+  list does the same for its jobs.
+- **Keys**, on a review page and never while typing: `j` the next review of the list, `k` the
+  previous, `u` back to the list; on every page `/` the box.
+- **Everything saves by itself.** An edit of the review — a comment, the summary, the decision, an
+  accepted proposal, the JSON — is saved once no other has come for 0.8 seconds; the page says
+  *Saving…*, *Saved* or why not. A save the server may get over (no answer, a `5xx`, a `429`) is
+  sent again after 2, 4, … up to 60 seconds; a `409` offers the conflict's choices; a problem with
+  the review itself (a comment off the diff, an unknown category) waits for the next edit. The
+  edits are kept in the tab meanwhile, and leaving the page saves them first; only what cannot be
+  saved asks. Saving a review that is not a draft makes it one again, as a person's edit always
+  did.
+- **Posting replaces approving.** A person does not approve a review any more: a draft has one
+  primary *Post review*, which asks for confirmation, showing what will be posted, and posts the
+  review and then its actions. `approved` now means a post asked for that did not reach GitHub —
+  shown as *post failed*, or *posting* while a claim stands — which is posted again or moved back
+  to draft; `{"status": "approved"}` is a `400`. Migration 0031 makes every review approved and not
+  being posted a draft again, its picked actions kept as its own and its `approvedAt` kept: the
+  ready target counts a pull request as done once a review of it was posted, or approved before.
 
 ## Discovery rules
 
@@ -2360,8 +2410,8 @@ found by rules without a priority, by pickers or by autoReview count toward it t
   review job of a match, and nothing is searched once the target is reached. A match is taken
   only if it would count once reviewed: open and ready, within the rule's size limit, not the
   operator's own nor one they are in otherwise, with no review job of its head, not one whose
-  review the operator approved or posted (that pull request is done; a push does not bring it
-  back, though the push makes an approved job `stale`: a job keeps when it was approved), and not
+  review the operator posted, or approved before posting replaced approving (that pull request is
+  done; a push does not bring it back: a job keeps when it was approved), and not
   one whose review they rejected in the last 14 days, unless they asked for a review of it by hand
   since, nor one with a review asked for by hand on its way (API 1.30.0). A rule's preview leaves
   out what a run would, each with why (`leftOut`). A rule without a priority runs on its own as
@@ -2823,16 +2873,18 @@ follow-up line in the draft, posting refused unchecked, the decision made once, 
 a refused compare reviewed in full, GitHub not answering waited on once, and the setting —
 reviews by a person: opened as a draft with nothing queued, opened again rather than twice, and
 posted with no agent; an agent run beside a person's draft, one at a time, merged by the rules
-above and approval refused while the agent's comments are not taken; notes checked against the
+above and posting refused while the agent's comments are not taken; notes checked against the
 diff, given to the agent with each scope, carried to a later head, outdated anchors, and the
 migration from `0013`; replies to them checked, news until shown, answered and given to the next
 run with the thread, on a posted job only for every run, by each part of a fan-out but not its
-editor, never in the review or on GitHub — post-review actions: the list checked, picked at approval and copied onto
-the job, run after the post in order and once, an agent's review commenting with its marker, a
-refusal recorded in the proxy's words and retried, a lost answer found on GitHub rather than sent
-again, an unknown outcome left alone while its claim is recent and looked for since just before
-it, an approval of a list changed since the page read it refused, and the picks dropped by an
-edit, by an agent run's merge, and in direct mode —
+editor, never in the review or on GitHub — post-review actions: the presets checked and seeded
+for mathlib4 from the actions of before, set on the review from the presets only and without a
+new version, kept through its moves, run after the post in order and once, closing included,
+proposed by the agent beside its review and refused inside it, a refusal recorded in the proxy's
+words and retried, a lost answer found on GitHub rather than sent again, an unknown outcome left
+alone while its claim is recent and looked for since just before it, a post naming actions the
+review no longer holds refused, the proxy's list marking presets and refusing a post, what does
+not read kept, migration 0031, and a pull request opened by its URL —
 suggestions: applied as GitHub applies them; tried in the sandbox, where the pull request's code
 reads no variable of the agent's environment, no network, no process of the agent's through
 `/proc` and nothing of its `$HOME`, writes nothing of the checkout and is stopped in time (skipped

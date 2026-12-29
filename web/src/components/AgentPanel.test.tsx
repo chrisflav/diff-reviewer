@@ -57,7 +57,7 @@ const run = (status: string, error: string | null = null) => ({
 describe("RunPanel", () => {
   it("offers a first run on a draft", () => {
     const html = panel(job);
-    expect(html).toContain(">Run the agent<");
+    expect(html).toContain(">Start an agent review<");
     expect(html).not.toContain("disabled");
   });
 

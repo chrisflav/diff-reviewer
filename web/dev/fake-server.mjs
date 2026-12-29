@@ -4,7 +4,7 @@
  *     npm run fake                                      # listens on 127.0.0.1:8091
  *     DIFF_REVIEWER_URL=http://127.0.0.1:8091 npm run dev
  *
- * It holds a few jobs in memory (a draft, a failed run, an approved review) and answers the
+ * It holds a few jobs in memory (a draft, a failed run, a review whose post failed) and answers the
  * routes the pages call, with the versions, 409s and status moves the real server makes. Any
  * password signs in. Nothing is written to disk.
  *
@@ -309,6 +309,156 @@ function track(job) {
   return job;
 }
 
+// mathlib4's seed of triage presets (`PostActions.mathlibPresets`), as an example.
+const seedPresets = [
+  {
+    id: "awaiting-author",
+    name: "Awaiting author",
+    message:
+      "Thanks for the PR! I left some comments. Please address them, and remove the `awaiting-author` label once you are done.",
+    addLabels: ["awaiting-author"],
+    removeLabels: [],
+    close: false,
+  },
+  {
+    id: "split",
+    name: "Please split this PR",
+    message:
+      "This PR does several things at once. Please split it into smaller PRs that each do one thing, so that they can be reviewed separately.",
+    addLabels: ["awaiting-author"],
+    removeLabels: [],
+    close: false,
+  },
+  {
+    id: "description",
+    name: "Please add a PR description",
+    message:
+      "Please add a description to this PR: what it does and why, following the commit conventions at https://leanprover-community.github.io/contribute/commit.html.",
+    addLabels: ["awaiting-author"],
+    removeLabels: [],
+    close: false,
+  },
+  {
+    id: "zulip",
+    name: "Needs a Zulip discussion",
+    message:
+      "This change should be discussed on Zulip before it is reviewed further. Please start a thread in the #mathlib4 channel and link it here.",
+    addLabels: ["awaiting-zulip"],
+    removeLabels: [],
+    close: false,
+  },
+  {
+    id: "duplicate",
+    name: "Close as duplicate or superseded",
+    message:
+      "Closing this PR: it duplicates, or is superseded by, another one. Thanks for the contribution!",
+    addLabels: [],
+    removeLabels: [],
+    close: true,
+  },
+  {
+    id: "stale",
+    name: "Close as stale",
+    message:
+      "Closing this PR as it has been inactive for a long time. Feel free to reopen it when you pick it up again.",
+    addLabels: [],
+    removeLabels: [],
+    close: true,
+  },
+  {
+    id: "maintainer-merge",
+    name: "Maintainer merge",
+    message: "Thanks!\nmaintainer merge",
+    addLabels: [],
+    removeLabels: [],
+    close: false,
+  },
+  {
+    id: "maintainer-delegate",
+    name: "Maintainer delegate",
+    message: "Thanks!\nmaintainer delegate",
+    addLabels: [],
+    removeLabels: [],
+    close: false,
+  },
+];
+
+// What the GitHub proxy lets through, as castor's list does today: no closing, no awaiting-zulip.
+const allowlist = {
+  addLabels: ["awaiting-author"],
+  removeLabels: ["awaiting-author"],
+  comments: seedPresets
+    .filter((p) => !["zulip", "duplicate", "stale"].includes(p.id))
+    .map((p) => p.message),
+  close: false,
+};
+
+/** `PostActions.Preset.actions` in Lean: in the order they run. */
+function presetActions(p) {
+  const of = (kind, what, more) => ({
+    id: p.id,
+    name: `${p.name}: ${what}`,
+    kind,
+    label: null,
+    body: null,
+    trigger: null,
+    preset: p.id,
+    ...more,
+  });
+  return [
+    ...(p.message.trim() === "" ? [] : [of("comment", "comment", { body: p.message })]),
+    ...p.removeLabels.map((l) => of("removeLabel", `remove ${l}`, { label: l })),
+    ...p.addLabels.map((l) => of("addLabel", `add ${l}`, { label: l })),
+    ...(p.close ? [of("close", "close", {})] : []),
+  ];
+}
+
+/** `PostActions.refusal` in Lean, against the fake's list. */
+function refusal(a) {
+  if (a.kind === "addLabel" && !allowlist.addLabels.includes(a.label))
+    return `the GitHub proxy does not let the label '${a.label}' be added`;
+  if (a.kind === "removeLabel" && !allowlist.removeLabels.includes(a.label))
+    return `the GitHub proxy does not let the label '${a.label}' be removed`;
+  if (a.kind === "comment" && !allowlist.comments.includes(a.body))
+    return "the GitHub proxy does not list this comment's text";
+  if (a.kind === "close" && !allowlist.close) return "the GitHub proxy does not let the PR be closed";
+  return null;
+}
+
+const withRefusals = (presets) =>
+  presets.map((p) => ({
+    ...p,
+    notAllowed: [...new Set(presetActions(p).map(refusal).filter((x) => x !== null))],
+  }));
+
+const rank = { comment: 0, removeLabel: 1, addLabel: 2, close: 3 };
+
+/** `PostActions.plan` in Lean: each entry a preset whole or one of its actions. */
+function plan(presets, wanted) {
+  const out = [];
+  for (const w of wanted) {
+    const p = presets.find((x) => x.id === w.preset);
+    if (p === undefined) return [null, `no preset '${w.preset}' in the repository's list`];
+    const as = presetActions(p);
+    const picked =
+      w.kind === undefined
+        ? as
+        : as.filter(
+            (a) => a.kind === w.kind && (a.label ?? null) === (w.label ?? null) &&
+              (a.body ?? null) === (w.body ?? null),
+          );
+    if (picked.length === 0) return [null, `preset '${w.preset}' does not do that`];
+    for (const a of picked)
+      if (!out.some((b) => b.kind === a.kind && b.label === a.label && b.body === a.body))
+        out.push(a);
+  }
+  out.sort((a, b) => rank[a.kind] - rank[b.kind]);
+  return [
+    out.map((a) => ({ ...a, state: "pending", error: null, startedAt: null, doneAt: null, url: null })),
+    null,
+  ];
+}
+
 const jobs = new Map();
 const revisions = new Map();
 for (const [id, status, prNumber, r] of [
@@ -375,6 +525,10 @@ for (const [id, status, prNumber, r] of [
     postedUrl: null,
     postNote: null,
     postedReview: null,
+    // What the draft does after its post: the operator picked "Awaiting author" for it.
+    postActions:
+      status === "draft" ? plan(seedPresets, [{ preset: "awaiting-author" }])[0] : [],
+    invalidPostActions: [],
     // The pull request's labels, as the platform keeps them: a pale one, a dark one, one without a
     // colour, and a name that is markup only as text. The failed job's were never read.
     labels: status === "failed" ? null : labelsOf(prNumber),
@@ -886,6 +1040,9 @@ const repos = new Map([
       evalShare: 50,
       checkSuggestions: false,
       reReviewTriggers: ["mention", "reRequest"],
+      presets: withRefusals(seedPresets),
+      invalidPresets: [],
+      postAllowlist: true,
       version: 3,
       createdAt: now(),
     },
@@ -965,6 +1122,13 @@ function putRepo(owner, name, body) {
       return [400, { error: "'reReviewTriggers' must name known triggers" }];
     reReviewTriggers = [...new Set(body.reReviewTriggers)];
   }
+  if (body.postActions !== undefined)
+    return [400, { error: "'postActions' is replaced by 'presets' (API 1.33.0)" }];
+  let presets = (old?.presets ?? []).map(({ notAllowed: _, ...p }) => p);
+  if (body.presets !== undefined && body.presets !== null) {
+    if (!Array.isArray(body.presets)) return [400, { error: "'presets' must be an array" }];
+    presets = body.presets;
+  }
   if (body.version !== undefined && body.version !== null && body.version !== current)
     return [
       409,
@@ -981,6 +1145,9 @@ function putRepo(owner, name, body) {
     evalShare,
     checkSuggestions,
     reReviewTriggers,
+    presets: withRefusals(presets),
+    invalidPresets: [],
+    postAllowlist: true,
     version: current + 1,
     createdAt: old?.createdAt ?? now(),
   };
@@ -2618,7 +2785,7 @@ function rubricsRoute(req, res, url, parts) {
 let postOutcome = "ok";
 
 const moves = {
-  draft: ["approved", "rejected", "stale"],
+  draft: ["rejected", "stale"],
   approved: ["draft"],
   rejected: ["draft"],
   failed: ["pending"],
@@ -2829,11 +2996,70 @@ createServer(async (req, res) => {
     });
   }
 
+  if (url.pathname === "/api/v1/open" && req.method === "POST") {
+    // `Server.pullOfRef` and `openRef` in Lean, as far as the fake has pull requests.
+    const ref = String(body.ref ?? "").trim();
+    const m =
+      /^([^/\s#]+)\/([^/\s#]+)#(\d+)$/.exec(ref) ??
+      /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#].*)?$/.exec(ref);
+    if (m === null || Number(m[3]) < 1)
+      return send(res, 400, {
+        error: `'${ref}' is not a pull request: give its GitHub URL, or owner/repo#n`,
+      });
+    const [owner, name, n] = [m[1].toLowerCase(), m[2].toLowerCase(), Number(m[3])];
+    if (!repos.has(`${owner}/${name}`))
+      return send(res, 404, {
+        error: `${owner}/${name} is not registered on the platform; register it under Repositories first`,
+      });
+    const standing = ["pending", "queued", "running", "draft", "approved", "posted", "rejected"];
+    const found = [...jobs.values()]
+      .filter(
+        (j) =>
+          (j.kind ?? "review") === "review" && !j.runFor && j.owner === owner &&
+          j.name === name && j.prNumber === n && standing.includes(j.status),
+      )
+      .at(-1);
+    if (found !== undefined) return send(res, 200, found);
+    const template = jobs.get("j-draft");
+    const id = `j-${randomBytes(3).toString("hex")}`;
+    jobs.set(id, track({
+      ...structuredClone({ ...template, suggestionWarnings: undefined }),
+      id,
+      owner,
+      name,
+      prNumber: n,
+      status: "draft",
+      review: null,
+      version: 1,
+      agentRuns: [],
+      postActions: [],
+      subRuns: [],
+      startedBy: "person",
+      title: `Pull request ${n}`,
+      prBody: "",
+      createdAt: now(),
+      updatedAt: now(),
+    }));
+    revisions.set(id, []);
+    return send(res, 201, jobs.get(id));
+  }
+
   if (parts[0] === "api" && parts[1] === "v1" && parts[2] === "jobs" && parts[3] !== undefined) {
     const job = jobs.get(parts[3]);
     if (job === undefined) return send(res, 404, { error: `no job ${parts[3]}` });
     const action = parts[4];
     if (action === undefined) return send(res, 200, job);
+    if (action === "actions" && req.method === "PUT") {
+      // Written without a new version (API 1.33.0).
+      if (!editable.includes(job.status) || job.postStartedAt !== null)
+        return send(res, 409, { error: `job ${job.id} is ${job.status}; its actions are not set now` });
+      const repo = repos.get(`${job.owner}/${job.name}`);
+      const [planned, why] = plan(repo?.presets ?? [], body.actions ?? []);
+      if (why !== null) return send(res, 400, { error: why });
+      job.postActions = planned;
+      job.updatedAt = now();
+      return send(res, 200, job);
+    }
     if (action === "diff") return send(res, 200, { headSha: job.headSha, diff });
     if (action === "file") {
       const path = url.searchParams.get("path");
@@ -2896,8 +3122,14 @@ createServer(async (req, res) => {
       return send(res, 200, bump(job, { status: body.status }));
     }
     if (action === "post" && req.method === "POST") {
-      if (job.status !== "approved")
-        return send(res, 409, { error: `job ${job.id} is ${job.status}, not approved` });
+      if (job.status !== "draft" && job.status !== "approved")
+        return send(res, 409, { error: `job ${job.id} is ${job.status}, not a draft` });
+      const refused = (job.postActions ?? []).map(refusal).filter((x) => x !== null);
+      if (refused.length > 0)
+        return send(res, 409, {
+          error: `the GitHub proxy would refuse what job ${job.id} does after the post — ${refused.join("; ")}`,
+        });
+      bump(job, { status: "approved" });
       if (job.postStartedAt !== null)
         return send(res, 409, {
           error: `posting job ${job.id} began at ${job.postStartedAt} and may still be under way`,
@@ -2913,7 +3145,14 @@ createServer(async (req, res) => {
           job,
         });
       }
-      return send(res, 200, posted(job));
+      const out = posted(job);
+      out.postActions = (out.postActions ?? []).map((a) => ({
+        ...a,
+        state: "done",
+        doneAt: now(),
+        url: a.kind === "comment" ? `https://github.com/${job.owner}/${job.name}/pull/${job.prNumber}#issuecomment-1` : null,
+      }));
+      return send(res, 200, out);
     }
     if (action === "reconcile" && req.method === "POST") {
       if (job.postStartedAt === null)

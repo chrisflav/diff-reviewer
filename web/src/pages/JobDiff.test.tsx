@@ -56,6 +56,8 @@ let noted: unknown;
 let withComments = false;
 let notes: unknown[] = [];
 let answered: unknown;
+// Saves the server fails before it takes one.
+let failSaves = 0;
 
 const job = {
   id: "j",
@@ -103,6 +105,10 @@ function answer(url: string, init?: RequestInit): Response {
     return json(200, notes[0]);
   }
   if (path === "/api/v1/jobs/j/review") {
+    if (failSaves > 0) {
+      failSaves--;
+      return json(503, { error: "the database is busy" });
+    }
     saved = JSON.parse(String(init?.body));
     return json(200, { ...job, version: 2, review: (saved as { review: unknown }).review });
   }
@@ -110,6 +116,8 @@ function answer(url: string, init?: RequestInit): Response {
 }
 
 const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+/** Long enough for an edit to be saved by itself. */
+const autosaved = () => act(async () => void (await new Promise((r) => setTimeout(r, 1000))));
 const find = <T extends HTMLElement>(selector: string): T => {
   const el = host.querySelector<T>(selector);
   if (el === null) throw new Error(`nothing is ${selector}`);
@@ -156,6 +164,7 @@ beforeEach(async () => {
   withComments = false;
   notes = [];
   answered = undefined;
+  failSaves = 0;
   Element.prototype.scrollIntoView = () => {};
   host = document.body.appendChild(document.createElement("div"));
   await open();
@@ -163,6 +172,8 @@ beforeEach(async () => {
 
 afterEach(() => {
   act(() => root.unmount());
+  // What a test left unsaved is not offered to the next.
+  sessionStorage.clear();
   host.remove();
   vi.unstubAllGlobals();
 });
@@ -199,8 +210,7 @@ describe("the job page's diff", () => {
     await click(number(-20));
     await type(find(".comment-form textarea"), "Used elsewhere.");
     await press("Add comment");
-    await press("Save review");
-    await settle();
+    await autosaved();
     expect(saved).toMatchObject({
       review: {
         comments: [
@@ -208,6 +218,24 @@ describe("the job page's diff", () => {
         ],
       },
     });
+  });
+
+  it("saves an edit by itself, and again after a failure the server may get over", async () => {
+    failSaves = 1;
+    await click(number(20));
+    await type(find(".comment-form textarea"), "Why?");
+    await press("Add comment");
+    await autosaved();
+    expect(saved).toBeUndefined();
+    expect(host.querySelector(".save-state")?.textContent).toBe("Not saved, retrying");
+    expect(host.querySelector(".savebar")?.textContent).toContain("Trying again in 2 s.");
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent === "Save review")).toBe(
+      false,
+    );
+    await act(async () => void (await new Promise((r) => setTimeout(r, 2200))));
+    expect(saved).toMatchObject({ review: { comments: [{ body: "Why?" }] } });
+    expect(host.querySelector(".save-state")?.textContent).toBe("Saved");
+    expect(host.querySelector(".savebar")).toBeNull();
   });
 
   it("follows a range typed into the form, on the selection's side", async () => {
@@ -232,8 +260,7 @@ describe("the job page's diff", () => {
     await click(number(-20), true);
     expect(host.querySelector('textarea[aria-label="Suggested change"]')).toBeNull();
     await press("Add comment");
-    await press("Save review");
-    await settle();
+    await autosaved();
     const [c] = (saved as { review: { comments: Record<string, unknown>[] } }).review.comments;
     expect(c).toMatchObject({ side: "LEFT", start_line: 20, body: "Why?" });
     expect(c).not.toHaveProperty("suggestion");

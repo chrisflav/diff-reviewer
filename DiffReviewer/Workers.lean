@@ -134,6 +134,10 @@ namespace DiffReviewer.Workers
 
 /-- The bounds the workers keep to. -/
 structure Limits where
+  /-- What the GitHub proxy lets a review's post-review actions do, per repository
+      (`DIFF_REVIEWER_POST_ALLOWLIST_FILE`, `PostActions.Allowlist`): a preset it would refuse is
+      shown as such, and a review holding such an action is not posted. None checks nothing. -/
+  postAllowlist : Option PostActions.Allowlist := none
   /-- New jobs discovery makes per repository in 24 hours. -/
   maxJobsPerDay : Nat := 50
   /-- The budget every run is queued with, in cents (`--run-budget`): a review, each sub-run of a
@@ -1604,6 +1608,9 @@ private def actionDone (s : Services) (gh : GitHub.Client) (job : Job) (r : Post
     | .ok p =>
       let has := p.labels.any (·.name == a.label)
       return .ok (if has == (a.kind == .addLabel) then some none else none)
+  | .close =>
+    return (← gh.getPull job.owner job.name job.prNumber).map fun p =>
+      if p.state == "closed" then some none else none
   | .comment =>
     let text := PostActions.commentText a.body (marker job.id)
     let byOperator (c : GitHub.IssueComment) : Bool :=
@@ -1628,6 +1635,7 @@ private def doAction (gh : GitHub.Client) (job : Job) (r : PostActions.Run) :
   | .comment =>
     return (← gh.postComment job.owner job.name job.prNumber
       (PostActions.commentText a.body (marker job.id))).map (some ·.url)
+  | .close => return (← gh.closePull job.owner job.name job.prNumber).map fun _ => none
 
 /-- Write action `i` of job `id`, its `i`th stored entry, as `f` makes it; the other entries,
     those that do not read among them, as they were. -/

@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { api, githubLink, type InboxFound, type InboxItem, type InboxReason } from "../api";
 import { AgentVerdict } from "../components/AgentVerdict";
 import { LabelChips } from "../components/PullRef";
@@ -20,14 +20,32 @@ import {
 } from "../inbox";
 import { poolText } from "../rules";
 import { useLoad } from "../useLoad";
+import { pullKey, rememberNav, reviewPath, type NavContext } from "../reviewNav";
 
 /** The path of a pull request's page. */
 export function pullPath(owner: string, name: string, number: number): string {
   return `/pulls/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${number}`;
 }
 
+/**
+ * The list a review opened from the inbox moves on in: the tab's pull requests as shown, and the
+ * inbox's address, its filters with it, to come back to.
+ */
+export function inboxNav(tabLabel: string, back: string, items: InboxItem[]): NavContext {
+  return {
+    label: `Inbox: ${tabLabel}`,
+    back,
+    items: items.map((i) => ({
+      to: reviewPath(i.owner, i.name, i.number),
+      key: pullKey(i.owner, i.name, i.number),
+      title: `${i.owner}/${i.name}#${i.number} ${i.title}`,
+    })),
+  };
+}
+
 export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
   const tab = tabOfParam(params.get("tab"));
   const rule = params.get("rule") ?? "";
   const agent = agentFilters.find((f) => f.id === params.get("agent"))?.id ?? "";
@@ -45,6 +63,11 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const pools = (data?.repos ?? []).flatMap((r) =>
     r.pool == null ? [] : [{ repo: `${r.owner}/${r.name}`, pool: r.pool }],
   );
+  const tabLabel = inboxTabs.find((t) => t.id === tab)?.label ?? "";
+  const opening = () =>
+    rememberNav(
+      inboxNav(tabLabel, `${location.pathname}${location.search}`, [...shown, ...leftOut]),
+    );
 
   return (
     <>
@@ -156,7 +179,7 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
           {shown.length === 0 ? (
             <p className="mute">{emptyText[tab]}</p>
           ) : (
-            <PullTable items={shown} tab={tab} now={now} />
+            <PullTable items={shown} tab={tab} now={now} onOpen={opening} />
           )}
           {leftOut.length > 0 && (
             <details className="left-out">
@@ -165,7 +188,7 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
                   ? "1 no longer matches its rule"
                   : `${leftOut.length} no longer match their rule`}
               </summary>
-              <PullTable items={leftOut} tab={tab} now={now} />
+              <PullTable items={leftOut} tab={tab} now={now} onOpen={opening} />
             </details>
           )}
         </>
@@ -175,7 +198,17 @@ export function InboxPage({ onUnauthorized }: { onUnauthorized: () => void }) {
 }
 
 /** Pull requests as rows of the inbox. */
-function PullTable({ items, tab, now }: { items: InboxItem[]; tab: InboxTab; now: number }) {
+function PullTable({
+  items,
+  tab,
+  now,
+  onOpen,
+}: {
+  items: InboxItem[];
+  tab: InboxTab;
+  now: number;
+  onOpen: () => void;
+}) {
   return (
         <div className="table-scroll">
           <table className="inbox">
@@ -200,6 +233,7 @@ function PullTable({ items, tab, now }: { items: InboxItem[]; tab: InboxTab; now
                   item={i}
                   tab={tab}
                   now={now}
+                  onOpen={onOpen}
                 />
               ))}
             </tbody>
@@ -212,10 +246,12 @@ function Row({
   item: i,
   tab,
   now,
+  onOpen,
 }: {
   item: InboxItem;
   tab: InboxTab;
   now: number;
+  onOpen: () => void;
 }) {
   const reason = i.reasons[0];
   const ci = ciOf(i.ci);
@@ -232,7 +268,16 @@ function Row({
         <span className="data mute">
           {i.owner}/{i.name}#{i.number}
         </span>{" "}
-        <Link to={pullPath(i.owner, i.name, i.number)}>{i.title}</Link>
+        <Link to={reviewPath(i.owner, i.name, i.number)} onClick={onOpen} title="Open the review">
+          {i.title}
+        </Link>{" "}
+        <Link
+          className="small-text mute history-link"
+          to={pullPath(i.owner, i.name, i.number)}
+          title="Its reviews and history"
+        >
+          history
+        </Link>
         {githubLink(i.url) !== null && (
           <a
             className="external-mark"

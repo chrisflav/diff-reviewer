@@ -1,71 +1,130 @@
 import { useState } from "react";
-import type { Decision, InvalidPostAction, PostAction, PostActionRun } from "../api";
+import type { InvalidPostAction, PostAction, PostActionRun, Preset } from "../api";
 import { githubLink } from "../api";
-import { canRetry, preselected, runLabel, whatIsSent } from "../postActions";
+import {
+  canRetry,
+  presetApplied,
+  presetSummary,
+  refusedOf,
+  runLabel,
+  whatIsSent,
+  withPreset,
+} from "../postActions";
 
 /**
- * The approval of a review, with the repository's post-review actions to pick: a label's
- * preselected by the review's decision, a comment never, and shown as it is sent — the label, or the whole text. Nothing runs
- * that is not picked here.
+ * What the review does on its pull request once it is posted, part of the review: its actions,
+ * each shown as it is sent and removable, and the repository's presets, one click each to add.
+ * Every change is saved at once (`onChange`). A preset or action the GitHub proxy would refuse is
+ * marked, and cannot be added.
  */
-export function ApprovePanel({
+export function ReviewActions({
   actions,
-  decision,
-  busy,
-  onApprove,
-  onCancel,
+  presets,
+  editable,
+  status,
+  onChange,
 }: {
   actions: PostAction[];
-  decision: Decision;
-  busy: boolean;
-  onApprove: (picked: PostAction[]) => void;
-  onCancel: () => void;
+  presets: Preset[];
+  editable: boolean;
+  /** "Saving…", "Saved", or what went wrong; null before any change. */
+  status: { text: string; error: boolean } | null;
+  onChange: (next: PostAction[]) => void;
 }) {
-  const [picked, setPicked] = useState<string[]>(() =>
-    preselected(actions, decision),
-  );
-  const toggle = (id: string, on: boolean) =>
-    setPicked((p) => (on ? [...p, id] : p.filter((x) => x !== id)));
+  const [removed, setRemoved] = useState<{ at: number; action: PostAction } | null>(null);
+  if (actions.length === 0 && (presets.length === 0 || !editable)) return null;
   return (
-    <section className="notice approve-panel" aria-labelledby="approve-h">
-      <p id="approve-h">
-        <strong>Approve the review.</strong> Once it is posted, these run on the
-        pull request, in this order, under your name:
-      </p>
-      <ul className="plain">
-        {actions.map((a) => (
-          <li key={a.id}>
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={picked.includes(a.id)}
-                onChange={(e) => toggle(a.id, e.target.checked)}
-              />
-              <span>
-                <strong>{a.name}</strong>{" "}
-                <span className="mute">— {whatIsSent(a)}</span>
-              </span>
-            </label>
-            {a.kind === "comment" && <pre className="data sent">{a.body}</pre>}
-          </li>
-        ))}
-      </ul>
-      <div className="actions">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() =>
-            onApprove(actions.filter((a) => picked.includes(a.id)))
-          }
-        >
-          Approve
-          {picked.length > 0 &&
-            `, with ${picked.length === 1 ? "one action" : `${picked.length} actions`}`}
-        </button>
-        <button type="button" className="ghost" onClick={onCancel}>
-          Cancel
-        </button>
-      </div>
+    <section className="review-actions" aria-labelledby="review-actions-h">
+      <h3 id="review-actions-h">
+        After posting{" "}
+        {status !== null && (
+          <span className={status.error ? "save-state error" : "save-state"} role="status">
+            {status.text}
+          </span>
+        )}
+      </h3>
+      {actions.length === 0 ? (
+        <p className="mute small-text">Nothing: the review alone is posted.</p>
+      ) : (
+        <ol className="post-actions">
+          {actions.map((a, i) => {
+            const refused = refusedOf(a, presets);
+            return (
+              <li key={`${a.kind}:${a.label ?? ""}:${a.body ?? ""}`}>
+                <strong>{a.name}</strong> <span className="mute">— {whatIsSent(a)}</span>
+                {a.kind === "comment" && <pre className="data sent">{a.body}</pre>}
+                {refused.map((w) => (
+                  <p key={w} className="warn small-text">
+                    Not allowed yet: {w}
+                  </p>
+                ))}
+                {editable && (
+                  <span className="tools">
+                    <button
+                      type="button"
+                      className="ghost small danger"
+                      aria-label={`Remove ${a.name}`}
+                      onClick={() => {
+                        setRemoved({ at: i, action: a });
+                        onChange(actions.filter((_, j) => j !== i));
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      {removed !== null && editable && (
+        <p className="mute small-text" role="status">
+          Removed “{removed.action.name}”.{" "}
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              const next = [...actions];
+              next.splice(Math.min(removed.at, next.length), 0, removed.action);
+              setRemoved(null);
+              onChange(next);
+            }}
+          >
+            Undo
+          </button>
+        </p>
+      )}
+      {editable && presets.length > 0 && (
+        <div className="preset-row" role="group" aria-label="Triage presets">
+          <span className="mute small-text">Add:</span>
+          {presets.map((p) => {
+            const refused = (p.notAllowed ?? []).length > 0;
+            const applied = presetApplied(actions, p);
+            return (
+              <button
+                key={p.id}
+                type="button"
+                className={refused ? "chip ghost refused" : "chip ghost"}
+                disabled={applied || refused}
+                title={
+                  refused
+                    ? `Not allowed by the GitHub proxy yet: ${(p.notAllowed ?? []).join("; ")}`
+                    : `${presetSummary(p)}${p.message === "" ? "" : `: ${p.message}`}`
+                }
+                onClick={() => {
+                  setRemoved(null);
+                  onChange(withPreset(actions, p));
+                }}
+              >
+                {p.name}
+                {applied ? " ✓" : ""}
+                {refused && <span className="small-text"> · not allowed yet</span>}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }
@@ -115,6 +174,8 @@ export function ActionResults({
   busy: boolean;
   onRetry: () => void;
 }) {
+  // Before the post the review's actions are shown with it (`ReviewActions`).
+  if (status !== "posted" && invalid.length === 0) return null;
   if (runs.length === 0 && invalid.length === 0) return null;
   return (
     <section aria-labelledby="post-actions-h">
@@ -126,7 +187,7 @@ export function ActionResults({
         {runs.map((r) => {
           const link = githubLink(r.url);
           return (
-            <li key={r.id}>
+            <li key={`${r.kind}:${r.label ?? ""}:${r.body ?? ""}`}>
               <strong>{r.name}</strong>{" "}
               <span className="mute">— {whatIsSent(r)}</span>
               {r.kind === "comment" && (

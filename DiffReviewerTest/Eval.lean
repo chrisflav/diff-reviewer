@@ -250,8 +250,7 @@ def curationProposesAndAPersonDecides : Test := withTempDb do
   let submitted ← route st (proposalReq .post jobId (picks sid))
   let twice ← route st (proposalReq .post jobId (picks sid))
   let some job ← Platform.findJob jobId | return #["the curation job is gone"]
-  let moved ← route st (req .post s!"/api/v1/jobs/{jobId}/status" (statusBody "approved"
-    job.version))
+  let moved ← postAt st jobId job.version
   let listed ← route st (req .get s!"{evalPath}/items")
   let item := (items listed).head?.getD .null
   let itemId := (str item ["id"]).getD ""
@@ -354,8 +353,7 @@ def anEvalRunIsReviewedThenJudged : Test := withTempDb do
   let accepted ← routeAgent st (agentReq .post "/review"
     (judgement (hs [v 9 "caught" [a1], v 10 "missed" [] (cat := "duplication")])) (pr := 13))
   let some judge ← Platform.findJob judgeId | return #["the judge job is gone"]
-  let approve ← route st (req .post s!"/api/v1/jobs/{judgeId}/status"
-    (statusBody "approved" judge.version))
+  let approve ← postAt st judgeId judge.version
   let run ← route st (req .get s!"{evalPath}/runs/{runId}")
   let rj := bodyJson run
   let result := resultOf run

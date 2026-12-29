@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { PostAction } from "../api";
-import { ActionResults, ApprovePanel } from "./PostActionsPanel";
+import type { PostAction, Preset } from "../api";
+import { ActionResults, ReviewActions } from "./PostActionsPanel";
 
 const actions: PostAction[] = [
   {
@@ -20,31 +20,56 @@ const actions: PostAction[] = [
   },
 ];
 
-const panel = (decision: "approve" | "request_changes" | "comment") =>
+const presets: Preset[] = [
+  {
+    id: "awaiting-author",
+    name: "Awaiting author",
+    message: "",
+    addLabels: ["awaiting-author"],
+    removeLabels: [],
+    close: false,
+  },
+  {
+    id: "stale",
+    name: "Close as stale",
+    message: "Closing: stale.",
+    addLabels: [],
+    removeLabels: [],
+    close: true,
+    notAllowed: ["the GitHub proxy does not let the PR be closed"],
+  },
+];
+
+const panel = (planned: PostAction[], editable = true) =>
   renderToStaticMarkup(
-    <ApprovePanel
-      actions={actions}
-      decision={decision}
-      busy={false}
-      onApprove={() => {}}
-      onCancel={() => {}}
+    <ReviewActions
+      actions={planned}
+      presets={presets}
+      editable={editable}
+      status={null}
+      onChange={() => {}}
     />,
   );
 
-describe("ApprovePanel", () => {
-  it("shows each action as it is sent, a label preselected by the decision", () => {
-    const html = panel("request_changes");
+describe("ReviewActions", () => {
+  it("shows the review's actions as they are sent, and a button per preset", () => {
+    const html = panel(actions);
     expect(html).toContain("adds the label awaiting-author");
     expect(html).toContain("Thanks!\n\nmaintainer merge");
-    expect(html.match(/checked=""/g)?.length).toBe(1);
-    expect(html).toContain("with one action");
-    expect(panel("comment")).not.toContain('checked=""');
+    expect(html).toContain("Remove Add awaiting-author");
+    expect(html).toContain("Awaiting author");
   });
 
-  it("never preselects a comment", () => {
-    const html = panel("approve");
-    expect(html).not.toContain('checked=""');
-    expect(html).not.toContain("with one action");
+  it("marks a preset the proxy would refuse, and offers none it cannot add", () => {
+    const html = panel([]);
+    expect(html).toContain("Nothing: the review alone is posted.");
+    expect(html).toMatch(/class="chip ghost refused" disabled=""/);
+    expect(html).toContain("Not allowed by the GitHub proxy yet");
+  });
+
+  it("is read only, and absent with nothing to show, when the review is not edited", () => {
+    expect(panel([], false)).toBe("");
+    expect(panel(actions, false)).not.toContain("Remove");
   });
 });
 

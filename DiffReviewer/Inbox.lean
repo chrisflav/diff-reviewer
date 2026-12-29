@@ -1495,9 +1495,10 @@ private def Pick.toJson (jobs : Array Job) (now : Std.HashMap String Now) (p : P
       | none => .null
       | some f =>
         let n := now.getD f.id {}
-        -- A person's draft says nothing before they approve it, nor does one with a decision on
-        -- offer: nobody has decided yet.
-        let decided := hasStatus f [.approved, .posted] || !(f.byPerson || n.offered)
+        -- A person's draft says nothing before they post it (or approved it, before posting
+        -- replaced approving), nor does one with a decision on offer: nobody has decided yet.
+        let decided := hasStatus f [.approved, .posted] || f.approvedAt.isSome
+          || !(f.byPerson || n.offered)
         let d := if hasStatus f [.posted] then n.posted <|> n.own else n.own
         .mkObj [("status", f.statusRaw), ("decision", if decided then decision d else .null)]
     -- What was approved for each earlier review, whatever it was posted as: the strictest.
