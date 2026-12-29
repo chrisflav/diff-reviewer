@@ -7,6 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { Link, Navigate, useBlocker, useParams } from "react-router-dom";
 import {
   api,
@@ -57,9 +58,7 @@ import { ActionResults, ReviewActions } from "../components/PostActionsPanel";
 import { refusedOf, wantedOf, whatIsSent } from "../postActions";
 import { pullKey } from "../reviewNav";
 import { ReviewNavBar, useReviewNav } from "../components/ReviewNav";
-import { PullHeader } from "../components/PullHeader";
 import { pullPath } from "./Inbox";
-import type { InboxPull } from "../api";
 import { CommentList } from "../components/CommentList";
 import { PickerView } from "../components/Picker";
 import { LabelChips, PullRef } from "../components/PullRef";
@@ -211,17 +210,27 @@ function JobRoute({ id, onUnauthorized }: { id: string; onUnauthorized: () => vo
   return <JobView id={id} onUnauthorized={onUnauthorized} />;
 }
 
+/** The tabs of a pull request's page, by the end of their path. */
+export type PullTab = "review" | "conversation" | "reviews";
+
 /**
- * The job shown on its pull request's page (`PullPage`): the page's header, said by `header`
- * from the job, takes the place of the job's own, and `top` and `bottom` go around the review.
+ * The job shown on its pull request's page (`PullPage`), on its Review tab: the page's header
+ * takes the place of the job's own, its line on the review shown (`statusSlot`) said by the job,
+ * whose revisions go to the Reviews tab (`historySlot`); `top` goes above the review.
  */
 export interface InPull {
-  gh: InboxPull | null;
-  crumbs: ReactNode;
-  /** What the review shown is to the pull request: "Current review", "An earlier review". */
+  /** What the review shown is to the pull request: "Current review", "This review". */
   shownAs: string;
+  /** The tab the page is on: the job stays, hidden, on the others. */
+  tab: PullTab;
+  statusSlot: HTMLElement | null;
+  historySlot: HTMLElement | null;
   top: (job: Job) => ReactNode;
-  bottom: ReactNode;
+}
+
+/** A pull request's page's path without its tab: the same page whichever tab it is on. */
+export function pullPageOf(pathname: string): string {
+  return pathname.replace(/^(\/pulls\/[^/]+\/[^/]+\/\d+)\/(conversation|reviews)\/?$/, "$1");
 }
 
 export function JobView({
@@ -462,13 +471,24 @@ export function JobView({
     return editsRef.current === null;
   }, []);
 
-  // Leaving the page saves the edits first; only what cannot be saved asks.
+  // Leaving the page saves the edits first; only what cannot be saved asks. Another tab of the
+  // pull request's page is not leaving: the review stays, and saves (below).
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
       (dirty || inflight.current !== null) &&
-      (currentLocation.pathname !== nextLocation.pathname ||
+      (pullPageOf(currentLocation.pathname) !== pullPageOf(nextLocation.pathname) ||
         currentLocation.search !== nextLocation.search),
   );
+  // Another tab: what is unsaved is saved now, not after the usual delay.
+  const tab = inPull?.tab;
+  const firstTab = useRef(true);
+  useEffect(() => {
+    if (firstTab.current) {
+      firstTab.current = false;
+      return;
+    }
+    if (editsRef.current !== null && autoRef.current) void flush();
+  }, [tab, flush]);
   const leaving = useRef(false);
   useEffect(() => {
     if (blocker.state !== "blocked" || leaving.current) return;
@@ -1058,26 +1078,15 @@ export function JobView({
   return (
     <FormsContext.Provider value={reportForm}>
       {inPull !== undefined ? (
-        <PullHeader
-          pull={{
-            owner: job.owner,
-            name: job.name,
-            number: job.prNumber,
-            title: job.title,
-            labels: job.labels ?? null,
-            prBody: job.prBody,
-            headSha: job.headSha,
-          }}
-          gh={inPull.gh}
-          crumbs={inPull.crumbs}
-          review={
-            <>
-              {inPull.shownAs}:{" "}
-              <span className={`status s-${job.status}`}>{statusText(job)}</span>
-              {editable && <SaveIndicator state={saveState} dirty={edits !== null} />}
-            </>
-          }
-        />
+        inPull.statusSlot !== null &&
+        createPortal(
+          <>
+            {inPull.shownAs}:{" "}
+            <span className={`status s-${job.status}`}>{statusText(job)}</span>
+            {editable && <SaveIndicator state={saveState} dirty={edits !== null} />}
+          </>,
+          inPull.statusSlot,
+        )
       ) : (
         <>
           <p className="crumbs">
@@ -1582,7 +1591,20 @@ export function JobView({
         />
       )}
 
-      <History jobId={job.id} jobVersion={job.version} onUnauthorized={onUnauthorized} />
+      {inPull === undefined ? (
+        <History jobId={job.id} jobVersion={job.version} onUnauthorized={onUnauthorized} />
+      ) : (
+        inPull.historySlot !== null &&
+        createPortal(
+          <History
+            jobId={job.id}
+            jobVersion={job.version}
+            onUnauthorized={onUnauthorized}
+            title={`${inPull.shownAs}: its revisions`}
+          />,
+          inPull.historySlot,
+        )
+      )}
 
       {edits !== null && (!editable || unresolved || saveState.kind === "error" || memoryOnly) && (
         <div className="savebar" role="region" aria-label="Unsaved changes">
@@ -1621,7 +1643,6 @@ export function JobView({
           </span>
         </div>
       )}
-      {inPull?.bottom}
     </FormsContext.Provider>
   );
 }

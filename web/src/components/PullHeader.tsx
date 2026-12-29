@@ -29,18 +29,21 @@ export const inboxStateText: Record<string, string> = {
 /**
  * The one header of a pull request's page: the way back (`crumbs`), its title, `owner/name#n`
  * linked to GitHub, its state there as the inbox read it (`gh`, when it did), its head and labels,
- * and what the review shown is (`review`). The same whichever review of it is shown.
+ * what the review shown is (`review`), and the page's tabs (`tabs`). The same whichever review
+ * of it is shown, and on every tab.
  */
 export function PullHeader({
   pull,
   gh,
   crumbs,
   review,
+  tabs,
 }: {
   pull: HeaderPull;
   gh: InboxPull | null;
   crumbs: ReactNode;
   review?: ReactNode;
+  tabs?: ReactNode;
 }) {
   const title = gh?.title ?? pull.title;
   const head = gh?.headSha ?? pull.headSha;
@@ -91,10 +94,7 @@ export function PullHeader({
         </details>
       )}
       {review !== undefined && <p className="pull-review-line">{review}</p>}
-      <p className="pull-jump small-text">
-        <a href="#review-h">The review</a> · <a href="#github-h">On GitHub: your comments, the
-        changes since your last review, the timeline ↓</a>
-      </p>
+      {tabs}
     </header>
   );
 }

@@ -2041,7 +2041,7 @@ repositories with autoReview are not searched for pull requests"
       for p in pulls do
         if p.draft then continue
         let jobs := (← Platform.jobsOfPull repo.owner repo.name p.number).filter (·.isReview)
-        unless jobs.any (·.headSha == some p.headSha) ||
+        unless (← Platform.holdsHeadNow repo.owner repo.name p.number jobs p.headSha) ||
             Discovery.byOperator s.limits.githubLogin p.author do
           if made ≥ s.limits.maxJobsPerDay then
             s.logOnce s!"cap-{repo.slug}-{now / 86400}" s!"{repo.slug} has had \
@@ -2178,7 +2178,8 @@ def runRule (s : Services) (gh : GitHub.Client) (repo : Repo) (rule : Discovery.
     if Discovery.byOperator s.limits.githubLogin h.author then continue
     unless rule.fits (some p.lines) (some p.changedFiles) do continue
     out := { out with fit := out.fit + 1 }
-    if out.note.isNone && !jobs.any (·.headSha == some p.headSha) then
+    if out.note.isNone &&
+        !(← Platform.holdsHeadNow repo.owner repo.name h.number jobs p.headSha) then
       match ← Discovery.createRuleJob repo rule s.limits.maxJobsPerDay h.number p.headSha
           (some p.baseSha) (some h.title) (some h.body) h.labels since with
       | .ok job =>
@@ -2342,7 +2343,7 @@ def runTarget (s : Services) (gh : GitHub.Client) (repo : Repo) (rules : Array D
       if Discovery.byOperator s.limits.githubLogin h.author then continue
       unless rule.fits (some p.lines) (some p.changedFiles) do continue
       run := { run with fit := run.fit + 1 }
-      if jobs.any (·.headSha == some p.headSha) then continue
+      if ← Platform.holdsHeadNow repo.owner repo.name h.number jobs p.headSha then continue
       if (targetLeftOut me inputs repo rule h.number standing).isSome then continue
       if cands.any (·.hit.number == h.number) then continue
       cands := cands.push { rule, index, hit := h, info := p

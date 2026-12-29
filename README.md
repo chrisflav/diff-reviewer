@@ -2049,9 +2049,13 @@ leave it notes on where to look.
   `approved`. A job the platform made for the head — the agent's review, on an `autoReview`
   repository — is never opened in its place. Otherwise it makes a job that is a `draft` from the
   first, with an empty review, `startedBy` `person`, and queues nothing (`201`). As with any job of
-  a head, discovery makes no other. A review a person started, or ran the agent on, is theirs to
-  settle: discovery does not make it `stale` when the pull request moves on (it reviews the new
-  head beside it), and it may be posted at the head it was written at.
+  a head, discovery makes no other — unless nobody wrote to it: a draft still at its first version,
+  its review empty and no agent run started on it, is what opening the pull request's page leaves,
+  and keeps neither `autoReview` nor a rule from reviewing the head. Discovery takes such a draft
+  over, by its id, as the review it makes (the ready target counts it from then; a draft the
+  target's rules did not make never counts). A review a person started, or ran the agent on, is
+  theirs to settle: discovery does not make it `stale` when the pull request moves on (it reviews
+  the new head beside it), and it may be posted at the head it was written at.
 - **Running the agent** is its own action: `POST /api/v1/jobs/{id}/runs` with the draft's version.
   It makes an *agent run*, a review job of its own at the same head naming the draft's job
   (`runFor`), which the workers queue, follow, fan out or review incrementally as any other. The
@@ -2310,20 +2314,30 @@ shown and edited with it, proposed by its agent, and posted with it.
   request is said in the box. `/` puts the cursor in it.
 - **One page per pull request.** `/pulls/{owner}/{name}/{number}` is the pull request and its
   review: one header (its title, `owner/name#n` linked to GitHub, its state there, checks, head
-  and labels, and what the review shown is), then the current review — the review of its head
-  that stands, as the box opens it — with everything a review's page has (the editor, *After
-  posting*, *Post review*, the agent, notes, the diff, its revisions), its earlier reviews (each
-  with its status and head, opening in place at `?job=<id>` under a banner saying it is not the
-  current review, with the way back to it), and at the end what the inbox read of it on GitHub:
-  the operator's threads, the changes since their last review, the timeline. `/jobs/{id}` of a
-  review a person posts, and `/review/{owner}/{name}/{number}`, lead there; an agent run, an
-  eval review and the other kinds of job keep a page of their own. After a post the page stays,
-  the review posted.
+  and labels, why it is in the inbox, what the review shown is, and the way back), then three
+  tabs, each its own address:
+  - *Review*, the page's own address: the current review — the review of its head that stands,
+    as the box opens it — with everything a review's page has (*Post review*, the editor, *After
+    posting*, the agent, notes, the diff). `?job=<id>` shows another of its reviews in its place,
+    under a banner saying it is not the current review, with the way back to it.
+  - *Conversation*, `…/conversation`: what the inbox read of it on GitHub — why it is yours, the
+    agent's verdict, the re-review triggers, when it was read (*Read from GitHub now*) — the
+    operator's threads, the changes since their last review, the timeline. Its tab counts the
+    operator's threads, and those the author answered that they did not (*3 · 1 unanswered*).
+  - *Reviews*, `…/reviews`: its earlier reviews, each with its status and head, opening on the
+    *Review* tab at `?job=<id>`, and the revisions of the review shown.
+
+  The review stays on the page on the other tabs, its edits with it, and switching tabs saves
+  what is unsaved at once; each tab keeps its scroll position, and back, forward and reload keep
+  the tab. `/jobs/{id}` of a review a person posts, and `/review/{owner}/{name}/{number}`, lead
+  to the *Review* tab; an agent run, an eval review and the other kinds of job keep a page of
+  their own. After a post the page stays, the review posted.
 - **From the inbox.** A pull request's title opens its page. The page leads back to the inbox tab
   it came from, its filters kept, and on to the previous and next pull request of that tab, as it
   was listed; the reviews list does the same for its jobs, each on its pull request's page.
-- **Keys**, on a review page and never while typing: `j` the next review of the list, `k` the
-  previous, `u` back to the list; on every page `/` the box.
+- **Keys**, on a review page and never while typing: `j` the next review of the list (on a pull
+  request's page, at the same tab), `k` the previous, `u` back to the list; `1`, `2` and `3` a pull
+  request's tabs; on every page `/` the box.
 - **Everything saves by itself.** An edit of the review — a comment, the summary, the decision, an
   accepted proposal, the JSON — is saved once no other has come for 0.8 seconds; the page says
   *Saving…*, *Saved* or why not. A save the server may get over (no answer, a `5xx`, a `429`) is
@@ -2666,7 +2680,7 @@ to them or asking for their review, on every registered repository, and whose mo
 - **The pages.** The inbox is the front-end's landing page, with a tab for each state; a pull
   request's page (`/pulls/{owner}/{name}/{number}`, *One page per pull request* above) has its
   current review, its earlier ones, the operator's threads with what became of each, what the
-  author changed since their last review, and its timeline. The routes:
+  author changed since their last review, and its timeline, in three tabs. The routes:
   `GET /api/v1/inbox`, `GET /api/v1/pulls/{owner}/{name}/{number}` (and `…/changes`, what changed
   since the operator's last review), and `POST …/refresh`, which reads the pull request now, whether or
   not the inbox has it yet — not again within 30 seconds of the last read, and a number GitHub has

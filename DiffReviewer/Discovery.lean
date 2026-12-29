@@ -575,13 +575,21 @@ def createRuleJob (repo : Repo) (rule : Rule) (cap : Nat) (number : Nat) (head :
       guard j.name = repo.name
       guard j.pr_number = (number : Int)
       select j
-    if let some r := rows.find? fun r => r.head_sha == some head && (Job.ofRow r).isReview then
-      return .error (.exists_ (Job.ofRow r))
+    let jobs := rows.map Job.ofRow
+    let noted ← Platform.notedJobsIn repo.owner repo.name number
+    -- An untouched draft of the head (`Job.untouched`) holds none: taken over below.
+    if let some r := jobs.find? fun j => j.headSha == some head && j.isReview &&
+        !j.untouched jobs noted then
+      return .error (.exists_ r)
     if let some cap := rule.maxJobsPerDay then
       if (← ruleJobsSinceIn repo.owner repo.name rule.id since) ≥ cap then
         return .error .ruleCap
     if (← Fanout.reviewSpendIn repo.owner repo.name since) ≥ cap then
       return .error .repoCap
+    if let some old := jobs.find? fun j => j.headSha == some head && j.untouched jobs noted then
+      let next := adoptInto old job now
+      HasModel.save next.toRow
+      return .ok next
     HasModel.save job.toRow
     return .ok job
 

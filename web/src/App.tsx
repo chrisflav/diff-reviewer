@@ -80,7 +80,7 @@ function SignedIn({
           { path: "/", element: <InboxPage onUnauthorized={onUnauthorized} /> },
           { path: "/jobs", element: <JobsPage onUnauthorized={onUnauthorized} /> },
           {
-            path: "/pulls/:owner/:name/:number",
+            path: "/pulls/:owner/:name/:number/:tab?",
             element: <PullPage onUnauthorized={onUnauthorized} />,
           },
           { path: "/jobs/:id", element: <JobPage onUnauthorized={onUnauthorized} /> },

@@ -753,6 +753,47 @@ def aReadyTargetFillsByPriority : Test := withTempDb do
     ++ checkEq (str (bodyJson cleared) ["readyTarget"], (bodyJson cleared).getObjValD "pool")
       (none, .null) "cleared"
 
+/-- Opening a pull request's page makes an empty draft (`POST /api/v1/open`), which keeps
+    neither autoReview nor a rule of the ready target from reviewing it: discovery takes the
+    draft over, by its id, and the target counts it only then. A draft the person wrote to keeps
+    its head. -/
+def anOpenedPageKeepsNothingFromDiscovery : Test := withTempDb do
+  let f ← FakeSearch.new #[pull 7 (head 7), pull 8 (head 8), pull 9 (head 9)]
+  f.only.set #[("label:ag", #[9])]
+  let svc ← f.services (limits := operatorLimits)
+  let st ← State.new cfg svc
+  register st
+  let openPull (n : Nat) : IO String := do
+    return (field (← route st (req .post "/api/v1/open" s!"\{\"ref\": \"acme/widgets#{n}\"}"))
+      "id").getD ""
+  let seven ← openPull 7
+  let eight ← openPull 8
+  let nine ← openPull 9
+  if let some j ← Platform.findJob eight then
+    let written : Job := { j with
+      version := 2
+      reviewRaw := some "{\"decision\":\"comment\",\"body\":\"Mine.\",\"comments\":[]}" }
+    Store.run <| HasModel.save written.toRow
+  let target ← route st (req .put "/api/v1/repos/acme/widgets/ready-target"
+    "{\"readyTarget\": 2}")
+  let before := num (bodyJson target) ["pool", "ready"]
+  let _ ← newRule st "{\"name\": \"AG\", \"query\": \"label:ag\", \"priority\": 1}"
+  Workers.runRules svc
+  let rules ← route st (req .get rulesPath)
+  let _ ← route st (req .put "/api/v1/repos/acme/widgets"
+    "{\"mode\": \"staged\", \"autoReview\": true}")
+  Workers.discover svc
+  let jobs ← reviewJobs
+  let of (n : Nat) := jobs.filter (·.prNumber == n)
+  return checkEq before (some 0) "an opened page is not ready for the target"
+    ++ checkEq ((of 7).map fun j => (j.id, j.ruleId, j.byPerson, j.statusRaw))
+        #[(seven, some Discovery.autoReviewId, false, "pending")] "autoReview takes the draft over"
+    ++ checkEq ((of 8).map fun j => (j.id, j.byPerson)) #[(eight, true)]
+        "a draft written to keeps its head"
+    ++ checkEq ((of 9).map fun j => (j.id, j.byPerson, j.statusRaw)) #[(nine, false, "pending")]
+        "and a rule of the target takes one over"
+    ++ checkEq (num (bodyJson rules) ["pool", "underWay"]) (some 1) "counted then"
+
 /-- A ready pull request that moves on is reviewed again ahead of new matches, even a higher
     priority rule's: the pool does not decay. -/
 def aMovedReadyPullComesFirst : Test := withTempDb do
@@ -1009,6 +1050,7 @@ def all : List (String × Test) :=
    ("pickersLeaveOwnOut", pickersLeaveOwnOut),
    ("oldPicksOfOwnAreLeft", oldPicksOfOwnAreLeft),
    ("aReadyTargetFillsByPriority", aReadyTargetFillsByPriority),
+   ("anOpenedPageKeepsNothingFromDiscovery", anOpenedPageKeepsNothingFromDiscovery),
    ("aMovedReadyPullComesFirst", aMovedReadyPullComesFirst),
    ("theTargetHoldsItsGap", theTargetHoldsItsGap),
    ("verdictsHoldForTheTarget", verdictsHoldForTheTarget),

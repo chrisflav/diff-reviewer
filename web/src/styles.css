@@ -2719,8 +2719,54 @@ h1.pull-title {
   font-weight: 600;
 }
 
-.pull-jump {
-  margin: 4px 0 0;
+/* The page's tabs, each its own address: a row of links under the header. */
+.pull-tabs {
+  display: flex;
+  gap: 4px;
+  margin: 14px 0 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.pull-tabs a {
+  padding: 6px 12px;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  color: var(--mute);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.pull-tabs a:hover {
+  color: var(--text);
+}
+
+.pull-tabs a[aria-current="page"] {
+  color: var(--text);
+  font-weight: 600;
+  border-bottom-color: var(--accent);
+}
+
+.pull-tabs .tab-count {
+  font-weight: 400;
+  color: var(--mute);
+}
+
+/* Narrow: each tab's counts under its name, so that the three fit side by side. */
+@media (max-width: 480px) {
+  .pull-tabs {
+    gap: 0;
+    align-items: flex-end;
+  }
+
+  .pull-tabs a {
+    padding: 6px 10px;
+    text-align: center;
+  }
+
+  .pull-tabs .tab-count {
+    display: block;
+    font-size: 0.8em;
+  }
 }
 
 .pull-review-line .status {
@@ -2765,10 +2811,8 @@ details.job-about[open] > summary {
   margin-bottom: 8px;
 }
 
-.pull-github {
-  margin-top: 48px;
-  padding-top: 8px;
-  border-top: 1px solid var(--rule);
+.pull-github h2 {
+  margin-top: 0;
 }
 
 .pull-github h3 {

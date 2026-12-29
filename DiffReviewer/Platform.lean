@@ -600,6 +600,34 @@ def Job.isRun (j : Job) : Bool := j.runFor.isSome
 /-- Whether a person started the review, without the agent (`Runs.openForHead`). -/
 def Job.byPerson (j : Job) : Bool := j.startedBy == some "person"
 
+/-- Whether review job `j` is a person's draft nobody wrote to: opened by visiting the pull
+    request's page (`Runs.openForHead`), at its first version, its review empty, no agent run
+    started on it among `jobs`, the pull request's, and no note written on it (`noted`, the jobs
+    that have one). Such a draft holds no head (`holdsHead`): looking at a pull request never
+    keeps discovery from reviewing it, which takes the draft over (`adoptInto`). -/
+def Job.untouched (j : Job) (jobs : Array Job) (noted : Array String) : Bool :=
+  let empty := match j.reviewRaw.map Review.ofJsonString with
+    | none => true
+    | some (.ok r) => r.body.isEmpty && r.comments.isEmpty
+    | some (.error _) => false
+  j.isReview && j.byPerson && !j.isRun && j.status? == some .draft && j.version == 1 && empty &&
+    !jobs.any (·.runFor == some j.id) && !noted.contains j.id
+
+/-- Whether `jobs`, a pull request's, have a review job of `head` that discovery leaves the head
+    to: any but an untouched draft (`Job.untouched`). -/
+def holdsHead (jobs : Array Job) (head : String) (noted : Array String) : Bool :=
+  jobs.any fun j => j.isReview && j.headSha == some head && !j.untouched jobs noted
+
+/-- `job`, the review job discovery was to make, written over `old`, an untouched draft of its
+    head: the same id, so that a page open on the draft follows it to the agent's review, at a new
+    version, so that the page's edits from before are not taken unseen. -/
+def adoptInto (old job : Job) (now : String) : Job :=
+  { old with startedBy := none, statusRaw := job.statusRaw, reviewRaw := none
+             baseSha := job.baseSha, title := job.title, prBody := job.prBody
+             labelsRaw := job.labelsRaw.orElse fun _ => old.labelsRaw
+             ruleId := job.ruleId, pickReason := job.pickReason, pickerJob := job.pickerJob
+             fanoutOff := job.fanoutOff, version := old.version + 1, updatedAt := now }
+
 /-- Why job `j` is not one to approve, claim or post, if it is not one: anything but a review, and
     an agent run of another job, whose review is approved and posted with that job's. -/
 def Job.notPostable (j : Job) : Option String :=
@@ -1133,6 +1161,21 @@ def createJob (repo : Repo) (prNumber : Nat) (headSha : Option String) : IO Job 
   Store.run <| HasModel.save job.toRow
   return job
 
+/-- The jobs of pull request `pr` of `owner/name` a note was written on, deleted or not. -/
+def notedJobsIn (owner name : String) (pr : Nat) : Sqlite.M (Array String) := do
+  let rows ← HasModel.fetch <| query% do
+    let n ← from Store.NoteRow
+    guard n.owner = owner
+    guard n.name = name
+    guard n.pr_number = (pr : Int)
+    select n
+  return rows.map (·.job_id)
+
+/-- `holdsHead` of `jobs`, pull request `pr`'s, as its notes are now. -/
+def holdsHeadNow (owner name : String) (pr : Nat) (jobs : Array Job) (head : String) :
+    IO Bool := do
+  return holdsHead jobs head (← Store.run (notedJobsIn owner name pr))
+
 /-- The jobs of one pull request, newest first. -/
 def jobsOfPull (owner name : String) (prNumber : Nat) : IO (Array Job) := do
   let rows ← Store.run <| HasModel.fetch <| query% do
@@ -1159,9 +1202,10 @@ structure Origin where
   fanoutOff  : Bool := false
 
 /-- A new job for a pull request at head `headSha`, unless a review job already exists for that
-    head: one review per commit, whatever calibration jobs there are of it. The check and the
-    write are one transaction, so discovery running twice over the same head makes one job.
-    Answers the job made, if one was. -/
+    head: one review per commit, whatever calibration jobs there are of it. An untouched draft of
+    the head (`Job.untouched`) is taken over instead (`adoptInto`). The check and the write are
+    one transaction, so discovery running twice over the same head makes one job. Answers the job
+    made, if one was. -/
 def createJobForHead (repo : Repo) (prNumber : Nat) (headSha : String)
     (baseSha title body : Option String) (labels : Option (Array GitHub.Label) := none)
     (origin : Origin := {}) : IO (Option Job) := do
@@ -1179,7 +1223,13 @@ def createJobForHead (repo : Repo) (prNumber : Nat) (headSha : String)
       guard j.name = repo.name
       guard j.pr_number = (prNumber : Int)
       select j
-    if rows.any fun r => r.head_sha == some headSha && (Job.ofRow r).isReview then return none
+    let jobs := rows.map Job.ofRow
+    let noted ← notedJobsIn repo.owner repo.name prNumber
+    if holdsHead jobs headSha noted then return none
+    if let some old := jobs.find? fun j => j.headSha == some headSha && j.untouched jobs noted then
+      let next := adoptInto old job now
+      HasModel.save next.toRow
+      return some next
     HasModel.save job.toRow
     return some job
 

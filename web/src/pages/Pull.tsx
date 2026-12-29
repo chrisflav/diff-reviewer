@@ -1,5 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  Link,
+  Navigate,
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "react-router-dom";
 import {
   api,
   ApiError,
@@ -33,8 +48,8 @@ import {
   type ReviewGroup,
 } from "../inbox";
 import { pullUrl } from "../pull";
-import { pullKey } from "../reviewNav";
-import { JobView } from "./Job";
+import { pullKey, typing } from "../reviewNav";
+import { JobView, type PullTab } from "./Job";
 import { pullPath } from "./Inbox";
 import { placeComments } from "../review";
 import { useLoad } from "../useLoad";
@@ -49,16 +64,42 @@ function reviewsOf(jobs: InboxJob[]): ListedJob[] {
     .sort((x, y) => y.createdAt.localeCompare(x.createdAt));
 }
 
+/** The tabs of a pull request's page: the end of each one's path, and its key. */
+const tabs: { tab: PullTab; path: string; key: string }[] = [
+  { tab: "review", path: "", key: "1" },
+  { tab: "conversation", path: "/conversation", key: "2" },
+  { tab: "reviews", path: "/reviews", key: "3" },
+];
+
+function tabOf(param: string | undefined): PullTab | null {
+  if (param === undefined) return "review";
+  return param === "conversation" || param === "reviews" ? param : null;
+}
+
 /**
- * `/pulls/:owner/:name/:number`: the pull request's page, and the one page of its review. Its
- * main content is the current review — the review of its head that stands (`POST /api/v1/open`,
- * an empty draft when there is none) — edited and posted here; `?job=<id>` shows another of its
- * reviews in its place, saying so. Below: its other reviews, and what the inbox read of it on
- * GitHub (the conversation, the changes since the operator's last review, the timeline).
+ * `/pulls/:owner/:name/:number[/conversation|/reviews]`: the pull request's page, and the one
+ * page of its review, in three tabs under one header, each its own address. *Review*: the current
+ * review — the review of its head that stands (`POST /api/v1/open`, an empty draft when there is
+ * none) — edited and posted here; `?job=<id>` shows another of its reviews in its place, saying
+ * so. *Conversation*: what the inbox read of it on GitHub (why it is in the inbox, the operator's
+ * comments, the changes since their last review, the timeline). *Reviews*: its other reviews,
+ * and the revisions of the one shown. The review stays mounted on the other tabs, its edits with
+ * it; each tab keeps its scroll position; `1`, `2` and `3` switch.
  */
 export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const { owner = "", name = "", number = "" } = useParams();
+  // Keyed by the pull request: nothing one pull request's page holds may reach another's.
+  return (
+    <PullTabs key={`${owner}/${name}#${number}`} onUnauthorized={onUnauthorized} />
+  );
+}
+
+function PullTabs({ onUnauthorized }: { onUnauthorized: () => void }) {
+  const { owner = "", name = "", number = "", tab: tabParam } = useParams();
   const n = Number(number);
+  const tab = tabOf(tabParam);
+  const location = useLocation();
+  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const asked = params.get("job");
   const fetchPull = useCallback(() => api.pull(owner, name, n), [owner, name, n]);
@@ -97,14 +138,58 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
       }, { replace: true });
   }, [asked, current, setParams]);
 
-  const shownId = asked ?? (current === undefined ? null : (current?.id ?? null));
-  const nav = useReviewNav([pullKey(owner, name, n), ...(shownId === null ? [] : [`job:${shownId}`])]);
-  const crumbs = nav !== null ? <ReviewNavBar nav={nav} /> : <Link to="/">Inbox</Link>;
-  const now = Date.now();
   const here = pullPath(owner, name, n);
+  const tabPath = tabs.find((t) => t.tab === tab)?.path ?? "";
+  const shownId = asked ?? (current === undefined ? null : (current?.id ?? null));
+  const nav = useReviewNav(
+    [pullKey(owner, name, n), ...(shownId === null ? [] : [`job:${shownId}`])],
+    tabPath,
+  );
+  const crumbs = nav !== null ? <ReviewNavBar nav={nav} /> : <Link to="/">Inbox</Link>;
+
+  // `1`, `2`, `3`: the tabs, as `j` and `k` move on, never while typing.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (typing(e) || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+      const to = tabs.find((t) => t.key === e.key);
+      if (to === undefined || to.tab === tab) return;
+      e.preventDefault();
+      navigate(`${here}${to.path}${location.search}`);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tab, here, location.search, navigate]);
+
+  // Each tab's scroll position, taken back to when the tab is.
+  const scrolls = useRef<Partial<Record<PullTab, number>>>({});
+  const shownTab = useRef(tab);
+  useEffect(() => {
+    const onScroll = () => {
+      if (shownTab.current !== null) scrolls.current[shownTab.current] = window.scrollY;
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+  useLayoutEffect(() => {
+    if (shownTab.current === tab || tab === null) return;
+    shownTab.current = tab;
+    window.scrollTo(0, scrolls.current[tab] ?? 0);
+  }, [tab]);
+
+  // Where the review shown, a page of its own, says what it is in the header, and its revisions.
+  const [statusSlot, setStatusSlot] = useState<HTMLElement | null>(null);
+  const [historySlot, setHistorySlot] = useState<HTMLElement | null>(null);
+
+  if (tab === null) return <Navigate replace to={`${here}${location.search}`} />;
+
+  const now = Date.now();
   const reviews = reviewsOf(pull?.jobs ?? []);
   const currentId = current?.id ?? null;
   const isCurrent = shownId !== null && shownId === currentId;
+  const others = reviews.filter((j) => j.id !== currentId);
+  // The operator's comments: their threads, and those the author answered and they did not.
+  const threads = (pull?.threads ?? []).filter((t) => t.mine);
+  const replied = threads.filter((t) => t.status === "replied").length;
 
   const refresh = (done: () => void) =>
     api
@@ -116,72 +201,121 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
       })
       .finally(done);
 
-  const earlier = (
-    <EarlierReviews
-      reviews={reviews.filter((j) => j.id !== currentId)}
-      shownId={shownId}
-      head={pull?.headSha ?? current?.headSha ?? null}
-      here={here}
-      known={pull !== null}
-      now={now}
-    />
-  );
-  const github = (
-    <PullHistory pull={pull} error={pullError} refresh={refresh} now={now} />
-  );
-
-  if (shownId === null) {
-    // Nothing to show yet, or no review of the head: the pull request, and what else it has.
-    return (
+  const label = (t: PullTab): ReactNode =>
+    t === "review" ? (
+      "Review"
+    ) : t === "conversation" ? (
       <>
-        <PullHeader
-          pull={{
-            owner,
-            name,
-            number: n,
-            title: pull?.title ?? null,
-            labels: pull?.labels ?? null,
-            headSha: pull?.headSha ?? null,
-          }}
-          gh={pull}
-          crumbs={crumbs}
-          review={
-            current === undefined ? (
-              <span className="mute">Opening the review…</span>
-            ) : (
+        Conversation
+        {pull !== null && threads.length > 0 && (
+          <span className="tab-count">
+            {" "}
+            ({threads.length}
+            {replied > 0 && (
               <>
-                Current review: <span className="mute">none</span>
+                {" · "}
+                {replied}
+                <span className="tab-long"> unanswered</span>
               </>
+            )}
             )
-          }
-        />
-        {currentError !== null && <p className="notice warn-notice">{currentError}</p>}
-        {current !== undefined && earlier}
-        {github}
+          </span>
+        )}
+      </>
+    ) : (
+      <>
+        Reviews
+        {pull !== null && <span className="tab-count"> ({others.length})</span>}
       </>
     );
-  }
+  const tabTitle: Record<PullTab, string> = {
+    review: "The review shown, and the diff (1)",
+    conversation: `On GitHub: why it is yours, your comments${replied > 0 ? ` (${replied} the author replied to, unanswered)` : ""}, the changes since your last review, the timeline (2)`,
+    reviews: "The pull request's other reviews, and the revisions of the one shown (3)",
+  };
+  const tabBar = (
+    <nav className="pull-tabs" aria-label="The pull request's page">
+      {tabs.map((t) => (
+        <Link
+          key={t.tab}
+          to={`${here}${t.path}${location.search}`}
+          aria-current={t.tab === tab ? "page" : undefined}
+          title={tabTitle[t.tab]}
+        >
+          {label(t.tab)}
+        </Link>
+      ))}
+    </nav>
+  );
 
   return (
-    <JobView
-      key={shownId}
-      id={shownId}
-      onUnauthorized={onUnauthorized}
-      inPull={{
-        gh: pull,
-        crumbs,
-        shownAs: current === undefined || isCurrent ? "Current review" : "This review",
-        top: (job: Job) => (
-          <>
-            {current !== undefined && !isCurrent && (
-              <OtherReviewBanner job={job} current={current} head={pull?.headSha ?? null} here={here} />
-            )}
-            {earlier}
-          </>
-        ),
-        bottom: github,
-      }}
-    />
+    <>
+      <PullHeader
+        pull={{
+          owner,
+          name,
+          number: n,
+          title: pull?.title ?? current?.title ?? null,
+          labels: pull?.labels ?? current?.labels ?? null,
+          prBody: current?.prBody ?? null,
+          headSha: pull?.headSha ?? current?.headSha ?? null,
+        }}
+        gh={pull}
+        crumbs={crumbs}
+        review={
+          shownId !== null ? (
+            <span ref={setStatusSlot} />
+          ) : current === undefined ? (
+            <span className="mute">Opening the review…</span>
+          ) : (
+            <>
+              Current review: <span className="mute">none</span>
+            </>
+          )
+        }
+        tabs={tabBar}
+      />
+      <div className="pull-tab" hidden={tab !== "review"}>
+        {currentError !== null && <p className="notice warn-notice">{currentError}</p>}
+        {shownId !== null && (
+          <JobView
+            key={shownId}
+            id={shownId}
+            onUnauthorized={onUnauthorized}
+            inPull={{
+              shownAs: current === undefined || isCurrent ? "Current review" : "This review",
+              tab,
+              statusSlot,
+              historySlot,
+              top: (job: Job) =>
+                current !== undefined &&
+                !isCurrent && (
+                  <OtherReviewBanner
+                    job={job}
+                    current={current}
+                    head={pull?.headSha ?? null}
+                    here={here}
+                  />
+                ),
+            }}
+          />
+        )}
+      </div>
+      <div className="pull-tab" hidden={tab !== "conversation"}>
+        <PullHistory pull={pull} error={pullError} refresh={refresh} now={now} />
+      </div>
+      <div className="pull-tab" hidden={tab !== "reviews"}>
+        <EarlierReviews
+          reviews={others}
+          shownId={shownId}
+          head={pull?.headSha ?? current?.headSha ?? null}
+          here={here}
+          known={pull !== null}
+          now={now}
+        />
+        <div ref={setHistorySlot} />
+      </div>
+    </>
   );
 }
 
@@ -246,8 +380,16 @@ function EarlierReviews({
   known: boolean;
   now: number;
 }) {
-  if (!known) return null;
-  if (reviews.length === 0) return null;
+  if (!known) return <p className="mute">Loading…</p>;
+  if (reviews.length === 0)
+    return (
+      <section className="earlier-reviews" aria-labelledby="earlier-h">
+        <h2 id="earlier-h" className="small-heading">
+          Earlier reviews
+        </h2>
+        <p className="mute">None: the current review is the pull request's only one.</p>
+      </section>
+    );
   return (
     <section className="earlier-reviews" aria-labelledby="earlier-h">
       <h2 id="earlier-h" className="small-heading">
