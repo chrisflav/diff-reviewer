@@ -101,7 +101,8 @@ export type Block =
   | { kind: "paragraph"; children: Inline[] }
   | { kind: "list"; ordered: boolean; items: Inline[][] }
   | { kind: "quote"; children: Inline[] }
-  | { kind: "code"; text: string };
+  /** A fenced block, and its fence's info string (its language, or ""). */
+  | { kind: "code"; text: string; info: string };
 
 /** Whether `c` is whitespace, as `\s` reads it; false past either end. */
 function isSpace(c: string | undefined): boolean {
@@ -258,6 +259,7 @@ export function parseRationale(md: string): Block[] {
     if (fence !== null) {
       flush();
       const mark = fence[1] as string;
+      const info = line.slice(line.indexOf(mark) + mark.length).trim();
       const body: string[] = [];
       i++;
       while (i < lines.length && !(lines[i] as string).trimStart().startsWith(mark)) {
@@ -265,7 +267,7 @@ export function parseRationale(md: string): Block[] {
         i++;
       }
       i++;
-      out.push({ kind: "code", text: body.join("\n") });
+      out.push({ kind: "code", text: body.join("\n"), info });
       continue;
     }
     const heading = /^\s{0,3}(#{1,6})\s+([\s\S]*)$/.exec(line);

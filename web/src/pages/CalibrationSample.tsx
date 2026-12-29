@@ -4,6 +4,7 @@ import { api, UnauthorizedError } from "../api";
 import { lines, scopeMeans } from "../calibration";
 import { useLoad } from "../useLoad";
 import { CalibrationCrumbs, repoPath, SplitTag } from "./Calibration";
+import { Body } from "../components/CodeBlock";
 
 export function CalibrationSamplePage({ onUnauthorized }: { onUnauthorized: () => void }) {
   const { owner = "", name = "", id = "" } = useParams();
@@ -100,7 +101,7 @@ export function CalibrationSamplePage({ onUnauthorized }: { onUnauthorized: () =
           {s.body.trim() === "" ? (
             <p className="mute">No body.</p>
           ) : (
-            <p className="body review-body">{s.body}</p>
+            <Body text={s.body} className="body review-body" />
           )}
           <h2>Inline comments ({s.comments.length})</h2>
           {s.comments.length === 0 ? (
@@ -115,7 +116,7 @@ export function CalibrationSamplePage({ onUnauthorized }: { onUnauthorized: () =
                         {c.path}:{lines(c.start_line, c.line, c.side)}
                       </span>
                     </header>
-                    <p className="body">{c.body}</p>
+                    <Body text={c.body} path={c.path} />
                   </article>
                 </li>
               ))}

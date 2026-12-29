@@ -2,6 +2,7 @@ import { useRef } from "react";
 import type { Edited, EditedComment, InlineComment, SubRun } from "../api";
 import { rangeLabel } from "../review";
 import { CategoryTag, SeverityBadge } from "./Severity";
+import { Body } from "./CodeBlock";
 
 /** What a sub-run is, in words: the editor, the general review, or its category's. */
 function subRunName(s: SubRun): string {
@@ -141,7 +142,7 @@ export function EditedComments({
               )
             )}
             <div className="left-out">
-              {c.body !== "" && <p className="body">{c.body}</p>}
+              {c.body !== "" && <Body text={c.body} path={c.file} />}
               {c.suggestion !== undefined && (
                 <pre className="data">
                   {c.suggestion === "" ? "(deletes the lines)" : c.suggestion}

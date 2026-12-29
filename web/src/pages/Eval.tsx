@@ -33,6 +33,7 @@ import {
 } from "../eval";
 import { useLoad } from "../useLoad";
 import { repoPath, usePoll } from "./Calibration";
+import { Body } from "../components/CodeBlock";
 
 function evalPath(owner: string, name: string): string {
   return `${repoPath(owner, name)}/eval`;
@@ -935,7 +936,7 @@ function ResultView({ r }: { r: EvalResult }) {
             {c.category !== null && <span className="tag cat">{c.category}</span>}
             {c.severity !== null && <span className="tag">{c.severity}</span>}
             <LabelTag label={c.label} of={c.of} reason={c.labelReason} />
-            <div className="body small-text">{c.body}</div>
+            <Body text={c.body} path={c.path} className="body small-text" as="div" />
             {c.note !== null && (
               <div className="mute small-text">
                 {c.note}
@@ -956,7 +957,7 @@ function ResultView({ r }: { r: EvalResult }) {
               <span className="agree small-text">made a point of the person's</span>
             )}{" "}
             <span className="data small-text">{c.file}</span>
-            <div className="body small-text">{c.body}</div>
+            <Body text={c.body} path={c.file} className="body small-text" as="div" />
             {c.note !== null && <div className="mute small-text">{c.note}</div>}
           </li>
         ))}

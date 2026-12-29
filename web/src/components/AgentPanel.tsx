@@ -23,6 +23,7 @@ import type {
 } from "../api";
 import { checksSummary } from "../checks";
 import { FormsContext } from "./Comments";
+import { Body } from "./CodeBlock";
 
 /** The most runs listed; the job carries at most 20. */
 const RUNS_SHOWN = 5;
@@ -308,8 +309,11 @@ function NoteThread({
   replies,
   fresh,
   jobId,
+  path,
 }: {
   replies: NoteReply[];
+  /** The file the note is on, if it is: a code block with no language is in its language. */
+  path: string | null;
   fresh: ReadonlySet<string>;
   jobId: string | undefined;
 }) {
@@ -334,7 +338,7 @@ function NoteThread({
             </span>
             {(r.unread || fresh.has(r.id)) && <span className="tag note-new">new</span>}
           </p>
-          <p className="body">{r.body}</p>
+          <Body text={r.body} path={path} />
         </li>
       ))}
     </ol>
@@ -451,11 +455,16 @@ export function NoteCard({
           </span>
         )}
       </header>
-      <p className="body">{note.body}</p>
+      <Body text={note.body} path={note.anchor?.file ?? null} />
       {showAnchor && note.anchor !== null && note.anchor.code !== "" && (
         <pre className="data note-code">{note.anchor.code}</pre>
       )}
-      <NoteThread replies={note.replies ?? []} fresh={fresh} jobId={jobId} />
+      <NoteThread
+        replies={note.replies ?? []}
+        fresh={fresh}
+        jobId={jobId}
+        path={note.anchor?.file ?? null}
+      />
       {!gone && onAnswer !== undefined && (agents || (note.replies ?? []).length > 0) && (
         <AnswerForm note={note} onAnswer={onAnswer} runScope={runScope} />
       )}

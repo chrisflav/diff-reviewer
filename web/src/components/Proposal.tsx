@@ -15,6 +15,8 @@ import {
   type Inline,
 } from "../proposals";
 import { TextDiff } from "./History";
+import { CodeBlock } from "./CodeBlock";
+import { fenceLanguage } from "../highlight";
 
 /**
  * A rationale: markdown an agent wrote, shown through the small subset `parseRationale` reads.
@@ -49,9 +51,7 @@ function block(b: Block, key: number): ReactNode {
       );
     case "code":
       return (
-        <pre key={key} className="data">
-          {b.text}
-        </pre>
+        <CodeBlock key={key} text={b.text} lang={fenceLanguage(b.info, null)} />
       );
     case "list": {
       const items = b.items.map((it, i) => (

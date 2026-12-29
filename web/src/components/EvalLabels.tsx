@@ -16,6 +16,7 @@ import {
   withLabel,
 } from "../eval";
 import { useLoad } from "../useLoad";
+import { Body } from "./CodeBlock";
 
 /** A comment's label, where it has one that keeps it from counting on its own, and why. */
 export function LabelTag({
@@ -61,7 +62,7 @@ export function LabelFields({
       <span className="data small-text">
         {comment.path}:{comment.line} ({comment.id})
       </span>
-      <div className="body small-text">{comment.body}</div>
+      <Body text={comment.body} path={comment.path} className="body small-text" as="div" />
       <div className="actions">
         <label>
           Label{" "}
