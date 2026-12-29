@@ -26,10 +26,11 @@ import {
   suggestionLines,
   suggestionWarningFor,
   type LocalComment,
-  type SuggestionLine,
 } from "../review";
 import { commentCategoryProblem } from "../rubric";
 import { CategoryTag, SeverityBadge, severityHelp } from "./Severity";
+import { Body, MarkedTokens, useBlockTokens } from "./CodeBlock";
+import { languageOf } from "../highlight";
 
 /**
  * Where an open comment form says whether it holds text not yet in the review: typed text is
@@ -285,7 +286,7 @@ export function CommentCard({
                 it to lines of one hunk.
               </p>
             )}
-            {comment.body !== "" && <p className="body">{comment.body}</p>}
+            {comment.body !== "" && <Body text={comment.body} path={comment.file} />}
             {comment.suggestion !== undefined && (
               <figure className="suggestion">
                 <figcaption className="mute small-text">
@@ -298,6 +299,7 @@ export function CommentCard({
                   }
                   suggestion={comment.suggestion}
                   start={comment.start_line}
+                  file={comment.file}
                   wrap={wrap}
                 />
               </figure>
@@ -311,21 +313,27 @@ export function CommentCard({
 
 /**
  * A suggestion as a diff, drawn as the diff around it is: the lines it replaces, then the lines
- * it puts in their place. Without the replaced lines (the diff does not show them all), only the
- * new ones.
+ * it puts in their place, each side highlighted in the language of the comment's file once the
+ * worker has read it. Without the replaced lines (the diff does not show them all), only the new
+ * ones.
  */
 function SuggestionDiff({
   original,
   suggestion,
   start,
   wrap,
+  file,
 }: {
   original: string | null;
   suggestion: string;
   start: number;
   wrap: boolean;
+  file: string;
 }) {
   const lines = suggestionLines(original, suggestion, start);
+  const lang = languageOf(file);
+  const oldTokens = useBlockTokens(original, lang);
+  const newTokens = useBlockTokens(suggestion === "" ? null : suggestion, lang);
   const max = lines.reduce((m, l) => Math.max(m, l.line), 1);
   const note =
     original !== null
@@ -351,7 +359,11 @@ function SuggestionDiff({
                 <td className="text data">
                   <span className="sign">{l.kind === "del" ? "-" : "+"}</span>
                   <span className="sr-only">{l.kind === "del" ? "removed: " : "added: "}</span>
-                  <Marked line={l} />
+                  <MarkedTokens
+                    text={l.text}
+                    tokens={(l.kind === "del" ? oldTokens : newTokens)?.[l.line - start] ?? null}
+                    changed={l.changed}
+                  />
                 </td>
               </tr>
             ))}
@@ -359,19 +371,6 @@ function SuggestionDiff({
         </table>
       )}
     </div>
-  );
-}
-
-function Marked({ line }: { line: SuggestionLine }) {
-  if (line.changed === undefined) return <>{line.text}</>;
-  const chars = Array.from(line.text);
-  const { from, to } = line.changed;
-  return (
-    <>
-      {chars.slice(0, from).join("")}
-      {to > from && <mark>{chars.slice(from, to).join("")}</mark>}
-      {chars.slice(to).join("")}
-    </>
   );
 }
 

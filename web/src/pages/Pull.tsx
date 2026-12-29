@@ -53,6 +53,7 @@ import { JobView, type PullTab } from "./Job";
 import { pullPath } from "./Inbox";
 import { placeComments } from "../review";
 import { useLoad } from "../useLoad";
+import { Body } from "../components/CodeBlock";
 
 /** A review of the pull request as its page lists it, newest first. */
 type ListedJob = InboxJob;
@@ -669,14 +670,14 @@ function ThreadGroup({ group: g, now }: { group: ReviewGroup; now: number }) {
                   </a>
                 )}
               </div>
-              {first !== undefined && <p className="body">{first.body}</p>}
+              {first !== undefined && <Body text={first.body} path={t.path} />}
               {rest.length > 0 && (
                 <ul className="replies">
                   {rest.map((c) => (
                     <li key={c.id}>
                       <span className="data">{c.author}</span>{" "}
                       <span className="mute">{age(c.at, now)} ago</span>
-                      <p className="body">{c.body}</p>
+                      <Body text={c.body} path={t.path} />
                     </li>
                   ))}
                 </ul>

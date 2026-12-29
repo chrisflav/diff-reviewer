@@ -125,6 +125,7 @@ import {
 import { UnsavedContext } from "../unsaved";
 import { sendAnswer, takesRunsAt } from "../answer";
 import { useLoad } from "../useLoad";
+import { Body } from "../components/CodeBlock";
 
 const actionLabel: Partial<Record<JobStatus, string>> = {
   rejected: "Reject",
@@ -1852,7 +1853,7 @@ function PostDialog({
           {review.body.trim() === "" ? (
             <span className="mute">none</span>
           ) : (
-            <pre className="data sent">{review.body}</pre>
+            <Body text={review.body} className="data sent" as="pre" />
           )}
         </dd>
         <dt>Comments</dt>
@@ -2043,7 +2044,7 @@ function Summary({
         <p>
           <span className={`decision d-${review.decision}`}>{decisionLabel[review.decision]}</span>
         </p>
-        {review.body !== "" && <p className="body">{review.body}</p>}
+        {review.body !== "" && <Body text={review.body} />}
       </section>
     );
   return (
@@ -2119,7 +2120,7 @@ function AgentSummaryBox({
         {s.body === "" ? ", with no summary" : ", with this summary"}. Yours stand until you use
         it; the review is approved once you have used it or set it aside.
       </p>
-      {s.body !== "" && <p className="body">{s.body}</p>}
+      {s.body !== "" && <Body text={s.body} />}
       <p className="mute small-text">
         It added {s.added} {s.added === 1 ? "comment" : "comments"}
         {s.repeats > 0 && `, left out ${s.repeats} repeating one already here`}

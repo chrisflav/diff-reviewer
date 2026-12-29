@@ -399,3 +399,98 @@ export async function highlightWhole(
   wholes.set(after, out);
   return out;
 }
+
+/** A code block in a review comment, a summary or a note: each line's tokens, null where none. */
+export type BlockTokens = (Token[] | null)[];
+
+/** Highlighting gives up on a code block past this many characters, as on a file past its lines. */
+export const MAX_BLOCK_CHARS = 100000;
+/** How many blocks' tokens are kept: the oldest read is dropped first. */
+const MAX_BLOCKS = 500;
+
+const blocks = new Map<string, BlockTokens | "plain">();
+const readingBlocks = new Map<string, Promise<BlockTokens | null>>();
+const blockKey = (text: string, lang: Lang) => `${lang}\u0000${text}`;
+
+const fenceNames = new Map<string, Lang>([
+  ["lean", "lean"],
+  ["lean4", "lean"],
+  ["md", "markdown"],
+  ["markdown", "markdown"],
+  ["yaml", "yaml"],
+  ["yml", "yaml"],
+  ["toml", "toml"],
+  ["json", "json"],
+  ["python", "python"],
+  ["py", "python"],
+  ["sh", "shellscript"],
+  ["bash", "shellscript"],
+  ["shell", "shellscript"],
+  ["shellscript", "shellscript"],
+  ["zsh", "shellscript"],
+  ["typescript", "typescript"],
+  ["ts", "typescript"],
+  ["tsx", "tsx"],
+  ["javascript", "javascript"],
+  ["js", "javascript"],
+  ["jsx", "jsx"],
+  ["nix", "nix"],
+]);
+
+/**
+ * The language of a fenced code block: the fence's (` ```lean `), or, when it names none or is a
+ * suggestion, the language of the file the comment is on (`path`); null for plain text, as for a
+ * language this build has no grammar of.
+ */
+export function fenceLanguage(info: string, path: string | null): Lang | null {
+  const name = info.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+  if (name === "" || name === "suggestion") return languageOf(path);
+  return fenceNames.get(name) ?? null;
+}
+
+/** The tokens of a block already read; null when they were not, or it stays plain. */
+export function cachedBlock(text: string, lang: Lang): BlockTokens | null {
+  const c = blocks.get(blockKey(text, lang));
+  return c === undefined || c === "plain" ? null : c;
+}
+
+function keep(key: string, v: BlockTokens | "plain") {
+  blocks.set(key, v);
+  if (blocks.size > MAX_BLOCKS) {
+    const oldest = blocks.keys().next().value;
+    if (oldest !== undefined) blocks.delete(oldest);
+  }
+}
+
+/**
+ * The tokens of each line of `text`, a code block, in `lang`, read whole in the worker as a file
+ * is; null when it stays plain — past `MAX_FILE_LINES` or `MAX_BLOCK_CHARS`, or its budget, which
+ * is remembered, or when a load failed, which is not. The same block shown twice is read once.
+ */
+export function highlightBlock(
+  text: string,
+  lang: Lang,
+  through: WorkerPool = defaultPool(),
+): Promise<BlockTokens | null> {
+  const key = blockKey(text, lang);
+  const known = blocks.get(key);
+  if (known !== undefined) return Promise.resolve(known === "plain" ? null : known);
+  const lines = text.split("\n");
+  if (text.length > MAX_BLOCK_CHARS || lines.length > MAX_FILE_LINES) {
+    keep(key, "plain");
+    return Promise.resolve(null);
+  }
+  let r = readingBlocks.get(key);
+  if (r === undefined) {
+    r = (async () => {
+      const outcome = await through.run(lang, [lines.map(withoutCr).join("\n")], undefined, true);
+      if (outcome.kind === "timeout") keep(key, "plain");
+      if (outcome.kind !== "tokens") return null;
+      const out = lines.map((l, i) => checked(outcome.tokens[0]?.[i], l));
+      keep(key, out);
+      return out;
+    })().finally(() => readingBlocks.delete(key));
+    readingBlocks.set(key, r);
+  }
+  return r;
+}

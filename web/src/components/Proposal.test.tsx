@@ -177,7 +177,7 @@ describe("Rationale", () => {
     expect(html).toMatch(/<h4>Why /);
     expect(html).toContain("<strong>bold &lt;b&gt;not bold&lt;/b&gt;</strong>");
     expect(html).toContain("<code>&lt;code&gt;</code>");
-    expect(html).toMatch(/<pre class="data">/);
+    expect(html).toMatch(/<pre class="code-block data"><code>&lt;iframe/);
   });
 });
 

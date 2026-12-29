@@ -2196,6 +2196,18 @@ were before; reviews stored without it are read and written back unchanged.
 - **Not yet:** the [inbox](#the-inbox) shows a thread's line without its side, which its GraphQL
   query does not ask for, and kleis allows that query word for word.
 
+## Code in comments
+
+A fenced code block in a body the page shows — a review comment, the summary and the Post
+dialog's copy of it, a note and its replies, the agent's comments, a thread on GitHub, a rubric
+proposal's rationale, an eval's comments — is highlighted as the diff is, by the same worker and
+themes. Its language is the fence's (` ```lean `, ` ```py `, …); a fence naming none is in the
+language of the file the comment is on, and one naming a language without a grammar here is
+plain. A suggestion is highlighted in the language of its file, still shown as the lines it
+replaces and the lines it puts in their place. The rest of the body is shown as written: no other
+markdown is read, inline `code` included, and every token is text, never markup. A block is read
+once per page; one past 100 000 characters or 5000 lines, or past the time budget, stays plain.
+
 ## More of a file than its diff
 
 On a job's page, the diff can be expanded as on GitHub: the row between two hunks has a button for

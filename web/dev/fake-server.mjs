@@ -212,13 +212,14 @@ let fileReads = 0;
 const review = {
   rubric: { name: "default", version: 2 },
   decision: "request_changes",
-  body: "Two things before this goes in.\n\nThe new decision is not handled by `Decision.ofJson`.\n<b>This is not bold.</b>",
+  body: "Two things before this goes in.\n\nThe new decision is not handled by `Decision.ofJson`.\n<b>This is not bold.</b>\n\n```lean\n#eval Decision.ofJson \"dismiss\"\n```",
   comments: [
     {
       file: "DiffReviewer/Types.lean",
       start_line: 9,
       end_line: 9,
-      body: '`Decision.ofJson` does not read "dismiss" yet.',
+      body:
+        '`Decision.ofJson` does not read "dismiss" yet. Something like:\n\n```lean\n| "dismiss" => .ok .dismiss -- the new one\n| s => .error s!"unknown decision {s}"\n```\n\nand without a language, in the file\'s:\n\n```\ntheorem dismiss_ofJson : Decision.ofJson "dismiss" = .ok .dismiss := rfl\n```',
       id: "c0ffee01",
       category: "correctness",
       severity: "major",

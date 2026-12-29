@@ -10,6 +10,7 @@ import {
   type ReviewDiff,
 } from "../revisions";
 import { CategoryTag, SeverityBadge } from "./Severity";
+import { Body } from "./CodeBlock";
 
 const authorLabel: Record<string, string> = {
   agent: "agent",
@@ -528,7 +529,7 @@ function ShownComment({ c, kind }: { c: InlineComment; kind: "add" | "del" }) {
           <CategoryTag category={c.category} />
         </span>
       </header>
-      {c.body !== "" && <p className="body">{c.body}</p>}
+      {c.body !== "" && <Body text={c.body} path={c.file} />}
       {c.suggestion !== undefined && (
         <figure className="suggestion">
           <figcaption className="mute small-text">Suggested change</figcaption>

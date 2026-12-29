@@ -120,7 +120,7 @@ describe("parseRationale", () => {
       "# Why\n\nThe agent **missed** `simp`.\n\n- one\n- two\n\n1. first\n\n> quoted\n\n```\n<b>x</b>\n```",
     );
     expect(b.map((x) => x.kind)).toEqual(["heading", "paragraph", "list", "list", "quote", "code"]);
-    expect(b[5]).toEqual({ kind: "code", text: "<b>x</b>" });
+    expect(b[5]).toEqual({ kind: "code", text: "<b>x</b>", info: "" });
     expect(b[3]).toMatchObject({ kind: "list", ordered: true });
   });
 

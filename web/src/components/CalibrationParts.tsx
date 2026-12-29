@@ -4,6 +4,7 @@ import { decisionTable, groupPairs, lines } from "../calibration";
 import { severityRank } from "../review";
 import { Ratio } from "./Ratio";
 import { CategoryTag, SeverityBadge } from "./Severity";
+import { Body } from "./CodeBlock";
 
 /** The figures of an aggregate: precision, recall, agreement, and what they are of. */
 export function AggregateFigures({ a }: { a: CalibrationAggregate }) {
@@ -205,7 +206,7 @@ function AgentSide({ c }: { c: AgentComment }) {
           <CategoryTag category={c.category} />
         </span>
       </header>
-      <p className="body">{c.body}</p>
+      <Body text={c.body} path={c.file} />
     </article>
   );
 }
@@ -219,7 +220,7 @@ function HumanSide({ c, reviewer }: { c: HumanComment; reviewer: string | null }
           {c.path}:{lines(c.start_line, c.line, c.side)}
         </span>
       </header>
-      <p className="body">{c.body}</p>
+      <Body text={c.body} path={c.path} />
     </article>
   );
 }

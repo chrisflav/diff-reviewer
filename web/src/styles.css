@@ -555,22 +555,62 @@ table.lines .sign {
 
 /* A highlighted token: its theme's colours are custom properties, light (`--tl`) and dark
    (`--td`), so that the scheme picks one and the text's own colour stays where a theme has none. */
-table.lines .tok {
+table.lines .tok,
+pre.code-block .tok {
   color: var(--tl, inherit);
 }
 
-table.lines .tok-i {
+table.lines .tok-i,
+pre.code-block .tok-i {
   font-style: italic;
 }
 
-table.lines .tok-b {
+table.lines .tok-b,
+pre.code-block .tok-b {
   font-weight: 600;
 }
 
 @media (prefers-color-scheme: dark) {
-  table.lines .tok {
+  table.lines .tok,
+  pre.code-block .tok {
     color: var(--td, inherit);
   }
+}
+
+/* A body with fenced code blocks: its prose as it was written, each block a block of code,
+   highlighted as the diff is, scrolling sideways rather than wrapping. */
+.with-code > p.prose {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+pre.code-block {
+  margin: 6px 0;
+  padding: 6px 10px;
+  background: var(--page);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  white-space: pre;
+  overflow-x: auto;
+  font-size: 0.9em;
+  line-height: 1.45;
+}
+
+.comment pre.code-block {
+  background: var(--raised);
+}
+
+.sent.with-code {
+  border-left: 3px solid var(--rule);
+  padding: 2px 8px;
+  margin: 4px 0;
+  max-width: 80ch;
+}
+
+dl.post-what .sent.with-code {
+  max-height: 12em;
+  overflow: auto;
 }
 
 tr.add td.text {
