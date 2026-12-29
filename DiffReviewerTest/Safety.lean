@@ -36,8 +36,7 @@ private def approvedJob (st : State) (r : String := fine) : IO (String × Nat) :
   let job ← newJob st
   let id := (field job "id").getD ""
   let drafted ← route st (req .put s!"/api/v1/jobs/{id}/review" (reviewBody 1 r))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf drafted)))
+  let approved ← approve st id (versionOf drafted)
   return (id, versionOf approved)
 
 private def post (st : State) (id : String) (version : Nat) : IO Reply :=

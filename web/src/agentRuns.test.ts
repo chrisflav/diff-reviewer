@@ -107,7 +107,9 @@ describe("agent runs", () => {
 
   it("a run is never moved by a person", () => {
     expect(jobMoves({ kind: "review", status: "draft", runFor: "p" })).toEqual([]);
-    expect(jobMoves({ kind: "review", status: "draft" })).toContain("approved");
+    // A draft is posted, not approved (API 1.33.0).
+    expect(jobMoves({ kind: "review", status: "draft" })).not.toContain("approved");
+    expect(jobMoves({ kind: "review", status: "draft" })).toContain("rejected");
   });
 });
 

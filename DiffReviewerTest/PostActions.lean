@@ -14,31 +14,25 @@ open DiffReviewerTest.Runs (openReview review comment asRun runAgent has)
 /-!
 # Post-review actions, against fakes
 
-The repository lists mathlib4's two, as an example: `awaiting-author` added after a request for
-changes, and "Thanks!" and `maintainer merge` commented after an approval; and a third, removing
-`awaiting-author`. The fake GitHub keeps pull request 7's labels and conversation, and fails the
-way a test says.
+The repository's triage presets, as an example: `awaiting-author` added with a request, "Thanks!"
+and `maintainer merge` commented, `awaiting-author` removed, and closing as stale with a comment.
+A review holds what it does after its post, taken from them by the operator or proposed by the
+agent; posting the review runs them. The fake GitHub keeps pull request 7's labels, state and
+conversation, and fails the way a test says.
 -/
 
 namespace DiffReviewerTest.PostActions
 
-/-- The repository's actions, as `PUT /api/v1/repos/…` takes them. -/
-def mathlibActions : String :=
-  "[{\"id\": \"awaiting-author\", \"name\": \"Add awaiting-author\", \"kind\": \"addLabel\", \
-\"label\": \"awaiting-author\", \"trigger\": \"request_changes\"}, \
-{\"id\": \"thanks\", \"name\": \"Thanks, and maintainer merge\", \"kind\": \"comment\", \
-\"body\": \"Thanks!\\n\\nmaintainer merge\"}, \
-{\"id\": \"unblock\", \"name\": \"Remove awaiting-author\", \"kind\": \"removeLabel\", \
-\"label\": \"awaiting-author\"}]"
-
-/-- The actions named by `ids`, as the page showed them: the list's, or for an id it does not have,
-    one made up. What an approval sends. -/
-def seen (ids : List String) (list : String := mathlibActions) : String :=
-  let all := ((Json.parse list).toOption.bind (·.getArr?.toOption)).getD #[]
-  let one (i : String) : Json :=
-    (all.find? fun a => (a.getObjValAs? String "id").toOption == some i).getD
-      (.mkObj [("id", i), ("name", i), ("kind", "addLabel"), ("label", i)])
-  (Json.arr (ids.map one).toArray).compress
+/-- The repository's presets, as `PUT /api/v1/repos/…` takes them. -/
+def presets : String :=
+  "[{\"id\": \"awaiting-author\", \"name\": \"Awaiting author\", \
+\"addLabels\": [\"awaiting-author\"]}, \
+{\"id\": \"thanks\", \"name\": \"Thanks, and maintainer merge\", \
+\"message\": \"Thanks!\\n\\nmaintainer merge\"}, \
+{\"id\": \"unblock\", \"name\": \"Remove awaiting-author\", \
+\"removeLabels\": [\"awaiting-author\"]}, \
+{\"id\": \"stale\", \"name\": \"Close as stale\", \"message\": \"Closing: stale.\", \
+\"close\": true}]"
 
 /-- How the fake answers a write of an action. -/
 inductive Outcome where
@@ -91,6 +85,9 @@ is not allowed by the grant: no check passed\n\nrequest r1\n" }))
       unless (← labelsOf f).contains l do
         return .error (.definite "GitHub answered 404: Label does not exist")
       write (setLabels f (·.erase l))
+    closePull := fun _ _ _ => write do
+      f.gh.pulls.modify fun ps => ps.map fun p => if p.number == 7 then { p with state := "closed" }
+        else p
     postComment := fun _ _ _ body => write do
       let n := (← f.comments.get).size
       let c : GitHub.IssueComment :=
@@ -101,184 +98,336 @@ is not allowed by the grant: no check passed\n\nrequest r1\n" }))
       f.sinces.modify (·.push since)
       return .ok (← f.comments.get) }
 
-/-- The fakes, the repository registered with the actions, and claims that never wait unless
-    `claimSeconds` says. -/
-def setUp (claimSeconds : Nat := 0) :
+/-- What the GitHub proxy lets through in most tests: everything the presets do. -/
+def allowAll : String :=
+  "{\"acme/widgets\": {\"addLabels\": [\"awaiting-author\"], \
+\"removeLabels\": [\"awaiting-author\"], \
+\"comments\": [\"Thanks!\\n\\nmaintainer merge\", \"Closing: stale.\"], \"close\": true}}"
+
+/-- The fakes, the repository registered with the presets, claims that never wait unless
+    `claimSeconds` says, and what the GitHub proxy allows: `allowlist`, or with none, nothing but
+    the repository's actions of before (here none). -/
+def setUp (claimSeconds : Nat := 0) (allowlist : Option String := some allowAll) :
     IO (Workers.Services × State × FakeOrchestra × Fake) := do
   let gh ← FakeGitHub.new #[pull7 headA]
   let f : Fake := { gh, outcome := ← IO.mkRef .ok, comments := ← IO.mkRef #[]
                   , writes := ← IO.mkRef 0, sinces := ← IO.mkRef #[] }
   let orch ← FakeOrchestra.new
+  let postAllowlist := allowlist.bind fun a =>
+    ((Json.parse a).bind PostActions.allowlistOfJson).toOption
   let svc ← Workers.Services.new (some (client f)) (some orch.client) (fun _ => pure ())
-    { postClaimSeconds := claimSeconds }
+    { postClaimSeconds := claimSeconds, postAllowlist }
   let st ← State.new cfg svc
   let _ ← route st (req .put "/api/v1/repos/acme/widgets"
-    s!"\{\"mode\": \"staged\", \"postActions\": {mathlibActions}}")
+    s!"\{\"mode\": \"staged\", \"presets\": {presets}}")
   return (svc, st, orch, f)
 
-/-- A person's review of pull request 7 with `decision`, approved with the actions named by
-    `ids`, as the page showed them; answers the job's id and the approval. -/
-def approved (st : State) (decision : String) (ids : List String) : IO (String × Reply) := do
+/-- Set job `id`'s actions to `actions`, a JSON array. -/
+def setActions (st : State) (id actions : String) : IO Reply :=
+  route st (req .put s!"/api/v1/jobs/{id}/actions" s!"\{\"actions\": {actions}}")
+
+/-- The entries naming presets `ids`. -/
+def ofPresets (ids : List String) : String :=
+  s!"[{", ".intercalate (ids.map fun i => s!"\{\"preset\": \"{i}\"}")}]"
+
+/-- A person's review of pull request 7 with `decision`, its actions those of presets `ids`;
+    answers the job's id and the job as the last write left it. -/
+def drafted (st : State) (decision : String) (ids : List String) : IO (String × Reply) := do
   let opened ← openReview st
   let id := (field opened "id").getD ""
   let written ← route st (req .put s!"/api/v1/jobs/{id}/review"
     (reviewBody (versionOf opened) (review decision "Looks good." [])))
-  let approval ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    s!"\{\"status\": \"approved\", \"version\": {versionOf written}, \
-\"postActions\": {seen ids}}")
-  return (id, approval)
+  if ids.isEmpty then return (id, written)
+  return (id, ← setActions st id (ofPresets ids))
 
-def post (st : State) (id : String) (version : Nat) : IO Reply :=
-  route st (req .post s!"/api/v1/jobs/{id}/post" s!"\{\"version\": {version}}")
+/-- Post job `id` at `version`, naming the actions `seen`, or by default those it holds. -/
+def post (st : State) (id : String) (version : Nat) (seen : Option String := none) : IO Reply := do
+  -- The page names the actions it shows: by default those the job holds now.
+  let shown ← match seen with
+    | some a => pure a
+    | none =>
+      let r ← route st (req .get s!"/api/v1/jobs/{id}")
+      pure (Json.arr (((bodyJson r).getObjValD "postActions").getArr?.toOption.getD #[])).compress
+  route st (req .post s!"/api/v1/jobs/{id}/post"
+    s!"\{\"version\": {version}, \"actions\": {shown}}")
 
 def retry (st : State) (id : String) (version : Nat) : IO Reply :=
   route st (req .post s!"/api/v1/jobs/{id}/actions" s!"\{\"version\": {version}}")
 
+/-- The actions of a job reply, as the page shows them. -/
+def actionsOf (r : Reply) : Array Json :=
+  ((bodyJson r).getObjValD "postActions").getArr?.toOption.getD #[]
+
 /-- The states of a job reply's actions, in order. -/
 def statesOf (r : Reply) : List String :=
-  (((bodyJson r).getObjValD "postActions").getArr?.toOption.getD #[]).toList.filterMap
-    (·.getObjValAs? String "state" |>.toOption)
+  (actionsOf r).toList.filterMap (·.getObjValAs? String "state" |>.toOption)
+
+/-- Each action of a job reply as its kind and what it names. -/
+def kindsOf (r : Reply) : List String :=
+  (actionsOf r).toList.map fun a =>
+    let k := (a.getObjValAs? String "kind").toOption.getD ""
+    match (a.getObjValAs? String "label").toOption with
+    | some l => s!"{k} {l}"
+    | none => k
 
 def actionField (r : Reply) (i : Nat) (k : String) : Option String :=
-  (((bodyJson r).getObjValD "postActions").getArr?.toOption.bind (·[i]?)).bind
-    (·.getObjValAs? String k |>.toOption)
+  ((actionsOf r)[i]?).bind (·.getObjValAs? String k |>.toOption)
 
-/-- A repository's list is checked: a label is one the proxy can match, a comment says something,
-    ids are unique, and there are at most ten. -/
-def theListIsChecked : Test := withTempDb do
-  let (_, st, _, _) ← setUp
+/-- A repository's presets are checked: a label is one the proxy can match, a message is printable
+    ASCII, a preset does something, ids are unique, at most twenty; `postActions` is refused. -/
+def thePresetsAreChecked : Test := withTempDb do
+  let (_, st, _, _) ← setUp (allowlist := none)
   let read ← route st (req .get "/api/v1/repos/acme/widgets")
-  let put (actions : String) : IO Reply :=
-    route st (req .put "/api/v1/repos/acme/widgets" s!"\{\"postActions\": {actions}}")
-  let one (fields : String) : String :=
-    s!"[\{\"id\": \"a\", \"name\": \"A\", {fields}}]"
-  let spaced ← put (one "\"kind\": \"addLabel\", \"label\": \"awaiting author\"")
-  let encoded ← put (one "\"kind\": \"removeLabel\", \"label\": \"a%2Fb\"")
-  let silent ← put (one "\"kind\": \"comment\", \"body\": \"  \"")
-  let control ← put (one "\"kind\": \"comment\", \"body\": \"a\\rb\"")
-  let unknown ← put (one "\"kind\": \"merge\"")
-  let badTrigger ← put (one "\"kind\": \"addLabel\", \"label\": \"x\", \"trigger\": \"merge\"")
-  let dot ← put (one "\"kind\": \"removeLabel\", \"label\": \".\"")
-  let dots ← put (one "\"kind\": \"removeLabel\", \"label\": \"..\"")
-  let bidi ← put (one "\"kind\": \"comment\", \"body\": \"Thanks!\\u202e egrem\"")
-  let accented ← put (one "\"kind\": \"comment\", \"body\": \"Merci, c\\u00e9tait bien.\"")
-  let zeroWidth ← put (one "\"kind\": \"comment\", \"body\": \"maintainer\\u200b merge\"")
-  let commentTrigger ← put
-    (one "\"kind\": \"comment\", \"body\": \"Thanks!\", \"trigger\": \"approve\"")
-  let twice ← put "[{\"id\": \"a\", \"name\": \"A\", \"kind\": \"addLabel\", \"label\": \"x\"}, \
-{\"id\": \"a\", \"name\": \"B\", \"kind\": \"addLabel\", \"label\": \"y\"}]"
-  let many ← put s!"[{", ".intercalate ((List.range 11).map fun i =>
-    s!"\{\"id\": \"a{i}\", \"name\": \"A\", \"kind\": \"addLabel\", \"label\": \"x\"}")}]"
+  let put (ps : String) : IO Reply :=
+    route st (req .put "/api/v1/repos/acme/widgets" s!"\{\"presets\": {ps}}")
+  let one (fields : String) : String := s!"[\{\"id\": \"a\", \"name\": \"A\", {fields}}]"
+  let spaced ← put (one "\"addLabels\": [\"awaiting author\"]")
+  let encoded ← put (one "\"removeLabels\": [\"a%2Fb\"]")
+  let nothing ← put (one "\"message\": \"  \"")
+  let control ← put (one "\"message\": \"a\\rb\"")
+  let bidi ← put (one "\"message\": \"Thanks!\\u202e egrem\"")
+  let zeroWidth ← put (one "\"message\": \"maintainer\\u200b merge\"")
+  let accented ← put (one "\"message\": \"Merci, c\\u00e9tait bien.\"")
+  let dots ← put (one "\"addLabels\": [\"..\"]")
+  let both ← put (one "\"addLabels\": [\"x\"], \"removeLabels\": [\"x\"]")
+  let closeNotBool ← put (one "\"close\": \"yes\"")
+  let twice ← put "[{\"id\": \"a\", \"name\": \"A\", \"close\": true}, \
+{\"id\": \"a\", \"name\": \"B\", \"close\": true}]"
+  let many ← put s!"[{", ".intercalate ((List.range 21).map fun i =>
+    s!"\{\"id\": \"a{i}\", \"name\": \"A\", \"close\": true}")}]"
+  let legacy ← route st (req .put "/api/v1/repos/acme/widgets"
+    "{\"postActions\": [{\"id\": \"x\", \"name\": \"X\", \"kind\": \"addLabel\", \
+\"label\": \"x\"}]}")
   let kept ← route st (req .put "/api/v1/repos/acme/widgets" "{\"incremental\": false}")
-  let listed := ((bodyJson read).getObjValD "postActions").getArr?.toOption.getD #[]
+  let listed := ((bodyJson read).getObjValD "presets").getArr?.toOption.getD #[]
   return checkEq (listed.map (·.getObjValAs? String "id" |>.toOption)).toList
-      [some "awaiting-author", some "thanks", some "unblock"] "the list as written, in order"
-    ++ checkEq ((listed[1]?).bind (·.getObjValAs? String "body" |>.toOption))
-        (some "Thanks!\n\nmaintainer merge") "a comment's whole text"
-    ++ checkEq ((listed[0]?).bind (·.getObjValAs? String "trigger" |>.toOption))
-        (some "request_changes") "its trigger"
+      [some "awaiting-author", some "thanks", some "unblock", some "stale"]
+      "the presets as written, in order"
+    ++ checkEq ((listed[1]?).bind (·.getObjValAs? String "message" |>.toOption))
+        (some "Thanks!\n\nmaintainer merge") "a message's whole text"
+    ++ checkEq ((bodyJson read).getObjValD "postAllowlist") (Json.bool false)
+        "no allowlist given"
     ++ checkStatus spaced 400 "a label with a space"
     ++ checkStatus encoded 400 "a label the proxy would see encoded"
-    ++ checkStatus silent 400 "a comment that says nothing"
+    ++ checkStatus nothing 400 "a preset that does nothing"
     ++ checkStatus control 400 "a control character"
-    ++ checkStatus unknown 400 "a kind that is none"
-    ++ checkStatus badTrigger 400 "a trigger that is no decision"
-    ++ checkStatus dot 400 "the label '.'"
+    ++ checkStatus bidi 400 "a bidirectional control"
+    ++ checkStatus zeroWidth 400 "a zero-width space"
+    ++ checkStatus accented 400 "beyond printable ASCII"
     ++ checkStatus dots 400 "the label '..'"
-    ++ checkStatus bidi 400 "a comment with a bidirectional control"
-    ++ checkStatus zeroWidth 400 "a comment with a zero-width space"
-    ++ checkStatus accented 400 "a comment beyond printable ASCII"
-    ++ checkStatus commentTrigger 400 "a comment preselected"
-    ++ checkStatus twice 400 "two actions of one id"
-    ++ checkStatus many 400 "eleven actions"
-    ++ checkEq (((bodyJson kept).getObjValD "postActions").getArr?.toOption.map (·.size)) (some 3)
+    ++ checkStatus both 400 "a label added and removed"
+    ++ checkStatus closeNotBool 400 "'close' that is no boolean"
+    ++ checkStatus twice 400 "two presets of one id"
+    ++ checkStatus many 400 "twenty-one presets"
+    ++ checkStatus legacy 400 "'postActions', replaced by presets"
+    ++ checkEq (((bodyJson kept).getObjValD "presets").getArr?.toOption.map (·.size)) (some 4)
         "a write that leaves them out keeps them"
 
-/-- A person's review: the actions approving picks are copied onto the job and run after its post,
-    in the list's order and once; a move away from approved drops them; an action the list does
-    not have is refused. -/
-def picksRunAfterThePost : Test := withTempDb do
-  let (_, st, _, f) ← setUp
-  let (id, approval) ← approved st "request_changes" ["unblock", "awaiting-author"]
-  let before ← labelsOf f
-  let posted ← post st id (versionOf approval)
-  let after ← labelsOf f
-  let again ← retry st id (versionOf posted)
-  let (other, missing) ← approved st "approve" ["merge"]
-  let back ← route st (req .post s!"/api/v1/jobs/{other}/status"
-    (statusBody "draft" (versionOf missing)))
-  let (third, picked) ← approved st "approve" ["thanks"]
-  let undone ← route st (req .post s!"/api/v1/jobs/{third}/status"
-    (statusBody "draft" (versionOf picked)))
-  let (_, byIds) ← approved st "approve" []
-  let ids ← route st (req .post s!"/api/v1/jobs/{(field byIds "id").getD ""}/status"
-    s!"\{\"status\": \"approved\", \"version\": {versionOf byIds}, \"postActions\": [\"thanks\"]}")
-  let onDraft ← route st (req .post s!"/api/v1/jobs/{third}/status"
-    s!"\{\"status\": \"rejected\", \"version\": {versionOf undone}, \
-\"postActions\": {seen ["thanks"]}}")
-  return checkStatus approval 200 "approving with actions"
-    ++ checkEq ((((bodyJson approval).getObjValD "postActions").getArr?.toOption.getD #[]).map
-        (·.getObjValAs? String "id" |>.toOption)).toList
-        [some "awaiting-author", some "unblock"] "picked, in the list's order"
-    ++ checkEq (statesOf approval) ["pending", "pending"] "not run before the post"
-    ++ checkEq before [] "nothing done at approval"
-    ++ checkStatus posted 200 "posted"
-    ++ checkEq (field posted "status") (some "posted") "the review first"
-    ++ checkEq after [] "the label added, then removed, in that order"
-    ++ checkEq (statesOf posted) ["done", "done"] "both done"
-    ++ checkEq (← f.writes.get) 2 "one write each"
-    ++ checkStatus again 200 "running them again"
-    ++ checkEq (← f.writes.get) 2 "nothing done twice"
-    ++ checkStatus missing 409 "an action the repository does not have"
-    ++ checkStatus back 409 "and the job stays a draft"
-    ++ checkEq (statesOf undone) [] "back to draft drops the picks"
-    ++ checkStatus onDraft 400 "actions are picked by an approval only"
-    ++ checkStatus ids 400 "actions named by their ids alone"
+/-- A repository of before presets: its post-review actions stand for presets of their own, and
+    mathlib4 has its own beside them, less those it has already. -/
+def presetsOfBefore : Test := withTempDb do
+  let legacy : List PostActions.Action :=
+    [{ id := "aa", name := "Add awaiting-author", kind := .addLabel, label := "awaiting-author"
+     , trigger := some .requestChanges },
+     { id := "merge", name := "Maintainer merge", kind := .comment
+     , body := "Thanks!\nmaintainer merge" }]
+  let other := PostActions.defaultPresets "acme/widgets" legacy
+  let mathlib := PostActions.defaultPresets "leanprover-community/mathlib4" legacy
+  let ids := mathlib.map (·.id)
+  return checkEq (other.map (·.id)) ["aa", "merge"] "each action a preset"
+    ++ checkEq ((other.head?).map (·.addLabels)) (some ["awaiting-author"]) "of what it did"
+    ++ checkEq (ids.take 2) ["aa", "merge"] "mathlib4's of before first"
+    ++ check (ids.contains "split" && ids.contains "stale" && ids.contains "zulip")
+        s!"then its own: {ids}"
+    ++ check (!ids.contains "maintainer-merge") "less one doing what one of before does"
+    ++ checkEq (PostActions.mathlibPresets.filterMap (fun p =>
+          (PostActions.Preset.ofJson p.toJson).toOption)).length
+        PostActions.mathlibPresets.length "each of them valid"
 
-/-- An agent's review gets them too, and a comment carries the job's marker after its text. -/
-def anAgentReviewComments : Test := withTempDb do
+/-- A person's review: its actions, taken from the presets, are kept with it, run after its post
+    in their order — the comment, labels removed, labels added, the close — and once each. -/
+def actionsRunAfterThePost : Test := withTempDb do
+  let (_, st, _, f) ← setUp
+  let (id, set) ← drafted st "request_changes" ["awaiting-author", "unblock", "stale"]
+  let read ← route st (req .get s!"/api/v1/jobs/{id}")
+  let edited ← route st (req .put s!"/api/v1/jobs/{id}/review"
+    (reviewBody (versionOf set) (review "request_changes" "Two things." [])))
+  let before ← labelsOf f
+  let posted ← post st id (versionOf edited)
+  let after ← labelsOf f
+  let state := (((← f.gh.pulls.get).find? (·.number == 7)).map (·.state)).getD ""
+  let again ← retry st id (versionOf posted)
+  let writes ← f.writes.get
+  return checkStatus set 200 "the actions set"
+    ++ checkEq (versionOf set) (versionOf read) "without a new version"
+    ++ checkEq (kindsOf set) ["comment", "removeLabel awaiting-author",
+        "addLabel awaiting-author", "close"] "in the order they run"
+    ++ checkEq (statesOf edited) ["pending", "pending", "pending", "pending"]
+        "kept through an edit"
+    ++ checkEq before [] "nothing done before the post"
+    ++ checkStatus posted 200 s!"posted from the draft: {String.fromUTF8! posted.body}"
+    ++ checkEq (field posted "status") (some "posted") "the review first"
+    ++ checkEq after ["awaiting-author"] "removed, then added"
+    ++ checkEq state "closed" "and closed"
+    ++ checkEq (statesOf posted) ["done", "done", "done", "done"] "all done"
+    ++ checkStatus again 200 "running them again"
+    ++ checkEq (← f.writes.get) writes "nothing done twice"
+
+/-- What a review's actions may be: only the presets', whole or one action of one; none on a job
+    not edited now; and the post names those it shows, which must be the review's. -/
+def actionsAreTheRepositorys : Test := withTempDb do
+  let (_, st, _, _) ← setUp
+  let (id, written) ← drafted st "approve" []
+  let unknown ← setActions st id (ofPresets ["merge"])
+  let made ← setActions st id "[{\"preset\": \"awaiting-author\", \"kind\": \"addLabel\", \
+\"label\": \"ready\"}]"
+  let picked ← setActions st id "[{\"preset\": \"stale\", \"kind\": \"close\"}]"
+  let unnamed ← setActions st id "[{\"kind\": \"close\"}]"
+  let shown := (Json.arr (actionsOf picked)).compress
+  let changed ← setActions st id (ofPresets ["thanks"])
+  let stalePost ← post st id (versionOf written) (some shown)
+  let okPost ← post st id (versionOf written) (some (Json.arr (actionsOf changed)).compress)
+  let onPosted ← setActions st id (ofPresets ["stale"])
+  let approve ← route st (req .post s!"/api/v1/jobs/{id}/status" (statusBody "approved" 1))
+  return checkStatus unknown 400 "a preset the repository has not"
+    ++ checkStatus made 400 "an action no preset does"
+    ++ checkEq (kindsOf picked) ["close"] "one action of a preset"
+    ++ checkStatus unnamed 400 "an action naming no preset"
+    ++ checkStatus stalePost 409 "a post of actions the review no longer holds"
+    ++ checkStatus okPost 200 "a post of those it holds"
+    ++ checkStatus onPosted 409 "none set once posted"
+    ++ checkStatus approve 400 "a review is not approved any more"
+
+/-- Plan the actions of presets `ids` on job `id` as the store would hold them, past the checks of
+    `PUT …/actions`: what a review held before the proxy's list changed. -/
+def plantActions (id : String) (ids : List String) : IO Unit := do
+  let some repo ← Platform.findRepo "acme" "widgets" | throw (IO.userError "no repository")
+  let some wanted := (Json.parse (ofPresets ids)).toOption | throw (IO.userError "no JSON")
+  let .ok runs := PostActions.plan repo.presets wanted | throw (IO.userError "no plan")
+  let _ ← Platform.setReviewActions id fun _ => .ok (some (PostActions.runsToRaw runs))
+
+/-- What the GitHub proxy lets through, as the deployment lists it: a preset it would refuse is
+    shown as such and cannot be added, and a review holding such an action is not posted, nothing
+    sent. -/
+def theProxysListIsChecked : Test := withTempDb do
+  let (_, st, _, f) ← setUp (allowlist := some "{\"acme/widgets\": {\"addLabels\": \
+[\"awaiting-author\"], \"comments\": [\"Thanks!\\n\\nmaintainer merge\"]}}")
+  let read ← route st (req .get "/api/v1/repos/acme/widgets")
+  let refusedOf (id : String) : List String :=
+    ((((bodyJson read).getObjValD "presets").getArr?.toOption.getD #[]).find? fun p =>
+      (p.getObjValAs? String "id").toOption == some id).map (fun p =>
+        (p.getObjValD "notAllowed").getArr?.toOption.getD #[] |>.toList.filterMap
+          (·.getStr?.toOption)) |>.getD []
+  let (id, set) ← drafted st "request_changes" []
+  let added ← setActions st id (ofPresets ["awaiting-author", "stale"])
+  plantActions id ["awaiting-author", "stale"]
+  let refused ← post st id (versionOf set)
+  let held ← route st (req .get s!"/api/v1/jobs/{id}")
+  let kept ← setActions st id (ofPresets ["awaiting-author", "stale"])
+  let _ ← setActions st id (ofPresets ["awaiting-author", "thanks"])
+  let some j ← Platform.findJob id | return #["the job is gone"]
+  let posted ← post st id j.version
+  return checkEq ((bodyJson read).getObjValD "postAllowlist") (Json.bool true) "a list given"
+    ++ checkEq ((bodyJson read).getObjValD "allowedFrom") (Json.str "file") "read from it"
+    ++ checkEq (refusedOf "awaiting-author") [] "a preset it allows"
+    ++ checkEq (refusedOf "unblock") ["the GitHub proxy does not let the label \
+'awaiting-author' be removed"] "one it does not"
+    ++ checkEq (refusedOf "stale").length 2 "each thing refused once"
+    ++ checkStatus added 400 "a preset it would refuse is not added"
+    ++ check ((field added "error").any (has · "not allowed yet")) "saying so"
+    ++ checkStatus refused 409 "a review holding what it would refuse"
+    ++ check ((field refused "error").any (has · "Close as stale: close"))
+        s!"saying which: {field refused "error"}"
+    ++ checkEq (field held "status") (some "draft") "still a draft"
+    ++ checkStatus kept 200 "what it held already may stay, to be removed"
+    ++ checkStatus posted 200 "posted once it holds what is allowed"
+    ++ checkEq (← f.writes.get) 2 "and only what is allowed sent"
+
+/-- Without the deployment's list, what the repository's actions of before did is what the proxy
+    allows: on mathlib4 as castor has it today, only the two maintainer comments are usable. -/
+def withoutAListTheActionsOfBefore : Test := withTempDb do
+  let (_, st, _, _) ← setUp (allowlist := none)
+  let _ ← route st (req .put "/api/v1/repos/leanprover-community/mathlib4" "{\"mode\": \"staged\"}")
+  let legacy : List PostActions.Action :=
+    [{ id := "aa", name := "Add awaiting-author", kind := .addLabel, label := "awaiting-author" },
+     { id := "merge", name := "Maintainer merge", kind := .comment
+     , body := "Thanks!\nmaintainer merge" },
+     { id := "delegate", name := "Maintainer delegate", kind := .comment
+     , body := "Thanks!\nmaintainer delegate" }]
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let r ← from Store.RepoRow
+    select r
+  for row in rows do
+    if row.owner == "leanprover-community" then
+      Store.run <| HasModel.save { row with post_actions := some (PostActions.listToRaw legacy) }
+  let read ← route st (req .get "/api/v1/repos/leanprover-community/mathlib4")
+  let ps := ((bodyJson read).getObjValD "presets").getArr?.toOption.getD #[]
+  let usable := ps.toList.filterMap fun p =>
+    if ((p.getObjValD "notAllowed").getArr?.toOption.getD #[]).isEmpty then
+      (p.getObjValAs? String "id").toOption else none
+  let widgets ← route st (req .get "/api/v1/repos/acme/widgets")
+  let none' := (((bodyJson widgets).getObjValD "presets").getArr?.toOption.getD #[]).all fun p =>
+    !((p.getObjValD "notAllowed").getArr?.toOption.getD #[]).isEmpty
+  return checkEq ((bodyJson read).getObjValD "allowedFrom") (Json.str "legacyActions")
+      "read from the actions of before"
+    ++ checkEq usable ["aa", "merge", "delegate"] s!"only what they did: {usable}"
+    ++ check none' "nothing on a repository that had none"
+
+/-- The agent proposes actions from the presets, beside its review; a comment carries the job's
+    marker after its text. One inside the review, or of a preset not there, is refused. -/
+def anAgentProposes : Test := withTempDb do
   let (svc, st, _, f) ← setUp
   let job ← route st (req .post "/api/v1/jobs"
     s!"\{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7, \"headSha\": \"{headA}\"}")
   let id := (field job "id").getD ""
   Workers.queuePending svc
-  let _ ← route st (asRun id .get "")
-  let submitted ← route st
-    (asRun id .post "/review" (submission headA (review "approve" "Fine." [])))
-  let approval ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    s!"\{\"status\": \"approved\", \"version\": {versionOf submitted}, \
-\"postActions\": {seen ["thanks"]}}")
-  let posted ← post st id (versionOf approval)
+  let shown ← route st (asRun id .get "")
+  let sub (extra : String) : String :=
+    s!"\{\"headSha\": \"{headA}\", \"review\": {review "approve" "Fine." []}{extra}}"
+  let inside ← route st (asRun id .post "/review" s!"\{\"headSha\": \"{headA}\", \
+\"review\": \{\"decision\": \"approve\", \"body\": \"Fine.\", \"comments\": [], \
+\"actions\": {ofPresets ["thanks"]}}}")
+  let unknown ← route st (asRun id .post "/review" (sub s!", \"actions\": {ofPresets ["x"]}"))
+  let submitted ← route st (asRun id .post "/review"
+    (sub s!", \"actions\": {ofPresets ["thanks"]}"))
+  let drafted ← route st (req .get s!"/api/v1/jobs/{id}")
+  let posted ← post st id (versionOf drafted)
   let cs ← f.comments.get
-  return checkStatus posted 200 "posted"
+  return check (((bodyJson shown).getObjValD "presets").getArr?.toOption.any (·.size == 4))
+      "agent show lists the presets"
+    ++ check ((field shown "instructions").any (has · "# Actions after the post"))
+        "and says how to propose them"
+    ++ checkStatus inside 400 "actions inside the review"
+    ++ checkStatus unknown 400 "a preset the repository has not"
+    ++ checkStatus submitted 200 "proposed with the review"
+    ++ checkEq (kindsOf drafted) ["comment"] "on the draft"
+    ++ checkEq (actionField drafted 0 "preset") (some "thanks") "of its preset"
+    ++ checkStatus posted 200 "posted"
     ++ checkEq (cs.map (·.body)).toList
         [s!"Thanks!\n\nmaintainer merge\n\n<!-- diff-reviewer job {id} -->"]
         "the text, then the marker, and nothing else"
     ++ checkEq (actionField posted 0 "url") (some "https://github.example/comment/0")
         "the comment's URL kept"
-    ++ checkEq (statesOf posted) ["done"] "done"
 
 /-- A refusal is recorded with what the proxy said, and a retry runs what failed and nothing done;
-    a write whose answer is lost is found on GitHub rather than sent again; one not found waits out
-    its claim, and is then sent once. -/
+    a write whose answer is lost is found on GitHub rather than sent again. -/
 def failuresAreRetriedOnce : Test := withTempDb do
   let (_, st, _, f) ← setUp
   f.outcome.set .proxyRefuses
-  let (id, approval) ← approved st "approve" ["awaiting-author", "thanks"]
-  let posted ← post st id (versionOf approval)
+  let (id, set) ← drafted st "approve" ["awaiting-author", "thanks"]
+  let posted ← post st id (versionOf set)
   f.outcome.set .ok
-  let stale ← retry st id (versionOf approval)
+  let stale ← retry st id (versionOf set)
   let retried ← retry st id (versionOf posted)
   let writes ← f.writes.get
-  -- A lost answer: the comment is there, found by its text and marker.
-  let (lost, lostApproval) ← approved st "approve" ["thanks"]
+  let (lost, lostSet) ← drafted st "approve" ["thanks"]
   let commentsBefore := (← f.comments.get).size
   f.outcome.set .lostAnswer
-  let lostPosted ← post st lost (versionOf lostApproval)
+  let lostPosted ← post st lost (versionOf lostSet)
   let commentsAfter := (← f.comments.get).size
   return checkStatus posted 200 "the review is posted whatever its actions do"
     ++ checkEq (statesOf posted) ["failed", "failed"] "each failed"
-    ++ check ((actionField posted 1 "error").any (has · "the GitHub proxy refused the request \
+    ++ check ((actionField posted 0 "error").any (has · "the GitHub proxy refused the request \
 (403): kleis: the request is not allowed"))
         "with the proxy's own words, as the proxy's"
     ++ checkStatus stale 409 "a retry from a stale page"
@@ -288,17 +437,98 @@ def failuresAreRetriedOnce : Test := withTempDb do
     ++ checkEq (statesOf lostPosted) ["done"] "a lost answer, found on GitHub"
     ++ checkEq (commentsAfter - commentsBefore) 1 "and not posted again"
 
+/-- A pull request is closed only once all before it is done: the comment refused, the close is
+    held, the pull request left open; a retry that gets the comment through closes it. -/
+def aCloseWaitsForWhatIsBefore : Test := withTempDb do
+  let (_, st, _, f) ← setUp
+  f.outcome.set .proxyRefuses
+  let (id, set) ← drafted st "request_changes" ["stale"]
+  let posted ← post st id (versionOf set)
+  let writes ← f.writes.get
+  let stateOf : IO String := do
+    return (((← f.gh.pulls.get).find? (·.number == 7)).map (·.state)).getD ""
+  let openAfter ← stateOf
+  f.outcome.set .ok
+  let retried ← retry st id (versionOf posted)
+  return checkEq (kindsOf posted) ["comment", "close"] "the comment, then the close"
+    ++ checkEq (statesOf posted) ["failed", "failed"] "neither done"
+    ++ check ((actionField posted 1 "error").any (has · "not closed"))
+        s!"the close held, saying why: {actionField posted 1 "error"}"
+    ++ checkEq writes 1 "only the comment sent"
+    ++ checkEq openAfter "open" "the pull request still open"
+    ++ checkEq (statesOf retried) ["done", "done"] "retried: both done"
+    ++ checkEq (← stateOf) "closed" "closed, after its comment"
+
+/-- The post names the actions the page showed, whenever the review holds some; they are checked
+    again in the claim's transaction, the actions being written without a new version. -/
+def theShownActionsAreChecked : Test := withTempDb do
+  let (svc, st, _, f) ← setUp
+  let (id, set) ← drafted st "approve" ["thanks"]
+  let unnamed ← route st (req .post s!"/api/v1/jobs/{id}/post"
+    s!"\{\"version\": {versionOf set}}")
+  let _ ← Platform.updateJob id fun j => return { j with statusRaw := "approved" }
+  let some j ← Platform.findJob id | return #["the job is gone"]
+  let raced ← Workers.postJob svc id (some j.version)
+    (actionsCheck := fun _ => some "changed meanwhile")
+  let reviews := (← f.gh.posted.get).size
+  let cleared ← setActions st id "[]"
+  let none' ← route st (req .post s!"/api/v1/jobs/{id}/post"
+    s!"\{\"version\": {versionOf cleared}}")
+  return checkStatus unnamed 400 "a post that names none, of a review holding some"
+    ++ check ((field unnamed "error").any (has · "'actions'")) "saying what to name"
+    ++ check (match raced with | .error (.conflict w) => w == "changed meanwhile" | _ => false)
+        "the claim refused when they changed meanwhile"
+    ++ checkEq reviews 0 "nothing posted"
+    ++ checkStatus none' 200 "a review holding none need name none"
+    ++ checkEq (← f.comments.get).size 0 "nothing commented"
+
+/-- The page numbers its writes of the actions: one arriving after a newer one is refused, the
+    newer kept. -/
+def theNewestActionsAreKept : Test := withTempDb do
+  let (_, st, _, _) ← setUp
+  let (id, _) ← drafted st "approve" []
+  let put (seq : Nat) (ids : List String) : IO Reply :=
+    route st (req .put s!"/api/v1/jobs/{id}/actions"
+      s!"\{\"actions\": {ofPresets ids}, \"seq\": {seq}}")
+  let newer ← put 5 ["thanks"]
+  let older ← put 3 ["awaiting-author"]
+  let after ← route st (req .get s!"/api/v1/jobs/{id}")
+  let next ← put 6 []
+  return checkStatus newer 200 "written"
+    ++ checkStatus older 409 "an older write, arriving late"
+    ++ checkEq (kindsOf after) ["comment"] "the newer kept"
+    ++ checkStatus next 200 "a newer one still written"
+    ++ checkEq (kindsOf next) [] "to none"
+
+/-- Actions a person removed stay removed: an agent run merged later does not bring its
+    proposals back. -/
+def clearedActionsStayCleared : Test := withTempDb do
+  let (svc, st, _, _) ← setUp
+  let (id, _) ← drafted st "approve" ["thanks"]
+  let cleared ← setActions st id "[]"
+  let started ← route st (req .post s!"/api/v1/jobs/{id}/runs"
+    s!"\{\"version\": {versionOf cleared}}")
+  let run := (field started "id").getD ""
+  Workers.queuePending svc
+  let _ ← route st (asRun run .get "")
+  let done ← route st (asRun run .post "/review" s!"\{\"headSha\": \"{headA}\", \
+\"review\": {review "approve" "Fine." []}, \"actions\": {ofPresets ["awaiting-author"]}}")
+  let merged ← route st (req .get s!"/api/v1/jobs/{id}")
+  return checkStatus cleared 200 "cleared"
+    ++ checkStatus done 200 "the run's review in"
+    ++ checkEq (field merged "status") (some "draft") "merged"
+    ++ checkEq (kindsOf merged) [] "none brought back"
+
 /-- A write that may or may not have reached GitHub keeps its claim: within the claim's window it
     is not run again, and after it, looked for first and sent once. -/
 def anUnknownOutcomeWaits : Test := withTempDb do
   let (_, st, _, f) ← setUp (claimSeconds := 3600)
   f.outcome.set .noAnswer
-  let (id, approval) ← approved st "approve" ["thanks"]
-  let posted ← post st id (versionOf approval)
+  let (id, set) ← drafted st "approve" ["thanks"]
+  let posted ← post st id (versionOf set)
   f.outcome.set .ok
   let early ← retry st id (versionOf posted)
   let sentEarly := (← f.comments.get).size
-  -- The claim's window passed: the stored claim is moved back an hour and more.
   let _ ← Platform.updateJob id fun j =>
     return { j with postActionsRaw := some (PostActions.runsToRaw (j.postActions.map fun r =>
       { r with startedAt := some "2000-01-01T00:00:00Z" })) }
@@ -314,138 +544,140 @@ def anUnknownOutcomeWaits : Test := withTempDb do
     ++ checkEq sinces.back? (some (some "1999-12-31T23:50:00Z"))
         "the conversation read from just before the claim, not whole"
 
-/-- An approval sends the actions as the page showed them: one changed or gone since is refused,
-    and nothing is copied onto the job that the operator did not see. -/
-def aStaleListIsRefused : Test := withTempDb do
-  let (_, st, _, f) ← setUp
-  let shown := mathlibActions
-  -- Between the page's load and the approval, the comment's text changes.
-  let changed := mathlibActions.replace "maintainer merge" "maintainer merge\\nbors r+"
-  let _ ← route st (req .put "/api/v1/repos/acme/widgets" s!"\{\"postActions\": {changed}}")
-  let opened ← openReview st
-  let id := (field opened "id").getD ""
-  let written ← route st (req .put s!"/api/v1/jobs/{id}/review"
-    (reviewBody (versionOf opened) (review "approve" "Fine." [])))
-  let approve (picked : String) : IO Reply := route st (req .post s!"/api/v1/jobs/{id}/status"
-    s!"\{\"status\": \"approved\", \"version\": {versionOf written}, \"postActions\": {picked}}")
-  let stale ← approve (seen ["thanks"] shown)
-  let gone ← approve (seen ["unknown"] shown)
-  let fresh ← approve (seen ["thanks"] changed)
-  let posted ← post st id (versionOf fresh)
-  return checkStatus stale 409 "the text the page showed is not the list's any more"
-    ++ check (has ((field stale "error").getD (bodyJson stale).compress) "changed since")
-        "saying so"
-    ++ checkStatus gone 409 "an action the list does not have"
-    ++ checkStatus fresh 200 "as the list is now"
-    ++ checkEq ((← f.comments.get).map (·.body)).toList
-        [s!"Thanks!\n\nmaintainer merge\nbors r+\n\n<!-- diff-reviewer job {id} -->"]
-        "what was approved is what was posted"
-    ++ checkEq (statesOf posted) ["done"] "done"
+/-- The review keeps its actions through the moves a person makes but another run; an agent run
+    merged into it adds its proposals only when it holds none. -/
+def actionsStayWithTheReview : Test := withTempDb do
+  let (_, st, _, _) ← setUp
+  let (id, set) ← drafted st "approve" ["thanks"]
+  let rejected ← route st (req .post s!"/api/v1/jobs/{id}/status"
+    (statusBody "rejected" (versionOf set)))
+  let back ← route st (req .post s!"/api/v1/jobs/{id}/status"
+    (statusBody "draft" (versionOf rejected)))
+  return checkEq (kindsOf rejected) ["comment"] "rejected, kept"
+    ++ checkEq (kindsOf back) ["comment"] "a draft again, kept"
 
-/-- The picks are the approval's: a person's edit drops them, and an agent run merged into the
-    draft after it was approved; a `direct` repository's post, which nobody approved, runs none. -/
-def picksGoWithTheApproval : Test := withTempDb do
-  let (svc, st, _, f) ← setUp
-  let (id, approval) ← approved st "approve" ["thanks"]
-  let edited ← route st (req .put s!"/api/v1/jobs/{id}/review"
-    (reviewBody (versionOf approval) (review "approve" "Edited." [])))
-  -- A run started on the draft, the draft approved with an action, then the run's review in.
-  let opened ← openReview st
-  let other := (field opened "id").getD ""
-  let started ← route st (req .post s!"/api/v1/jobs/{other}/runs"
-    s!"\{\"version\": {versionOf opened}}")
-  let run := (field started "id").getD ""
-  Workers.queuePending svc
-  let _ ← route st (asRun run .get "")
-  let written ← route st (req .get s!"/api/v1/jobs/{other}")
-  let picked ← route st (req .post s!"/api/v1/jobs/{other}/status"
-    s!"\{\"status\": \"approved\", \"version\": {versionOf written}, \
-\"postActions\": {seen ["thanks"]}}")
-  let submitted ← route st
-    (asRun run .post "/review" (submission headA (review "comment" "Hm." [])))
-  let merged ← route st (req .get s!"/api/v1/jobs/{other}")
-  -- Direct mode: the agent's review posted as it is in, with no action.
-  let _ ← route st (req .put "/api/v1/repos/acme/widgets" "{\"mode\": \"direct\"}")
-  let job ← route st (req .post "/api/v1/jobs"
-    s!"\{\"owner\": \"acme\", \"name\": \"widgets\", \"prNumber\": 7, \"headSha\": \"{headA}\"}")
-  let direct := (field job "id").getD ""
-  Workers.queuePending svc
-  let _ ← route st (asRun direct .get "")
-  let _ ← route st (asRun direct .post "/review" (submission headA (review "approve" "Fine." [])))
-  let directJob ← route st (req .get s!"/api/v1/jobs/{direct}")
-  return checkEq (statesOf approval) ["pending"] "picked"
-    ++ checkStatus edited 200 "edited after approval"
-    ++ checkEq (field edited "status") (some "draft") "a draft again"
-    ++ checkEq (statesOf edited) [] "the picks dropped"
-    ++ checkStatus picked 200 "approved while the run works"
-    ++ checkStatus submitted 200 "the run's review"
-    ++ checkEq (field merged "status") (some "draft") "the merge makes it a draft"
-    ++ checkEq (statesOf merged) [] "and drops the picks"
-    ++ checkEq (field directJob "status") (some "posted") "a direct post"
-    ++ checkEq (statesOf directJob) [] "with no action"
-    ++ checkEq (← f.writes.get) 0 "nothing sent but the reviews"
-
-/-- A stored action this build does not read is kept, shown as invalid and never run: in the
-    repository's list, through a write of its other settings; on a job, through the run of the
-    actions around it. -/
+/-- A stored preset this build does not read is kept, shown as invalid and never offered, through
+    a write of the repository's other settings. -/
 def whatDoesNotReadIsKept : Test := withTempDb do
-  let (_, st, _, f) ← setUp
-  let odd := "{\"id\": \"odd\", \"name\": \"Odd\", \"kind\": \"addLabel\", \
-\"label\": \"two words\"}"
-  let list := ((Json.parse mathlibActions).toOption.bind (·.getArr?.toOption)).getD #[]
-  let some oddJson := (Json.parse odd).toOption | return #["the odd action is no JSON"]
+  let (_, st, _, _) ← setUp
+  let odd := "{\"id\": \"odd\", \"name\": \"Odd\", \"addLabels\": [\"two words\"]}"
+  let list := ((Json.parse presets).toOption.bind (·.getArr?.toOption)).getD #[]
+  let some oddJson := (Json.parse odd).toOption | return #["the odd preset is no JSON"]
   let stored := (Json.arr ((list.extract 0 1).push oddJson ++ list.extract 1 list.size)).compress
   let rows ← Store.run <| HasModel.fetch <| query% do
     let r ← from Store.RepoRow
     select r
   for row in rows do
-    Store.run <| HasModel.save { row with post_actions := some stored }
+    Store.run <| HasModel.save { row with presets := some stored }
   let shown ← route st (req .get "/api/v1/repos/acme/widgets")
   let ids (r : Reply) : List String :=
-    (((bodyJson r).getObjValD "postActions").getArr?.toOption.getD #[]).toList.filterMap
+    (((bodyJson r).getObjValD "presets").getArr?.toOption.getD #[]).toList.filterMap
       (·.getObjValAs? String "id" |>.toOption)
   let invalid (r : Reply) : Array Json :=
-    ((bodyJson r).getObjValD "invalidPostActions").getArr?.toOption.getD #[]
+    ((bodyJson r).getObjValD "invalidPresets").getArr?.toOption.getD #[]
   let other ← route st (req .put "/api/v1/repos/acme/widgets"
     s!"\{\"autoReview\": false, \"version\": {versionOf shown}}")
   let after ← route st (req .get "/api/v1/repos/acme/widgets")
-  let refused ← approved st "request_changes" ["odd"]
-  -- On a job: an entry this build does not read, among the actions approved.
-  let (id, approval) ← approved st "request_changes" ["awaiting-author"]
-  let oddRun := "{\"id\": \"later\", \"kind\": \"reaction\", \"state\": \"pending\"}"
-  let some oddRunJson := (Json.parse oddRun).toOption | return #["the odd run is no JSON"]
-  let _ ← Platform.updateJob id fun j =>
-    let runs := ((j.postActionsRaw.bind (Json.parse · |>.toOption)).bind
-      (·.getArr?.toOption)).getD #[]
-    return { j with postActionsRaw := some (Json.arr (#[oddRunJson] ++ runs)).compress }
-  let some j ← Platform.findJob id | return #["the job is gone"]
-  let posted ← post st id j.version
-  let some kept ← Platform.findJob id | return #["the job is gone"]
-  let retried ← retry st id kept.version
-  return checkEq (ids shown) ["awaiting-author", "thanks", "unblock"] "the repository's list"
+  let (id, _) ← drafted st "approve" []
+  let refused ← setActions st id (ofPresets ["odd"])
+  return checkEq (ids shown) ["awaiting-author", "thanks", "unblock", "stale"] "the presets"
     ++ checkEq ((invalid shown).map (·.getObjValAs? Nat "index" |>.toOption)) #[some 1]
         "and the entry that does not read, in its place"
     ++ checkStatus other 200 "another setting written"
     ++ checkEq (invalid after).size 1 "the entry kept through it"
-    ++ checkStatus refused.2 409 "never picked"
-    ++ checkStatus approval 200 "an approval"
-    ++ checkStatus posted 200 "posted"
-    ++ checkEq (statesOf posted) ["done"] "the action that reads, run"
-    ++ checkEq ((invalid posted).map (·.getObjValAs? Nat "index" |>.toOption)) #[some 0]
-        "the other shown as invalid"
-    ++ check (kept.postActionsRaw.any (has · "reaction")) "and kept as it was"
-    ++ checkEq (← f.writes.get) 1 "nothing sent for it"
-    ++ checkEq (statesOf retried) ["done"] "nor on a retry"
-    ++ checkEq (← f.writes.get) 1 "still nothing"
+    ++ checkStatus refused 400 "never offered"
+
+/-- Migration 0031: a review approved and not being posted is a draft again, its actions kept and
+    its approval's time too, which the ready target counts; one claimed, or posted by the platform
+    on its own, is left for its post to settle. -/
+def theMigrationFrom0030 : Test := withTempDb do
+  let path ← Store.pathRef.get
+  Sqlite.runDB path do
+    let _ ← Db.Migration.migrate (Store.migrations.take 30) 0
+    let db ← read
+    for (id, extra) in [("a", "NULL, 0"), ("c", "'2026-12-01T00:00:00Z', 0"), ("d", "NULL, 1")] do
+      SQLite.exec db s!"INSERT INTO review_job (id, owner, name, pr_number, status, version, \
+created_at, updated_at, approved_at, post_started_at, post_direct) VALUES ('{id}', 'acme', \
+'widgets', 7, 'approved', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', \
+'2026-12-01T00:00:00Z', {extra})"
+  let _ ← State.new cfg
+  let jobs ← ["a", "c", "d"].mapM Platform.findJob
+  return checkEq (jobs.map (·.map (·.statusRaw))) [some "draft", some "approved", some "approved"]
+      "a draft again unless claimed or direct"
+    ++ checkEq ((jobs.head?.join).bind (·.approvedAt)) (some "2026-12-01T00:00:00Z")
+        "its approval kept"
+
+/-- A pull request by its URL or `owner/repo#n`, as the header's box takes it. -/
+def refsAreRead : Test := do
+  let r := pullOfRef
+  return checkEq (r "https://github.com/Acme/Widgets/pull/7") (some ("acme", "widgets", 7)) "a URL"
+    ++ checkEq (r " https://github.com/acme/widgets/pull/7/files ") (some ("acme", "widgets", 7))
+        "its files"
+    ++ checkEq (r "https://github.com/acme/widgets/pull/7/commits/abc")
+        (some ("acme", "widgets", 7)) "a commit of it"
+    ++ checkEq (r "https://github.com/acme/widgets/pull/7#issuecomment-1")
+        (some ("acme", "widgets", 7)) "an anchor"
+    ++ checkEq (r "https://github.com/acme/widgets/pull/7/") (some ("acme", "widgets", 7))
+        "a trailing slash"
+    ++ checkEq (r "github.com/acme/widgets/pull/7?w=1") (some ("acme", "widgets", 7))
+        "no scheme, a query"
+    ++ checkEq (r "https://www.github.com/acme/widgets/pull/7") (some ("acme", "widgets", 7))
+        "www"
+    ++ checkEq (r "acme/widgets#7") (some ("acme", "widgets", 7)) "owner/repo#n"
+    ++ checkEq (r "https://github.com/acme/widgets/issues/7") none "an issue"
+    ++ checkEq (r "https://github.com/acme/widgets") none "a repository"
+    ++ checkEq (r "https://example.com/acme/widgets/pull/7") none "another host"
+    ++ checkEq (r "acme/widgets#0") none "no number"
+    ++ checkEq (r "") none "nothing"
+
+/-- `POST /api/v1/open`: the review of the pull request's head, an empty draft of it when there is
+    none — no agent queued — and the same one asked again; an unregistered repository and a URL
+    that is no pull request are refused, saying why. -/
+def aPullIsOpenedByItsUrl : Test := withTempDb do
+  let (_, st, orch, _) ← setUp
+  let openRef (ref : String) : IO Reply :=
+    route st (req .post "/api/v1/open" s!"\{\"ref\": \"{ref}\"}")
+  let first ← openRef "https://github.com/acme/widgets/pull/7/files"
+  let again ← openRef "acme/widgets#7"
+  let unknown ← openRef "https://github.com/acme/other/pull/7"
+  let rows ← Store.run <| HasModel.fetch <| query% do
+    let r ← from Store.RepoRow
+    select r
+  for row in rows do
+    Store.run <| HasModel.save { row with owner := "Other", name := "Gadgets" }
+  let cased ← Platform.findRepo "other" "gadgets"
+  let notPull ← openRef "https://github.com/acme/widgets/issues/7"
+  return checkStatus first 201 "an empty draft made"
+    ++ checkEq (field first "status") (some "draft") "a draft"
+    ++ checkEq (field first "headSha") (some headA) "of the head"
+    ++ checkEq (← orch.queued.get).size 0 "no agent queued"
+    ++ checkStatus again 200 "the same one, asked again"
+    ++ checkEq (field again "id") (field first "id") "the same job"
+    ++ checkEq (cased.map (·.slug)) (some "Other/Gadgets")
+        "a repository kept as GitHub spells it, found in any case"
+    ++ checkStatus unknown 404 "a repository not registered"
+    ++ check ((field unknown "error").any (has · "not registered")) "saying so"
+    ++ checkStatus notPull 400 "no pull request"
+    ++ check ((field notPull "error").any (has · "not a pull request")) "saying so"
 
 def all : List (String × Test) :=
-  [("theListIsChecked", theListIsChecked),
-   ("picksRunAfterThePost", picksRunAfterThePost),
-   ("anAgentReviewComments", anAgentReviewComments),
+  [("thePresetsAreChecked", thePresetsAreChecked),
+   ("presetsOfBefore", presetsOfBefore),
+   ("actionsRunAfterThePost", actionsRunAfterThePost),
+   ("actionsAreTheRepositorys", actionsAreTheRepositorys),
+   ("theProxysListIsChecked", theProxysListIsChecked),
+   ("anAgentProposes", anAgentProposes),
    ("failuresAreRetriedOnce", failuresAreRetriedOnce),
+   ("aCloseWaitsForWhatIsBefore", aCloseWaitsForWhatIsBefore),
+   ("theShownActionsAreChecked", theShownActionsAreChecked),
+   ("theNewestActionsAreKept", theNewestActionsAreKept),
+   ("clearedActionsStayCleared", clearedActionsStayCleared),
+   ("withoutAListTheActionsOfBefore", withoutAListTheActionsOfBefore),
    ("anUnknownOutcomeWaits", anUnknownOutcomeWaits),
-   ("aStaleListIsRefused", aStaleListIsRefused),
-   ("picksGoWithTheApproval", picksGoWithTheApproval),
-   ("whatDoesNotReadIsKept", whatDoesNotReadIsKept)]
+   ("actionsStayWithTheReview", actionsStayWithTheReview),
+   ("whatDoesNotReadIsKept", whatDoesNotReadIsKept),
+   ("theMigrationFrom0030", theMigrationFrom0030),
+   ("refsAreRead", refsAreRead),
+   ("aPullIsOpenedByItsUrl", aPullIsOpenedByItsUrl)]
 
 end DiffReviewerTest.PostActions

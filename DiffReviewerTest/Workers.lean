@@ -432,8 +432,7 @@ def anAgentReviewsAndItIsPosted : Test := withTempDb do
   let again ← routeAgent st (agentReq .post "/review" (submission headA (prType := feature)))
   let afterSubmit ← routeAgent st (agentReq .get "")
   let job ← route st (req .get s!"/api/v1/jobs/{id}")
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf job)))
+  let approved ← approve st id (versionOf job)
   let staleVersion ← route st (req .post s!"/api/v1/jobs/{id}/post" (statusBody "x" 1))
   let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")
@@ -496,8 +495,7 @@ def aFailedPostStaysApproved : Test := withTempDb do
   let job ← newJob st
   let id := (field job "id").getD ""
   let drafted ← route st (req .put s!"/api/v1/jobs/{id}/review" (reviewBody 1 fine))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf drafted)))
+  let approved ← approve st id (versionOf drafted)
   gh.outcome.set .refused
   let refused ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")

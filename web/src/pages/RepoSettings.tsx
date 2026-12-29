@@ -38,7 +38,7 @@ interface Rebased {
   picks: RepoPicks;
   conflicts: RepoConflict[];
 }
-import { PostActionsEditor } from "../components/PostActionsEditor";
+import { PresetsEditor } from "../components/PresetsEditor";
 import { RulesEditor } from "../components/RulesEditor";
 import { UnsavedContext } from "../unsaved";
 import { useLoad } from "../useLoad";
@@ -567,7 +567,7 @@ function RepoSettingsView({
         </p>
       )}
 
-      <PostActionsEditor
+      <PresetsEditor
         repo={repo}
         blocked={edits !== null}
         onSaved={setRepo}

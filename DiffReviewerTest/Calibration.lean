@@ -570,8 +570,7 @@ def calibrationJobsAreNeverPosted : Test := withTempDb do
   let submitted ← routeAgent st
     (agentReq .post "/review" (submission jobHead agentReview) (pr := 13))
   let some job ← Platform.findJob jobId | return #["the calibration job is gone"]
-  let approve ← route st (req .post s!"/api/v1/jobs/{jobId}/status"
-    (statusBody "approved" job.version))
+  let approve ← postAt st jobId job.version
   let edit ← route st (req .put s!"/api/v1/jobs/{jobId}/review" (reviewBody job.version fine))
   -- Approved by other means, it is still neither claimed nor posted.
   let _ ← Platform.updateJob jobId fun j => return { j with statusRaw := "approved" }
@@ -819,8 +818,7 @@ def aRateLimitedPostWaits : Test := withTempDb do
   let job ← newJob st
   let id := (field job "id").getD ""
   let drafted ← route st (req .put s!"/api/v1/jobs/{id}/review" (reviewBody 1 fine))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf drafted)))
+  let approved ← approve st id (versionOf drafted)
   gh.outcome.set .rateLimited
   let refused ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")

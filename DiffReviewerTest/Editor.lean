@@ -642,8 +642,7 @@ def theCapComesAfterTheEdit : Test := withTempDb do
   let put ← route s.st (req .put s!"/api/v1/jobs/{s.id}/review" (Json.mkObj [
     ("version", job.getObjValD "version"), ("review", (job.getObjValD "review").setObjVal!
       "comments" (.arr comments.toArray))]).compress)
-  let approved ← route s.st (req .post s!"/api/v1/jobs/{s.id}/status"
-    (statusBody "approved" (versionOf put)))
+  let approved ← approve s.st s.id (versionOf put)
   let _ ← route s.st (req .post s!"/api/v1/jobs/{s.id}/post"
     s!"\{\"version\": {versionOf approved}}")
   let (edits, _) ← Proposal.personEdits "acme" "widgets"
@@ -913,8 +912,7 @@ def aRestoredCommentIsNoPersonsOwn : Test := withTempDb do
   let put ← route s.st (req .put s!"/api/v1/jobs/{s.id}/review" (Json.mkObj [
     ("version", job.getObjValD "version"), ("review", (job.getObjValD "review").setObjVal!
       "comments" (.arr ((arr job ["review", "comments"]) ++ [back, own]).toArray))]).compress)
-  let approved ← route s.st (req .post s!"/api/v1/jobs/{s.id}/status"
-    (statusBody "approved" (versionOf put)))
+  let approved ← approve s.st s.id (versionOf put)
   let posted ← route s.st (req .post s!"/api/v1/jobs/{s.id}/post"
     s!"\{\"version\": {versionOf approved}}")
   let (edits, _) ← Proposal.personEdits "acme" "widgets"

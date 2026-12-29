@@ -208,8 +208,7 @@ def aReviewOfRemovedLinesIsPosted : Test := withTempDb do
   let suggested ← send (review "A.lean" 11 ", \"suggestion\": \"x\"")
   let accepted ← send (review "Gone.lean" 2)
   let read ← route st (req .get s!"/api/v1/jobs/{id}")
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf read)))
+  let approved ← approve st id (versionOf read)
   let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")
   let revs ← Platform.revisions id

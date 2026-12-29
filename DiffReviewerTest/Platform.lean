@@ -29,7 +29,7 @@ def slugPartsAreChecked : Test := do
     ++ check (!validSlugPart "a/b") "a separator"
 
 def transitionsAreTheOnesAPersonMakes : Test := do
-  return check (JobStatus.draft.personCanMove .approved) "a draft is approved"
+  return check (!JobStatus.draft.personCanMove .approved) "a draft is posted, not approved"
     ++ check (!JobStatus.approved.personCanMove .posted) "posting is the platform's"
     ++ check (!JobStatus.pending.personCanMove .approved) "nothing to approve before a draft"
     ++ check (!JobStatus.running.personCanEdit) "not while the agent writes"

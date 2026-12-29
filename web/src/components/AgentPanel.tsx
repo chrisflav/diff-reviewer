@@ -85,7 +85,11 @@ export function RunPanel({
           disabled={busy || blocker !== null}
           aria-describedby={blocker === null ? undefined : "run-blocker"}
         >
-          {live !== null ? "The agent is at work…" : ran ? "Run the agent again" : "Run the agent"}
+          {live !== null
+            ? "The agent is at work…"
+            : ran
+              ? "Run the agent again"
+              : "Start an agent review"}
         </button>
         {blocker !== null && live === null && (
           <span id="run-blocker" className="mute small-text">

@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { Link, useBlocker, useParams } from "react-router-dom";
+import { Link, useBlocker, useNavigate, useParams } from "react-router-dom";
 import {
   api,
   ApiError,
@@ -16,6 +16,7 @@ import {
   githubLink,
   isReviewJob,
   jobMoves,
+  statusText,
   UnauthorizedError,
   type Decision,
   type InlineComment,
@@ -23,6 +24,7 @@ import {
   type JobDiff,
   type JobStatus,
   type NoteInput,
+  type PostAction,
   type Repo,
   type Review,
   type RubricView,
@@ -51,7 +53,9 @@ import {
 import { ChecksFacts } from "../components/Checks";
 import { EditedComments, SubRunsFact } from "../components/Edited";
 import { HeldOutNote } from "../components/EvalLabels";
-import { ActionResults, ApprovePanel } from "../components/PostActionsPanel";
+import { ActionResults, ReviewActions } from "../components/PostActionsPanel";
+import { refusedOf, wantedOf, whatIsSent } from "../postActions";
+import { placeIn, pullKey, recalledNav, typing, type NavContext } from "../reviewNav";
 import { CommentList } from "../components/CommentList";
 import { PickerView } from "../components/Picker";
 import { LabelChips, PullRef } from "../components/PullRef";
@@ -103,13 +107,23 @@ import {
   storedCategories,
 } from "../rubric";
 import { inOneHunk, pickLine, type Selection } from "../selection";
-import { dropStash, reopen, stash, unstash, type Edits, type Stashed } from "../stash";
+import {
+  dropActionsStash,
+  dropStash,
+  reopen,
+  stash,
+  stashActions,
+  unstash,
+  unstashActions,
+  type ActionsEdit,
+  type Edits,
+  type Stashed,
+} from "../stash";
 import { UnsavedContext } from "../unsaved";
 import { sendAnswer, takesRunsAt } from "../answer";
 import { useLoad } from "../useLoad";
 
 const actionLabel: Partial<Record<JobStatus, string>> = {
-  approved: "Approve",
   rejected: "Reject",
   stale: "Mark stale",
   draft: "Back to draft",
@@ -134,6 +148,22 @@ function jobOf(err: unknown): Job | null {
   if (typeof b !== "object" || b === null || !("job" in b)) return null;
   const j = (b as { job: unknown }).job;
   return typeof j === "object" && j !== null && "id" in j && "version" in j ? (j as Job) : null;
+}
+
+/** Where the review's autosave is: shown by its status, and in the bar while it is not saved. */
+type SaveState =
+  | { kind: "idle" }
+  | { kind: "saving" }
+  | { kind: "saved" }
+  /** `retryIn`: seconds until it is sent again; null when only an edit sends it again. */
+  | { kind: "error"; text: string; retryIn: number | null };
+
+/** How long an edit waits for the next before it is saved, in milliseconds. */
+const SAVE_DELAY = 800;
+
+/** Whether a failed save is worth sending again as it is: the server was not reached, or failed. */
+function retryable(err: unknown): boolean {
+  return !(err instanceof ApiError) || err.status >= 500 || err.status === 429;
 }
 
 /** Edits moved onto a newer version of the job, and what that left for the person to settle. */
@@ -245,6 +275,16 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   const [rebased, setRebased] = useState<Rebased | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmPost, setConfirmPost] = useState(false);
+  const [saveState, setSaveState] = useState<SaveState>({ kind: "idle" });
+  // The save on its way, and how many failed in a row, for the wait before the next.
+  const inflight = useRef<Promise<boolean> | null>(null);
+  const failures = useRef(0);
+  // Set once the page knows the job: whether an edit may be saved now (editable, nothing to
+  // settle), and the save itself, which reads the latest edits.
+  const autoRef = useRef(false);
+  const saveRef = useRef<() => Promise<boolean>>(() => Promise.resolve(false));
+  // A comment deleted, to be brought back.
+  const [removed, setRemoved] = useState<LocalComment | null>(null);
   // Edits an earlier page of this job left in the tab's storage, until restored or discarded.
   const [offer, setOffer] = useState<Stashed | null>(() => {
     const s = unstash(id);
@@ -292,7 +332,11 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           comments: r.comments.map((old) => (old[KEY] === key ? accept(old) : old)),
         })),
       remove: (key: number) =>
-        modify((r) => ({ ...r, comments: r.comments.filter((c) => c[KEY] !== key) })),
+        modify((r) => {
+          const gone = r.comments.find((c) => c[KEY] === key);
+          if (gone !== undefined) setRemoved(gone);
+          return { ...r, comments: r.comments.filter((c) => c[KEY] !== key) };
+        }),
       cancelSelection: () => setSelection(null),
     }),
     [modify],
@@ -341,20 +385,63 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty]);
 
+  // Each edit is saved once the next has not come for a moment; a failure the server may get over
+  // is sent again after a wait that grows, and one it will not (a 400, a 409) waits for the person.
+  useEffect(() => {
+    if (edits === null) return;
+    const t = window.setTimeout(() => {
+      if (autoRef.current && inflight.current === null) void saveRef.current();
+    }, SAVE_DELAY);
+    return () => window.clearTimeout(t);
+  }, [edits, unresolved, conflict]);
+
+  // A retry due after the page is gone is not sent.
+  useEffect(
+    () => () => {
+      autoRef.current = false;
+    },
+    [],
+  );
+
+  /** Save what is unsaved, waiting for a save on its way first; true once nothing is left. */
+  const flush = useCallback(async (): Promise<boolean> => {
+    for (let i = 0; i < 3; i++) {
+      if (inflight.current !== null) await inflight.current;
+      if (editsRef.current === null) return true;
+      if (!autoRef.current) return false;
+      if (!(await saveRef.current())) return false;
+    }
+    return editsRef.current === null;
+  }, []);
+
+  // Leaving the page saves the edits first; only what cannot be saved asks.
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) =>
-      dirty && currentLocation.pathname !== nextLocation.pathname,
+      (dirty || inflight.current !== null) && currentLocation.pathname !== nextLocation.pathname,
   );
+  const leaving = useRef(false);
   useEffect(() => {
-    if (blocker.state !== "blocked") return;
-    if (
-      window.confirm(
-        "This review has unsaved edits. Leave anyway? They are kept in this tab and offered back when you open this job again.",
+    if (blocker.state !== "blocked" || leaving.current) return;
+    const ask = () => {
+      if (
+        window.confirm(
+          "This review has edits that could not be saved. Leave anyway? They are kept in this tab and offered back when you open this job again.",
+        )
       )
-    )
-      blocker.proceed();
-    else blocker.reset();
-  }, [blocker]);
+        blocker.proceed();
+      else blocker.reset();
+    };
+    if (openForms.current.size > 0) {
+      ask();
+      return;
+    }
+    leaving.current = true;
+    void flush().then((ok) => {
+      leaving.current = false;
+      if (ok) blocker.proceed();
+      else ask();
+    });
+  }, [blocker, flush]);
 
   const placement = useMemo(() => placeComments(files ?? [], current.comments), [files, current]);
 
@@ -441,7 +528,79 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     [owner, repoName, proposalJob],
   );
   const { data: repo } = useLoad(fetchRepo, onUnauthorized);
-  const [approving, setApproving] = useState(false);
+  // The review's actions as changed on the page, until the server has them, each change numbered
+  // (`seq`) so that the server keeps the newest whatever order the writes arrive in; kept in the
+  // tab's storage meanwhile, so that a failed save, a reload or a 401 loses nothing.
+  const [actionsEdit, setActionsEdit] = useState<ActionsEdit<PostAction> | null>(() =>
+    unstashActions<PostAction>(id),
+  );
+  const actionsDraft = actionsEdit?.actions ?? null;
+  const lastSeq = useRef(0);
+  const setActionsDraft = useCallback((next: PostAction[]) => {
+    // Numbered by the clock, so that a later page's writes come after an earlier page's.
+    const seq = Math.max(Date.now(), lastSeq.current + 1);
+    lastSeq.current = seq;
+    setActionsEdit({ seq, actions: next });
+  }, []);
+  const [actionsState, setActionsState] = useState<{ text: string; error: boolean } | null>(null);
+  const actionsFailures = useRef(0);
+  const [actionsTry, setActionsTry] = useState(0);
+  useEffect(() => {
+    if (actionsEdit === null) return;
+    lastSeq.current = Math.max(lastSeq.current, actionsEdit.seq);
+    const memoryOnly = !stashActions(id, actionsEdit);
+    let live = true;
+    setActionsState({ text: "Saving…", error: false });
+    api
+      .putActions(id, wantedOf(actionsEdit.actions), actionsEdit.seq)
+      .then((j) => {
+        if (!live) return;
+        actionsFailures.current = 0;
+        dropActionsStash(id);
+        // Written without a new version: the rest of the job is as the page has it.
+        const base = baseJobRef.current;
+        setJob(
+          base === null
+            ? j
+            : {
+                ...base,
+                postActions: j.postActions ?? [],
+                invalidPostActions: j.invalidPostActions ?? [],
+              },
+        );
+        setActionsEdit(null);
+        setActionsState({ text: "Saved", error: false });
+      })
+      .catch((e: unknown) => {
+        if (!live) return;
+        if (e instanceof UnauthorizedError) return onUnauthorized();
+        const why = e instanceof Error ? e.message : String(e);
+        if (e instanceof ApiError && e.status === 409) {
+          // A newer write — another page's — is on the server: these are dropped, not forced.
+          dropActionsStash(id);
+          setActionsEdit(null);
+          setActionsState({ text: `Not saved: ${why}. Reload the page to see them.`, error: true });
+          return;
+        }
+        if (retryable(e) && actionsFailures.current < 6) {
+          const wait = 2 ** ++actionsFailures.current;
+          setActionsState({ text: `Not saved: ${why}. Trying again in ${wait} s.`, error: true });
+          window.setTimeout(() => {
+            if (live) setActionsTry((n) => n + 1);
+          }, wait * 1000);
+          return;
+        }
+        // Kept, on the page and in the tab, until the next change or a reload sends them again.
+        const kept = memoryOnly ? "Kept on this page only" : "Kept in this tab";
+        setActionsState({
+          text: `Not saved: ${why}. ${kept}; change them again, or reload, to send them again.`,
+          error: true,
+        });
+      });
+    return () => {
+      live = false;
+    };
+  }, [actionsEdit, actionsTry, id, onUnauthorized, setJob]);
   const stored = useMemo(() => storedCategories(job?.review ?? null), [job?.review]);
   // What each suggestion's check came to, against the review as the server has it.
   const suggestionChecks = useMemo(
@@ -492,6 +651,35 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     };
     requestAnimationFrame(go);
   }, []);
+
+  // The list the review was opened from, and where it is in it; `j`, `k` and `u` move on.
+  const navigate = useNavigate();
+  const [navCtx] = useState(recalledNav);
+  const nav = useMemo(() => {
+    if (navCtx === null || job === null) return null;
+    // Shown only on a review of the list: one reached otherwise has its usual way back.
+    const place = placeIn(navCtx, [pullKey(job.owner, job.name, job.prNumber), `job:${job.id}`]);
+    return place === null ? null : { ctx: navCtx, place };
+  }, [navCtx, job]);
+  useEffect(() => {
+    if (nav === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (typing(e) || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+      const to =
+        e.key === "j"
+          ? nav.place.next?.to
+          : e.key === "k"
+            ? nav.place.prev?.to
+            : e.key === "u"
+              ? nav.ctx.back
+              : undefined;
+      if (to === undefined) return;
+      e.preventDefault();
+      navigate(to);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [nav, navigate]);
 
   if (job === null)
     return error !== null ? <p className="error">{error}</p> : <p className="mute">Loading…</p>;
@@ -561,12 +749,25 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
     );
   };
 
-  const save = () => {
-    const sent = edits;
-    if (sent === null || unresolved) return;
+  // What may be saved now, for the autosave, which runs outside the render.
+  autoRef.current = editable && !unresolved && conflict === null;
+
+  /**
+   * Save the edits as they are now; true once saved. A failure is shown beside the review: one the
+   * server may get over is sent again after a wait (2, 4, … up to 60 seconds), a 409 opens the
+   * conflict's choices, and a problem with the review itself waits for the next edit.
+   */
+  const save = (): Promise<boolean> => {
+    const sent = editsRef.current;
+    if (sent === null) return Promise.resolve(true);
+    if (unresolved) return Promise.resolve(false);
     if (sent.jobId !== job.id) {
-      setError("These edits were made to another job; they are not saved here.");
-      return;
+      setSaveState({
+        kind: "error",
+        text: "These edits were made to another job; they are not saved here.",
+        retryIn: null,
+      });
+      return Promise.resolve(false);
     }
     const review = toReview(sent.review);
     // The categories too, as the server checks them, when the rubric they are checked by is known.
@@ -574,14 +775,14 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       reviewProblem(review) ??
       (rules.note === null ? reviewCategoryProblem(review, rules.allowed, rules.stored) : null);
     if (problem !== null) {
-      setError(problem);
-      return;
+      setSaveState({ kind: "error", text: problem, retryIn: null });
+      return Promise.resolve(false);
     }
-    setBusy(true);
-    setError(null);
-    api
+    setSaveState({ kind: "saving" });
+    const p = api
       .putReview(job.id, sent.version, review)
       .then((j) => {
+        failures.current = 0;
         const now = editsRef.current;
         if (now === null || now === sent) {
           setJob(j);
@@ -590,19 +791,45 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           dropStash(id);
         } else {
           // Edits made while the save was on its way: what was sent is saved now, and the
-          // rest are changes to it.
+          // rest are changes to it, saved next.
           mergeOnto(j, { ...now, version: sent.version, base: sent.review }, false);
         }
+        setSaveState({ kind: "saved" });
+        return true;
       })
-      .catch(fail)
-      .finally(() => setBusy(false));
+      .catch((err: unknown) => {
+        if (err instanceof UnauthorizedError) {
+          onUnauthorized();
+          return false;
+        }
+        const why = err instanceof Error ? err.message : String(err);
+        if (err instanceof ApiError && err.status === 409) {
+          fail(err);
+          setSaveState({ kind: "error", text: "The job changed on the server.", retryIn: null });
+        } else if (retryable(err)) {
+          const wait = Math.min(60, 2 ** ++failures.current);
+          setSaveState({ kind: "error", text: why, retryIn: wait });
+          window.setTimeout(() => {
+            if (autoRef.current && inflight.current === null && editsRef.current !== null)
+              void saveRef.current();
+          }, wait * 1000);
+        } else setSaveState({ kind: "error", text: why, retryIn: null });
+        return false;
+      })
+      .finally(() => {
+        inflight.current = null;
+      });
+    inflight.current = p;
+    return p;
   };
+  saveRef.current = save;
 
   const discard = () => {
     setEdits(null);
     setRebased(null);
     dropStash(id);
     setError(null);
+    setSaveState({ kind: "idle" });
   };
 
   const reloadDiscarding = () => {
@@ -721,7 +948,9 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   // nor before the job has a review, which would then never be run (`reviewed`).
   const promoteNote = (n: { id: string }, to: "comment" | "summary") => {
     if (dirty) {
-      setError("Save or discard the edits first: the note is added to the draft as it is saved.");
+      setError(
+        "Wait for the edits to be saved (or discard them) first: the note is added to the draft as it is saved.",
+      );
       return;
     }
     setBusy(true);
@@ -762,22 +991,47 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
   );
 
   const proposals = proposalCount(current);
-  // The agent's summary and decision, offered and neither used nor set aside: approval waits.
+  // The agent's summary and decision, offered and neither used nor set aside: posting waits.
   const summaryOffered = agentSummaryOf(current) !== null;
-  const postActionsOf = reviewJob && !agentRun ? (repo?.postActions ?? []) : [];
+  const presets = reviewJob && !agentRun ? (repo?.presets ?? []) : [];
   const notesOpen = reviewJob && !agentRun;
   const endedRuns = endedRunIds(job.agentRuns ?? []);
+  // The review's actions, as the page shows them: those changed here until the server has them.
+  const reviewActions: PostAction[] = actionsDraft ?? job.postActions ?? [];
+  const actionsEditable = editable && job.status !== "posted";
+  const refused = reviewActions.filter((a) => refusedOf(a, presets).length > 0);
 
   const moves = jobMoves(job);
-  const postable = reviewJob && canPost(job.status);
-  const blockers = postBlockers(job, dirty, diff, diffError, placement);
+  const postable = reviewJob && !agentRun && canPost(job.status);
+  const blockers = [
+    ...postBlockers(job, dirty || inflight.current !== null, diff, diffError, placement),
+    ...(job.review === null ? ["the review is empty: write it, or start an agent review."] : []),
+    ...(proposals > 0 ? ["accept or delete the agent's proposed comments first."] : []),
+    ...(summaryOffered ? ["use or set aside the agent's summary and decision first."] : []),
+    ...(actionsDraft !== null ? ["the actions after posting are being saved."] : []),
+    ...(refused.length > 0
+      ? [
+          `the GitHub proxy does not allow ${refused.map((a) => a.name).join(", ")} yet; remove ${refused.length === 1 ? "it" : "them"}.`,
+        ]
+      : []),
+  ];
   const posted = githubLink(job.postedUrl);
   const splitCount = placement.split.size;
+
+  const emptyDraft =
+    reviewJob &&
+    !agentRun &&
+    job.status === "draft" &&
+    edits === null &&
+    (job.agentRuns ?? []).length === 0 &&
+    (job.review === null || (job.review.body === "" && job.review.comments.length === 0));
 
   return (
     <FormsContext.Provider value={reportForm}>
       <p className="crumbs">
-        {reviewJob ? (
+        {reviewJob && nav !== null ? (
+          <ReviewNavBar nav={nav} />
+        ) : reviewJob ? (
           <Link to="/jobs">Reviews</Link>
         ) : job.kind === "proposal" ? (
           <Link to="/jobs?kind=proposal">Proposal jobs</Link>
@@ -795,7 +1049,8 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
         ) : (
           <PullRef job={job} />
         )}{" "}
-        <span className={`status s-${job.status}`}>{job.status}</span>
+        <span className={`status s-${job.status}`}>{statusText(job)}</span>
+        {editable && <SaveIndicator state={saveState} dirty={edits !== null} />}
       </h1>
       {job.title !== null && <p className="pr-title">{job.title}</p>}
       <LabelChips labels={job.labels} />
@@ -914,13 +1169,27 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
         </p>
       )}
       {!reviewJob && <CalibrationNotice job={job} />}
+      {emptyDraft && (
+        <div className="notice" role="status">
+          <p>
+            An empty review of the pull request's head: write it here, or have an agent write a
+            draft first. Nothing is queued until you ask.
+          </p>
+          {notesOpen && (
+            <div className="actions">
+              <button type="button" onClick={startRun} disabled={busy || !takesRuns}>
+                Start an agent review
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {job.heldOut === true && <HeldOutNote one />}
       {agentRun && (
         <p className="notice">
           An agent run of{" "}
           <Link to={`/jobs/${encodeURIComponent(job.runFor ?? "")}`}>job {job.runFor}</Link>: its
-          review goes into that job's draft, where it is edited, approved and posted. The run itself
-          is not.
+          review goes into that job's draft, where it is edited and posted. The run itself is not.
         </p>
       )}
       {offer !== null && (
@@ -1036,71 +1305,34 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       {rebased !== null && edits !== null && <ConflictNotice rebased={rebased} onPick={pick} />}
 
       {(moves.length > 0 || postable) && (
-        <div className="actions">
-          {moves.map((s) => (
-            <button
-              key={s}
-              type="button"
-              className={s === "approved" || s === "pending" ? "" : "ghost"}
-              disabled={
-                busy ||
-                dirty ||
-                claimed ||
-                (s === "approved" && (proposals > 0 || summaryOffered))
-              }
-              onClick={() =>
-                // An approval with actions to pick asks which first.
-                s === "approved" && postActionsOf.length > 0
-                  ? setApproving(true)
-                  : run(api.setStatus(job.id, job.version, s))
-              }
-            >
-              {actionLabel[s] ?? s}
-            </button>
-          ))}
+        <div className="actions review-moves">
           {postable && (
             <button
               type="button"
+              className="primary"
               disabled={busy || blockers.length > 0 || confirmPost}
               aria-describedby={blockers.length > 0 ? "post-blockers" : undefined}
               onClick={() => setConfirmPost(true)}
             >
-              Post to GitHub…
+              {job.status === "approved" ? "Post review again…" : "Post review…"}
             </button>
           )}
+          {moves.map((s) => (
+            <button
+              key={s}
+              type="button"
+              className={s === "pending" ? "" : "ghost"}
+              disabled={busy || dirty || claimed}
+              onClick={() => run(api.setStatus(job.id, job.version, s))}
+            >
+              {actionLabel[s] ?? s}
+            </button>
+          ))}
           {dirty && moves.length > 0 && (
-            <span className="mute small-text">Save or discard your edits first.</span>
-          )}
-          {moves.includes("approved") && proposals > 0 && (
-            <span className="mute small-text">
-              Accept or delete the agent's proposed comments before approving.
-            </span>
-          )}
-          {moves.includes("approved") && summaryOffered && (
-            <span className="mute small-text">
-              Use or set aside the agent's summary and decision before approving.
-            </span>
+            <span className="mute small-text">Saving your edits first…</span>
           )}
         </div>
       )}
-      {approving && moves.includes("approved") && (
-        <ApprovePanel
-          actions={postActionsOf}
-          decision={current.decision}
-          busy={busy || dirty}
-          onApprove={(picked) =>
-            run(api.setStatus(job.id, job.version, "approved", picked), () => setApproving(false))
-          }
-          onCancel={() => setApproving(false)}
-        />
-      )}
-      <ActionResults
-        runs={job.postActions ?? []}
-        invalid={job.invalidPostActions ?? []}
-        status={job.status}
-        busy={busy}
-        onRetry={() => run(api.runPostActions(job.id, job.version))}
-      />
       {postable && blockers.length > 0 && (
         <ul id="post-blockers" className="mute small-text blockers">
           {blockers.map((b) => (
@@ -1108,15 +1340,24 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
           ))}
         </ul>
       )}
+      {job.status === "approved" && !claimed && (
+        <p className="notice warn-notice small-text">
+          Its post was asked for and did not reach GitHub
+          {job.error !== null ? " (the reason is above)" : ""}. Post it again, or move it back to
+          draft.
+        </p>
+      )}
       {confirmPost && postable && blockers.length === 0 && (
         <PostDialog
           job={job}
+          review={current}
+          actions={reviewActions}
           busy={busy}
           onPost={() => {
             // Closed either way: a refusal (502, with the job and its error) or a 409 is
             // reported on the page, and a second click must not post twice.
             setConfirmPost(false);
-            run(api.post(job.id, job.version));
+            run(api.post(job.id, job.version, wantedOf(reviewActions) as PostAction[]));
           }}
           onClose={() => setConfirmPost(false)}
         />
@@ -1133,11 +1374,34 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
       {!proposalJob && job.reviewError === null && (
         <AgentSummaryBox review={current} editable={editable} modify={modify} />
       )}
+      {job.status === "posted" ? (
+        <ActionResults
+          runs={job.postActions ?? []}
+          invalid={job.invalidPostActions ?? []}
+          status={job.status}
+          busy={busy}
+          onRetry={() => run(api.runPostActions(job.id, job.version))}
+        />
+      ) : (
+        reviewJob &&
+        !agentRun && (
+          <ReviewActions
+            actions={reviewActions}
+            presets={presets}
+            editable={actionsEditable}
+            status={actionsState}
+            onChange={(next) => {
+              actionsFailures.current = 0;
+              setActionsDraft(next);
+            }}
+          />
+        )
+      )}
       {proposals > 0 && (
         <div className="notice" role="status">
           <p>
             The agent proposed {proposals === 1 ? "one comment" : `${proposals} comments`}, marked
-            below. Accept, edit or delete each; the review is approved once none is left proposed.
+            below. Accept, edit or delete each; the review is posted once none is left proposed.
           </p>
           {editable && (
             <div className="actions">
@@ -1212,6 +1476,30 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
             ),
         )}
 
+      {removed !== null && editable && (
+        <p className="notice small-text undo-notice" role="status">
+          Deleted the comment on {removed.file}, {rangeLabel(removed)}.{" "}
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              const back = removed;
+              setRemoved(null);
+              modify((r) =>
+                r.comments.some((c) => c[KEY] === back[KEY])
+                  ? r
+                  : { ...r, comments: [...r.comments, back] },
+              );
+            }}
+          >
+            Undo
+          </button>{" "}
+          <button type="button" className="link mute" onClick={() => setRemoved(null)}>
+            Dismiss
+          </button>
+        </p>
+      )}
+
       {(editable || edits !== null) && (
         <RawEditor review={current} base={edits?.base ?? saved} modify={modify} />
       )}
@@ -1239,23 +1527,19 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
 
       <History jobId={job.id} jobVersion={job.version} onUnauthorized={onUnauthorized} />
 
-      {dirty && (
+      {edits !== null && (!editable || unresolved || saveState.kind === "error" || memoryOnly) && (
         <div className="savebar" role="region" aria-label="Unsaved changes">
           <span>
-            {edits !== null ? "Unsaved changes." : "A comment form holds text not yet added."}
-            {edits !== null &&
-              memoryOnly &&
-              " This tab cannot store them, so they are held in memory only."}
-            {edits !== null && formsDirty && " A comment form holds text not yet added."}
-            {edits !== null &&
-              (!editable
-                ? ` A ${job.status} job's review is not edited; discard, or copy them from Edit as JSON first.`
-                : unresolved
-                  ? " Choose a side for each conflict above before saving."
-                  : job.status !== "draft" &&
-                    job.status !== "pending" &&
-                    " Saving makes the job a draft again.")}
-            {edits !== null && splitCount > 0 && (
+            Not saved yet.
+            {memoryOnly && " This tab cannot store the edits, so they are held in memory only."}
+            {!editable
+              ? ` A ${job.status} job's review is not edited; discard, or copy them from Edit as JSON first.`
+              : unresolved
+                ? " Choose a side for each conflict above; the edits are saved then."
+                : saveState.kind === "error"
+                  ? ` ${saveState.text}${saveState.retryIn !== null ? ` Trying again in ${saveState.retryIn} s.` : ""}`
+                  : ""}
+            {splitCount > 0 && (
               <span className="warn">
                 {" "}
                 {splitCount === 1 ? "One comment spans" : `${splitCount} comments span`} more than
@@ -1264,16 +1548,20 @@ function JobView({ id, onUnauthorized }: { id: string; onUnauthorized: () => voi
               </span>
             )}
           </span>
-          {edits !== null && (
-            <span className="actions">
-              <button type="button" onClick={save} disabled={busy || !editable || unresolved}>
-                Save review
+          <span className="actions">
+            {editable && saveState.kind === "error" && saveState.retryIn !== null && (
+              <button
+                type="button"
+                onClick={() => void save()}
+                disabled={inflight.current !== null}
+              >
+                Try now
               </button>
-              <button type="button" className="ghost" onClick={discard} disabled={busy}>
-                Discard
-              </button>
-            </span>
-          )}
+            )}
+            <button type="button" className="ghost" onClick={discard} disabled={busy}>
+              Discard
+            </button>
+          </span>
         </div>
       )}
     </FormsContext.Provider>
@@ -1401,7 +1689,7 @@ export function postBlockers(
   const out: string[] = [];
   if (job.postStartedAt !== null)
     out.push("a post of it may have reached GitHub; check GitHub first.");
-  if (dirty) out.push("save or discard the edits first, comment forms included.");
+  if (dirty) out.push("the edits are not saved yet, or a comment form holds text not added.");
   if (diffError !== null || diff === null)
     out.push("the diff is not loaded, so where the comments land cannot be checked.");
   else if (job.headSha === null || diff.headSha !== job.headSha)
@@ -1427,11 +1715,15 @@ export function postBlockers(
  */
 function PostDialog({
   job,
+  review,
+  actions,
   busy,
   onPost,
   onClose,
 }: {
   job: Job;
+  review: LocalReview;
+  actions: PostAction[];
   busy: boolean;
   onPost: () => void;
   onClose: () => void;
@@ -1445,10 +1737,12 @@ function PostDialog({
     cancel.current?.focus();
     return () => d.close();
   }, []);
+  const n = review.comments.length;
+  const todo = actions.filter((a) => (a as { state?: string }).state !== "done");
   return (
     <dialog
       ref={dialog}
-      className="confirm"
+      className="confirm post-confirm"
       aria-labelledby="post-q"
       aria-modal="true"
       onCancel={(e) => {
@@ -1457,24 +1751,124 @@ function PostDialog({
       }}
     >
       <p id="post-q">
-        Post this review to {job.owner}/{job.name}#{job.prNumber}
-        {job.headSha !== null && (
-          <>
-            {" "}
-            at <span className="data">{job.headSha.slice(0, 12)}</span>
-          </>
-        )}
-        ? It is posted under the operator's GitHub account, and cannot be taken back from here.
+        <strong>
+          Post this review to {job.owner}/{job.name}#{job.prNumber}
+          {job.headSha !== null && (
+            <>
+              {" "}
+              at <span className="data">{job.headSha.slice(0, 12)}</span>
+            </>
+          )}
+          ?
+        </strong>{" "}
+        It is posted under the operator's GitHub account, and cannot be taken back from here.
       </p>
+      <dl className="facts post-what">
+        <dt>Decision</dt>
+        <dd>
+          <span className={`decision d-${review.decision}`}>{decisionLabel[review.decision]}</span>
+        </dd>
+        <dt>Summary</dt>
+        <dd>
+          {review.body.trim() === "" ? (
+            <span className="mute">none</span>
+          ) : (
+            <pre className="data sent">{review.body}</pre>
+          )}
+        </dd>
+        <dt>Comments</dt>
+        <dd>{n === 0 ? <span className="mute">none</span> : `${n} on the diff`}</dd>
+        <dt>Then</dt>
+        <dd>
+          {todo.length === 0 ? (
+            <span className="mute">nothing else</span>
+          ) : (
+            <ol className="post-actions">
+              {todo.map((a) => (
+                <li key={`${a.kind}:${a.label ?? ""}:${a.body ?? ""}`}>
+                  <strong>{a.name}</strong> <span className="mute">— {whatIsSent(a)}</span>
+                  {a.kind === "comment" && <pre className="data sent">{a.body}</pre>}
+                </li>
+              ))}
+            </ol>
+          )}
+        </dd>
+      </dl>
       <div className="actions">
         <button ref={cancel} type="button" className="ghost" onClick={onClose}>
           Cancel
         </button>
-        <button type="button" disabled={busy} onClick={onPost}>
+        <button type="button" className="primary" disabled={busy} onClick={onPost}>
           Post review
+          {todo.length > 0 &&
+            ` and ${todo.length === 1 ? "one action" : `${todo.length} actions`}`}
         </button>
       </div>
     </dialog>
+  );
+}
+
+/** Where the review's autosave is, beside its status. */
+function SaveIndicator({ state, dirty }: { state: SaveState; dirty: boolean }) {
+  const text =
+    state.kind === "saving"
+      ? "Saving…"
+      : state.kind === "error"
+        ? state.retryIn !== null
+          ? "Not saved, retrying"
+          : "Not saved"
+        : dirty
+          ? "Editing…"
+          : state.kind === "saved"
+            ? "Saved"
+            : null;
+  if (text === null) return null;
+  return (
+    <span
+      className={state.kind === "error" ? "save-state error" : "save-state"}
+      role="status"
+      aria-live="polite"
+    >
+      {text}
+    </span>
+  );
+}
+
+/**
+ * The way back to the list the review was opened from, its filters kept, and on to the previous
+ * and next of it: `k` and `j`, and `u` for the list.
+ */
+function ReviewNavBar({
+  nav,
+}: {
+  nav: { ctx: NavContext; place: NonNullable<ReturnType<typeof placeIn>> };
+}) {
+  const { ctx, place } = nav;
+  return (
+    <nav className="review-nav" aria-label="Reviews">
+      <Link to={ctx.back} title="Back to the list (u)">
+        ← {ctx.label}
+      </Link>
+      <span className="mute small-text">
+        {place.index + 1} of {ctx.items.length}
+      </span>
+      <span className="review-steps">
+        {place.prev !== null ? (
+          <Link to={place.prev.to} title={`${place.prev.title} (k)`} rel="prev">
+            ‹ Previous
+          </Link>
+        ) : (
+          <span className="mute">‹ Previous</span>
+        )}
+        {place.next !== null ? (
+          <Link to={place.next.to} title={`${place.next.title} (j)`} rel="next">
+            Next ›
+          </Link>
+        ) : (
+          <span className="mute">Next ›</span>
+        )}
+      </span>
+    </nav>
   );
 }
 
@@ -1876,7 +2270,7 @@ function RawEditor({
       <summary>Edit as JSON</summary>
       <p className="mute small-text">
         The review with the edits so far, fields this page does not know included. Applying replaces
-        the edits; Save review then sends them.
+        the edits, which are then saved.
       </p>
       <textarea
         className="data"

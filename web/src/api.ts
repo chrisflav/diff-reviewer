@@ -79,10 +79,20 @@ export interface Repo {
    * `mention`, `reRequest`, `newCommits`, `labelRemoved:<label>`. Absent before API 1.5.0.
    */
   reReviewTriggers?: string[];
-  /** What may be done on a pull request once its review is posted, in order (API 1.8.0). */
-  postActions?: PostAction[];
-  /** Stored actions this build does not read: kept, never offered (API 1.8.0). */
-  invalidPostActions?: InvalidPostAction[];
+  /**
+   * The triage presets a review's post-review actions are taken from, in order (API 1.33.0):
+   * while none was written, those the actions of before stand for, and mathlib4's own.
+   */
+  presets?: Preset[];
+  /** Stored presets this build does not read: kept, never offered (API 1.33.0). */
+  invalidPresets?: InvalidPostAction[];
+  /** Whether the server was given the GitHub proxy's list of what it lets through. */
+  postAllowlist?: boolean;
+  /**
+   * Where `notAllowed` is read from: that list, or without it the repository's post-review
+   * actions of before, which the proxy was set up for (API 1.33.0).
+   */
+  allowedFrom?: "file" | "legacyActions";
   /** How many pull requests discovery keeps ready for the operator; null for none (1.29.0). */
   readyTarget?: number | null;
   /** Incremented by every write of the settings; sent back to have a stale write refused (409). */
@@ -114,8 +124,8 @@ export interface RepoSettings {
   checkSuggestions?: boolean;
   /** The re-review triggers, once each (at most 10); kept when left out. */
   reReviewTriggers?: string[];
-  /** The whole list of post-review actions (at most 10, ids unique); kept when left out. */
-  postActions?: PostAction[];
+  /** The whole list of presets (at most 20, ids unique); kept when left out. */
+  presets?: PresetInput[];
   version?: number;
   [field: string]: unknown;
 }
@@ -685,21 +695,46 @@ export interface PickerJob {
 }
 
 /**
- * What a repository may do on a pull request once its review is posted, picked at approval
- * (API 1.8.0). A comment is posted with the job's hidden marker after its text.
+ * A triage preset of a repository (API 1.33.0): a comment of a fixed text, labels to add and to
+ * remove, and whether to close the pull request. A review's actions are taken from them.
  */
-export interface PostAction {
-  /** Unique in the list, `[a-z0-9-]{1,40}`: what an approval picks it by. */
+export interface PresetInput {
+  /** Unique in the list, `[a-z0-9-]{1,40}`. */
   id: string;
   name: string;
-  kind: "addLabel" | "removeLabel" | "comment";
+  /** The comment it posts; "" for none. Printable ASCII and line breaks. */
+  message: string;
+  addLabels: string[];
+  removeLabels: string[];
+  close: boolean;
+}
+
+export interface Preset extends PresetInput {
+  /** What the GitHub proxy would refuse of it; empty when it allows all, or nobody can tell. */
+  notAllowed?: string[];
+}
+
+/**
+ * One thing a review does on its pull request once it is posted, one of a preset's (API 1.33.0;
+ * picked at approval before). A comment is posted with the job's hidden marker after its text.
+ */
+export interface PostAction {
+  /** The preset's id. */
+  id: string;
+  name: string;
+  kind: "addLabel" | "removeLabel" | "comment" | "close";
   /** A label's name, for a label's kinds. */
   label?: string | null;
   /** A comment's whole text. */
   body?: string | null;
-  /** The decision that preselects it at approval: a label's only; a comment is ticked by hand. */
+  /** A legacy action's decision that preselected it; none now. */
   trigger?: Decision | null;
+  /** The preset it was taken from. */
+  preset?: string | null;
 }
+
+/** An entry of `PUT /api/v1/jobs/{id}/actions`: a preset whole, or one action of one. */
+export type ActionWanted = { preset: string } | PostAction;
 
 /**
  * A stored post-review action the server does not read, written by another build or under rules
@@ -712,7 +747,7 @@ export interface InvalidPostAction {
   why: string;
 }
 
-/** A post-review action an approval picked, as it was then, and what became of it. */
+/** A post-review action of the review, and what became of it once it was posted. */
 export interface PostActionRun extends PostAction {
   state: "pending" | "done" | "failed" | string;
   /** GitHub's answer, or the proxy's. */
@@ -2259,27 +2294,28 @@ export const api = {
     ),
   putReview: (id: string, version: number, review: Review) =>
     request<Job>("PUT", `/api/v1/jobs/${seg(id)}/review`, { version, review }),
+  /** A person's move: rejected, stale, back to draft, or another run (pending). */
+  setStatus: (id: string, version: number, status: JobStatus) =>
+    request<Job>("POST", `/api/v1/jobs/${seg(id)}/status`, { status, version }),
   /**
-   * With `approved`, `postActions` picks the repository's actions run once it is posted, sent as
-   * the page showed them: one changed on the server since is a 409.
+   * Set what the review does after its post, from the repository's presets (API 1.33.0): written
+   * without a new version, so that edits of the review under way are not refused for it.
    */
-  setStatus: (id: string, version: number, status: JobStatus, postActions: PostAction[] = []) =>
-    request<Job>("POST", `/api/v1/jobs/${seg(id)}/status`, {
-      status,
-      version,
-      ...(postActions.length === 0
-        ? {}
-        : {
-            postActions: postActions.map((a) => ({
-              id: a.id,
-              name: a.name,
-              kind: a.kind,
-              label: a.label ?? null,
-              body: a.body ?? null,
-              trigger: a.trigger ?? null,
-            })),
-          }),
-    }),
+  /**
+   * `seq` numbers the page's writes: the server refuses one older than the last it wrote (409),
+   * so that a write arriving late does not undo a newer one.
+   */
+  putActions: (id: string, actions: ActionWanted[], seq?: number) =>
+    request<Job>(
+      "PUT",
+      `/api/v1/jobs/${seg(id)}/actions`,
+      seq === undefined ? { actions } : { actions, seq },
+    ),
+  /**
+   * The review of a pull request by its GitHub URL or `owner/repo#n` (API 1.33.0): the review of
+   * its head, or an empty draft of it with nothing queued (201).
+   */
+  open: (ref: string) => request<Job>("POST", "/api/v1/open", { ref }),
   /** Run a posted job's post-review actions that are not done (API 1.8.0). */
   runPostActions: (id: string, version: number) =>
     request<Job>("POST", `/api/v1/jobs/${seg(id)}/actions`, { version }),
@@ -2291,9 +2327,15 @@ export const api = {
   /** A file of the job's diff, whole, at the job's head (API 1.22.0). */
   file: (id: string, path: string) =>
     request<JobFile>("GET", `/api/v1/jobs/${seg(id)}/file?path=${encodeURIComponent(path)}`),
-  /** Post an approved review to GitHub, under the operator's account; the job becomes `posted`. */
-  post: (id: string, version: number) =>
-    request<Job>("POST", `/api/v1/jobs/${seg(id)}/post`, { version }),
+  /**
+   * Post the review to GitHub, under the operator's account, and then its actions; the job
+   * becomes `posted`. `actions` are those the page showed: others on the server are a 409.
+   */
+  post: (id: string, version: number, actions?: PostAction[]) =>
+    request<Job>("POST", `/api/v1/jobs/${seg(id)}/post`, {
+      version,
+      ...(actions === undefined ? {} : { actions }),
+    }),
   /** One page of the writes of the job's review, oldest first. */
   revisions: (id: string, limit = 50, offset = 0) =>
     request<Page<Revision>>(
@@ -2623,7 +2665,7 @@ function seg(s: string): string {
 export function nextStatuses(s: string): JobStatus[] {
   switch (s) {
     case "draft":
-      return ["approved", "rejected", "stale"];
+      return ["rejected", "stale"];
     case "approved":
     case "rejected":
       return ["draft"];
@@ -2663,9 +2705,21 @@ export function githubLink(url: string | null): string | null {
   return url !== null && url.startsWith("https://github.com/") ? url : null;
 }
 
-/** Whether a job may be posted now; posting is its own action, not a status move. */
+/**
+ * Whether a job may be posted now: a draft, or one whose post was asked for and did not reach
+ * GitHub (`approved`). Posting is its own action, not a status move.
+ */
 export function canPost(s: string): boolean {
-  return s === "approved";
+  return s === "draft" || s === "approved";
+}
+
+/**
+ * A job's status in words: `approved` is a post asked for that has not reached GitHub (API
+ * 1.33.0; a person's approval before), under way while it is claimed, else failed.
+ */
+export function statusText(j: Pick<Job, "status"> & { postStartedAt?: string | null }): string {
+  if (j.status !== "approved") return j.status;
+  return j.postStartedAt != null ? "posting" : "post failed";
 }
 
 /** Whether a person may edit the review now; mirrors `JobStatus.personCanEdit` in Lean. */

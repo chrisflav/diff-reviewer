@@ -95,8 +95,7 @@ def aPersonReviewsWithoutTheAgent : Test := withTempDb do
   let some afterTick ← Platform.findJob id | return #["the job is gone"]
   let written ← route st (req .put s!"/api/v1/jobs/{id}/review"
     (reviewBody (versionOf opened) (review "request_changes" "Two things." [comment 2 "Why 3?"])))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf written)))
+  let approved ← approve st id (versionOf written)
   let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")
   let onGitHub ← gh.posted.get
@@ -192,14 +191,11 @@ def anAgentRunOnAPersonsDraft : Test := withTempDb do
     (review "approve" "Theirs." [comment 2 "why 3", comment 4 "Name w better."])))
   let merged ← route st (req .get s!"/api/v1/jobs/{id}")
   let some runJob ← Platform.findJob run | return #["the run is gone"]
-  let approveEarly ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf merged)))
-  let approveRun ← route st (req .post s!"/api/v1/jobs/{run}/status"
-    (statusBody "approved" runJob.version))
+  let approveEarly ← postAt st id (versionOf merged)
+  let approveRun ← postAt st run runJob.version
   let accepted ← route st (req .put s!"/api/v1/jobs/{id}/review" (reviewBody (versionOf merged)
     (review "request_changes" "Mine." [comment 2 "Why 3?", comment 4 "Name w better."])))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf accepted)))
+  let approved ← approve st id (versionOf accepted)
   let revs ← Platform.revisions id
   let runs := ((bodyJson merged).getObjValD "agentRuns").getArr?.toOption.getD #[]
   let summary := ((bodyJson merged).getObjValD "review").getObjValD "agentSummary"
@@ -383,8 +379,7 @@ def theSummaryIsOnlyOffered : Test := withTempDb do
   let id := (field opened "id").getD ""
   let _ ← runAgent svc st id (versionOf opened) (review "approve" "Ship it." [])
   let first ← route st (req .get s!"/api/v1/jobs/{id}")
-  let early ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf first)))
+  let early ← postAt st id (versionOf first)
   let _ ← runAgent svc st id (versionOf first) (review "request_changes" "Not yet." [])
   let second ← route st (req .get s!"/api/v1/jobs/{id}")
   let rev := (bodyJson second).getObjValD "review"
@@ -392,8 +387,7 @@ def theSummaryIsOnlyOffered : Test := withTempDb do
   -- Used: the person's write takes the agent's words, and the offer goes with it.
   let used ← route st (req .put s!"/api/v1/jobs/{id}/review"
     (reviewBody (versionOf second) (review "request_changes" "Not yet." [])))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf used)))
+  let approved ← approve st id (versionOf used)
   let firstRev := (bodyJson first).getObjValD "review"
   return checkEq (field opened "startedBy") (some "person") "a person started it"
     ++ checkEq (firstRev.getObjValAs? String "body" |>.toOption) (some "")
@@ -438,8 +432,7 @@ def personEditsFollowTheRun : Test := withTempDb do
   let accepted : Review := { m with comments := kept, extra := [] }
   let put ← route st (req .put s!"/api/v1/jobs/{id}/review"
     (reviewBody (versionOf merged) accepted.toJson.compress))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf put)))
+  let approved ← approve st id (versionOf put)
   let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")
   let (edits, prs) ← Proposal.personEdits "acme" "widgets"
@@ -528,8 +521,7 @@ def notesOnDoneJobsAndUnreadDiffs : Test := withTempDb do
 \"A.lean\", \"side\": \"RIGHT\", \"startLine\": 2, \"endLine\": 3}}")
   let written ← route st (req .put s!"/api/v1/jobs/{id}/review"
     (reviewBody (versionOf opened) fine))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf written)))
+  let approved ← approve st id (versionOf written)
   let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")
   let note (scope : String) : IO Reply := route st (req .post s!"/api/v1/jobs/{id}/notes"

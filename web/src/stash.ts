@@ -181,6 +181,40 @@ export function dropStash(jobId: string) {
   }
 }
 
+/** Post-review actions changed on a job's page and not saved yet, numbered as they were sent. */
+export interface ActionsEdit<A> {
+  seq: number;
+  actions: A[];
+}
+
+const actionsPrefix = "diff-reviewer:actions:";
+
+/** Keep the actions not saved yet; false when they are held in memory only. */
+export function stashActions<A>(jobId: string, e: ActionsEdit<A>): boolean {
+  return put(actionsPrefix + jobId, () => ({ seq: e.seq, actions: e.actions }));
+}
+
+/** The actions an earlier page of job `jobId` could not save, if any. */
+export function unstashActions<A>(jobId: string): ActionsEdit<A> | null {
+  try {
+    const text = sessionStorage.getItem(actionsPrefix + jobId);
+    if (text === null) return null;
+    const j = JSON.parse(text) as Record<string, unknown>;
+    if (typeof j.seq !== "number" || !Array.isArray(j.actions)) return null;
+    return { seq: j.seq, actions: j.actions as A[] };
+  } catch {
+    return null;
+  }
+}
+
+export function dropActionsStash(jobId: string) {
+  try {
+    sessionStorage.removeItem(actionsPrefix + jobId);
+  } catch {
+    /* nothing to drop */
+  }
+}
+
 /** Owner and name as the server keys them: GitHub's names are not case-sensitive. */
 export function repoKey(owner: string, name: string): string {
   return `${owner}/${name}`.toLowerCase();

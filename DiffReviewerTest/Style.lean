@@ -455,8 +455,7 @@ def aProposalReadsTheEvidence : Test := withTempDb do
   let edited : Review := { r with comments := kept }
   let put ← route st (req .put s!"/api/v1/jobs/{id}/review"
     (reviewBody drafted.version edited.toJson.compress))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf put)))
+  let approved ← approve st id (versionOf put)
   let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")
   let made ← route st (req .post proposalsPath "{}")

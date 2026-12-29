@@ -200,7 +200,7 @@ def migratedFrom29 : Test := withTempDb do
   Sqlite.runDB path do
     let _ ← Db.Migration.migrate (Store.migrations.take 29) 0
   let _ ← Platform.listJobs
-  return checkEq (Store.migrations.length) 30 "the budgets' migration is the last"
+  return checkEq (Store.migrations.length) 31 "the budgets' migration, then the review actions'"
 
 def all : List (String × Test) :=
   [("theKeyIsRead", theKeyIsRead),

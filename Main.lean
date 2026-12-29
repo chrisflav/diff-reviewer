@@ -49,6 +49,9 @@ USAGE:
       (or $DIFF_REVIEWER_SUBAGENT_RUN_BUDGET) that of a review by subagents;
       orchestra refuses one over its client's max_budget, and the run is then
       queued with the client's default, which the job says.
+      $DIFF_REVIEWER_POST_ALLOWLIST_FILE names a JSON file of what the GitHub
+      proxy lets post-review actions do, per repository: presets it would
+      refuse are marked, and a review holding one is not posted.
 
   diff-reviewer agent show   <owner/repo> <pr-number> --job <id>
   diff-reviewer agent diff   <owner/repo> <pr-number> [--since <sha>] --job <id>
@@ -303,9 +306,21 @@ private def cmdServe (flags : List String) : IO Unit := do
       | none =>
         IO.eprintln s!"error: {var}: '{v}' is not a number of USD"
         IO.Process.exit 1
+  -- What the GitHub proxy lets a review's post-review actions do, as the deployment lists it.
+  let postAllowlist ← match (← IO.getEnv "DIFF_REVIEWER_POST_ALLOWLIST_FILE").filter
+      (!·.trimAscii.isEmpty) with
+    | none => pure none
+    | some path =>
+      let parsed := (Lean.Json.parse (← IO.FS.readFile path)).bind PostActions.allowlistOfJson
+      match parsed with
+      | .ok l => pure (some l)
+      | .error e =>
+        IO.eprintln s!"error: DIFF_REVIEWER_POST_ALLOWLIST_FILE: {path}: {e}"
+        IO.Process.exit 1
   let limits : Workers.Limits :=
     { runBudget := ← budgetEnv "DIFF_REVIEWER_RUN_BUDGET" 300
-      subagentRunBudget := ← budgetEnv "DIFF_REVIEWER_SUBAGENT_RUN_BUDGET" 1200 }
+      subagentRunBudget := ← budgetEnv "DIFF_REVIEWER_SUBAGENT_RUN_BUDGET" 1200
+      postAllowlist }
   let cfg ← match serveFlags flags with
     | .ok f => pure (f { password, oidc, apiToken, agentToken, proposerAgentToken, limits })
     | .error e =>

@@ -140,6 +140,21 @@ def fine : String := "{\"decision\": \"comment\", \"body\": \"Fine.\", \"comment
 def statusBody (status : String) (version : Nat) : String :=
   s!"\{\"status\": \"{status}\", \"version\": {version}}"
 
+/-- Ask for job `id`'s post at `version`, as the page's "Post review" does. -/
+def postAt (st : State) (id : String) (version : Nat) : IO Reply :=
+  route st (req .post s!"/api/v1/jobs/{id}/post" s!"\{\"version\": {version}}")
+
+/-- What approving a review was, before posting replaced it (API 1.33.0): nothing is written, the
+    draft is posted as it is. Answers the job, as `GET` does, when it is a draft at `version`, and
+    a `409` otherwise — so that the tests that approved before they posted post the draft. -/
+def approve (st : State) (id : String) (version : Nat) : IO Reply := do
+  let got ← route st (req .get s!"/api/v1/jobs/{id}")
+  let j := (Lean.Json.parse (String.fromUTF8! got.body)).toOption.getD .null
+  let status := (j.getObjValAs? String "status").toOption
+  let v := (j.getObjValAs? Nat "version").toOption
+  if got.status == .ok && status == some "draft" && v == some version then return got
+  return { got with status := .conflict }
+
 /-- The head of the suite's jobs: a whole commit id. -/
 def jobHead : String := "abcdef1234567890abcdef1234567890abcdef12"
 
@@ -158,11 +173,10 @@ def aReviewIsDraftedAndApproved : Test := do
     let missing ← route st (req .post "/api/v1/jobs"
       "{\"owner\": \"acme\", \"name\": \"other\", \"prNumber\": 1}")
     let id := (field job "id").getD ""
-    let early ← route st (req .post s!"/api/v1/jobs/{id}/status" (statusBody "approved" 1))
+    let early ← approve st id 1
     let review ← route st (req .put s!"/api/v1/jobs/{id}/review" (reviewBody 1 fine))
     let stale ← route st (req .put s!"/api/v1/jobs/{id}/review" (reviewBody 1 fine))
-    let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-      (statusBody "approved" (versionOf review)))
+    let approved ← approve st id (versionOf review)
     let posted ← route st (req .post s!"/api/v1/jobs/{id}/status"
       (statusBody "posted" (versionOf approved)))
     let form ← route st (req .post s!"/api/v1/jobs/{id}/status" "status=draft" (json := false))
@@ -228,7 +242,7 @@ def whatThisBuildCannotReadIsKept : Test := do
        , started_by := none, post_actions := none, head_repo := none, rule_id := none
        , pick_reason := none, picker_job := none, fanout_off := none
        , approved_at := none, rejected_at := none, subagents := none, run_budget := none
-       , budget_note := none }
+       , budget_note := none, post_actions_by_person := none, post_actions_seq := none }
        : Store.JobRow)
     let read ← route st (req .get s!"/api/v1/jobs/{id}")
     let write ← route st (req .post s!"/api/v1/jobs/{id}/status" (statusBody "rejected" 1))

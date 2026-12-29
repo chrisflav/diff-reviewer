@@ -514,14 +514,35 @@ def readyTargetOf (j : Json) : Except String (Option (Option Nat)) :=
     | .error _ => .error s!"'readyTarget' must be a whole number from 1 to {maxReadyTarget}, or \
 null"
 
+/-- What the GitHub proxy lets post-review actions do on `repo`: the deployment's list
+    (`DIFF_REVIEWER_POST_ALLOWLIST_FILE`), or, without one, what the repository's post-review
+    actions of before did, which the proxy was set up for (`PostActions.allowedOfActions`). -/
+def allowlistFor (st : State) (repo : Repo) : PostActions.Allowlist :=
+  match st.services.limits.postAllowlist with
+  | some l => l
+  | none => [(repo.slug.toLower, PostActions.allowedOfActions repo.postActions)]
+
+/-- `repo` as the API answers it: each preset with what the GitHub proxy would refuse of it
+    (`notAllowed`, `PostActions.presetRefusals`), whether the deployment names what the proxy
+    allows (`postAllowlist`), and where what is allowed is read from (`allowedFrom`). -/
+def repoJson (st : State) (repo : Repo) : Json :=
+  let list := allowlistFor st repo
+  let presets := repo.presets.map fun p =>
+    p.toJson.setObjVal! "notAllowed"
+      (.arr ((PostActions.presetRefusals (some list) repo.slug p).map Json.str).toArray)
+  let file := st.services.limits.postAllowlist.isSome
+  repo.toJson.setObjVal! "presets" (.arr presets.toArray)
+    |>.setObjVal! "postAllowlist" file
+    |>.setObjVal! "allowedFrom" (if file then "file" else "legacyActions")
+
 /-- Register a repository or change its settings. Every field is optional. `prType` fixes the pull
     request type of the repository's reviews (a type of its current rubric; `""` for none, the
     agent's pick), which a fan-out needs (`DiffReviewer.Fanout`), and `maxFanout` bounds the
     sub-runs one review fans out to; `incremental` turns incremental re-review on or off, and
     `checkSuggestions` whether the agent is asked to check its suggestions; `reReviewTriggers`
     names what puts a pull request back in the inbox's *waiting for me* (`Trigger.ofString?`);
-    `postActions` lists what may be done on a pull request once its review is posted
-    (`PostActions.listOfJson`); `readyTarget` how many pull requests discovery keeps ready
+    `presets` lists the triage presets a review's post-review actions are taken from
+    (`PostActions.presetsOfJson`); `readyTarget` how many pull requests discovery keeps ready
     (`readyTargetOf`: `null` clears it). All seven are kept when left out. `mode` and
     `autoReview` take their defaults when left out, as they always have; `trustedReviewers` keeps
     what it was, so that a client that does not know it cannot wipe it. The style notes are no
@@ -529,7 +550,7 @@ null"
     `fromProposal`) is refused, saying so.
     `version`, when given, is the version of the settings last read (0 for a repository not
     registered), and the write is a `409` if they have changed since. -/
-private def putRepo (owner name body : String) : IO Reply := do
+private def putRepo (st : State) (owner name body : String) : IO Reply := do
   unless validSlugPart owner && validSlugPart name do
     return .error s!"'{owner}/{name}' is not a GitHub repository name" .badRequest
   let j ← match parseBody body with
@@ -616,19 +637,22 @@ labelRemoved:<label>" .badRequest
         unless ts.contains t do ts := ts ++ [t]
       pure (some ts)
     | .ok _ => return .error "'reReviewTriggers' must be an array of trigger names" .badRequest
-  let postActions ← match j.getObjVal? "postActions" with
+  if (j.getObjVal? "postActions").isOk then
+    return .error "'postActions' is replaced by 'presets' (API 1.33.0): a review's actions are \
+taken from the repository's presets" .badRequest
+  let presets ← match j.getObjVal? "presets" with
     | .error _ | .ok .null => pure none
-    | .ok a => match PostActions.listOfJson a with
-      | .ok as => pure (some as)
+    | .ok a => match PostActions.presetsOfJson a with
+      | .ok ps => pure (some ps)
       | .error e => return .error e .badRequest
   let readyTarget ← match readyTargetOf j with
     | .ok t => pure t
     | .error e => return .error e .badRequest
   match ← Platform.putRepo owner name
       { mode, autoReview, trustedReviewers := trusted, evalShare, prType, maxFanout
-      , incremental, checkSuggestions, reReviewTriggers := triggers, postActions, readyTarget
+      , incremental, checkSuggestions, reReviewTriggers := triggers, presets, readyTarget
       , expected } with
-  | .ok (existed, repo) => return .json repo.toJson (if existed then .ok else .created)
+  | .ok (existed, repo) => return .json (repoJson st repo) (if existed then .ok else .created)
   | .error (.invalid why) => return .error why .badRequest
   | .error (.conflict why) => return .error why .conflict
   | .error .notFound => return .error "not found" .notFound
@@ -688,6 +712,67 @@ private def openReview (st : State) (repo : Repo) (prNumber : Nat) (headSha : Op
     unless sha == p.headSha.toLower do
       let why := s!"the head of {repo.slug}#{prNumber} is {p.headSha} now, not {sha}; reload it"
       return .error why .conflict
+  let (made, job) ← Runs.openForHead repo p
+  return .json (← oneJobJson job) (if made then .created else .ok)
+
+/-- The pull request a reference names: its GitHub URL —
+    `https://github.com/<owner>/<repo>/pull/<n>`, with or without the scheme, `www.`, a page after it (`/files`, `/commits`, …), a query, an
+    anchor or a trailing slash — or `owner/repo#n`. Names in lower case. -/
+def pullOfRef (ref : String) : Option (String × String × Nat) := do
+  let s := ref.trimAscii.toString
+  let part (p : String) : Option String :=
+    if p.isEmpty || !p.all (fun c => c.isAlphanum || c == '-' || c == '_' || c == '.') then none
+    else some p.toLower
+  let number (n : String) : Option Nat := do
+    let k ← n.toNat?
+    if k == 0 then none else some k
+  if let [o, rn] := s.splitOn "/" then
+    if let [r, n] := rn.splitOn "#" then
+      return (← part o, ← part r, ← number n)
+  let s := (s.splitOn "#").head!
+  let s := (s.splitOn "?").head!
+  let s := if s.startsWith "https://" then (s.drop 8).toString
+    else if s.startsWith "http://" then (s.drop 7).toString else s
+  let s := if s.startsWith "www." then (s.drop 4).toString else s
+  match (s.splitOn "/").filter (!·.isEmpty) with
+  | "github.com" :: o :: r :: "pull" :: n :: _ => return (← part o, ← part r, ← number n)
+  | _ => none
+
+/-- `POST /api/v1/open` with `{"ref": …}`: the review of a pull request, from its GitHub URL or
+    `owner/repo#n` (`pullOfRef`), for the header's box. The review job of its head as GitHub has it
+    now — any that stands (under way, a draft, posted or rejected), the agent's included, but no
+    agent run of another, no calibration or eval review — is answered (`200`); else a person's
+    empty draft of that head, which queues nothing (`201`, as `"agent": false` makes one). A
+    reference that is no pull request is a `400`, a repository not registered a `404`. -/
+private def openRef (st : State) (body : String) : IO Reply := do
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let ref := (j.getObjValAs? String "ref").toOption.getD ""
+  let some (owner, name, number) := pullOfRef ref
+    | return .error s!"'{ref.trimAscii}' is not a pull request: paste its GitHub URL \
+(https://github.com/<owner>/<repo>/pull/<n>) or write owner/repo#n" .badRequest
+  unless number ≤ maxPrNumber do
+    return .error s!"#{number} is past the pull requests the platform reviews" .badRequest
+  let some repo ← Platform.findRepo owner name
+    | return .error s!"{owner}/{name} is not registered on the platform; register it under \
+Repositories first" .notFound
+  let some gh := st.services.github
+    | return .error Workers.DiffError.unavailable.message .serviceUnavailable
+  let p ← match ← gh.getPull repo.owner repo.name number with
+    | .ok p => pure p
+    | .error e =>
+      let why := s!"{repo.slug}#{number} could not be read from GitHub: {e.message}"
+      return .error why .badGateway
+  let standing : List JobStatus := [.pending, .queued, .running, .draft, .approved, .posted,
+    .rejected]
+  for job in ← Platform.jobsOfPull repo.owner repo.name number do
+    if job.isReview && !job.isRun && job.headSha == some p.headSha.toLower &&
+        job.status?.any (standing.contains ·) then
+      unless ← Eval.isEvalJob job do return .json (← oneJobJson job)
+  if p.state != "open" then
+    return .error s!"{repo.slug}#{number} is {p.state} and has no review of its head; only an \
+open pull request is reviewed" .conflict
   let (made, job) ← Runs.openForHead repo p
   return .json (← oneJobJson job) (if made then .created else .ok)
 
@@ -813,9 +898,9 @@ private def putReview (st : State) (id body : String) : IO Reply := do
   let review ← review.assignIds
   wholeReply <| ← Platform.updateJob id (revision := Job.revisionBy .person) fun job => do
     editable job
-    -- A person's edit ends the platform's own attempts to post, and an approval's actions.
-    return { job.setReview review with statusRaw := JobStatus.draft.toString, postDirect := false
-                                       postActionsRaw := none }
+    -- A person's edit ends the platform's own attempts to post; the review keeps its actions.
+    return { job.setReview review with
+               statusRaw := JobStatus.draft.toString, postDirect := false }
 
 /-- The reply to an eval write refused. -/
 private def evalError : Eval.Error → Reply
@@ -824,10 +909,11 @@ private def evalError : Eval.Error → Reply
   | .conflict why => .error why .conflict
   | .capped why => .error why .tooManyRequests
 
-/-- Make a person's decision on a job. The body is `{"status": …, "version": n}` and, approving,
-    the post-review actions picked, whole, as the page showed them (`PostActions.pick`). Running a
-    failed calibration job again charges its repository's daily cap of calibration jobs, as a new
-    one does: `429` past it; an eval review or judge, the daily cap of eval jobs. -/
+/-- Make a person's decision on a job. The body is `{"status": …, "version": n}`. A review is not
+    approved on its own any more: it is posted (`postJob`). The review's post-review actions stay
+    with it through every move but another run (`pending`). Running a failed calibration job again
+    charges its repository's daily cap of calibration jobs, as a new one does: `429` past it; an
+    eval review or judge, the daily cap of eval jobs. -/
 private def setStatus (st : State) (id body : String) : IO Reply := do
   let j ← match parseBody body with
     | .ok j => pure j
@@ -836,28 +922,13 @@ private def setStatus (st : State) (id body : String) : IO Reply := do
     | .ok v => pure v
     | .error e => return .error e .badRequest
   let some to := (j.getObjValAs? String "status").toOption.bind JobStatus.ofString?
-    | return .error "'status' must be approved, rejected, stale, draft or pending" .badRequest
-  -- The post-review actions an approval picks, each as the operator saw it; none when left out.
-  let picked ← match j.getObjVal? "postActions" with
-    | .error _ | .ok .null => pure []
-    | .ok (.arr xs) => match xs.toList.mapM PostActions.Action.ofJson with
-      | .ok as =>
-        if (as.map (·.id)).eraseDups.length != as.length then
-          return .error "'postActions' names an action twice" .badRequest
-        pure as
-      | .error e =>
-        let why := s!"'postActions' must be the actions as the page showed them: {e}"
-        return .error why .badRequest
-    | .ok _ => return .error "'postActions' must be an array of actions" .badRequest
-  unless picked.isEmpty || to == .approved do
-    return .error "'postActions' are picked when a review is approved" .badRequest
-  let actions ← if picked.isEmpty then pure #[] else
-    let some job ← Platform.findJob id | return .error "not found" .notFound
-    let some repo ← Platform.findRepo job.owner job.name
-      | return .error s!"{job.owner}/{job.name} is not registered any more" .conflict
-    match PostActions.pick repo.postActions picked with
-    | .ok rs => pure rs
-    | .error e => return .error e .conflict
+    | return .error "'status' must be rejected, stale, draft or pending" .badRequest
+  if to == .approved then
+    return .error "a review is not approved any more, it is posted: POST \
+/api/v1/jobs/{id}/post (API 1.33.0)" .badRequest
+  if (j.getObjVal? "postActions").isOk then
+    return .error "'postActions' are the review's own now: PUT /api/v1/jobs/{id}/actions \
+(API 1.33.0)" .badRequest
   -- A proposal is decided as a proposal, and a failed one asked for again as a new one: its job's
   -- status is the platform's.
   if let some job ← Platform.findJob id then
@@ -898,33 +969,61 @@ failed one is only run again (pending)" .conflict
     if let some why := job.claimBlocks then throw (.conflict why)
     unless st.personCanMove to do
       throw (.conflict s!"job {id} is {st.toString} and cannot be made {to.toString} from here")
-    if to == .approved then
-      if let some why := job.notPostable then throw (.conflict why)
-      match job.review? with
-      | some (.ok r) =>
-        -- What the agent proposed is the person's to take or leave before anything is posted.
-        let n := Runs.proposals r
-        if n > 0 then
-          throw (.conflict s!"job {id}'s review holds {n} comment{if n == 1 then "" else "s"} \
-the agent proposed; accept or delete {if n == 1 then "it" else "them"} first")
-        if Runs.summaryPending r then
-          throw (.conflict s!"job {id}'s review holds the summary and decision an agent run \
-proposed; use them or set them aside first")
-      | some (.error e) => throw (.conflict s!"job {id}'s review does not parse ({e})")
-      | none => throw (.conflict s!"job {id} has no review to approve")
     -- Another run: the entry of the last one is history, and so is why it failed.
     if to == .pending then
       return { job with statusRaw := to.toString, queueEntry := none, error := none
                         postDirect := false, fanoutRound := none, incrementalHead := none
-                        postActionsRaw := none }
-    -- A person's move ends the platform's own attempts to post. The post-review actions are the
-    -- approval's: picked by it, and dropped by any other move.
-    return { job with statusRaw := to.toString, postDirect := false
-                      postActionsRaw :=
-                        if actions.isEmpty then none else some (PostActions.runsToRaw actions) }
+                        postActionsRaw := none, postActionsByPerson := false
+                        postActionsSeq := none }
+    -- A person's move ends the platform's own attempts to post. The review keeps its actions.
+    return { job with statusRaw := to.toString, postDirect := false }
 
-/-- Post an approved review to GitHub. The body is `{"version": n}`. `502` when GitHub refuses,
-    with the job — still `approved`, the reason in its `error` — beside the message. -/
+/-- Why job `job`'s review is not posted as it is: what the agent proposed and the person has not
+    taken or left, or no review. -/
+private def postBlocked (job : Job) : Option String :=
+  let id := job.id
+  match job.review? with
+  | some (.ok r) =>
+    -- What the agent proposed is the person's to take or leave before anything is posted.
+    let n := Runs.proposals r
+    if n > 0 then
+      some s!"job {id}'s review holds {n} comment{if n == 1 then "" else "s"} the agent \
+proposed; accept or delete {if n == 1 then "it" else "them"} first"
+    else if Runs.summaryPending r then
+      some s!"job {id}'s review holds the summary and decision an agent run proposed; use them \
+or set them aside first"
+    else none
+  | some (.error e) => some s!"job {id}'s review does not parse ({e})"
+  | none => some s!"job {id} has no review to post"
+
+/-- Why the review's post-review actions are not posted as they are: not those the page showed
+    (`seen`, the actions as `Action.toJson` gives them, when it names them), or one the GitHub
+    proxy would refuse (`PostActions.refusal`). -/
+private def actionsBlocked (list : PostActions.Allowlist) (job : Job) (seen : Option Json) :
+    Option String :=
+  let stored := job.postActions.toList.map (·.action)
+  let differs := match seen with
+    | none => !stored.isEmpty
+    | some (.arr xs) => match xs.toList.mapM PostActions.Action.ofJson with
+      | .ok as => as.length != stored.length || (as.zip stored).any fun (a, b) => !a.same b
+      | .error _ => true
+    | some _ => true
+  if differs then
+    some s!"job {job.id}'s post-review actions changed since the page read them; reload it"
+  else
+    let refused := (job.postActions.toList.filter (·.state != .done)).filterMap fun r =>
+      (PostActions.refusal (some list) s!"{job.owner}/{job.name}" r.action).map
+        (s!"{r.action.name}: " ++ ·)
+    if refused.isEmpty then none
+    else some s!"the GitHub proxy would refuse what job {job.id} does after the post — \
+{"; ".intercalate refused}. Remove those actions, or have the proxy allow them first"
+
+/-- Post a review to GitHub, with its post-review actions after it: what approving and posting
+    were, in one step. The body is `{"version": n}` and, from the page, `"actions"`, the review's
+    actions as it showed them, which must be what the review holds (`409` otherwise). A draft
+    becomes `approved` — its post asked for — and is posted at once; an `approved` one, whose post
+    failed, is posted again. `502` when GitHub refuses, with the job — `approved`, the reason in
+    its `error` — beside the message. -/
 private def postJob (st : State) (id body : String) : IO Reply := do
   let j ← match parseBody body with
     | .ok j => pure j
@@ -932,7 +1031,34 @@ private def postJob (st : State) (id body : String) : IO Reply := do
   let version ← match versionOf j with
     | .ok v => pure v
     | .error e => return .error e .badRequest
-  match ← Workers.postJob st.services id (some version) with
+  let seen := (j.getObjVal? "actions").toOption
+  let some job ← Platform.findJob id | return .error "not found" .notFound
+  -- What runs after the post is what the page showed: a post of a review holding actions names
+  -- them, rather than posting whatever is stored.
+  if seen.isNone && !job.postActions.isEmpty then
+    return .error s!"job {id}'s review holds post-review actions: name those shown in 'actions' \
+(API 1.33.0)" .badRequest
+  let list ← match ← Platform.findRepo job.owner job.name with
+    | some repo => pure (allowlistFor st repo)
+    | none => pure []
+  let check := fun (j : Job) => actionsBlocked list j seen
+  let version ← if job.status? == some .draft then
+      let asked ← Platform.updateJob id fun job => do
+        let _ ← current job version
+        if let some why := job.claimBlocks then throw (.conflict why)
+        if let some why := job.notPostable then throw (.conflict why)
+        if let some why := postBlocked job then throw (.conflict why)
+        if let some why := check job then throw (.conflict why)
+        return { job with statusRaw := JobStatus.approved.toString, postDirect := false
+                          error := none }
+      match asked with
+      | .ok j => pure j.version
+      | .error e => return updateReply (.error e)
+    else
+      if let some why := check job then return .error why .conflict
+      pure version
+  -- Checked again in the claim's transaction: the actions are written without a new version.
+  match ← Workers.postJob st.services id (some version) (actionsCheck := check) with
   | .ok job => return .json job.toJson
   | .error .notFound => return .error "not found" .notFound
   | .error (.conflict why) => return .error why .conflict
@@ -941,6 +1067,48 @@ private def postJob (st : State) (id body : String) : IO Reply := do
   | .error (.github why job) =>
     return .json (.mkObj [("error", s!"GitHub refused the review: {why}"), ("job", job.toJson)])
       .badGateway
+
+/-- Set the post-review actions of a job's review: `PUT /api/v1/jobs/{id}/actions` with
+    `{"actions": [...]}`, each `{"preset": id}` or one action of a preset as the page shows it
+    (`PostActions.plan`). Taken from the repository's presets only. Written without a new version
+    (`Platform.setReviewActions`), so that edits of the review under way are not refused for it;
+    the post names the actions it shows. Not on a job whose review is not edited now. -/
+private def putActions (st : State) (id body : String) : IO Reply := do
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let some wanted := (j.getObjVal? "actions").toOption
+    | return .error "the body must carry 'actions', an array" .badRequest
+  let some job ← Platform.findJob id | return .error "not found" .notFound
+  let some repo ← Platform.findRepo job.owner job.name
+    | return .error s!"{job.owner}/{job.name} is not registered any more" .conflict
+  let runs ← match PostActions.plan repo.presets wanted with
+    | .ok rs => pure rs
+    | .error e => return .error e .badRequest
+  let seq ← match j.getObjVal? "seq" with
+    | .error _ | .ok .null => pure none
+    | .ok v => match v.getNat? with
+      | .ok n => pure (some n)
+      | .error _ => return .error "'seq' must be a whole number" .badRequest
+  -- Nothing the GitHub proxy would refuse is added; one the review held before may stay, to be
+  -- removed.
+  let list := allowlistFor st repo
+  let held := job.postActions.toList.map (·.action)
+  let refused := (runs.toList.filter fun r => !held.any (·.same r.action)).filterMap fun r =>
+    (PostActions.refusal (some list) repo.slug r.action).map (s!"{r.action.name}: " ++ ·)
+  unless refused.isEmpty do
+    return .error s!"not allowed yet — {"; ".intercalate refused}" .badRequest
+  let set ← Platform.setReviewActions id (seq := seq) fun job => do
+    if let some why := job.claimBlocks then throw (.conflict why)
+    unless job.isReview && job.runFor.isNone do
+      throw (.conflict s!"job {id} is no review a person posts; it holds no post-review actions")
+    unless job.status?.any (·.personCanEdit) do
+      throw (.conflict s!"job {id} is {job.statusRaw}; its post-review actions are not changed \
+now")
+    return if runs.isEmpty then none else some (PostActions.runsToRaw runs)
+  match set with
+  | .ok j => return .json (← oneJobJson j)
+  | .error e => return updateReply (.error e)
 
 /-- Run the post-review actions of a posted job that are not done: a person's retry
     (`Workers.runPostActions`), the only way an action left `pending` by a crash after the post is
@@ -1284,8 +1452,8 @@ checked; promote it to the summary (\"to\": \"summary\")" .conflict
   wholeReply <| ← Platform.updateJob id (revision := Job.revisionBy .person) (within := resolve)
     fun job => do
       promotable job
-      return { job.setReview review with statusRaw := JobStatus.draft.toString, postDirect := false
-                                         postActionsRaw := none }
+      return { job.setReview review with
+               statusRaw := JobStatus.draft.toString, postDirect := false }
 
 /-! ## Calibration -/
 
@@ -1966,6 +2134,7 @@ def apiRoutes : Array (String × Array String) :=
   #[("repos",                    #["get"]),
     ("repos/{owner}/{name}",     #["get", "put", "delete"]),
     ("jobs",                     #["get", "post"]),
+    ("open",                     #["post"]),
     ("jobs/{id}",                #["get"]),
     ("jobs/{id}/review",         #["put"]),
     ("jobs/{id}/status",         #["post"]),
@@ -1975,7 +2144,7 @@ def apiRoutes : Array (String × Array String) :=
     ("jobs/{id}/file",           #["get"]),
     ("jobs/{id}/revisions",      #["get"]),
     ("jobs/{id}/runs",           #["post"]),
-    ("jobs/{id}/actions",        #["post"]),
+    ("jobs/{id}/actions",        #["put", "post"]),
     ("jobs/{id}/notes",          #["get", "post"]),
     ("jobs/{id}/notes/seen",     #["post"]),
     ("jobs/{id}/notes/{noteId}", #["delete"]),
@@ -2022,9 +2191,9 @@ def apiRoutes : Array (String × Array String) :=
 private def apiRoute (st : State) (r : Req) (segs : List String) : IO Reply := do
   match segs, r.method with
   | ["repos"], .get =>
-    return .json (items ((← Platform.listRepos).map (·.toJson)))
-  | ["repos", owner, name], .get => withRepo owner name fun repo => return .json repo.toJson
-  | ["repos", owner, name], .put => putRepo owner name r.body
+    return .json (items ((← Platform.listRepos).map (repoJson st)))
+  | ["repos", owner, name], .get => withRepo owner name fun repo => return .json (repoJson st repo)
+  | ["repos", owner, name], .put => putRepo st owner name r.body
   | ["repos", owner, name], .delete =>
     if ← Platform.deleteRepo owner name then return .noContent
     else return .error "not found" .notFound
@@ -2058,6 +2227,7 @@ all, not '{k}'" .badRequest
     return .json (items (← jobs.mapM fun j => jobJson j ((subs.lookup j.id).getD #[]) (runsOf j)
       unread (listed := true)))
   | ["jobs"], .post => createJob st r.body
+  | ["open"], .post => openRef st r.body
   | ["jobs", id], .get =>
     match ← Platform.findJob id with
     | some j =>
@@ -2077,6 +2247,7 @@ all, not '{k}'" .badRequest
   | ["jobs", id, "review"], .put => putReview st id r.body
   | ["jobs", id, "status"], .post => setStatus st id r.body
   | ["jobs", id, "post"], .post => postJob st id r.body
+  | ["jobs", id, "actions"], .put => putActions st id r.body
   | ["jobs", id, "reconcile"], .post => reconcileJob st id r.body
   | ["jobs", id, "diff"], .get =>
     match ← Platform.findJob id with
@@ -2666,6 +2837,51 @@ it edits do; leave it out"
         return .error s!"'notes' entry {i + 1}: {why}"
   return .ok (do replies; Notes.keepNotes job reader.part checked)
 
+/-- What a review is told of the repository's presets (`presets` in `agent show`). -/
+def actionsInstructions (bySubagents : Bool) : String :=
+  s!"\n\n# Actions after the post\n\nThe repository's triage presets are in `presets`: each \
+posts a fixed comment, adds or removes labels, or closes the pull request, once the review is \
+posted. When one clearly fits what your review asks of the author — `awaiting-author` with a \
+request for changes, say, or asking to split a pull request that does several things — propose \
+it beside `review` in your submission: `\"actions\": [\{\"preset\": \"<id>\"}]`. Only the \
+presets listed, by their `id`; propose none when none fits, and never one that closes the pull \
+request unless the review says why. The operator sees each proposal and decides before \
+anything is posted.{if bySubagents then " The subagents propose none: you choose, when you \
+compose the review." else ""}"
+
+/-- The post-review actions submission `j` of `job` proposes (`"actions"`, beside `review`): each
+    `{"preset": id}` of the repository's presets (`PostActions.plan`). Only the whole review — not
+    a sub-run or the editor of a fan-out, not a calibration or eval review — proposes any. `none`
+    when it proposes none. -/
+private def agentActionsOf (st : State) (job : Job) (sub : Option Fanout.SubRun) (j : Json) :
+    IO (Except String (Option String)) := do
+  for k in ["review", "edit"] do
+    if let .ok inner := j.getObjVal? k then
+      if (inner.getObjVal? "actions").isOk then
+        return .error s!"'actions' is inside '{k}': put `actions` beside `{k}`"
+  let wanted := match j.getObjVal? "actions" with
+    | .error _ | .ok .null => Json.arr #[]
+    | .ok v => v
+  if wanted matches .arr #[] then return .ok none
+  if sub.isSome then
+    return .error "'actions': only the whole review proposes post-review actions, not a part of \
+a fan-out nor its editor; leave it out"
+  unless job.isReview do
+    return .error s!"'actions': a {job.kindRaw.getD "review"} job proposes no post-review actions"
+  if ← Eval.isEvalJob job then return .error "'actions': an eval review proposes none"
+  let some repo ← Platform.findRepo job.owner job.name
+    | return .error s!"{job.owner}/{job.name} is not registered any more"
+  match PostActions.plan repo.presets wanted with
+  | .ok rs =>
+    let refused := rs.toList.filterMap fun r =>
+      (PostActions.refusal (some (allowlistFor st repo)) repo.slug r.action).map
+        (s!"{r.action.name}: " ++ ·)
+    unless refused.isEmpty do
+      return .error s!"'actions': not allowed yet — {"; ".intercalate refused}; propose only \
+presets the GitHub proxy allows"
+    return .ok (if rs.isEmpty then none else some (PostActions.runsToRaw rs))
+  | .error e => return .error e
+
 /-- The first read of a queued job is the run starting: it moves to `running`; so does a sub-run,
     and its job with it. The examples of the repository's review style leave out every sample of
     the job's pull request (`Style.examplesFor`). A sub-run is shown the rubric its job fanned out
@@ -2760,6 +2976,15 @@ submit with `prType` `{t}`.")
     let instructions := if bySubagents then
         instructions ++ Workers.subagentInstructions parts writes
       else instructions
+    -- The repository's presets the GitHub proxy allows, which the whole review — no sub-run,
+    -- nor an eval review — may propose actions from.
+    let usable := repo.presets.filter fun p =>
+      (PostActions.presetRefusals (some (allowlistFor st repo)) repo.slug p).isEmpty
+    let proposes := job.isReview && !hidden && scope.isNone && !usable.isEmpty
+    let instructions := if proposes then instructions ++ actionsInstructions bySubagents
+      else instructions
+    let a := if proposes then a.setObjVal! "presets" (.arr (usable.map
+        (·.toJson)).toArray) else a
     a.setObjVal! "instructions" instructions |>.setObjVal! "subagents" bySubagents
   -- Built once a reply, and weighed for the log.
   let respond (j : Job) : IO Reply := do
@@ -2947,6 +3172,7 @@ private def editorSubmit (st : State) (job : Job) (sub : Fanout.SubRun) (attempt
     | .error e => return .error s!"'edit': {e}" .badRequest
   if let .error e := state.check edit then return .error s!"'edit': {e}" .badRequest
   if let .error e ← agentNotesOf st job sub j then return .error e .badRequest
+  if let .error e ← agentActionsOf st job (some sub) j then return .error e .badRequest
   keepSubmission st job sub attempt headSha
     { state with submission := some edit }.toJson.compress
     "Accepted the edit: the platform makes the comments it keeps the job's review."
@@ -2997,6 +3223,7 @@ give every comment the category '{c}'" .badRequest
   let keepReplies ← match ← agentNotesOf st job sub j with
     | .ok k => pure k
     | .error e => return .error e .badRequest
+  if let .error e ← agentActionsOf st job (some sub) j then return .error e .badRequest
   let review ← review.assignIds
   -- What the general sub-run said of the earlier comments is the job's: the merge carries reviews.
   let before : IO Unit := do
@@ -3077,6 +3304,9 @@ private def agentSubmit (st : State) (job : Job) (sub : Option (Fanout.SubRun ×
   let keepReplies ← match ← agentNotesOf st job none j with
     | .ok k => pure k
     | .error e => return .error e .badRequest
+  let proposed ← match ← agentActionsOf st job none j with
+    | .ok a => pure a
+    | .error e => return .error e .badRequest
   -- An incremental re-review's draft names the review it follows up, for a person to read.
   let review ← Workers.followUp job (← review.assignIds)
   let headSha := headSha.toLower
@@ -3088,8 +3318,12 @@ show` first")
     unless j.headSha == some headSha do
       throw (.conflict s!"the review is of {headSha}, but job {j.id} is of \
 {j.headSha.getD "no commit"}")
+    -- What the agent proposes after the post, unless a person set the review's actions already.
+    let postActionsRaw := if j.postActions.isEmpty && !j.postActionsByPerson then
+      proposed <|> j.postActionsRaw else j.postActionsRaw
     return { j.setReview review with statusRaw := JobStatus.draft.toString, prType, error := none
-                                     previousCommentsRaw := assessments <|> j.previousCommentsRaw }
+                                     previousCommentsRaw := assessments <|> j.previousCommentsRaw
+                                     postActionsRaw }
   let drafted ← try draft catch e => match Notes.roomError? e with
     | some why => return .error why .badRequest
     | none => throw e

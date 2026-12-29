@@ -216,6 +216,13 @@ structure Repo where
       (`PostActions.listEntriesOfRaw`): what is written back, so that a write of other settings
       keeps them. Set with `postActions` whenever that is written. -/
   postActionsRaw : Option String := none
+  /-- The triage presets a review's post-review actions are taken from
+      (`DiffReviewer.PostActions.Preset`), in the order they are offered: while none was written,
+      those `postActions` stand for, and mathlib4's own (`PostActions.defaultPresets`). -/
+  presets : List PostActions.Preset := []
+  /-- The presets as their column keeps them, entries that do not read among them; none while
+      none was written. -/
+  presetsRaw : Option String := none
   /-- How many pull requests discovery keeps ready for the operator: found for them and reviewed
       by the agent at their head (`Discovery.Pool`). Rules with a `priority` make review jobs only
       while fewer are ready or under way; none is no target, and every rule runs as it would. -/
@@ -247,9 +254,9 @@ def Repo.toJson (r : Repo) : Json :=
           ("prType", (r.prType.map Json.str).getD .null), ("maxFanout", r.maxFanout),
           ("incremental", r.incremental), ("checkSuggestions", r.checkSuggestions),
           ("reReviewTriggers", .arr (r.reReviewTriggers.map (Json.str ·.toString)).toArray),
-          ("postActions", .arr (r.postActions.map (·.toJson)).toArray),
-          ("invalidPostActions", .arr (PostActions.invalidOf
-            (PostActions.listEntriesOfRaw r.postActionsRaw) |>.map (·.toJson))),
+          ("presets", .arr (r.presets.map (·.toJson)).toArray),
+          ("invalidPresets", .arr (PostActions.invalidOf
+            (PostActions.presetEntriesOfRaw r.presetsRaw) |>.map (·.toJson))),
           ("readyTarget", (r.readyTarget.map fun (n : Nat) => (n : Json)).getD .null),
           ("version", r.version), ("createdAt", r.createdAt)]
 
@@ -278,6 +285,11 @@ private def Repo.ofRow (row : Store.RepoRow) : Repo :=
   , checkSuggestions := row.check_suggestions.getD false
   , reReviewTriggers := triggersOfRaw row.re_review_triggers
   , postActions := PostActions.listOfRaw row.post_actions, postActionsRaw := row.post_actions
+  , presets := match row.presets with
+      | none => PostActions.defaultPresets s!"{row.owner}/{row.name}"
+          (PostActions.listOfRaw row.post_actions)
+      | some _ => (PostActions.presetEntriesOfRaw row.presets).toList.filterMap (·.toOption)
+  , presetsRaw := row.presets
   , readyTarget := row.ready_target.map (·.toNat)
   , version := (row.version.getD 1).toNat }
 
@@ -291,7 +303,7 @@ private def Repo.toRow (r : Repo) : Store.RepoRow :=
   , max_fanout := some r.maxFanout, incremental := some r.incremental
   , check_suggestions := some r.checkSuggestions
   , re_review_triggers := some (rawOfStrings (r.reReviewTriggers.map (·.toString)))
-  , post_actions := r.postActionsRaw
+  , post_actions := r.postActionsRaw, presets := r.presetsRaw
   , ready_target := r.readyTarget.map Int.ofNat
   , version := some r.version }
 
@@ -358,10 +370,10 @@ def JobStatus.ofString? (s : String) : Option JobStatus :=
 /-- The moves a person makes on a job from the platform. Everything else — queueing, running, the
     agent's draft, posting to GitHub — is the platform's own doing, and no request can claim it.
     Posting is asked for with its own action (`POST /api/v1/jobs/{id}/post`), which makes the
-    `approved → posted` move only once GitHub has the review; `failed → pending` asks for another
-    run. -/
+    `draft → approved` move as it asks GitHub, and the `approved → posted` move only once GitHub
+    has the review: `approved` is a review whose post was asked for and is not on GitHub yet. A
+    person no longer approves a review on its own. `failed → pending` asks for another run. -/
 def JobStatus.personCanMove : JobStatus → JobStatus → Bool
-  | .draft,    .approved => true
   | .draft,    .rejected => true
   | .draft,    .stale    => true
   | .approved, .draft    => true
@@ -538,6 +550,11 @@ structure Job where
   /-- What orchestra did with the budget asked for, when it was not that: refused over its
       ceiling, and the run queued with the client's default instead. -/
   budgetNote : Option String := none
+  /-- Whether a person set the review's post-review actions, even to none: an agent run's
+      proposals are then not taken. -/
+  postActionsByPerson : Bool := false
+  /-- The sequence number of the page's last write of the actions, if any. -/
+  postActionsSeq : Option Nat := none
 
 /-- The post-review actions of `j`, in the order they run. -/
 def Job.postActions (j : Job) : Array PostActions.Run := PostActions.runsOfRaw j.postActionsRaw
@@ -682,7 +699,9 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , pickerJob := row.picker_job, fanoutOff := row.fanout_off.getD false
   , approvedAt := row.approved_at, rejectedAt := row.rejected_at
   , subagents := row.subagents.getD false, runBudget := row.run_budget.map (·.toNat)
-  , budgetNote := row.budget_note }
+  , budgetNote := row.budget_note
+  , postActionsByPerson := row.post_actions_by_person.getD false
+  , postActionsSeq := row.post_actions_seq.map (·.toNat) }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -707,7 +726,9 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , picker_job := j.pickerJob, fanout_off := if j.fanoutOff then some true else none
   , approved_at := j.approvedAt, rejected_at := j.rejectedAt
   , subagents := if j.subagents then some true else none
-  , run_budget := j.runBudget.map Int.ofNat, budget_note := j.budgetNote }
+  , run_budget := j.runBudget.map Int.ofNat, budget_note := j.budgetNote
+  , post_actions_by_person := if j.postActionsByPerson then some true else none
+  , post_actions_seq := j.postActionsSeq.map Int.ofNat }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647
@@ -834,7 +855,13 @@ def findRepo (owner name : String) : IO (Option Repo) := do
     guard r.owner = owner
     guard r.name = name
     select r
-  return rows[0]?.map Repo.ofRow
+  if let some r := rows[0]? then return some (Repo.ofRow r)
+  -- Registered in lower case; one kept from before as GitHub spelled it is found in any case.
+  let (o, n) := (owner.toLower, name.toLower)
+  let all ← Store.run <| HasModel.fetch <| query% do
+    let r ← from Store.RepoRow
+    select r
+  return (all.find? fun r => r.owner.toLower == o && r.name.toLower == n).map Repo.ofRow
 
 /-- Why an update was not made. -/
 inductive UpdateError where
@@ -858,6 +885,7 @@ structure RepoUpdate where
   checkSuggestions : Option Bool := none
   reReviewTriggers : Option (List Trigger) := none
   postActions      : Option (List PostActions.Action) := none
+  presets          : Option (List PostActions.Preset) := none
   /-- The ready target: `some none` clears it. -/
   readyTarget      : Option (Option Nat) := none
   /-- The version of the settings the client last read (0 for a repository not yet registered);
@@ -945,6 +973,9 @@ were read (version {v}, now {current}); reload them"
                  readyTarget := u.readyTarget.getD old.readyTarget
                  postActionsRaw := (u.postActions.map PostActions.listToRaw).orElse
                    fun _ => old.postActionsRaw
+                 presets := u.presets.getD old.presets
+                 presetsRaw := (u.presets.map PostActions.presetsToRaw).orElse
+                   fun _ => old.presetsRaw
                  version := old.version + 1 }
     HasModel.save repo.toRow
     return .ok (existing.isSome, repo)
@@ -1030,6 +1061,27 @@ def setHeadRepo (id repo : String) : IO Bool := do
           HasModel.save { p with headRepo := some repo }.toRow
           wrote := true
     return wrote
+
+/-- Set the post-review actions job `id`'s review holds (`Job.postActions`) to what `f` makes of
+    the job as stored, in one transaction: checked and written without a new version, so that the
+    review's edits under way — saved against the version they were made to — are not refused for
+    it. What is posted is what the operator was shown: the post names the actions it shows
+    (`POST /api/v1/jobs/{id}/post`). -/
+def setReviewActions (id : String) (f : Job → Except UpdateError (Option String))
+    (seq : Option Nat := none) : IO (Except UpdateError Job) := do
+  Store.transact do
+    let some job ← fetchJob id | return .error .notFound
+    if let (some s, some last) := (seq, job.postActionsSeq) then
+      if s ≤ last then
+        return .error (.conflict s!"job {id}'s actions were written by a newer change ({last}) \
+than this one ({s})")
+    match f job with
+    | .error e => return .error e
+    | .ok raw =>
+      let next := { job with postActionsRaw := raw, postActionsByPerson := true
+                             postActionsSeq := seq.orElse fun _ => job.postActionsSeq }
+      HasModel.save next.toRow
+      return .ok next
 
 /-- Record `raw`, what the general sub-run of fan-out job `id` said of the operator's earlier
     comments, on the job: a sub-run's submission is kept on the sub-run, and this is the one part of

@@ -8,6 +8,8 @@ import { EvalComparePage, EvalPage, EvalRunPage } from "./pages/Eval";
 import { InboxPage } from "./pages/Inbox";
 import { JobsPage } from "./pages/Jobs";
 import { JobPage } from "./pages/Job";
+import { OpenReviewPage } from "./pages/OpenReview";
+import { OpenPr } from "./components/OpenPr";
 import { ProposalPage, ProposalsPage } from "./pages/Proposals";
 import { PullPage } from "./pages/Pull";
 import { RepoSettingsPage } from "./pages/RepoSettings";
@@ -82,6 +84,10 @@ function SignedIn({
             element: <PullPage onUnauthorized={onUnauthorized} />,
           },
           { path: "/jobs/:id", element: <JobPage onUnauthorized={onUnauthorized} /> },
+          {
+            path: "/review/:owner/:name/:number",
+            element: <OpenReviewPage onUnauthorized={onUnauthorized} />,
+          },
           { path: "/repos", element: <ReposPage onUnauthorized={onUnauthorized} /> },
           { path: "/stats", element: <StatsPage onUnauthorized={onUnauthorized} /> },
           {
@@ -152,6 +158,7 @@ function Layout({ onSignedOut }: { onSignedOut: () => void }) {
           <NavLink to="/repos">Repositories</NavLink>
           <NavLink to="/stats">Statistics</NavLink>
         </nav>
+        <OpenPr />
         <button
           className="ghost"
           onClick={() => {

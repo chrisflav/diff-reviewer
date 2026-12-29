@@ -171,8 +171,7 @@ def answersOnDoneJobs : Test := withTempDb do
   let merged ← route st (req .get s!"/api/v1/jobs/{id}")
   let written ← route st (req .put s!"/api/v1/jobs/{id}/review"
     (reviewBody (versionOf merged) (review "comment" "Mine." [comment 2 "Why?"])))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf written)))
+  let approved ← approve st id (versionOf written)
   let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")
   let answer (n rest : String) : IO Reply :=
@@ -268,8 +267,7 @@ def nothingIsPosted : Test := withTempDb do
   let fewer := draft.setObjVal! "comments" (.arr ((arr draft "comments").extract 0 1))
   let written ← route st (req .put s!"/api/v1/jobs/{id}/review"
     (reviewBody (versionOf drafted) fewer.compress))
-  let approved ← route st (req .post s!"/api/v1/jobs/{id}/status"
-    (statusBody "approved" (versionOf written)))
+  let approved ← approve st id (versionOf written)
   let posted ← route st (req .post s!"/api/v1/jobs/{id}/post"
     s!"\{\"version\": {versionOf approved}}")
   let onGitHub ← gh.posted.get

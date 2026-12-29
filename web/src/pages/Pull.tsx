@@ -6,6 +6,7 @@ import {
   UnauthorizedError,
   type PullChanges,
   type TimelineEvent,
+  statusText,
 } from "../api";
 import { AgentVerdict } from "../components/AgentVerdict";
 import { DiffView } from "../components/DiffView";
@@ -269,7 +270,7 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
             <span key={j.id}>
               {i > 0 && ", "}
               <Link to={`/jobs/${encodeURIComponent(j.id)}`}>
-                {j.status} at{" "}
+                {statusText(j)} at{" "}
                 <span className="data">{(j.headSha ?? "?").slice(0, 10)}</span>
               </Link>
             </span>
@@ -331,7 +332,7 @@ export function PullPage({ onUnauthorized }: { onUnauthorized: () => void }) {
             {pull.jobs.map((j) => (
               <li key={j.id}>
                 <Link to={`/jobs/${encodeURIComponent(j.id)}`}>{j.id}</Link>{" "}
-                <span className={`status s-${j.status}`}>{j.status}</span>{" "}
+                <span className={`status s-${j.status}`}>{statusText(j)}</span>{" "}
                 <span className="data mute">
                   {j.headSha?.slice(0, 10) ?? ""}
                 </span>{" "}
