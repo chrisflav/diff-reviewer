@@ -29,9 +29,12 @@ export function pullKey(owner: string, name: string, number: number): string {
   return `pr:${owner.toLowerCase()}/${name.toLowerCase()}#${number}`;
 }
 
-/** The path that opens the review of a pull request's head (`POST /api/v1/open`). */
+/**
+ * The path of a pull request's page, which opens the review of its head (`POST /api/v1/open`):
+ * the one page of a pull request and its review.
+ */
 export function reviewPath(owner: string, name: string, number: number): string {
-  return `/review/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${number}`;
+  return `/pulls/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${number}`;
 }
 
 /** Keep `ctx` for the review about to be opened. */

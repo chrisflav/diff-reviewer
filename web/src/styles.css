@@ -2685,6 +2685,136 @@ dl.post-what pre.sent {
   overflow: auto;
 }
 
-.history-link {
-  margin-left: 4px;
+/* A pull request's page: one header, whichever of its reviews is shown. */
+.pull-header {
+  margin: 0 0 16px;
+}
+
+.pull-header .crumbs {
+  margin-bottom: 8px;
+}
+
+h1.pull-title {
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
+}
+
+.pull-ref-line {
+  margin: 0 0 6px;
+  color: var(--mute);
+  overflow-wrap: anywhere;
+}
+
+.pull-ref-line .pull-ref {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.pull-state {
+  margin: 6px 0 0;
+}
+
+.pull-review-line {
+  margin: 10px 0 0;
+  font-weight: 600;
+}
+
+/* The page's tabs, each its own address: a row of links under the header. */
+.pull-tabs {
+  display: flex;
+  gap: 4px;
+  margin: 14px 0 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.pull-tabs a {
+  padding: 6px 12px;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  color: var(--mute);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.pull-tabs a:hover {
+  color: var(--text);
+}
+
+.pull-tabs a[aria-current="page"] {
+  color: var(--text);
+  font-weight: 600;
+  border-bottom-color: var(--accent);
+}
+
+.pull-tabs .tab-count {
+  font-weight: 400;
+  color: var(--mute);
+}
+
+/* Narrow: each tab's counts under its name, so that the three fit side by side. */
+@media (max-width: 480px) {
+  .pull-tabs {
+    gap: 0;
+    align-items: flex-end;
+  }
+
+  .pull-tabs a {
+    padding: 6px 10px;
+    text-align: center;
+  }
+
+  .pull-tabs .tab-count {
+    display: block;
+    font-size: 0.8em;
+  }
+}
+
+.pull-review-line .status {
+  font-weight: 400;
+}
+
+.other-review p {
+  margin: 0 0 6px;
+}
+
+.other-review p:last-child {
+  margin-bottom: 0;
+}
+
+.earlier-reviews {
+  margin: 0 0 16px;
+}
+
+.earlier-reviews h2 {
+  margin: 0 0 4px;
+  font-size: 0.95rem;
+}
+
+.earlier-reviews li {
+  padding: 2px 0;
+}
+
+.earlier-reviews li.shown {
+  font-weight: 600;
+}
+
+details.job-about {
+  margin: 0 0 16px;
+}
+
+details.job-about > summary {
+  color: var(--mute);
+  cursor: pointer;
+}
+
+details.job-about[open] > summary {
+  margin-bottom: 8px;
+}
+
+.pull-github h2 {
+  margin-top: 0;
+}
+
+.pull-github h3 {
+  margin: 24px 0 8px;
 }

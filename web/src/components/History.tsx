@@ -45,11 +45,14 @@ export function History({
   jobId,
   jobVersion,
   onUnauthorized,
+  title = "History",
 }: {
   jobId: string;
   /** The job's version: a new one may mean a new revision, so the first page is loaded again. */
   jobVersion: number;
   onUnauthorized: () => void;
+  /** Its heading. */
+  title?: string;
 }) {
   const [revs, setRevs] = useState<Revision[] | null>(null);
   const [next, setNext] = useState<number | null>(null);
@@ -153,7 +156,7 @@ export function History({
 
   return (
     <section aria-labelledby="history-h" className="history">
-      <h2 id="history-h">History</h2>
+      <h2 id="history-h">{title}</h2>
       <p className="mute small-text">
         Every write of this review: the agent's submission, each edit, and what GitHub holds once it
         is posted. Comments are followed by their ids from one revision to the next.

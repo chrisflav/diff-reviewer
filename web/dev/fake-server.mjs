@@ -1217,6 +1217,32 @@ const agentReview = (over) => ({
   mayBeOutdated: false,
   ...over,
 });
+// Pull request 41 has a history of its own: a review posted at the head before the author's
+// last push, one left stale at that head, and the draft of the head now.
+for (const [id, status, head, hours] of [
+  ["j-41-posted", "posted", fakeBase, 48],
+  ["j-41-stale", "stale", fakeBase, 30],
+  ["j-41", "draft", fakeHead, 2],
+]) {
+  const template = jobs.get(status === "posted" ? "j-posted" : "j-draft");
+  jobs.set(id, track({
+    ...structuredClone({ ...template, suggestionWarnings: undefined }),
+    id,
+    prNumber: 41,
+    headSha: head,
+    status,
+    title: "Read the timeline through GraphQL",
+    createdAt: hoursAgo(hours),
+    updatedAt: hoursAgo(hours),
+    postedUrl:
+      status === "posted"
+        ? "https://github.com/chrisflav/diff-reviewer/pull/41#pullrequestreview-1"
+        : null,
+    postActions: status === "draft" ? template.postActions : [],
+  }));
+  revisions.set(id, structuredClone(revisions.get(template.id) ?? []));
+}
+
 const inboxItems = [
   inboxPull(41, {
     title: "Read the timeline through GraphQL",
@@ -1596,7 +1622,20 @@ function inboxPullPage(item) {
     ...item,
     events,
     threads,
-    jobs: [],
+    jobs: [...jobs.values()]
+      .filter((j) => j.owner === item.owner && j.name === item.name && j.prNumber === item.number)
+      .map((j) => ({
+        id: j.id,
+        status: j.status,
+        kind: j.kind ?? "review",
+        headSha: j.headSha,
+        createdAt: j.createdAt,
+        updatedAt: j.updatedAt,
+        postedUrl: j.postedUrl,
+        startedBy: j.startedBy ?? null,
+        runFor: j.runFor ?? null,
+        ruleId: j.ruleId ?? null,
+      })),
     truncated: false,
     login: "chrisflav",
     reReviewTriggers: repos.get("chrisflav/diff-reviewer")?.reReviewTriggers ?? [],

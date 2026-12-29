@@ -4,6 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { budgetText, JobPage } from "./Job";
+import { PullPage } from "./Pull";
+import { atTab } from "../components/ReviewNav";
+import { pullPageOf } from "./Job";
 
 const head = "a".repeat(40);
 const lines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
@@ -104,6 +107,11 @@ function answer(url: string, init?: RequestInit): Response {
   const path = url.split("?")[0];
   if (path === "/api/v1/jobs/j")
     return json(200, withComments ? { ...job, review: { ...job.review, comments } } : job);
+  // The pull request's current review is job j; job old is an earlier one, of another head.
+  if (path === "/api/v1/open") return json(200, job);
+  if (path === "/api/v1/jobs/old")
+    return json(200, { ...job, id: "old", headSha: "b".repeat(40), status: "posted" });
+  if (path === "/api/v1/pulls/o/n/1") return json(200, pullRead);
   if (path === "/api/v1/jobs/j/diff") return json(200, { headSha: head, diff });
   if (path === "/api/v1/jobs/j/file")
     return json(200, { headSha: fileHead, path: "a.txt", text: `${after.join("\n")}\n` });
@@ -167,11 +175,76 @@ const press = (text: string) => {
   return click(b);
 };
 
-async function open() {
+let router: ReturnType<typeof createMemoryRouter>;
+
+const thread = (id: string, status: string) => ({
+  id,
+  path: "a.txt",
+  line: 20,
+  originalLine: 20,
+  resolved: false,
+  outdated: false,
+  resolvedBy: null,
+  comments: [],
+  truncated: false,
+  mine: true,
+  status,
+  repliedBy: null,
+  assessment: null,
+});
+/** What the inbox read of the pull request: three of the operator's threads, one answered. */
+const pullRead = {
+  owner: "o",
+  name: "n",
+  number: 1,
+  title: "A pull request",
+  author: "alice",
+  prState: "open",
+  draft: false,
+  url: "https://github.com/o/n/pull/1",
+  headSha: head,
+  labels: [],
+  ci: null,
+  openedAt: null,
+  updatedAt: null,
+  closedAt: null,
+  state: "waitingForMe",
+  since: null,
+  reasons: [],
+  requested: null,
+  assigned: false,
+  lastReview: null,
+  involvement: [],
+  latestJob: null,
+  syncedAt: null,
+  dirty: false,
+  error: null,
+  events: [],
+  threads: [thread("t1", "open"), thread("t2", "replied"), thread("t3", "resolved")],
+  jobs: [],
+  reReviewTriggers: [],
+  truncated: false,
+};
+const key = (k: string, target: EventTarget = window) =>
+  act(async () => void target.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true })));
+const tabs = () =>
+  [...host.querySelectorAll(".pull-tabs a")].map(
+    (a) => `${a.textContent}${a.getAttribute("aria-current") === "page" ? " *" : ""}`,
+  );
+const shownPanel = () =>
+  [...host.querySelectorAll<HTMLElement>(".pull-tab")].findIndex((d) => !d.hidden);
+
+async function open(at = "/jobs/j") {
   root = createRoot(host);
-  const router = createMemoryRouter(
-    [{ path: "/jobs/:id", element: <JobPage onUnauthorized={() => {}} /> }],
-    { initialEntries: ["/jobs/j"] },
+  router = createMemoryRouter(
+    [
+      { path: "/jobs/:id", element: <JobPage onUnauthorized={() => {}} /> },
+      {
+        path: "/pulls/:owner/:name/:number/:tab?",
+        element: <PullPage onUnauthorized={() => {}} />,
+      },
+    ],
+    { initialEntries: [at] },
   );
   act(() => root.render(<RouterProvider router={router} />));
   await settle();
@@ -180,6 +253,7 @@ async function open() {
 beforeEach(async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   window.scrollBy = vi.fn() as unknown as typeof window.scrollBy;
+  window.scrollTo = vi.fn() as unknown as typeof window.scrollTo;
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => answer(url, init));
   fileHead = head;
   saved = undefined;
@@ -261,6 +335,84 @@ describe("the job page's diff", () => {
     expect(saved).toMatchObject({ review: { comments: [{ body: "Why?" }] } });
     expect(host.querySelector(".save-state")?.textContent).toBe("Saved");
     expect(host.querySelector(".savebar")).toBeNull();
+  });
+
+  it("shows a review on its pull request's page, the current one at the page's own address", () => {
+    expect(router.state.location.pathname).toBe("/pulls/o/n/1");
+    expect(router.state.location.search).toBe("");
+    expect(host.querySelector(".pull-review-line")?.textContent).toContain("Current review");
+    expect(host.querySelector(".other-review")).toBeNull();
+  });
+
+  it("says that an earlier review is not the current one, and leads back to it", async () => {
+    act(() => root.unmount());
+    await open("/jobs/old");
+    await settle();
+    expect(router.state.location.search).toBe("?job=old");
+    const banner = host.querySelector(".other-review");
+    expect(banner?.textContent).toContain("Not the current review.");
+    expect(banner?.textContent).toContain("An earlier review, of head bbbbbbbbbb");
+    expect(banner?.querySelector("a")?.getAttribute("href")).toBe("/pulls/o/n/1");
+  });
+
+  it("shows the pull request's page in tabs, each its own address, counting what they hold", () => {
+    expect(tabs()).toEqual(["Review *", "Conversation (3 · 1 unanswered)", "Reviews (0)"]);
+    expect([...host.querySelectorAll(".pull-tabs a")].map((a) => a.getAttribute("href"))).toEqual(
+      ["/pulls/o/n/1", "/pulls/o/n/1/conversation", "/pulls/o/n/1/reviews"],
+    );
+    expect(shownPanel()).toBe(0);
+  });
+
+  it("keeps the review, its edits saved, on another tab, and its scroll position on each", async () => {
+    await click(number(20));
+    await type(find(".comment-form textarea"), "Why?");
+    await press("Add comment");
+    // The tab's place, as the window scrolled to it.
+    Object.defineProperty(window, "scrollY", { value: 300, configurable: true });
+    act(() => void window.dispatchEvent(new Event("scroll")));
+    await key("2");
+    await settle();
+    expect(router.state.location.pathname).toBe("/pulls/o/n/1/conversation");
+    expect(tabs()[1]).toContain("*");
+    expect(shownPanel()).toBe(1);
+    // Saved on switching, long before it would have been by itself.
+    expect(saved).toMatchObject({ review: { comments: [{ body: "Why?" }] } });
+    expect(window.scrollTo).toHaveBeenLastCalledWith(0, 0);
+    await key("3");
+    expect(router.state.location.pathname).toBe("/pulls/o/n/1/reviews");
+    expect(host.querySelector("#history-h")?.textContent).toBe("Current review: its revisions");
+    act(() => void router.navigate(-2));
+    await settle();
+    expect(router.state.location.pathname).toBe("/pulls/o/n/1");
+    expect(window.scrollTo).toHaveBeenLastCalledWith(0, 300);
+    // The same review, not a new one: what was written is there.
+    expect(host.querySelector(".comment-body, .comment")?.textContent ?? "").toContain("Why?");
+    Object.defineProperty(window, "scrollY", { value: 0, configurable: true });
+  });
+
+  it("switches tabs by 1, 2 and 3, never while typing or with a modifier", async () => {
+    await click(number(20));
+    await key("2", find(".comment-form textarea"));
+    expect(router.state.location.pathname).toBe("/pulls/o/n/1");
+    act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", ctrlKey: true })));
+    expect(router.state.location.pathname).toBe("/pulls/o/n/1");
+    await key("3");
+    expect(router.state.location.pathname).toBe("/pulls/o/n/1/reviews");
+    await key("1");
+    expect(router.state.location.pathname).toBe("/pulls/o/n/1");
+  });
+
+  it("opens an earlier review on the Review tab, and an unknown tab as the page", async () => {
+    act(() => void router.navigate("/pulls/o/n/1/reviews?job=old"));
+    await settle();
+    expect(shownPanel()).toBe(2);
+    await key("1");
+    await settle();
+    expect(router.state.location.search).toBe("?job=old");
+    expect(host.querySelector(".other-review")?.textContent).toContain("Not the current review.");
+    act(() => void router.navigate("/pulls/o/n/1/nothing"));
+    await settle();
+    expect(router.state.location.pathname).toBe("/pulls/o/n/1");
   });
 
   it("numbers the writes of the actions, and keeps one that failed in the tab", async () => {
@@ -413,5 +565,18 @@ describe("a job's budget", () => {
     expect(budgetText({ runBudget: 3, subagents: false })).toBe("$3");
     expect(budgetText({ runBudget: 2.5, subRuns: [{} as never] })).toBe("$2.50 each run");
     expect(budgetText({ runBudget: null })).toBe("the orchestra client's default");
+  });
+});
+describe("the tabs of a pull request's page", () => {
+  it("are kept moving on to another pull request, and are one page", () => {
+    expect(atTab("/pulls/o/n/2", "/conversation")).toBe("/pulls/o/n/2/conversation");
+    expect(atTab("/pulls/o/n/2/reviews?job=x", "/conversation")).toBe(
+      "/pulls/o/n/2/conversation?job=x",
+    );
+    expect(atTab("/pulls/o/n/2?job=x", "")).toBe("/pulls/o/n/2?job=x");
+    expect(atTab("/jobs/x", "/reviews")).toBe("/jobs/x");
+    expect(pullPageOf("/pulls/o/n/2/reviews")).toBe("/pulls/o/n/2");
+    expect(pullPageOf("/pulls/o/n/2")).toBe("/pulls/o/n/2");
+    expect(pullPageOf("/jobs/reviews")).toBe("/jobs/reviews");
   });
 });

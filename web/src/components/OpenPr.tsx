@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, ApiError, UnauthorizedError } from "../api";
-import { pullOfRef, typing } from "../reviewNav";
+import { pullOfRef, reviewPath, typing } from "../reviewNav";
 
 /**
  * The header's box: a pull request's GitHub URL (or `owner/repo#n`) pasted and Enter opens its
@@ -40,7 +40,7 @@ export function OpenPr() {
       .then((job) => {
         setRef("");
         input.current?.blur();
-        navigate(`/jobs/${encodeURIComponent(job.id)}`);
+        navigate(reviewPath(job.owner, job.name, job.prNumber));
       })
       .catch((err: unknown) => {
         if (err instanceof UnauthorizedError) {

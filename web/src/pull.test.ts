@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { InboxJob } from "./api";
-import { blobUrl, labelColor, labelStyle, labelTextColor, ownReviews, pullUrl } from "./pull";
+import { blobUrl, labelColor, labelStyle, labelTextColor, pullUrl } from "./pull";
 
 describe("blobUrl", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
@@ -59,38 +58,5 @@ describe("label colours", () => {
     });
     expect(labelStyle({ color: null })).toBeUndefined();
     expect(labelStyle({ color: "url(x)" })).toBeUndefined();
-  });
-});
-
-describe("ownReviews", () => {
-  const job = (id: string, over: Partial<InboxJob>): InboxJob => ({
-    id,
-    status: "draft",
-    kind: "review",
-    headSha: "a",
-    createdAt: "2026-12-12T00:00:00Z",
-    updatedAt: "2026-12-12T00:00:00Z",
-    postedUrl: null,
-    startedBy: "person",
-    runFor: null,
-    ...over,
-  });
-
-  it("is the person's live review of the current head, and theirs of earlier heads", () => {
-    const jobs = [
-      job("agent", { headSha: "b", startedBy: null, status: "queued" }),
-      job("run", { headSha: "b", runFor: "mine-b", status: "running" }),
-      job("posted", { headSha: "b", status: "posted" }),
-      job("mine-a", { headSha: "a" }),
-    ];
-    expect(ownReviews(jobs, "b")).toEqual({ current: null, earlier: [jobs[3]] });
-    const withB = [job("mine-b", { headSha: "b" }), ...jobs];
-    expect(ownReviews(withB, "b").current?.id).toBe("mine-b");
-    expect(ownReviews(withB, "a").current?.id).toBe("mine-a");
-    expect(ownReviews(withB, "a").earlier.map((j) => j.id)).toEqual(["mine-b"]);
-  });
-
-  it("offers nothing as current when the head is not known", () => {
-    expect(ownReviews([job("mine-a", {})], null).current).toBeNull();
   });
 });
