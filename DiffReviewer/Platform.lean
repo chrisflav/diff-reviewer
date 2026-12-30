@@ -555,6 +555,9 @@ structure Job where
   postActionsByPerson : Bool := false
   /-- The sequence number of the page's last write of the actions, if any. -/
   postActionsSeq : Option Nat := none
+  /-- The model its runs were queued with (orchestra's `model`), when one was named: a review of
+      an eval run that names one (`Eval.Run.model`). -/
+  model : Option String := none
 
 /-- The post-review actions of `j`, in the order they run. -/
 def Job.postActions (j : Job) : Array PostActions.Run := PostActions.runsOfRaw j.postActionsRaw
@@ -706,7 +709,7 @@ def Job.toJson (j : Job) : Json :=
     ("pickerJob", optStr j.pickerJob), ("fanoutOff", j.fanoutOff),
     ("subagents", j.subagents),
     ("runBudget", (j.runBudget.map fun c => Json.num ⟨c, 2⟩).getD .null),
-    ("budgetNote", optStr j.budgetNote),
+    ("budgetNote", optStr j.budgetNote), ("model", optStr j.model),
     ("postActions", .arr (j.postActions.map (·.toJson))),
     ("invalidPostActions", .arr (PostActions.invalidOf j.postActionEntries |>.map (·.toJson)))])
 
@@ -735,7 +738,7 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , subagents := row.subagents.getD false, runBudget := row.run_budget.map (·.toNat)
   , budgetNote := row.budget_note
   , postActionsByPerson := row.post_actions_by_person.getD false
-  , postActionsSeq := row.post_actions_seq.map (·.toNat) }
+  , postActionsSeq := row.post_actions_seq.map (·.toNat), model := row.model }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -762,7 +765,7 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , subagents := if j.subagents then some true else none
   , run_budget := j.runBudget.map Int.ofNat, budget_note := j.budgetNote
   , post_actions_by_person := if j.postActionsByPerson then some true else none
-  , post_actions_seq := j.postActionsSeq.map Int.ofNat }
+  , post_actions_seq := j.postActionsSeq.map Int.ofNat, model := j.model }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647

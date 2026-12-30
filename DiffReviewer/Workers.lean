@@ -2865,6 +2865,8 @@ def queueSubRuns (s : Services) (job : Job) (full : Option String := none) :
   if (s.orchestraFor job).isNone then return full
   let subs ← Fanout.current job.id
   let hidden ← Eval.isEvalJob job
+  -- An eval run's model, for every sub-run, the editor's included.
+  let model ← Eval.modelOf job
   let mut narrowing : Option (List String) := none
   let mut noted := false
   for scope in ← scopesOf s job subs do
@@ -2885,7 +2887,8 @@ def queueSubRuns (s : Services) (job : Job) (full : Option String := none) :
       { prompt := prompt job (some scope) hidden, goal := goal job hidden scope.isEditor
       , upstream := s!"{job.owner}/{job.name}"
       , issueNumber := some (shownPr job hidden), externalId := sub.externalId
-      , kleisNarrow := narrow, checkout := checkoutFor job, budget := some s.limits.runBudget }
+      , kleisNarrow := narrow, checkout := checkoutFor job, budget := some s.limits.runBudget
+      , model }
     let (queued, budgetNote) ← Orchestra.queueBudgeted orch.queue req
     -- The job said each sub-run's budget when it fanned out (`learnt`); a refusal of it, once.
     if let (true, some note) := (queued.isOk, budgetNote) then
@@ -2897,6 +2900,10 @@ def queueSubRuns (s : Services) (job : Job) (full : Option String := none) :
           return { j with runBudget := none, budgetNote := some note }
     match queued with
     | .error (.refused why) =>
+      -- A model the client may not name: every sub-run names it, and none runs on another.
+      if let (some m, true) := (model, Orchestra.modelRefusal why) then
+        retire s job .failed s!"orchestra refused the model {m}: {why}"
+        return full
       if Orchestra.refusesCheckout why then
         if sub.isEditor then
           let _ ← Fanout.update sub.id fun _ cur => do
@@ -2912,6 +2919,11 @@ def queueSubRuns (s : Services) (job : Job) (full : Option String := none) :
       Fanout.recordError sub "pending" (by_ ++ why)
     | .error e => Fanout.recordError sub "pending" s!"{by_}{e}"
     | .ok entry =>
+      if model.isSome && job.model != model then
+        let _ ← Platform.updateJob job.id fun j => do
+          unless j.status? == some .queued || j.status? == some .running do
+            throw (.conflict "moved on")
+          return { j with model }
       let r ← Fanout.update sub.id fun j cur => do
         unless cur.status == "pending" do throw "moved on"
         unless j.status? == some .queued || j.status? == some .running do throw "moved on"
@@ -3161,6 +3173,8 @@ more than {repo.slug}'s maxFanout, \
     let budget := if bySubagents then s.limits.subagentRunBudget else s.limits.runBudget
     -- An eval review's task names its pull request by `hiddenPr` alone (`prompt`).
     let hidden ← Eval.isEvalJob job
+    -- An eval run's model, for its reviews alone: its judges are on the client's.
+    let model ← Eval.modelOf job
     -- A calibration review's token reaches what `agent fetch-build` fetches, by its manifest.
     let narrow := narrowingFor job (← manifestOf s job)
     let req : Orchestra.QueueRequest :=
@@ -3168,7 +3182,7 @@ more than {repo.slug}'s maxFanout, \
       , upstream := s!"{job.owner}/{job.name}"
       , issueNumber := if ofRepo then none else some (shownPr job hidden)
       , externalId := externalId job.id job.attempts
-      , kleisNarrow := narrow, checkout := checkoutFor job, budget := some budget }
+      , kleisNarrow := narrow, checkout := checkoutFor job, budget := some budget, model }
     let (queued, budgetNote) ← Orchestra.queueBudgeted orch.queue req
     -- Refused its budget, a review by subagents runs at the client's default: as one agent.
     let budgetNote := budgetNote.map fun n => if bySubagents then n ++ ", so it reviews as one \
@@ -3178,7 +3192,10 @@ agent, not by subagents" else n
     -- fails with why, for a person to run again once that is fixed. Any other refusal is of the
     -- client file, which the job waits on, as it does on everything else.
     | .error (.refused why) =>
-      if Orchestra.refusesCheckout why then
+      if let (some m, true) := (model, Orchestra.modelRefusal why) then
+        -- Never asked again without it: the run would measure another model than it says.
+        retire s job .failed s!"orchestra refused the model {m}: {why}"
+      else if Orchestra.refusesCheckout why then
         retire s job .failed s!"orchestra refused the task: {why}"
       else recordError job.id .pending (by_ ++ why)
     | .error (.full why) =>
@@ -3199,7 +3216,7 @@ agent, not by subagents" else n
                         fullReviewReason := job.fullReviewReason
                         subagents := bySubagents && budgetNote.isNone
                         runBudget := if budgetNote.isSome then none else some budget
-                        budgetNote }
+                        budgetNote, model }
       match r with
       | .ok _ =>
         s.log s!"queued job {job.id} as orchestra entry {entry.id}\
