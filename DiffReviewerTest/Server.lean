@@ -242,8 +242,7 @@ def whatThisBuildCannotReadIsKept : Test := do
        , started_by := none, post_actions := none, head_repo := none, rule_id := none
        , pick_reason := none, picker_job := none, fanout_off := none
        , approved_at := none, rejected_at := none, subagents := none, run_budget := none
-       , budget_note := none, post_actions_by_person := none, post_actions_seq := none
-       , model := none }
+       , budget_note := none, post_actions_by_person := none, post_actions_seq := none }
        : Store.JobRow)
     let read ← route st (req .get s!"/api/v1/jobs/{id}")
     let write ← route st (req .post s!"/api/v1/jobs/{id}/status" (statusBody "rejected" 1))

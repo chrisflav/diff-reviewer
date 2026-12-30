@@ -2063,11 +2063,8 @@ private def evalRoute (st : State) (repo : Repo) (rest : List String) (m : Metho
     match ← evalPin st repo (queryParam r.query "rubricSha") with
     | .error reply => return reply
     | .ok (pin, doc) =>
-      let model := queryParam r.query "model"
-      if let some why := model.bind Eval.modelProblem then return .error why .badRequest
       let e ← Eval.estimateJson repo ver doc cap
-      return .json ((e.setObjVal! "rubricSha" ((pin.map Json.str).getD .null)).setObjVal! "model"
-        ((model.map Json.str).getD .null))
+      return .json (e.setObjVal! "rubricSha" ((pin.map Json.str).getD .null))
   | ["runs"], .get =>
     let runs ← Eval.runsOf repo.owner repo.name
     page r.query (← runs.mapM (Eval.runJson · (detail := false) (suspectIn r.query)))
@@ -2085,13 +2082,6 @@ private def evalRoute (st : State) (repo : Repo) (rest : List String) (m : Metho
       | .ok (.str s) => pure (some s)
       | .ok _ => return .error "'rubricSha' must be a commit id, or null" .badRequest
     let label := (j.getObjValAs? String "label").toOption.getD ""
-    -- The model its reviews are queued with; its judges keep the client's default.
-    let model ← match j.getObjVal? "model" with
-      | .error _ | .ok .null => pure none
-      | .ok (.str m) => match Eval.modelProblem m with
-        | some why => return .error why .badRequest
-        | none => pure (some m)
-      | .ok _ => return .error "'model' must be a model's name, or null" .badRequest
     let some ver ← versionNamed repo n
       | return .error s!"{repo.slug} has no such frozen version of its eval set; freeze \
 one first" .notFound
@@ -2115,7 +2105,7 @@ one first" .notFound
     match ← evalPin st repo sha with
     | .error reply => return reply
     | .ok (pin, doc) =>
-      match ← Eval.createRun repo ver pin doc label cap split model with
+      match ← Eval.createRun repo ver pin doc label cap split with
       | .ok run => return .json (← Eval.runJson run (detail := true)) .created
       | .error e => return evalError e
   | ["runs", id], .get =>

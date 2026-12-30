@@ -209,9 +209,6 @@ structure JobRow where
   /-- The page's sequence number of the last write of the actions (`0031`): an older write,
       arriving late, is refused rather than undoing a newer one. -/
   post_actions_seq : Option Int
-  /-- The model its runs were queued with (orchestra's `model`), when one was named (`0032`): an
-      eval run's reviews, of a run that names one. None is the client's default. -/
-  model : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -856,9 +853,6 @@ structure EvalRunRow where
   /-- The split it was asked to run (`0023`); none for a run of the whole version or of samples
       named one by one. -/
   split : Option String
-  /-- The model its reviews are queued with (`0032`); none for the client's default. Its judges
-      are never queued with it. -/
-  model : Option String
   deriving Repr
 
 /-- One sample's result in an eval run (`0016`): its review job, its judge job once the review is
@@ -1923,13 +1917,6 @@ def migration0031 : Db.Migration.Migration where
 AND post_started_at IS NULL AND COALESCE(post_direct, 0) = 0",
             .sql "UPDATE review_job SET post_actions_by_person = 1 WHERE post_actions IS NOT NULL"]
 
-/-- `0032_eval_models`: the model an eval run's reviews are queued with, and the model a job's runs
-    were queued with. -/
-def migration0032 : Db.Migration.Migration where
-  name := "0032_eval_models"
-  steps := [.addColumn "eval_run" "model" { type := .text, nullable := true },
-            .addColumn "review_job" "model" { type := .text, nullable := true }]
-
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
@@ -1937,7 +1924,7 @@ def migrations : List Db.Migration.Migration :=
    migration0013, migration0014, migration0015, migration0016, migration0017,
    migration0018, migration0019, migration0020, migration0021, migration0022,
    migration0023, migration0024, migration0025, migration0026, migration0027, migration0028,
-   migration0029, migration0030, migration0031, migration0032]
+   migration0029, migration0030, migration0031]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")
