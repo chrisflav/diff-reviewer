@@ -1216,6 +1216,12 @@ export function JobView({
               </dd>
             </>
           )}
+          {(job.model ?? null) !== null && (
+            <>
+              <dt>Model</dt>
+              <dd className="data">{job.model}</dd>
+            </>
+          )}
           <SubRunsFact subRuns={job.subRuns ?? []} />
           {job.checks != null && <ChecksFacts checks={job.checks} />}
           <dt>Updated</dt>

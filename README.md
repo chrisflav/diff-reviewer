@@ -1588,6 +1588,17 @@ none of calibration's choices of samples or its summary. A run gives way to the 
 its jobs are queued after them, and with a [client of its own](#on-orchestra) on orchestra at a lower
 priority too.
 
+**A run's model** (API 1.34.0). `POST …/eval/runs` may name the model its reviews run on,
+`{"model": "claude-opus-5-6"}`: at most 64 characters, lower-case letters, digits, `.` and `-`.
+Its reviews — their fan-out's sub-runs and editor, a review by subagents — are queued with
+orchestra's `model` set to it, and each job records the model it was queued with (`model`). Its
+judges are not: they run on the client's model, whatever the run's, so that verdicts compare
+across runs. A run without one names no model, as before; live reviews, calibration and proposals
+never do. The model must be in the orchestra client's `queue_policy.models`: one it does not list
+is refused (`400`), and the review fails with orchestra's words — never queued again without the
+model, which would measure another. The run, the runs list, the compare view and the estimate
+(`model=`) say it.
+
 ### Judges
 
 Once a review is a draft, the workers make a `judge` job of its sample: of the same pull request

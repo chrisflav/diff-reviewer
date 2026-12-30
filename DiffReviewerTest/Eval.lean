@@ -698,6 +698,73 @@ def anEvalReviewIsToldNoNumber : Test := withTempDb do
     ++ checkStatus judgeShown 200 "a judge names its pull request"
     ++ checkEq (judgeQ.map (·.issueNumber)) (some (some 13)) "and is queued with it"
 
+/-- An eval run may name the model its reviews run on (`model`, checked for its shape alone): its
+    review is queued with it, and the job says so; its judge is not, and runs on the client's.
+    A request names no model unless asked to. -/
+def anEvalRunNamesItsModel : Test := withTempDb do
+  let (_, orch, _, st, sid) ← setup
+  let svc := st.services
+  freezeOne st sid
+  let bad ← ["\"Claude\"", s!"\"{"".pushn 'a' 65}\"", "\"a b\"", "\"\"", "5"].mapM fun m =>
+    return (← route st (req .post s!"{evalPath}/runs" s!"\{\"model\": {m}}")).status.toCode.toNat
+  let estimate ← route st { req .get s!"{evalPath}/estimate" with query := "model=claude-opus-5-6" }
+  let badEstimate ← route st { req .get s!"{evalPath}/estimate" with query := "model=Opus" }
+  let made ← route st (req .post s!"{evalPath}/runs"
+    "{\"label\": \"opus\", \"model\": \"claude-opus-5-6\"}")
+  let reviewId := (str (resultOf made) ["reviewJob", "id"]).getD ""
+  Workers.queuePending svc
+  let job ← route st (req .get s!"/api/v1/jobs/{reviewId}")
+  let _ ← route st (named (agentReq .get "" (pr := 0)) reviewId)
+  let submitted ← route st
+    (named (agentReq .post "/review" (submission jobHead evalReview) (pr := 0)) reviewId)
+  let _ ← Eval.judgeStep 100 (fun _ => pure ())
+  Workers.queuePending svc
+  let queued ← orch.queued.get
+  let runs ← route st (req .get s!"{evalPath}/runs")
+  let plain : Orchestra.QueueRequest :=
+    { prompt := "", goal := "", upstream := "acme/widgets", issueNumber := none, externalId := "x" }
+  return checkEq bad [400, 400, 400, 400, 400] "a model not of a model's shape, or not a string"
+    ++ checkEq (str (bodyJson estimate) ["model"]) (some "claude-opus-5-6") "the estimate says it"
+    ++ checkStatus badEstimate 400 "and checks it"
+    ++ checkStatus made 201 "a run naming a model"
+    ++ checkEq (str (bodyJson made) ["model"]) (some "claude-opus-5-6") "the run says it"
+    ++ checkEq ((items runs).map (str · ["model"])) [some "claude-opus-5-6"] "so does the list"
+    ++ checkEq (queued.map (·.model)) #[some "claude-opus-5-6", none]
+      "its review queued with it, its judge with none"
+    ++ checkEq (str (bodyJson job) ["model"]) (some "claude-opus-5-6") "the job says what it was"
+    ++ checkStatus submitted 200 "the review is in"
+    ++ checkEq ((queued.map fun q => (q.toJson.getObjValAs? String "model").toOption))
+      #[some "claude-opus-5-6", none] "sent as `model`, and not at all without one"
+    ++ check ((plain.toJson.getObjVal? "model").isOk == false) "a request names none unasked"
+
+/-- A model orchestra's client may not name fails the review with orchestra's words: it is never
+    asked again without the model, which would measure another. -/
+def aRefusedModelFailsTheReview : Test := withTempDb do
+  let (f, orch, _, st0, sid) ← setup
+  let asked ← IO.mkRef (0 : Nat)
+  let refusing : Orchestra.Client :=
+    { orch.client with
+      queue := fun r => do
+        asked.modify (· + 1)
+        if r.model.isSome then
+          return .error (.refused "orchestra answered 400: model 'claude-opus-5-6' is not one \
+this task may queue onto; the spawn policy allows opus")
+        orch.client.queue r }
+  let svc ← Workers.Services.new (some f.client) (some refusing) (fun _ => pure ()) {}
+  let st ← State.new cfg svc
+  freezeOne st0 sid
+  let made ← route st (req .post s!"{evalPath}/runs" "{\"model\": \"claude-opus-5-6\"}")
+  let reviewId := (str (resultOf made) ["reviewJob", "id"]).getD ""
+  Workers.queuePending svc
+  Workers.queuePending svc
+  let some job ← Platform.findJob reviewId | return #["the review job is gone"]
+  return checkStatus made 201 "the run is made"
+    ++ checkEq job.statusRaw "failed" "its review fails"
+    ++ check ((job.error.getD "").startsWith "orchestra refused the model claude-opus-5-6: \
+orchestra answered 400: model 'claude-opus-5-6' is not one") "saying why, in orchestra's words"
+    ++ checkEq (← asked.get) 1 "asked once, never without the model"
+    ++ checkEq (← orch.queued.get).size 0 "nothing queued on another model"
+
 /-- An eval review that fans out is told no more by its sub-runs: each is queued naming
     pull request `0`, reads it as `0` under its own name, and is told not to look. -/
 def anEvalSubRunIsToldNoNumber : Test := withTempDb do
@@ -1218,6 +1285,8 @@ def compareKeepsToOneVersion : Test := withTempDb do
 
 def all : List (String × Test) :=
   [("thePreFilterPrefersSubstance", thePreFilterPrefersSubstance),
+   ("anEvalRunNamesItsModel", anEvalRunNamesItsModel),
+   ("aRefusedModelFailsTheReview", aRefusedModelFailsTheReview),
    ("judgementsAreChecked", judgementsAreChecked),
    ("recallCountsHalfForPartial", recallCountsHalfForPartial),
    ("flipsAndLeaks", flipsAndLeaks),

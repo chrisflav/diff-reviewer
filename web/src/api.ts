@@ -513,6 +513,8 @@ export interface Job {
   runBudget?: number | null;
   /** What orchestra did with the budget asked for, when not that (API 1.32.0). */
   budgetNote?: string | null;
+  /** The model its runs were queued with: a review of an eval run naming one (API 1.34.0). */
+  model?: string | null;
   /** On `GET /jobs/{id}` of a `picker` job: its candidates and picks (API 1.15.0). */
   picker?: PickerJob;
 }
@@ -1936,6 +1938,8 @@ export interface EvalEstimate {
   left: number;
   fits: boolean;
   rubricSha: string | null;
+  /** The model asked of, said back (API 1.34.0). */
+  model?: string | null;
 }
 
 /** Recall of a person's comments: (caught + partial / 2) / comments, null with none. */
@@ -2067,6 +2071,8 @@ export interface EvalRun {
   recallInterval?: EvalRecallInterval;
   /** The split it was asked to run; null for a whole version, or samples named (API 1.21.0). */
   split?: EvalSplit | null;
+  /** The model its reviews are queued with; null for the client's default (API 1.34.0). */
+  model?: string | null;
   suspectIncluded: boolean;
   /** Calibration's location-based aggregate of the same reviews. */
   byPlace: CalibrationAggregate | null;
@@ -2091,6 +2097,8 @@ export interface EvalCompareSide {
   /** API 1.21.0. */
   recallInterval?: EvalRecallInterval;
   split?: EvalSplit | null;
+  /** API 1.34.0. */
+  model?: string | null;
 }
 
 export interface EvalCompare {
@@ -2566,12 +2574,13 @@ export const api = {
     version: number,
     rubricSha: string | null,
     split: EvalSplit | null = null,
+    model: string | null = null,
   ) =>
     request<EvalEstimate>(
       "GET",
       `${evalPath(owner, name)}/estimate?version=${Math.trunc(version)}${
         rubricSha ? `&rubricSha=${seg(rubricSha)}` : ""
-      }${split === null ? "" : `&split=${split}`}`,
+      }${split === null ? "" : `&split=${split}`}${model === null ? "" : `&model=${seg(model)}`}`,
     ),
   evalRuns: (owner: string, name: string, suspect = true) =>
     request<Page<EvalRun>>(
@@ -2581,7 +2590,14 @@ export const api = {
   createEvalRun: (
     owner: string,
     name: string,
-    body: { version: number; rubricSha: string | null; label: string; split?: EvalSplit },
+    body: {
+      version: number;
+      rubricSha: string | null;
+      label: string;
+      split?: EvalSplit;
+      /** The model its reviews run on; its judges keep the client's (API 1.34.0). */
+      model?: string;
+    },
   ) => request<EvalRun>("POST", `${evalPath(owner, name)}/runs`, body),
   evalRun: (owner: string, name: string, id: string, suspect = true) =>
     request<EvalRun>(

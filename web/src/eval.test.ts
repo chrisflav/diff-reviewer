@@ -3,6 +3,8 @@ import type { EvalCompare, EvalEstimate, EvalFlip } from "./api";
 import {
   candidateFacts,
   costLine,
+  modelProblem,
+  modelText,
   deltaText,
   differenceText,
   flipsBySample,
@@ -62,6 +64,24 @@ describe("costLine", () => {
     expect(costLine(e)).toBe(
       "30 samples × (3 review sub-runs + 1 judge) = 120 agent runs: more than the 90 left (10 of 100 charged in the last 24 hours).",
     );
+  });
+
+  it("says the model the reviews run on, and that the judges do not", () => {
+    expect(costLine({ ...estimate, model: "claude-opus-5-6" })).toBe(
+      "30 samples × (1 review + 1 judge) = 60 agent runs, reviews on claude-opus-5-6 (judges on the default); 10 of 100 charged in the last 24 hours.",
+    );
+  });
+});
+
+describe("a run's model", () => {
+  it("is checked as the server checks it", () => {
+    expect(modelProblem("claude-opus-5-6")).toBeNull();
+    expect(modelProblem("claude-sonnet-5.6")).toBeNull();
+    expect(modelProblem("Claude")).not.toBeNull();
+    expect(modelProblem("a b")).not.toBeNull();
+    expect(modelProblem("a".repeat(65))).not.toBeNull();
+    expect(modelText("claude-opus-5-6")).toBe("on claude-opus-5-6");
+    expect(modelText(null)).toBe("");
   });
 });
 

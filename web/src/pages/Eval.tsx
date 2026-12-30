@@ -26,6 +26,8 @@ import {
   flipsBySample,
   flipText,
   intervalText,
+  modelProblem,
+  modelText,
   recallDelta,
   recallOf,
   shareText,
@@ -512,18 +514,21 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
   const [sha, setSha] = useState("");
   const [label, setLabel] = useState("");
   const [split, setSplit] = useState<EvalSplit | "">("");
+  const [model, setModel] = useState("");
   const [estimate, setEstimate] = useState<EvalEstimate | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [picked, setPicked] = useState<string[]>([]);
   const v = version === "" ? latest : Number(version);
   const shaOrNull = sha.trim() === "" ? null : sha.trim();
+  const modelOrNull = model.trim() === "" ? null : model.trim();
+  const badModel = modelOrNull === null ? null : modelProblem(modelOrNull);
 
   const estimateIt = () => {
     if (v === null) return;
     setMsg(null);
     api
-      .evalEstimate(owner, name, v, shaOrNull, split === "" ? null : split)
+      .evalEstimate(owner, name, v, shaOrNull, split === "" ? null : split, modelOrNull)
       .then(setEstimate)
       .catch((err: unknown) => setMsg(refusal(err, onUnauthorized)));
   };
@@ -538,6 +543,7 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
         rubricSha: shaOrNull,
         label,
         ...(split === "" ? {} : { split }),
+        ...(modelOrNull === null ? {} : { model: modelOrNull }),
       })
       .then(() => {
         setEstimate(null);
@@ -601,14 +607,32 @@ function Runs({ owner, name, nonce, onChanged, onUnauthorized }: SectionProps) {
           <label>
             Label <input value={label} maxLength={200} onChange={(e) => setLabel(e.target.value)} />
           </label>
-          <button type="button" className="ghost" onClick={estimateIt}>
+          <label title="The model the run's reviews are queued with; its judges keep the default, so that verdicts compare across runs. It must be one the orchestra client may name.">
+            Model{" "}
+            <input
+              value={model}
+              placeholder="default"
+              className="data"
+              maxLength={64}
+              aria-invalid={badModel !== null}
+              onChange={(e) => {
+                setModel(e.target.value);
+                setEstimate(null);
+              }}
+            />
+          </label>
+          <button type="button" className="ghost" onClick={estimateIt} disabled={badModel !== null}>
             What it costs
           </button>
-          <button type="submit" disabled={busy || estimate === null || !estimate.fits}>
+          <button
+            type="submit"
+            disabled={busy || badModel !== null || estimate === null || !estimate.fits}
+          >
             Run
           </button>
         </form>
       )}
+      {badModel !== null && <p className="warn small-text">{badModel}</p>}
       {estimate !== null && (
         <p className={`notice small-text${estimate.fits ? "" : " warn-notice"}`} role="status">
           {costLine(estimate)}
@@ -695,6 +719,7 @@ function RunRow({
           <span className="data">{r.id}</span>
         </Link>{" "}
         {r.label}
+        {(r.model ?? null) !== null && <span className="tag data">{r.model}</span>}
         <div className="mute small-text data">{r.createdAt}</div>
       </td>
       <td className="data">
@@ -815,7 +840,8 @@ export function EvalRunPage({ onUnauthorized }: { onUnauthorized: () => void }) 
     <>
       <EvalCrumbs owner={owner} name={name} here="Run" />
       <h1>
-        Eval run <span className="data">{id}</span> {run?.label}
+        Eval run <span className="data">{id}</span> {run?.label}{" "}
+        {(run?.model ?? null) !== null && <span className="mute">{modelText(run?.model)}</span>}
       </h1>
       {error !== null && <p className="error">{error}</p>}
       {run === null ? (
@@ -827,6 +853,17 @@ export function EvalRunPage({ onUnauthorized }: { onUnauthorized: () => void }) 
             <dd className="data">{run.setVersion}</dd>
             <dt>Rubric</dt>
             <dd className="data">{run.rubricSha ?? "none"}</dd>
+            <dt>Model</dt>
+            <dd>
+              {(run.model ?? null) === null ? (
+                <span className="mute">the default</span>
+              ) : (
+                <>
+                  <span className="data">{run.model}</span>{" "}
+                  <span className="mute small-text">for its reviews; judges on the default</span>
+                </>
+              )}
+            </dd>
             <dt>Samples</dt>
             <dd>{run.split == null ? run.progress.samples : `the ${run.split} split`}</dd>
             <dt>Started</dt>
@@ -1110,6 +1147,11 @@ export function EvalComparePage({ onUnauthorized }: { onUnauthorized: () => void
                   <th scope="row">Rubric</th>
                   <td className="data">{c.a.rubricSha ?? "none"}</td>
                   <td className="data">{c.b.rubricSha ?? "none"}</td>
+                </tr>
+                <tr>
+                  <th scope="row">Reviews' model</th>
+                  <td className="data">{c.a.model ?? "default"}</td>
+                  <td className="data">{c.b.model ?? "default"}</td>
                 </tr>
                 <tr>
                   <th scope="row">Recall of substantive comments</th>

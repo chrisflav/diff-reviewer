@@ -43,6 +43,18 @@ export function recallOf(t: EvalTally): ShownRecall {
 }
 
 /** What one run of a version costs, said plainly, and whether it fits what the day has left. */
+/** Why `m` is no model's name for an eval run, as the server checks it; null when it is one. */
+export function modelProblem(m: string): string | null {
+  if (m.length > 64) return "A model's name is at most 64 characters.";
+  if (!/^[a-z0-9.-]+$/.test(m)) return "A model's name is lower-case letters, digits, '.' and '-'.";
+  return null;
+}
+
+/** A run's model as its label shows it: "on claude-opus-5-6", or "" for the default. */
+export function modelText(m: string | null | undefined): string {
+  return m == null ? "" : `on ${m}`;
+}
+
 export function costLine(e: EvalEstimate): string {
   const review =
     e.fanoutWeight === 1 ? "1 review" : `${e.fanoutWeight} review sub-runs`;
@@ -50,7 +62,10 @@ export function costLine(e: EvalEstimate): string {
     e.agentRuns
   } agent runs`;
   const left = `${e.chargedToday} of ${e.cap} charged in the last 24 hours`;
-  return e.fits ? `${runs}; ${left}.` : `${runs}: more than the ${e.left} left (${left}).`;
+  const on = (e.model ?? null) === null ? "" : `, reviews on ${e.model} (judges on the default)`;
+  return e.fits
+    ? `${runs}${on}; ${left}.`
+    : `${runs}${on}: more than the ${e.left} left (${left}).`;
 }
 
 /** The facts of a candidate, in a line: its substantive comments, size, area and topics. */

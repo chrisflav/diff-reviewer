@@ -21,6 +21,12 @@ of a request that names none: a budget over it is refused (`400`, "budget … is
 Such a refusal is not of the run (`budgetRefusal`): the platform asks again with no budget, so that
 the run has the client's, and says so on the job.
 
+**Models.** A review of an eval run that names a model (`Eval.Run.model`) names it (`model`);
+every other request names none, and runs on the client file's model. Orchestra refuses (`400`) a
+model its client file's `queue_policy.models` does not list (`modelRefusal`). That refusal is not
+asked again without the model, which would measure another model than the run says: the review
+fails, saying why.
+
 A rubric proposal is of a repository, not of a pull request: its request names no
 `issue_number`, which orchestra takes (a task with an upstream and no issue), and its task's
 token carries no `task_issue` fact. It is queued through a client of its own
@@ -78,6 +84,9 @@ structure QueueRequest where
   /-- The run's budget in cents of a dollar (`budget`, sent in USD); `none` sends nothing, and the
       run has the client file's `queue_policy.max_budget`. -/
   budget      : Option Nat := none
+  /-- The model to run it on (`model`), which the client's `queue_policy.models` must list; `none`
+      sends nothing, and the task runs on the client's model. -/
+  model       : Option String := none
   deriving Repr
 
 /-- `cents` in dollars, as JSON: `1200` is `12.00`. -/
@@ -111,6 +120,13 @@ def budgetRefusal (why : String) : Bool :=
       (fun w => (why.splitOn w).length > 1)
     || ((why.splitOn "budget ").length > 1 && (why.splitOn " is over the ").length > 1)
 
+/-- Whether `why`, orchestra's refusal of a request, is of its model: one the client's policy does
+    not list, or any when it lists none (`chooseFrom` in orchestra's `Spawn.lean`, word for
+    word). -/
+def modelRefusal (why : String) : Bool :=
+  (why.splitOn "may not choose the model").length > 1
+    || ((why.splitOn "model '").length > 1 && (why.splitOn "' is not one this").length > 1)
+
 /-- `r` pinned to `node`, unless it names a node itself. -/
 def QueueRequest.onNode (r : QueueRequest) (node : Option String) : QueueRequest :=
   { r with node := r.node <|> node }
@@ -126,6 +142,7 @@ def QueueRequest.toJson (r : QueueRequest) : Json :=
     | some c => fields ++ [("checkout", c.toJson)]
     | none => fields
   let fields := fields ++ (r.node.map fun n => [("node", (n : Json))]).getD []
+  let fields := fields ++ (r.model.map fun m => [("model", (m : Json))]).getD []
   .mkObj (fields ++ (r.budget.map fun c => [("budget", dollars c)]).getD [])
 
 /-- What the platform reads of a queue entry. -/
