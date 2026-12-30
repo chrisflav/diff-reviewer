@@ -121,11 +121,11 @@ def budgetRefusal (why : String) : Bool :=
     || ((why.splitOn "budget ").length > 1 && (why.splitOn " is over the ").length > 1)
 
 /-- Whether `why`, orchestra's refusal of a request, is of its model: one the client's policy does
-    not list, or any when it lists none (`chooseFrom` in orchestra's `Spawn.lean`, word for
-    word). -/
+    not list, or any when it lists none (`chooseFrom` in orchestra's `Spawn.lean`, as its API
+    words it: `ApiClient.reword` makes "this task" "client '<name>'"). -/
 def modelRefusal (why : String) : Bool :=
   (why.splitOn "may not choose the model").length > 1
-    || ((why.splitOn "model '").length > 1 && (why.splitOn "' is not one this").length > 1)
+    || ((why.splitOn "model '").length > 1 && (why.splitOn "' is not one ").length > 1)
 
 /-- `r` pinned to `node`, unless it names a node itself. -/
 def QueueRequest.onNode (r : QueueRequest) (node : Option String) : QueueRequest :=

@@ -748,7 +748,7 @@ def aRefusedModelFailsTheReview : Test := withTempDb do
         asked.modify (· + 1)
         if r.model.isSome then
           return .error (.refused "orchestra answered 400: model 'claude-opus-5-6' is not one \
-this task may queue onto; the spawn policy allows opus")
+client 'diff-reviewer-evals' may queue onto; its queue_policy allows opus")
         orch.client.queue r }
   let svc ← Workers.Services.new (some f.client) (some refusing) (fun _ => pure ()) {}
   let st ← State.new cfg svc
