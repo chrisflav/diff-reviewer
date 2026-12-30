@@ -912,12 +912,29 @@ structure Run where
   createdAt  : String
   /-- The split it was asked to run, when it was. -/
   split      : Option String := none
+  /-- The model its reviews are queued with (orchestra's `model`), when it names one: its judges
+      keep the client's default, so that verdicts compare across runs. -/
+  model      : Option String := none
+
+/-- The most characters of a run's model. -/
+def maxModelChars : Nat := 64
+
+/-- Why `m` is no model's name, if it is not: 1 to `maxModelChars` characters, lower-case
+    letters, digits, dots and hyphens (`claude-opus-5-6`). Orchestra's client file says which
+    models may be named; the platform checks only the shape. -/
+def modelProblem (m : String) : Option String :=
+  if m.isEmpty then some "'model' is empty; leave it out for the client's default"
+  else if m.length > maxModelChars then
+    some s!"'model' is longer than {maxModelChars} characters"
+  else if !m.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'z') || c == '.' || c == '-' then
+    some s!"'model' is '{m}': a model's name is lower-case letters, digits, '.' and '-'"
+  else none
 
 private def Run.ofRow (r : Store.EvalRunRow) : Run :=
   { id := r.id, owner := r.owner, name := r.name, setVersion := r.set_version.toNat
   , rubricSha := if r.rubric_sha.isEmpty then none else some r.rubric_sha
   , sampleIds := stringsOfRaw r.sample_ids, label := r.label, createdAt := r.created_at
-  , split := r.split }
+  , split := r.split, model := r.model }
 
 private def fetchRuns : Sqlite.M (Array Run) := do
   let rows ← HasModel.fetch <| query% do
@@ -939,6 +956,14 @@ def isEvalJob (job : Job) : IO Bool := do
   unless job.kind? == some .calibration do return false
   let some runId := job.runId | return false
   return (← Store.run fetchRuns).any (·.id == runId)
+
+/-- The model `job` is queued with: its eval run's (`Run.model`) when it is a review of one that
+    names one, and none for every other job — a judge of an eval run included, live reviews,
+    calibration and proposals. -/
+def modelOf (job : Job) : IO (Option String) := do
+  unless job.kind? == some .calibration do return none
+  let some runId := job.runId | return none
+  return ((← Store.run fetchRuns).find? (·.id == runId)).bind (·.model)
 
 private def fetchResults (runId : String) : Sqlite.M (Array Store.EvalResultRow) :=
   HasModel.fetch <| query% do
@@ -1001,9 +1026,11 @@ def estimateJson (repo : Repo) (v : Version) (doc : Option Rubric) (cap : Nat) :
     than the rubric planned is charged the difference when it fans out. For a run of part of a
     version, `v` holds that part (`Version.only`), and `split` is the split it was asked of. -/
 def createRun (repo : Repo) (v : Version) (pin : Option String) (doc : Option Rubric)
-    (label : String) (cap : Nat) (split : Option String := none) : IO (Except Error Run) := do
+    (label : String) (cap : Nat) (split : Option String := none) (model : Option String := none) :
+    IO (Except Error Run) := do
   if label.length > maxLabelChars then
     return .error (.invalid s!"'label' is longer than {maxLabelChars} characters")
+  if let some why := model.bind modelProblem then return .error (.invalid why)
   if v.items.isEmpty then return .error (.invalid s!"version {v.version} holds no samples")
   if let some i := v.items.find? (·.labelsError.isSome) then
     return .error (.conflict s!"version {v.version}, sample {i.sampleId}: \
@@ -1051,10 +1078,10 @@ shown its person's review; the run waits until it is done")
     HasModel.save ({ id := runId, owner := repo.owner, name := repo.name
                    , set_version := v.version, rubric_sha := pin.getD ""
                    , sample_ids := rawOfStrings sampleIds, label := label.trimAscii.toString
-                   , created_at := now, split } : Store.EvalRunRow)
+                   , created_at := now, split, model } : Store.EvalRunRow)
     return .ok { id := runId, owner := repo.owner, name := repo.name, setVersion := v.version
                , rubricSha := pin, sampleIds, label := label.trimAscii.toString
-               , createdAt := now, split }
+               , createdAt := now, split, model }
 
 /-- A person's `failed → pending` of an eval job — a review of an eval run, or a judge — read at
     `version`: run it again, charged to the eval cap. Refused while another live job does its
@@ -1587,7 +1614,7 @@ def runJson (run : Run) (detail : Bool) (includeSuspect := true) : IO Json := do
   let fields : List (String × Json) :=
     [("id", run.id), ("owner", run.owner), ("name", run.name), ("setVersion", run.setVersion),
      ("rubricSha", optStr run.rubricSha), ("label", run.label), ("createdAt", run.createdAt),
-     ("split", optStr run.split),
+     ("split", optStr run.split), ("model", optStr run.model),
      ("progress", progressJson results), ("agentRuns", spent),
      ("aggregate", (aggregateOf results includeSuspect).toJson),
      ("recallInterval", intervalJson results includeSuspect),
@@ -1673,6 +1700,7 @@ def compareJson (a b : Run) (includeSuspect := true) (force := false) :
   let side (r : Run) (rs : Array Result) : Json :=
     .mkObj [("id", r.id), ("setVersion", r.setVersion), ("rubricSha", optStr r.rubricSha),
       ("label", r.label), ("createdAt", r.createdAt), ("split", optStr r.split),
+      ("model", optStr r.model),
       ("aggregate", (aggregateOf rs includeSuspect).toJson),
       ("recallInterval", intervalJson rs includeSuspect)]
   -- The difference over the same pull requests in both.

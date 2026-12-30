@@ -20,8 +20,8 @@
 # the build reproducible, and the digest wins when they disagree. A rebuild against a newer base
 # overrides both (the release workflow's manual run).
 ARG BASE_IMAGE=ghcr.io/chrisflav/orchestra-agent
-ARG BASE_TAG=claude-2.1.303
-ARG BASE_DIGEST=sha256:b7a4833a3e450717032709daa5f31e49b2b5e2e404c9ab0f478238690bfdcd58
+ARG BASE_TAG=claude-2.1.358
+ARG BASE_DIGEST=sha256:9e61db9373db2e51561458cd1ce2c52a548c414e6616fd81159396f43db0dd95
 
 # The shim a sandbox with the machine's /proc preloads (docker/shim/procself.c), built on the
 # base itself, so that it is linked against the C library it runs with.
