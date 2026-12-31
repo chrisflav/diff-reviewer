@@ -3,6 +3,7 @@ import {
   accept,
   agentSummaryOf,
   anchorLabel,
+  canTakeOver,
   endedRunIds,
   isProposed,
   liveRun,
@@ -13,10 +14,11 @@ import {
   openNoteCount,
   proposalCount,
   runBlocker,
+  takeOverLatest,
   withoutSummary,
 } from "./agentRuns";
 import type { AgentNote, AgentRun, InlineComment, Job } from "./api";
-import { jobMoves } from "./api";
+import { ApiError, jobMoves } from "./api";
 
 const job: Job = {
   id: "j",
@@ -219,5 +221,77 @@ describe("notes of runs that ended", () => {
     expect(noteFree(note({ scope: "run", runJob: "a" }), ended)).toBe(true);
     expect(noteFree(note({ scope: "run", runJob: "c" }), ended)).toBe(false);
     expect(noteFree(note({ scope: "run" }), ended)).toBe(true);
+  });
+});
+
+describe("taking over the agent's review", () => {
+  const agents = (status: string, more: Partial<Job> = {}): Job => ({
+    ...job,
+    status,
+    startedBy: null,
+    runFor: null,
+    ...more,
+  });
+
+  it("is offered while the platform's review is under way", () => {
+    for (const s of ["pending", "queued", "running"]) expect(canTakeOver(agents(s))).toBe(true);
+  });
+
+  it("is not offered once the review is in, nor on another's", () => {
+    for (const s of ["draft", "approved", "posted", "rejected", "stale", "failed", "merged"])
+      expect(canTakeOver(agents(s))).toBe(false);
+    expect(canTakeOver(agents("queued", { startedBy: "person" }))).toBe(false);
+    expect(canTakeOver(agents("queued", { runFor: "d" }))).toBe(false);
+    expect(canTakeOver(agents("queued", { kind: "calibration" }))).toBe(false);
+    expect(canTakeOver(agents("queued", { evalRun: true }))).toBe(false);
+  });
+
+  it("takes the job over as it was read", async () => {
+    const asked: [string, number][] = [];
+    const draft = { ...job, id: "d", startedBy: "person" };
+    const got = await takeOverLatest(
+      agents("queued"),
+      (id, v) => {
+        asked.push([id, v]);
+        return Promise.resolve(draft);
+      },
+      () => Promise.reject(new Error("not read")),
+    );
+    expect(got).toBe(draft);
+    expect(asked).toEqual([["j", 3]]);
+  });
+
+  it("takes it over again as it is now when it moved on meanwhile", async () => {
+    const asked: number[] = [];
+    const draft = { ...job, id: "d", startedBy: "person" };
+    const got = await takeOverLatest(
+      agents("queued"),
+      (_, v) => {
+        asked.push(v);
+        return v === 3 ? Promise.reject(new ApiError(409, "changed")) : Promise.resolve(draft);
+      },
+      () => Promise.resolve(agents("running", { version: 4 })),
+    );
+    expect(got).toBe(draft);
+    expect(asked).toEqual([3, 4]);
+  });
+
+  it("leaves any other refusal to the caller", async () => {
+    const refused = new ApiError(409, "the agent's review is in");
+    let takes = 0;
+    const take = () => {
+      takes++;
+      return Promise.reject(refused);
+    };
+    const done = () => Promise.resolve(agents("draft", { version: 4 }));
+    await expect(takeOverLatest(agents("queued"), take, done)).rejects.toBe(refused);
+    await expect(
+      takeOverLatest(agents("queued"), take, () => Promise.resolve(agents("queued"))),
+    ).rejects.toBe(refused);
+    const gone = new ApiError(404, "not found");
+    await expect(
+      takeOverLatest(agents("queued"), () => Promise.reject(gone), () => Promise.resolve(job)),
+    ).rejects.toBe(gone);
+    expect(takes).toBe(2);
   });
 });

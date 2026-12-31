@@ -49,6 +49,25 @@ The write of the draft is a revision by `merge` — the person's work and the ag
 together, neither's alone — in the same transaction as the run's move to `merged`. The agent's
 draft is the run's own first revision. A run whose review this build cannot read is `failed`, with
 why, so that it does not stand in the way of the next.
+
+## Taking over the agent's review
+
+The platform's own review of a head — discovery's, or one asked for with the agent — is the agent's
+until its review is in: while it is `pending`, `queued` or `running` a person does not write it,
+since the agent's submission would replace what they wrote. They may take it over instead
+(`takeOver`): in one transaction a draft of theirs of the same head is made, as `openForHead` makes
+one — or the one of theirs already under way at that head is used — and the job becomes an agent
+run of that draft (`runFor`, and `takenOverAt` says when). Nothing else of the job changes: it is
+not cancelled nor queued again, its orchestra run, budget, fan-out and incremental decision stay
+as they were, and the agent submits as the job it was given. Its review then goes into the draft as
+any run's (`settle`); a run that fails leaves the draft as it is. Its notes, and the replies to
+them that are news on it, move to the draft; so do the post-review actions a person set on it,
+when the draft has none.
+
+From then on the job counts as a run, not as a review of the head: the pull request's review is
+the person's, discovery and the ready target count it so (it is no longer found by a rule, though
+the job keeps its `ruleId`), and the inbox tells of the run's review as of any run's. A run taken
+over was not started on the draft: it is not counted among the `maxRunsPerDay`.
 -/
 
 namespace DiffReviewer.Runs
@@ -152,7 +171,8 @@ def runJson (r : Job) : Json :=
   let opt : Option String → Json := fun o => (o.map Json.str).getD .null
   .mkObj [("id", r.id), ("status", r.statusRaw), ("headSha", opt r.headSha),
           ("error", opt r.error), ("attempts", r.attempts), ("queueEntry", opt r.queueEntry),
-          ("createdAt", r.createdAt), ("updatedAt", r.updatedAt)]
+          ("createdAt", r.createdAt), ("updatedAt", r.updatedAt),
+          ("takenOverAt", opt r.takenOverAt)]
 
 /-- The most runs of a job its answers show. -/
 def maxRunsShown : Nat := 20
@@ -209,7 +229,8 @@ inductive StartError where
     not itself a run, at a head, whose post is not under way, and with no run under way. The run
     is a new `pending` review job of the same head, for the workers to queue; the job itself is
     not written. The job's `run` notes for the next run are given to it. At most `maxRunsPerDay`
-    are started on a job in 24 hours (`capped`). Answers the run. -/
+    are started on a job in 24 hours (`capped`), a run it took over (`takeOver`) not counted.
+    Answers the run. -/
 def start (id : String) (version : Nat) : IO (Except StartError Job) := do
   let now ← nowIso
   let dayAgo := isoOfEpoch ((← nowEpoch) - 86400)
@@ -235,7 +256,8 @@ on reviews only")
     if let some r := (runs.map Job.ofRow).find? (·.status?.any (liveStatuses.contains ·)) then
       return .error (.conflict s!"agent run {r.id} of job {id} is {r.statusRaw}; wait for its \
 review")
-    let recent := runs.filter (dayAgo < ·.created_at)
+    -- A run taken over (`takeOver`) was the platform's, not started on the job.
+    let recent := runs.filter fun r => dayAgo < r.created_at && r.taken_over_at.isNone
     if recent.size ≥ maxRunsPerDay then
       let first := ((recent.map (·.created_at)).qsort (· < ·))[0]?.getD now
       return .error (.capped s!"job {id} has had {recent.size} agent runs in 24 hours, the most \
@@ -307,5 +329,98 @@ review was not merged into it"
   | .ok (none, r) => return .dropped (r.error.getD "")
   | .error (.conflict "moved on") | .error .notFound => return .none
   | .error (.conflict why) | .error (.invalid why) => return .waiting why
+
+/-! ## Taking over -/
+
+/-- The statuses in which the agent's review of a job may be taken over: it is not in yet. -/
+def takeOverStatuses : List JobStatus := [.pending, .queued, .running]
+
+/-- Why an agent's review is not taken over. -/
+inductive TakeOverError where
+  | notFound
+  | conflict (why : String)
+
+/-- Take over job `id`, which the client read at `version` (see "Taking over the agent's review"
+    above): a review job, not an agent run, that a person did not start, at a head, whose review is
+    not in (`takeOverStatuses`). The draft is the person's review of the head under way
+    (`openForHead`'s), unless it has an agent run under way, or a new one, an empty `draft` of the
+    job's head, `startedBy` `person`. One transaction: two take-overs make one draft. A job taken
+    over already answers its draft, whatever its version and status now. Answers whether the draft
+    was made, and the draft. -/
+def takeOver (id : String) (version : Nat) : IO (Except TakeOverError (Bool × Job)) := do
+  let now ← nowIso
+  let draftId ← randomHex 8
+  Store.transact do
+    let some job ← Platform.fetchJob id | return .error .notFound
+    if let (some p, some _) := (job.runFor, job.takenOverAt) then
+      let some d ← Platform.fetchJob p
+        | return .error (.conflict s!"job {id} was taken over into job {p}, which is gone")
+      return .ok (false, d)
+    if let some p := job.runFor then
+      return .error (.conflict s!"job {id} is an agent run of job {p}; its review goes into that \
+job's draft, which is edited")
+    unless job.isReview do
+      return .error (.conflict s!"job {id} is a {job.kindRaw.getD "review"} job; only the agent's \
+review of a pull request is taken over")
+    if job.byPerson then
+      return .error (.conflict s!"job {id} is a review a person started; it is edited as it is")
+    unless job.version == version do
+      return .error (.conflict s!"job {id} has changed since it was read (version {version}, now \
+{job.version}); reload it")
+    unless job.status?.any (takeOverStatuses.contains ·) do
+      return .error (.conflict s!"job {id} is {job.statusRaw}; the agent's review is not under \
+way, and the job is reviewed as it is")
+    let some head := job.headSha
+      | return .error (.conflict s!"job {id} has not read its head yet; take it over once it is \
+queued")
+    let rows ← HasModel.fetch <| query% do
+      let j ← from Store.JobRow
+      guard j.owner = job.owner
+      guard j.name = job.name
+      guard j.pr_number = (job.prNumber : Int)
+      select j
+      order_by_desc j.created_at
+      order_by_desc j.id
+    let jobs := rows.map Job.ofRow
+    let mine := jobs.find? fun j =>
+      j.isReview && j.byPerson && !j.isRun && j.headSha == some head &&
+        j.status?.any (openStatuses.contains ·)
+    if let some d := mine then
+      if let some r := jobs.find? fun r =>
+          r.runFor == some d.id && r.status?.any (liveStatuses.contains ·) then
+        return .error (.conflict s!"job {d.id}, your review of {head}, has agent run {r.id} \
+under way ({r.statusRaw}); wait for its review, or for job {id}'s")
+    let fresh : Job :=
+      { id := draftId, owner := job.owner, name := job.name, prNumber := job.prNumber
+      , headSha := some head, baseSha := job.baseSha, title := job.title, prBody := job.prBody
+      , labelsRaw := job.labelsRaw, headRepo := job.headRepo
+      , statusRaw := JobStatus.draft.toString, reviewRaw := some emptyReview.toJson.compress
+      , startedBy := some "person", createdAt := now, updatedAt := now }
+    let draft := mine.getD fresh
+    -- The post-review actions a person set on the job are theirs: the draft's, unless it has its
+    -- own. Any the agent proposes later are offered to the draft as any run's.
+    let carry := job.postActionsByPerson && draft.postActions.isEmpty && !draft.postActionsByPerson
+    let draft := if !carry then draft else
+      { draft with postActionsRaw := job.postActionsRaw, postActionsByPerson := true
+                   postActionsSeq := job.postActionsSeq
+                   version := if mine.isSome then draft.version + 1 else draft.version
+                   updatedAt := now }
+    if mine.isNone || carry then HasModel.save draft.toRow
+    let job := if !carry then job else
+      { job with postActionsRaw := none, postActionsByPerson := false, postActionsSeq := none }
+    HasModel.save { job with runFor := some draft.id, takenOverAt := some now
+                             version := job.version + 1, updatedAt := now }.toRow
+    -- The job's notes and the news on it are the draft's: a run takes none.
+    let notes ← HasModel.fetch <| query% do
+      let n ← from Store.NoteRow
+      guard n.job_id = id
+      select n
+    for n in notes do HasModel.save { n with job_id := draft.id }
+    let replies ← HasModel.fetch <| query% do
+      let r ← from Store.NoteReplyRow
+      guard r.job_id = id
+      select r
+    for r in replies do HasModel.save { r with job_id := draft.id }
+    return .ok (mine.isNone, draft)
 
 end DiffReviewer.Runs

@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { Link, Navigate, useBlocker, useParams } from "react-router-dom";
+import { Link, Navigate, useBlocker, useNavigate, useParams } from "react-router-dom";
 import {
   api,
   ApiError,
@@ -35,11 +35,14 @@ import {
 import {
   accept,
   agentSummaryOf,
+  canTakeOver,
   endedRunIds,
   liveRun,
   notesByLine,
   proposalCount,
   reviewed,
+  runStateLabel,
+  takeOverLatest,
   unreadNotes,
   unreadReplies,
   withoutSummary,
@@ -227,6 +230,8 @@ export interface InPull {
   statusSlot: HTMLElement | null;
   historySlot: HTMLElement | null;
   top: (job: Job) => ReactNode;
+  /** The person took the review shown over: `draft` is the pull request's review now. */
+  onTakenOver: (draft: Job) => void;
 }
 
 /** A pull request's page's path without its tab: the same page whichever tab it is on. */
@@ -251,6 +256,7 @@ export function JobView({
     setError,
     setData: setJob,
   } = useLoad<Job>(fetchJob, onUnauthorized);
+  const navigate = useNavigate();
   // What happened on the pull request since the agent's draft: `GET` alone says, and a write's
   // answer leaves it as it was.
   const [sinceDraft, setSinceDraft] = useState<SinceDraft[] | undefined>(undefined);
@@ -742,9 +748,13 @@ export function JobView({
   const reviewJob = isReviewJob(job);
   // An agent run's review goes into its job's draft, which is edited instead.
   const agentRun = typeof job.runFor === "string";
+  // The platform's review whose agent's review is not in yet: reviewed by hand by taking it over,
+  // never edited here, since the agent's review would replace the edits.
+  const takeOverOffered = canTakeOver(job) && !claimed;
   const editable =
     reviewJob &&
     !agentRun &&
+    !takeOverOffered &&
     canEdit(job.status) &&
     job.reviewError === null &&
     offer === null &&
@@ -936,6 +946,21 @@ export function JobView({
   };
 
   const checkGitHub = () => run(api.reconcileJob(job.id, job.version));
+
+  // The person's draft is a job of its own, which the pull request's page shows in this one's
+  // place.
+  const takeOver = () => {
+    setBusy(true);
+    setError(null);
+    setConflict(null);
+    takeOverLatest(job, api.takeOver, api.job)
+      .then((draft) => {
+        if (inPull !== undefined) inPull.onTakenOver(draft);
+        else navigate(jobOnPullPath(draft));
+      })
+      .catch(fail)
+      .finally(() => setBusy(false));
+  };
 
   // The run is a job of its own; this job is read again to list it.
   const startRun = () => {
@@ -1257,12 +1282,31 @@ export function JobView({
           )}
         </div>
       )}
+      {takeOverOffered && (
+        <div className="notice" role="status">
+          <p>
+            The agent's review of this head is {runStateLabel(job.status)}. When it is in it
+            replaces this review, so it is not written here. Reviewing by hand makes a draft of
+            yours at this head; the agent goes on, and its review is added to your draft when it is
+            in, its comments marked as proposed.
+          </p>
+          <div className="actions">
+            <button type="button" onClick={takeOver} disabled={busy}>
+              Review by hand now
+            </button>
+          </div>
+        </div>
+      )}
       {job.heldOut === true && <HeldOutNote one />}
       {agentRun && (
         <p className="notice">
           An agent run of{" "}
           <Link to={`/jobs/${encodeURIComponent(job.runFor ?? "")}`}>job {job.runFor}</Link>: its
           review goes into that job's draft, where it is edited and posted. The run itself is not.
+          {typeof job.takenOverAt === "string" &&
+            ` It was the platform's review of the head until a person took it over, at ${
+              job.takenOverAt
+            }.`}
         </p>
       )}
       {offer !== null && (
