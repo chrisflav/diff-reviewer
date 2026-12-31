@@ -369,7 +369,8 @@ def currentByJob (jobs : Array Job) : IO (List (String × Array SubRun)) := do
     job made since whose current attempt is one run — a job fanned out before and run again as
     one run counts for that run too — and, for each sub-run of a review job made since, one for
     each of its runs, the one it waits to run again among them (a sub-run run again costs
-    twice). -/
+    twice). A review a person started (`Job.byPerson`) runs no agent, and spends nothing: its agent
+    runs, each a review job of its own, do. -/
 def reviewSpendIn (owner name since : String) : Sqlite.M Nat := do
   let rows ← HasModel.fetch <| query% do
     let j ← from Store.JobRow
@@ -383,7 +384,8 @@ def reviewSpendIn (owner name since : String) : Sqlite.M Nat := do
     guard s.owner = owner
     guard s.name = name
     select s
-  let single := jobs.filter fun j => j.isReview && j.createdAt ≥ since && j.fanoutRound.isNone
+  let single := jobs.filter fun j =>
+    j.isReview && !j.byPerson && j.createdAt ≥ since && j.fanoutRound.isNone
   let subsSince := subs.filter fun s => s.created_at ≥ since && reviews.contains s.job_id
   -- A sub-run `pending` after a run is to run again: that run is spent already, reserved when it
   -- was made pending, so that several ending in one pass cannot all pass the cap.

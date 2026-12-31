@@ -212,6 +212,10 @@ structure JobRow where
   /-- The model its runs were queued with (orchestra's `model`), when one was named (`0032`): an
       eval run's reviews, of a run that names one. None is the client's default. -/
   model : Option String
+  /-- When a person took the agent's review over (`0033`, `Runs.takeOver`): the job, the
+      platform's review while it was still under way, became an agent run of the person's draft
+      (`run_for`) then. None for any other job. -/
+  taken_over_at : Option String
   deriving Repr
 
 /-- The diff of a pull request at one head commit, as GitHub gave it. A commit's diff never
@@ -1930,6 +1934,12 @@ def migration0032 : Db.Migration.Migration where
   steps := [.addColumn "eval_run" "model" { type := .text, nullable := true },
             .addColumn "review_job" "model" { type := .text, nullable := true }]
 
+/-- `0033_take_over`: when a person took the agent's review of a job over, making it an agent run
+    of their draft. -/
+def migration0033 : Db.Migration.Migration where
+  name := "0033_take_over"
+  steps := [.addColumn "review_job" "taken_over_at" { type := .text, nullable := true }]
+
 /-- The migrations, in the order they are applied. Appended to, never edited. -/
 def migrations : List Db.Migration.Migration :=
   [migration0001, migration0002, migration0003, migration0004, migration0005, migration0006,
@@ -1937,7 +1947,7 @@ def migrations : List Db.Migration.Migration :=
    migration0013, migration0014, migration0015, migration0016, migration0017,
    migration0018, migration0019, migration0020, migration0021, migration0022,
    migration0023, migration0024, migration0025, migration0026, migration0027, migration0028,
-   migration0029, migration0030, migration0031, migration0032]
+   migration0029, migration0030, migration0031, migration0032, migration0033]
 
 /-- Where the database is. Set once at start-up (`serve --db`), and by the tests. -/
 initialize pathRef : IO.Ref System.FilePath ← IO.mkRef (System.FilePath.mk "diff-reviewer.db")

@@ -104,10 +104,13 @@ function PullTabs({ onUnauthorized }: { onUnauthorized: () => void }) {
   const [params, setParams] = useSearchParams();
   const asked = params.get("job");
   const fetchPull = useCallback(() => api.pull(owner, name, n), [owner, name, n]);
-  const { data: pull, error: pullError, setError: setPullError, setData: setPull } = useLoad(
-    fetchPull,
-    onUnauthorized,
-  );
+  const {
+    data: pull,
+    error: pullError,
+    setError: setPullError,
+    setData: setPull,
+    reload: reloadPull,
+  } = useLoad(fetchPull, onUnauthorized);
   // The current review: undefined while it is asked for, null when there is none.
   const [current, setCurrent] = useState<Job | null | undefined>(undefined);
   const [currentError, setCurrentError] = useState<string | null>(null);
@@ -130,6 +133,22 @@ function PullTabs({ onUnauthorized }: { onUnauthorized: () => void }) {
       live = false;
     };
   }, [owner, name, n, onUnauthorized]);
+  // The review shown taken over: the person's draft is the current review, shown in its place, and
+  // the agent's job is its run, no longer one of the pull request's reviews.
+  const tookOver = useCallback(
+    (draft: Job) => {
+      setCurrent(draft);
+      setParams(
+        (p) => {
+          p.delete("job");
+          return p;
+        },
+        { replace: true },
+      );
+      reloadPull();
+    },
+    [setParams, reloadPull],
+  );
   // The current review named: the page's own address is the plain one.
   useEffect(() => {
     if (asked !== null && current != null && asked === current.id)
@@ -298,6 +317,7 @@ function PullTabs({ onUnauthorized }: { onUnauthorized: () => void }) {
                     here={here}
                   />
                 ),
+              onTakenOver: tookOver,
             }}
           />
         )}

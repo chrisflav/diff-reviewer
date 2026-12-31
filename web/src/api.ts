@@ -515,6 +515,11 @@ export interface Job {
   budgetNote?: string | null;
   /** The model its runs were queued with: a review of an eval run naming one (API 1.34.0). */
   model?: string | null;
+  /**
+   * For an agent run that was the platform's review of its head until a person took it over, when
+   * they did (API 1.35.0).
+   */
+  takenOverAt?: string | null;
   /** On `GET /jobs/{id}` of a `picker` job: its candidates and picks (API 1.15.0). */
   picker?: PickerJob;
 }
@@ -844,6 +849,8 @@ export interface AgentRun {
   checks?: SuggestionChecks | null;
   /** On `GET /jobs/{id}`, of a merged run: what its editor left out (API 1.20.0). */
   edited?: Edited | null;
+  /** When a person took it over, the platform's review of the head until then (API 1.35.0). */
+  takenOverAt?: string | null;
 }
 
 /**
@@ -2263,6 +2270,12 @@ export const api = {
   /** Run the agent on a draft (API 1.7.0): answers the run, `pending`; the job is not written. */
   startRun: (id: string, version: number) =>
     request<Job>("POST", `/api/v1/jobs/${seg(id)}/runs`, { version }),
+  /**
+   * Review by hand the platform's review whose agent's review is not in yet: answers the person's
+   * draft the job is now an agent run of (API 1.35.0).
+   */
+  takeOver: (id: string, version: number) =>
+    request<Job>("POST", `/api/v1/jobs/${seg(id)}/take-over`, { version }),
   /** The job's notes for the agent, oldest first, deleted ones too (API 1.7.0). */
   notes: (id: string) =>
     request<{ items: AgentNote[] }>("GET", `/api/v1/jobs/${seg(id)}/notes`).then(

@@ -8,6 +8,7 @@ import type {
   NoteReply,
   Review,
 } from "./api";
+import { ApiError } from "./api";
 import { lineKey } from "./diff";
 
 /**
@@ -31,6 +32,46 @@ const liveStatuses = ["pending", "queued", "running", "draft"];
 /** The run of `job` under way, if any. */
 export function liveRun(job: Pick<Job, "agentRuns">): AgentRun | null {
   return job.agentRuns?.find((r) => liveStatuses.includes(r.status)) ?? null;
+}
+
+/** The statuses in which the agent's review of a job is not in yet. */
+const underWayStatuses = ["pending", "queued", "running"];
+
+/**
+ * Whether `job` is the platform's review of its head whose agent's review is not in yet, which a
+ * person reviews by hand by taking it over (API 1.35.0): a review, not an agent run, not an eval
+ * review, that no person started. The agent's review goes into the person's draft once it is in.
+ */
+export function canTakeOver(
+  job: Pick<Job, "kind" | "status" | "runFor" | "startedBy" | "evalRun">,
+): boolean {
+  return (
+    (job.kind === undefined || job.kind === "review") &&
+    !job.runFor &&
+    job.startedBy !== "person" &&
+    job.evalRun !== true &&
+    underWayStatuses.includes(job.status)
+  );
+}
+
+/**
+ * Take `job` over with `take`, as it was read; when that is refused (`409`) because the job moved
+ * on meanwhile — queued, then running — and it may still be taken over, read it again with `read`
+ * and take it over as it is now, once. Any other refusal is the caller's.
+ */
+export async function takeOverLatest(
+  job: Pick<Job, "id" | "version">,
+  take: (id: string, version: number) => Promise<Job>,
+  read: (id: string) => Promise<Job>,
+): Promise<Job> {
+  try {
+    return await take(job.id, job.version);
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status !== 409) throw e;
+    const now = await read(job.id);
+    if (now.version === job.version || !canTakeOver(now)) throw e;
+    return take(now.id, now.version);
+  }
 }
 
 /** What a run's status means to the person waiting on it. */

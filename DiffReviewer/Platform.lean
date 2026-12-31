@@ -382,7 +382,8 @@ def JobStatus.personCanMove : JobStatus → JobStatus → Bool
   | _,         _         => false
 
 /-- Whether a person may replace the review of a job in this state. Not while the agent may still
-    be writing one (`queued`, `running`), and not once it is history (`posted`, `stale`). A
+    be writing one (`queued`, `running`) — the person takes the agent's review over instead, into
+    a draft of their own (`Runs.takeOver`) — and not once it is history (`posted`, `stale`). A
     `pending` job may be reviewed by hand. -/
 def JobStatus.personCanEdit : JobStatus → Bool
   | .pending | .draft | .approved | .rejected => true
@@ -558,6 +559,9 @@ structure Job where
   /-- The model its runs were queued with (orchestra's `model`), when one was named: a review of
       an eval run that names one (`Eval.Run.model`). -/
   model : Option String := none
+  /-- For an agent run that was the platform's review of the head until a person took it over
+      (`Runs.takeOver`), when they did. -/
+  takenOverAt : Option String := none
 
 /-- The post-review actions of `j`, in the order they run. -/
 def Job.postActions (j : Job) : Array PostActions.Run := PostActions.runsOfRaw j.postActionsRaw
@@ -710,6 +714,7 @@ def Job.toJson (j : Job) : Json :=
     ("subagents", j.subagents),
     ("runBudget", (j.runBudget.map fun c => Json.num ⟨c, 2⟩).getD .null),
     ("budgetNote", optStr j.budgetNote), ("model", optStr j.model),
+    ("takenOverAt", optStr j.takenOverAt),
     ("postActions", .arr (j.postActions.map (·.toJson))),
     ("invalidPostActions", .arr (PostActions.invalidOf j.postActionEntries |>.map (·.toJson)))])
 
@@ -738,7 +743,8 @@ def Job.ofRow (row : Store.JobRow) : Job :=
   , subagents := row.subagents.getD false, runBudget := row.run_budget.map (·.toNat)
   , budgetNote := row.budget_note
   , postActionsByPerson := row.post_actions_by_person.getD false
-  , postActionsSeq := row.post_actions_seq.map (·.toNat), model := row.model }
+  , postActionsSeq := row.post_actions_seq.map (·.toNat), model := row.model
+  , takenOverAt := row.taken_over_at }
 
 def Job.toRow (j : Job) : Store.JobRow :=
   { id := j.id, owner := j.owner, name := j.name, pr_number := j.prNumber
@@ -765,7 +771,8 @@ def Job.toRow (j : Job) : Store.JobRow :=
   , subagents := if j.subagents then some true else none
   , run_budget := j.runBudget.map Int.ofNat, budget_note := j.budgetNote
   , post_actions_by_person := if j.postActionsByPerson then some true else none
-  , post_actions_seq := j.postActionsSeq.map Int.ofNat, model := j.model }
+  , post_actions_seq := j.postActionsSeq.map Int.ofNat, model := j.model
+  , taken_over_at := j.takenOverAt }
 
 /-- The largest pull request number accepted: what fits a 32-bit column with room to spare. -/
 def maxPrNumber : Nat := 2147483647

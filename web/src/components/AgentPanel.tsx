@@ -65,6 +65,7 @@ export function RunPanel({
               <span className={`status s-${r.status}`}>{r.status}</span>{" "}
               <span className="mute small-text">
                 {runStateLabel(r.status)}, {r.updatedAt}
+                {typeof r.takenOverAt === "string" && " · the platform's review, taken over"}
               </span>
               {r.checks != null && (
                 <span className="mute small-text"> · {checksSummary(r.checks)}</span>

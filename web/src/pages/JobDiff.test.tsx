@@ -64,6 +64,9 @@ let failSaves = 0;
 // The writes of the review's actions, and how many the server refuses before it takes one.
 let actionPuts: { actions: unknown[]; seq?: number }[] = [];
 let refuseActions = 0;
+// Whether the pull request's current review is the agent's, queued; what taking it over sent.
+let agentQueued = false;
+let tookOver: unknown;
 const thanks = {
   id: "thanks",
   name: "Thanks",
@@ -101,10 +104,39 @@ const job = {
   rubricVersion: null,
 };
 
+/** The agent's review of the head, queued, and the person's draft taking it over makes. */
+const agentsJob = { ...job, id: "a", status: "queued", review: null, startedBy: null };
+const personsDraft = {
+  ...job,
+  id: "d",
+  startedBy: "person",
+  agentRuns: [
+    {
+      id: "a",
+      status: "queued",
+      headSha: head,
+      error: null,
+      attempts: 1,
+      queueEntry: "e",
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+      takenOverAt: job.updatedAt,
+    },
+  ],
+};
+
 /** The server, as far as the page asks it; what else it asks for is not there. */
 function answer(url: string, init?: RequestInit): Response {
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
   const path = url.split("?")[0];
+  if (agentQueued) {
+    if (path === "/api/v1/open" || path === "/api/v1/jobs/a") return json(200, agentsJob);
+    if (path === "/api/v1/jobs/a/take-over" && init?.method === "POST") {
+      tookOver = JSON.parse(String(init.body));
+      return json(201, personsDraft);
+    }
+    if (path === "/api/v1/jobs/d") return json(200, personsDraft);
+  }
   if (path === "/api/v1/jobs/j")
     return json(200, withComments ? { ...job, review: { ...job.review, comments } } : job);
   // The pull request's current review is job j; job old is an earlier one, of another head.
@@ -264,6 +296,8 @@ beforeEach(async () => {
   failSaves = 0;
   actionPuts = [];
   refuseActions = 0;
+  agentQueued = false;
+  tookOver = undefined;
   Element.prototype.scrollIntoView = () => {};
   host = document.body.appendChild(document.createElement("div"));
   await open();
@@ -353,6 +387,23 @@ describe("the job page's diff", () => {
     expect(banner?.textContent).toContain("Not the current review.");
     expect(banner?.textContent).toContain("An earlier review, of head bbbbbbbbbb");
     expect(banner?.querySelector("a")?.getAttribute("href")).toBe("/pulls/o/n/1");
+  });
+
+  it("offers the agent's queued review to be reviewed by hand, then shows the draft", async () => {
+    act(() => root.unmount());
+    agentQueued = true;
+    await open("/pulls/o/n/1");
+    await settle();
+    expect(host.textContent).toContain("The agent's review of this head is queued.");
+    expect(host.textContent).not.toContain("The agent is at work…");
+    await press("Review by hand now");
+    await settle();
+    expect(tookOver).toEqual({ version: 1 });
+    expect(router.state.location.search).toBe("");
+    expect(host.querySelector(".pull-review-line")?.textContent).toContain("Current review");
+    expect(host.textContent).not.toContain("Review by hand now");
+    expect(host.textContent).toContain("The agent is at work…");
+    expect(host.textContent).toContain("the platform's review, taken over");
   });
 
   it("shows the pull request's page in tabs, each its own address, counting what they hold", () => {

@@ -2074,6 +2074,25 @@ leave it notes on where to look.
   way at a time, and a run that failed or went stale is run again as a new run; at most 5 are
   started on a job in 24 hours (`429`, saying when the next may be). A job lists its runs, newest
   first, in `agentRuns`. A run whose review this build cannot read is `failed`, with why.
+- **Taking over the agent's review** (API 1.35.0). While the platform's own review of a head — the
+  agent's, made by discovery or asked for with the agent — is `pending`, `queued` or `running`, a
+  person does not edit it: the agent's submission would replace what they wrote. They take it over
+  instead (`POST /api/v1/jobs/{id}/take-over` with the job's version; the page's **Review by hand
+  now**). In one transaction a draft of theirs at the job's head is made (`201`) — or their review
+  of that head under way is used (`200`), unless an agent run of it is under way (`409`) — and the
+  job becomes that draft's agent run (`runFor`, and `takenOverAt` when). It is left as it was: not
+  cancelled nor queued again, its orchestra entry, budget, fan-out and incremental decision kept,
+  and its agent submits as the job it was given. Its review goes into the draft as any run's,
+  below; a run that fails leaves the draft as it is. The job's notes go to the draft, and so do
+  post-review actions a person set on it, when the draft has none. A run taken over does not count
+  among the 5 a day, and the draft spends nothing of the repository's daily cap of review jobs (no
+  review a person started does; its runs do). From then on the pull request's review is the
+  person's: the job is a run, no longer what discovery found the pull request by (it keeps its
+  `ruleId`), so the ready target counts the pull request neither under way nor ready, and the head
+  is held. A job taken over already answers its draft (`200`), whatever has happened since, so two
+  take-overs make one draft. Another kind of job, an agent run, a review a person started, a job
+  whose agent's review is in (edited as it is), one read at another version or one that has not
+  read its head yet is a `409`.
 - **The merge.** When the run's review is in, it goes into the draft in one transaction, written
   as a revision by `merge` — the person's work and the agent's proposals together, so calibration,
   rubric proposals and the history never take it for the agent's draft, which is the run's own

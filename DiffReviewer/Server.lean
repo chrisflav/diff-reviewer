@@ -1265,6 +1265,21 @@ private def startRun (id body : String) : IO Reply := do
   | .error (.conflict why) => return .error why .conflict
   | .error (.capped why) => return .error why .tooManyRequests
 
+/-- `POST /api/v1/jobs/{id}/take-over`: review by hand the agent's review of a head that is not in
+    yet (`Runs.takeOver`). The body is `{"version": n}`. Answers the person's draft the job is now
+    an agent run of: made (`201`), or theirs already (`200`), as for a job taken over before. -/
+private def takeOverJob (id body : String) : IO Reply := do
+  let j ← match parseBody body with
+    | .ok j => pure j
+    | .error e => return .error e .badRequest
+  let version ← match versionOf j with
+    | .ok v => pure v
+    | .error e => return .error e .badRequest
+  match ← Runs.takeOver id version with
+  | .ok (made, draft) => return .json (← oneJobJson draft) (if made then .created else .ok)
+  | .error .notFound => return .error "not found" .notFound
+  | .error (.conflict why) => return .error why .conflict
+
 /-- The diff of `job`, when it can be had: what notes are anchored in and judged outdated by. -/
 private def diffText (st : State) (job : Job) : IO (Option String) := do
   match ← Workers.diffOf st.services job with
@@ -2154,6 +2169,7 @@ def apiRoutes : Array (String × Array String) :=
     ("jobs/{id}/file",           #["get"]),
     ("jobs/{id}/revisions",      #["get"]),
     ("jobs/{id}/runs",           #["post"]),
+    ("jobs/{id}/take-over",      #["post"]),
     ("jobs/{id}/actions",        #["put", "post"]),
     ("jobs/{id}/notes",          #["get", "post"]),
     ("jobs/{id}/notes/seen",     #["post"]),
@@ -2247,6 +2263,7 @@ all, not '{k}'" .badRequest
       return .json ((← oneJobJson j).setObjVal! "sinceDraft" since)
     | none   => return .error "not found" .notFound
   | ["jobs", id, "runs"], .post => startRun id r.body
+  | ["jobs", id, "take-over"], .post => takeOverJob id r.body
   | ["jobs", id, "actions"], .post => runActions st id r.body
   | ["jobs", id, "notes"], .get => notesReply st id
   | ["jobs", id, "notes"], .post => createNote st id r.body
@@ -2400,7 +2417,7 @@ import is cancelled"), ("import", i.toJson)]) .conflict
   | ["jobs", _, "reconcile"], _ | ["jobs", _, "revisions"], _
   | ["jobs", _, "diff"], _ | ["jobs", _, "file"], _
   | ["jobs", _, "runs"], _ | ["jobs", _, "notes"], _
-  | ["jobs", _, "actions"], _
+  | ["jobs", _, "actions"], _ | ["jobs", _, "take-over"], _
   | ["jobs", _, "notes", _], _ =>
     return .error "method not allowed" .methodNotAllowed
   | _, _ => return .error "not found" .notFound
